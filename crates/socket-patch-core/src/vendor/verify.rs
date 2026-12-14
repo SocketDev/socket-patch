@@ -172,7 +172,13 @@ pub async fn verify_vendored_patch_record(
     }
 
     let artifact = checked_artifact_path(project_root, entry, record)?;
-    if tokio::fs::metadata(&artifact).await.is_err() {
+    let path_str = artifact.to_string_lossy();
+    let is_tarball = path_str.ends_with(".tgz") || path_str.ends_with(".tar.gz");
+    let vlt_dir = is_vlt_dir_entry(entry);
+    let npm_tarball = entry.ecosystem == "npm" && is_tarball && !vlt_dir;
+    // The two in-memory readers check presence in the same blocking task
+    // as the read. A vlt directory can itself have a tarball suffix.
+    if !npm_tarball && entry.ecosystem != "pypi" && tokio::fs::metadata(&artifact).await.is_err() {
         return Err("vendor_artifact_missing".to_string());
     }
 
@@ -182,26 +188,13 @@ pub async fn verify_vendored_patch_record(
     // `.nupkg` (a plain OPC zip) / `.jar` (a plain zip) via the bounded zip
     // reader — their member paths are package-relative, exactly the manifest
     // key space. Everything else is a dir-shaped copy hashed in place.
-    if is_vlt_dir_entry(entry) {
+    if vlt_dir {
         return verify_vlt_dir(project_root, &artifact, entry, record).await;
     }
     if entry.ecosystem == "pypi" {
         let name = entry.artifact.path.clone();
         let members = tokio::task::spawn_blocking(move || {
-            let (file, meta) = crate::utils::fs::open_regular_file_sync(&artifact)
-                .map_err(|_| "vendor_artifact_unreadable")?;
-            // Larger on disk than an artifact is read up to: too large,
-            // like one past a limit of its reader, and not read at all.
-            if meta.len() > MAX_HEALTH_HASH_BYTES {
-                return Err(ARTIFACT_TOO_LARGE.into());
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_HEALTH_HASH_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "vendor_artifact_unreadable")?;
-            if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
-                return Err(ARTIFACT_TOO_LARGE.into());
-            }
+            let bytes = read_artifact_bytes(&artifact)?;
             super::pypi_distribution::read_members(&bytes, &name).map_err(unread_tag)
         })
         .await
@@ -212,7 +205,6 @@ pub async fn verify_vendored_patch_record(
     if super::gem::bazel::is_archive(entry) {
         return super::gem::bazel::verify(&artifact, record).await;
     }
-    let path_str = artifact.to_string_lossy();
     if path_str.ends_with(".jar") {
         let files = record.files.clone();
         tokio::task::spawn_blocking(move || verify_jar_file_members(&artifact, &files))
@@ -220,7 +212,6 @@ pub async fn verify_vendored_patch_record(
             .map_err(|_| "vendor_artifact_unreadable".to_string())??;
         return super::bun_workspace::verify(project_root, entry).await;
     }
-    let is_tarball = path_str.ends_with(".tgz") || path_str.ends_with(".tar.gz");
     let is_zip = path_str.ends_with(".whl") || path_str.ends_with(".nupkg");
     if !is_tarball && !is_zip {
         let cargo_uuid = (entry.ecosystem == "cargo").then_some(entry.uuid.as_str());
@@ -302,21 +293,10 @@ pub async fn verify_vendored_patch_record(
     // upstream tarball with a link or a non-ASCII name elsewhere, which
     // vendoring accepts, keeps verifying.
     let patched_files: Option<Vec<String>> =
-        (is_tarball && entry.ecosystem == "npm").then(|| record.files.keys().cloned().collect());
+        npm_tarball.then(|| record.files.keys().cloned().collect());
     let map = tokio::task::spawn_blocking(move || {
         if let Some(patched_files) = patched_files {
-            let (file, meta) = crate::utils::fs::open_regular_file_sync(&artifact)
-                .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-            if meta.len() > MAX_HEALTH_HASH_BYTES {
-                return Err(ARTIFACT_TOO_LARGE.to_string());
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_HEALTH_HASH_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-            if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
-                return Err(ARTIFACT_TOO_LARGE.to_string());
-            }
+            let bytes = read_artifact_bytes(&artifact)?;
             match crate::patch::package::shadowed_member(&bytes, &patched_files) {
                 Ok(None) => {}
                 Ok(Some(_)) => return Err("vendor_artifact_non_canonical".to_string()),
@@ -334,6 +314,25 @@ pub async fn verify_vendored_patch_record(
     .map_err(|_| "vendor_artifact_unreadable".to_string())??;
     verify_member_map(&map, record)?;
     super::bun_workspace::verify(project_root, entry).await
+}
+
+/// Preserve the distinction between a failed stat and a failed read.
+/// Check both the opened file's length and the bytes read in case it grows.
+fn read_artifact_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::metadata(path).map_err(|_| "vendor_artifact_missing")?;
+    let (file, meta) =
+        crate::utils::fs::open_regular_file_sync(path).map_err(|_| "vendor_artifact_unreadable")?;
+    if meta.len() > MAX_HEALTH_HASH_BYTES {
+        return Err(ARTIFACT_TOO_LARGE.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_HEALTH_HASH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "vendor_artifact_unreadable")?;
+    if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
+        return Err(ARTIFACT_TOO_LARGE.into());
+    }
+    Ok(bytes)
 }
 
 /// The files of a patch a dir-shaped artifact is held to: all of `files`,
@@ -1548,6 +1547,30 @@ mod tests {
             },
             Vec::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn archive_checks_distinguish_missing_from_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let record = record(UUID, "index.js");
+        for (eco, name) in [
+            ("npm", "x-1.0.0.tgz"),
+            ("npm", "x-1.0.0.tar.gz"),
+            ("pypi", "x-1.0.0-py3-none-any.whl"),
+        ] {
+            let path = format!(".socket/vendor/{eco}/{UUID}/{name}");
+            let entry = entry(eco, UUID, &path);
+            assert_eq!(
+                verify_vendored_patch_record(root, &entry, &record).await,
+                Err("vendor_artifact_missing".into())
+            );
+            std::fs::create_dir_all(root.join(path)).unwrap();
+            assert_eq!(
+                verify_vendored_patch_record(root, &entry, &record).await,
+                Err("vendor_artifact_unreadable".into())
+            );
+        }
     }
 
     fn write_tgz(dest: &Path, member: &str, bytes: &[u8]) {

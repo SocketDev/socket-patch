@@ -21,7 +21,7 @@ use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::refusals::{
     vendor_refusals, LedgerLoad, RefusalScope, VendorRefusal, VendorRefusals,
 };
-use socket_patch_core::vendor::{load_state, lookup_entry, VendorEntry, VendorState};
+use socket_patch_core::vendor::{entry_lookup, load_state, VendorEntry, VendorState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -2001,9 +2001,9 @@ pub(crate) async fn warn_on_vendored_uuid_drift(
     if vendor_state.entries.is_empty() {
         return;
     }
+    let lookup = entry_lookup(&vendor_state.entries);
     for (purl, uuid) in recorded {
-        let entry = lookup_entry(&vendor_state.entries, purl);
-        if let Some(entry) = entry.filter(|e| &e.uuid != uuid) {
+        if let Some(entry) = lookup(purl).filter(|e| &e.uuid != uuid) {
             let w = format!(
                 "{purl} is vendored at patch {} but the manifest now records {uuid}; \
                  run `socket-patch vendor` to refresh the committed artifact",

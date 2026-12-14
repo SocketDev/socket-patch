@@ -803,6 +803,43 @@ pub fn lookup_entry<'a>(
     lookup_entry_kv(entries, purl).map(|(_, entry)| entry)
 }
 
+/// Repeated [`lookup_entry`] calls on one immutable ledger. Exact keys
+/// always win. Build the alternate spellings only on the first miss.
+pub fn entry_lookup<'a>(
+    entries: &'a HashMap<String, VendorEntry>,
+) -> impl Fn(&str) -> Option<&'a VendorEntry> + 'a {
+    let aliases = std::sync::LazyLock::new(move || {
+        let mut index = HashMap::with_capacity(entries.len());
+        for (key, entry) in entries {
+            let mut insert = |purl: &str| {
+                let first = index
+                    .entry(PurlKey::qualified(purl))
+                    .or_insert((key, entry));
+                // Match lookup_entry_kv's smallest raw key on collisions,
+                // including one entry's key against another's base PURL.
+                if key < first.0 {
+                    *first = (key, entry);
+                }
+            };
+            insert(key);
+            if key != &entry.base_purl {
+                insert(&entry.base_purl);
+            }
+        }
+        index
+    });
+    move |purl| {
+        if entries.is_empty() {
+            return None;
+        }
+        entries.get(purl).or_else(|| {
+            aliases
+                .get(&PurlKey::qualified(purl))
+                .map(|(_, entry)| *entry)
+        })
+    }
+}
+
 /// [`lookup_entry`], keeping the ledger key the entry is filed under.
 pub fn lookup_entry_kv<'a>(
     entries: &'a HashMap<String, VendorEntry>,
@@ -1916,6 +1953,28 @@ mod tests {
         let npm_keys = npm.purl_keys();
         assert!(purl_keys_cover(&npm_keys, "pkg:npm/lodash@4.17.21?x=y"));
         assert!(!purl_keys_cover(&npm_keys, "pkg:npm/lodash@4.17.21.0"));
+    }
+
+    #[test]
+    fn repeated_lookup_preserves_exact_keys_and_orders_alias_collisions() {
+        let first = "pkg:pypi/Some_Pkg@1?artifact_id=wheel";
+        let second = "pkg:pypi/some-pkg@1";
+        let entries = HashMap::from([first, second].map(|key| {
+            let mut entry = sample_entry();
+            entry.base_purl = crate::utils::purl::strip_purl_qualifiers(key).into();
+            (key.to_owned(), entry)
+        }));
+        let lookup = entry_lookup(&entries);
+        for (purl, expected) in [
+            ("pkg:pypi/some.pkg@1", Some(first)),
+            (second, Some(second)),
+            ("pkg:pypi/some-pkg@1?artifact_id=wheel", Some(first)),
+            ("pkg:pypi/some-pkg@1?artifact_id=sdist", None),
+            ("pkg:pypi/some-pkg@2", None),
+        ] {
+            assert_eq!(lookup(purl), expected.map(|k| &entries[k]), "{purl}");
+            assert_eq!(lookup(purl), lookup_entry(&entries, purl));
+        }
     }
 
     /// `lookup_entry_kv` finds a composer entry filed under another spelling

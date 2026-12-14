@@ -134,10 +134,10 @@ pub(crate) use npm_common::is_safe_npm_name;
 pub use pnpm_lock::rush::wiring_files as rush_wiring_files;
 pub use pypi_requirements::requirements_include_names;
 pub use state::{
-    carry_forward_wiring, detached_record_at, file_gitignored, ledger_gitignore_refusal,
-    load_state, lookup_entry, lookup_entry_kv, lookup_gem_build, purl_keys_cover, save_state,
-    save_state_shared, vendored_uuid, VendorEntry, VendorState, LEDGER_GITIGNORED,
-    VENDOR_STATE_REL,
+    carry_forward_wiring, detached_record_at, entry_lookup, file_gitignored,
+    ledger_gitignore_refusal, load_state, lookup_entry, lookup_entry_kv, lookup_gem_build,
+    purl_keys_cover, save_state, save_state_shared, vendored_uuid, VendorEntry, VendorState,
+    LEDGER_GITIGNORED, VENDOR_STATE_REL,
 };
 pub use verify::{
     archive_limits_summary, artifact_is_file_shaped, check_vendored_artifact,
