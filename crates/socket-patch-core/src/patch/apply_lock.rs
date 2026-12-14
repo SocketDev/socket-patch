@@ -353,10 +353,8 @@ pub fn cleanup_held_lock_on_interrupt() {
 
 /// The interrupt-cleanup table behind [`cleanup_held_lock_on_interrupt`].
 ///
-/// Every command holds one guard at a time, but the in-process unit tests
-/// hold many at once, so the table has a few slots. A guard that finds
-/// them all taken is simply not registered: its drop still cleans up
-/// normally, only an interrupt would leave its file behind.
+/// A guard that finds the table full still cleans up on drop. Only an
+/// interrupt would leave its file behind.
 #[cfg(unix)]
 mod interrupt {
     use std::ffi::{CStr, CString};
@@ -367,7 +365,9 @@ mod interrupt {
 
     use super::{LockGuard, SOCKET_DIR_NAME};
 
-    const SLOTS: usize = 8;
+    // A command holds one guard at a time. The unit test binary shares
+    // this table across dozens of concurrent, independent lock holders.
+    const SLOTS: usize = if cfg!(test) { 64 } else { 8 };
 
     /// Everything the handler needs, built before the slot is published so
     /// the handler never allocates.
@@ -1468,6 +1468,13 @@ mod tests {
         interrupt::cleanup(Some(path));
     }
 
+    #[cfg(any(unix, windows))]
+    fn registered_guard(socket: &Path) -> LockGuard {
+        let guard = acquire(socket, Duration::ZERO).unwrap();
+        assert!(guard.registration.is_some(), "acquire registers the lock");
+        guard
+    }
+
     /// An interrupt removes the held lock file and the empty `.socket/`
     /// the acquire created, and the guard's later drop (which a real
     /// interrupt never reaches) still copes with the file being gone.
@@ -1478,8 +1485,7 @@ mod tests {
         let socket = socket_dir(&dir);
         let lock_path = socket.join("apply.lock");
 
-        let guard = acquire(&socket, Duration::ZERO).unwrap();
-        assert!(guard.registration.is_some(), "acquire registers the lock");
+        let guard = registered_guard(&socket);
         assert!(lock_path.is_file());
 
         interrupt_cleanup_of(&lock_path);
@@ -1500,7 +1506,7 @@ mod tests {
         let socket = socket_dir(&dir);
         let lock_path = socket.join("apply.lock");
 
-        let guard = acquire(&socket, Duration::ZERO).unwrap();
+        let guard = registered_guard(&socket);
         std::fs::remove_file(&lock_path).unwrap();
         std::fs::File::create(&lock_path).unwrap();
 
@@ -1525,7 +1531,7 @@ mod tests {
         let socket = socket_dir(&dir);
         let lock_path = socket.join("apply.lock");
 
-        let guard = acquire(&socket, Duration::ZERO).unwrap();
+        let guard = registered_guard(&socket);
         interrupt::mark_released(guard.registration.as_ref().unwrap());
         interrupt_cleanup_of(&lock_path);
         assert!(
@@ -1547,7 +1553,7 @@ mod tests {
         let socket = socket_dir(&dir);
         let lock_path = socket.join("apply.lock");
 
-        drop(acquire(&socket, Duration::ZERO).unwrap());
+        drop(registered_guard(&socket));
         // Hold the next file through a plain handle, not a guard, so
         // nothing re-registers this path.
         std::fs::create_dir_all(&socket).unwrap();
