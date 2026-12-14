@@ -500,7 +500,8 @@ pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
     (mismatched, views)
 }
 
-/// The PURLs whose newest available patch UUID differs from the recorded one.
+/// Batch fallback for packages without a by-package offer. Report one
+/// update when the top candidate supersedes any recorded variant.
 pub(super) fn detect_updates(
     existing_manifest: Option<&PatchManifest>,
     packages: &[BatchPackagePatches],
@@ -508,20 +509,29 @@ pub(super) fn detect_updates(
     let Some(manifest) = existing_manifest.filter(|m| !m.patches.is_empty()) else {
         return Vec::new();
     };
-    // On the first literal miss, group the possible matches for this
-    // batch in one pass. Leave unrelated manifest entries out of the map.
+    // Index spelling differences only for packages with no literal entry.
+    // Qualified records can also coexist with a bare hosted pin, so keep
+    // those separately. Neither index is built for a stale literal hit.
     let by_release = std::cell::LazyCell::new(|| {
         let mut index: HashMap<_, Vec<_>> = packages
             .iter()
             .filter(|p| !p.patches.is_empty() && !manifest.patches.contains_key(&p.purl))
             .map(|p| (PurlKey::new(&p.purl), Vec::new()))
             .collect();
+        let mut variants: HashMap<_, Vec<_>> = HashMap::new();
         for (purl, record) in &manifest.patches {
-            if let Some(twins) = index.get_mut(&PurlKey::new(purl)) {
-                twins.push((purl, record));
+            if purl.contains(['?', '#']) {
+                variants
+                    .entry(PurlKey::new(purl))
+                    .or_default()
+                    .push((purl, record));
+            } else if !index.is_empty() {
+                if let Some(twins) = index.get_mut(&PurlKey::new(purl)) {
+                    twins.push((purl, record));
+                }
             }
         }
-        index
+        (index, variants)
     });
     let mut updates = Vec::new();
     for pkg in packages {
@@ -536,42 +546,46 @@ pub(super) fn detect_updates(
         let Some(candidate) = pkg.patches.iter().min_by(|a, b| cmp_batch_infos(a, b)) else {
             continue;
         };
-        // Manifest keys are written verbatim from the *patch* purl, which
-        // the API serves percent-encoded (`pkg:npm/%40scope/...`) and, for
-        // artifact-pinned ecosystems, qualified (`?artifact_id=...`); the
-        // batch *package* purl is the crawler's literal spelling. Bridge
-        // both divergences like the lockfile-only partition does: exact hit
-        // first, then by [`PurlKey`] (a composer `@3.0.2.0` key is the
-        // crawler's `@3.0.2`, a NuGet `Newtonsoft.Json` key its lowercase
-        // global-cache spelling).
-        //
-        // Qualifier TWINS (e.g. a pypi wheel + sdist pair) all match the
-        // stripped form: any stale twin means an update, so prefer the
-        // first (sorted-key order, for stability) whose uuid differs.
-        let existing = manifest.patches.get(&pkg.purl).or_else(|| {
-            by_release
-                .get(&PurlKey::new(&pkg.purl))?
-                .iter()
-                .filter(|(_, v)| v.uuid != candidate.uuid)
+        // A different uuid is stale if it disappeared or the candidate
+        // genuinely supersedes it. Tier and uuid tiebreaks never count.
+        // Index multiple offers once, even for many recorded variants.
+        let offered = std::cell::LazyCell::new(|| {
+            let mut offers = HashMap::new();
+            for patch in &pkg.patches {
+                offers.entry(patch.uuid.as_str()).or_insert(patch);
+            }
+            offers
+        });
+        let stale = |record: &PatchRecord| {
+            record.uuid != candidate.uuid
+                && (pkg.patches.len() == 1
+                    || offered
+                        .get(record.uuid.as_str())
+                        .is_none_or(|p| batch_supersedes(candidate, p)))
+        };
+        // Prefer a stale literal key. Otherwise check each qualified
+        // variant (wheel, sdist, gem platform), even when a hosted pin
+        // already records the candidate. Choose the first stale spelling
+        // in lexical order so HashMap iteration never decides old_uuid.
+        let literal = manifest.patches.get(&pkg.purl);
+        let existing = literal.filter(|r| stale(r)).or_else(|| {
+            let (spellings, variants) = &*by_release;
+            if literal.is_some() && variants.is_empty() {
+                return None;
+            }
+            let key = PurlKey::new(&pkg.purl);
+            variants
+                .get(&key)
+                .into_iter()
+                .chain(spellings.get(&key).filter(|_| literal.is_none()))
+                .flatten()
+                .filter(|(_, record)| stale(record))
                 .min_by_key(|(key, _)| *key)
                 .map(|(_, v)| *v)
         });
         let Some(existing) = existing else {
             continue;
         };
-        // (a) Same patch already recorded — never an update.
-        if candidate.uuid == existing.uuid {
-            continue;
-        }
-        // (b) "Outranks" includes the tier/uuid tiebreaks and the batch
-        // endpoint's missing (epoch-0) dates, so when the recorded patch is
-        // still offered, only report a candidate that genuinely supersedes
-        // it. If it is no longer offered, any different candidate is flagged.
-        if let Some(applied) = pkg.patches.iter().find(|p| p.uuid == existing.uuid) {
-            if !batch_supersedes(candidate, applied) {
-                continue;
-            }
-        }
         updates.push(UpdateInfo {
             purl: pkg.purl.clone(),
             old_uuid: existing.uuid.clone(),
@@ -1315,10 +1329,10 @@ mod tests {
     }
 
     #[test]
-    fn detect_updates_prefers_exact_keys_then_the_first_stale_spelling() {
+    fn detect_updates_prefers_a_stale_exact_key_then_the_first_stale_spelling() {
         let manifest = manifest_with(&[
-            ("pkg:pypi/foo@1.0?artifact_id=wheel", "old"),
-            ("pkg:pypi/foo@1.0", "current"),
+            ("pkg:pypi/Foo@1.0?artifact_id=wheel", "other-stale"),
+            ("pkg:pypi/foo@1.0", "exact-stale"),
             ("pkg:pypi/bar@1.0?artifact_id=c", "last"),
             ("pkg:pypi/bar@1.0?artifact_id=a", "current"),
             ("pkg:pypi/bar@1.0?artifact_id=b", "first-stale"),
@@ -1328,9 +1342,45 @@ mod tests {
             batch_with("pkg:pypi/foo@1.0", &["current"]),
         ];
         let updates = detect_updates(Some(&manifest), &packages);
-        assert_eq!(updates.len(), 1);
+        assert_eq!(updates.len(), 2);
         assert_eq!(updates[0].purl, "pkg:pypi/bar@1.0");
         assert_eq!(updates[0].old_uuid, "first-stale");
+        assert_eq!(updates[1].purl, "pkg:pypi/foo@1.0");
+        assert_eq!(updates[1].old_uuid, "exact-stale");
+    }
+
+    #[test]
+    fn detect_updates_current_hosted_pin_does_not_hide_a_stale_manifest_variant() {
+        let purl = "pkg:pypi/foo@1.0";
+        let manifest = manifest_with(&[("pkg:pypi/foo@1.0?artifact_id=wheel", "old")]);
+        let hosted = pins(&[(purl, "current")]);
+        let merged = merge_ledger_records_for_updates(Some(&manifest), None, &hosted);
+        let updates = detect_updates(merged.as_deref(), &[batch_with(purl, &["current"])]);
+        assert_eq!(
+            updates,
+            [UpdateInfo {
+                purl: purl.into(),
+                old_uuid: "old".into(),
+                new_uuid: "current".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn detect_updates_ignores_equal_ranked_twins_without_hiding_a_stale_one() {
+        let purl = "pkg:gem/foo@1.0";
+        let packages = [batch_with(purl, &["current", "sibling"])];
+        let manifest =
+            manifest_with(&[(purl, "current"), ("pkg:gem/foo@1.0?platform=a", "sibling")]);
+        assert!(detect_updates(Some(&manifest), &packages).is_empty());
+        let manifest = manifest_with(&[
+            (purl, "current"),
+            ("pkg:gem/foo@1.0?platform=a", "sibling"),
+            ("pkg:gem/foo@1.0?platform=b", "old"),
+        ]);
+        let updates = detect_updates(Some(&manifest), &packages);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].old_uuid, "old");
     }
 
     #[test]
