@@ -2361,7 +2361,7 @@ async fn run_eject(
 ) -> i32 {
     let common = &args.common;
     // The pins' patches, for the run's telemetry.
-    let eject_uuids = pin_uuids(&pins);
+    let mut eject_uuids = pin_uuids(&pins);
     // A ledger git would not commit refuses before anything is fetched or
     // restored, so the project stays hosted (#1638).
     let purls: Vec<String> = pins.iter().map(|pin| pin.purl.clone()).collect();
@@ -2427,7 +2427,14 @@ async fn run_eject(
 
     // One view per distinct uuid, fetched concurrently and consumed in pin
     // order; only their records are needed to verify the artifacts.
-    let mut gem_anchors = HashMap::new();
+    //
+    // A record is filed under the purl its patch names, as a vendored scan
+    // files it: the lock can spell the release another way (a Composer
+    // version unpadded, a PyPI release with no artifact, a NuGet id or a
+    // crate name folded), and a ledger entry under the lock's spelling is
+    // one the next vendored scan would not replace. `anchors` maps each
+    // pin to the purl its record is filed under.
+    let mut anchors: HashMap<&str, String> = HashMap::new();
     let mut records: HashMap<String, PatchRecord> = HashMap::new();
     let mut fetch_failures: Vec<(String, String)> = Vec::new();
     let mut views = std::pin::pin!(ordered_concurrent(
@@ -2457,7 +2464,10 @@ async fn run_eject(
                         ));
                         continue;
                     }
-                    gem_anchors.insert(pin.purl.as_str(), purl.clone());
+                    anchors.insert(pin.purl.as_str(), purl.clone());
+                    records.insert(purl, record);
+                } else if names_the_pinned_release(&purl, &pin.purl) {
+                    anchors.insert(pin.purl.as_str(), purl.clone());
                     records.insert(purl, record);
                 } else {
                     records.insert(pin.purl.clone(), record);
@@ -2474,6 +2484,16 @@ async fn run_eject(
         }
     }
 
+    // The vendored apply's events name a package by the purl its record
+    // is filed under: the run's telemetry finds the patch there too.
+    for pin in &pins {
+        if let Some(filed) = anchors.get(pin.purl.as_str()) {
+            eject_uuids
+                .entry(filed.clone())
+                .or_insert_with(|| pin.uuid.clone());
+        }
+    }
+
     // A gem the lock names as platform gems is pinned through the registry
     // of its fix's source patch, the one uuid the lock holds, while each
     // platform gem has a patch of its own: the eject vendors those with it.
@@ -2484,7 +2504,7 @@ async fn run_eject(
         .iter()
         .filter(|pin| {
             Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
-                && gem_anchors.contains_key(pin.purl.as_str())
+                && anchors.contains_key(pin.purl.as_str())
         })
         .collect();
     let gem_lock = {
@@ -2499,13 +2519,13 @@ async fn run_eject(
     let mut siblings: Vec<socket_patch_core::api::types::PatchSearchResult> = Vec::new();
     {
         let mut found = std::pin::pin!(ordered_concurrent(gem_pins.iter(), at_once, |pin| {
-            let (client, gem_lock, gem_anchors) = (&client, &gem_lock, &gem_anchors);
+            let (client, gem_lock, anchors) = (&client, &gem_lock, &anchors);
             async move {
                 socket_patch_core::hosted::gem_fixes::fix_siblings_in(
                     gem_lock,
                     client,
                     use_public_proxy,
-                    &gem_anchors[pin.purl.as_str()],
+                    &anchors[pin.purl.as_str()],
                     &pin.uuid,
                 )
                 .await
@@ -2629,7 +2649,7 @@ async fn run_eject(
         let lead = eject_groups
             .get(&pin.purl)
             .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
-            .or_else(|| gem_anchors.get(pin.purl.as_str()))
+            .or_else(|| anchors.get(pin.purl.as_str()))
             .unwrap_or(&pin.purl);
         if let Some((code, detail)) = takeover_dry_refusal(
             &plan,
@@ -2888,9 +2908,13 @@ async fn run_eject(
                 .iter()
                 .map(|p| p.purl.as_str())
                 .filter(|purl| {
-                    ledger
-                        .as_ref()
-                        .is_none_or(|l| lookup_entry(&l.entries, purl).is_none())
+                    // Under the purl the record was filed under, or the
+                    // pin's own.
+                    let filed = anchors.get(purl).map_or(*purl, String::as_str);
+                    ledger.as_ref().is_none_or(|l| {
+                        lookup_entry(&l.entries, filed).is_none()
+                            && lookup_entry(&l.entries, purl).is_none()
+                    })
                 })
                 .collect();
             if !missing.is_empty() {
@@ -3400,17 +3424,19 @@ async fn record_vendor_entry(
     // must still undo every surface any earlier vendoring touched. See
     // [`vendor::carry_forward_wiring`].
     //
-    // A gem has one entry, under the patch it was vendored through, and
-    // that patch can change purl: a gem vendored as platform gems through
-    // the patch of a platform that has since left the lock goes on through
-    // another platform's (#2435). An entry of the gem under another purl
-    // is one this entry replaces, exactly as an entry under this purl is:
-    // its originals carry forward (an entry holds the pre-vendor original
-    // of a fragment only when its own run found it unwired, so whichever
-    // has one has the true one), it leaves the ledger and its copy is
-    // swept.
+    // A package has one entry, and the purl it is filed under can change:
+    // a gem vendored as platform gems through the patch of a platform that
+    // has since left the lock goes on through another platform's (#2435),
+    // and an entry the eject of an earlier release filed is under the
+    // lock's spelling of the purl, not the patch's (#2822, #2828). An entry
+    // of the package under another purl is one this entry replaces,
+    // exactly as an entry under this purl is: its originals carry forward
+    // (an entry holds the pre-vendor original of a fragment only when its
+    // own run found it unwired, so whichever has one has the true one), it
+    // leaves the ledger, and the directory of its patch uuid is swept
+    // unless an entry still names that uuid.
     let key = candidate.to_owned();
-    let replaced = replaced_gem_entries(&state.entries, candidate, &entry);
+    let replaced = replaced_entries(&state.entries, candidate, &entry);
     for old_key in std::iter::once(&key).chain(&replaced) {
         if let Some(prev) = state.entries.get(old_key) {
             vendor::carry_forward_wiring(prev, &mut entry);
@@ -3448,29 +3474,57 @@ async fn record_vendor_entry(
     (false, stale)
 }
 
-/// The keys of the ledger's other entries of the gem `entry` vendors under
-/// `candidate` (sorted; none for another ecosystem): a project holds one
-/// copy of a gem, so an entry of it under another patch's purl is one
-/// `entry` replaces.
-fn replaced_gem_entries(
+/// The keys of the ledger's other entries that `entry`, vendored under
+/// `candidate`, replaces (sorted). A project holds one copy of a package
+/// release, so each is an entry of that copy under another purl:
+///
+/// - an entry filed under another spelling of `candidate`
+///   ([`PurlKey::qualified`]): `pkg:nuget/newtonsoft.json@13.0.3` for
+///   `pkg:nuget/Newtonsoft.Json@13.0.3`, `pkg:composer/psr/log@3.0.2` for
+///   `…@3.0.2.0`, `pkg:cargo/lazy-static@1.4.0` for `…/lazy_static@1.4.0`;
+/// - for PyPI, an entry filed under the release with no artifact named
+///   (`pkg:pypi/six@1.16.0`, or `…@1.16` as a lock can spell it), where a
+///   patch record names one (`?artifact_id=`);
+/// - for a gem, every other entry of the gem release, whichever patch's
+///   purl it is under.
+///
+/// The first two are what the hosted → vendored eject filed before it
+/// took the purl of the patch record: the purl as the lock spells it.
+fn replaced_entries(
     ledger: &HashMap<String, VendorEntry>,
     candidate: &str,
     entry: &VendorEntry,
 ) -> Vec<String> {
-    if entry.ecosystem != "gem" {
-        return Vec::new();
-    }
+    let gem = entry.ecosystem == "gem";
+    let pypi = Ecosystem::from_purl(candidate) == Some(Ecosystem::Pypi);
+    let variant = PurlKey::qualified(candidate);
     let mut keys: Vec<String> = ledger
         .iter()
         .filter(|(key, prev)| {
-            key.as_str() != candidate
-                && prev.ecosystem == "gem"
-                && PurlKey::same(&prev.base_purl, &entry.base_purl)
+            let key = key.as_str();
+            if key == candidate || prev.ecosystem != entry.ecosystem {
+                return false;
+            }
+            if gem {
+                return PurlKey::same(&prev.base_purl, &entry.base_purl);
+            }
+            PurlKey::qualified(key) == variant
+                || (pypi
+                    && strip_purl_qualifiers(key) == key
+                    && names_the_pinned_release(candidate, key))
         })
         .map(|(key, _)| key.clone())
         .collect();
     keys.sort();
     keys
+}
+
+/// Whether `patch_purl`, the purl a patch record names, is the release
+/// `lock_purl` names as a lockfile spells it: the same release under
+/// [`PurlKey`], or for PyPI under PEP 440 equality (`1.16` and `1.16.0`).
+fn names_the_pinned_release(patch_purl: &str, lock_purl: &str) -> bool {
+    PurlKey::same(patch_purl, lock_purl)
+        || socket_patch_core::utils::purl_key::pypi_same_release(patch_purl, lock_purl)
 }
 
 /// Re-vendor under a newer patch uuid: the old uuid's dir is an orphan now —
@@ -3798,7 +3852,7 @@ impl GemUnits {
     /// (`ledger`) keeps the lead it has while that patch is still one of
     /// them, so its directory does not move. Once it is not (its platform
     /// left the lock), the gem is vendored through its new lead and the
-    /// entry of the old one is replaced ([`replaced_gem_entries`]).
+    /// entry of the old one is replaced ([`replaced_entries`]).
     async fn of(
         cwd: &Path,
         variant_groups: &mut HashMap<String, Vec<String>>,
@@ -9454,7 +9508,7 @@ mod revert_dispatch_tests {
         .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
         .collect();
         let replaced =
-            |eco: &str, purl: &str| replaced_gem_entries(&ledger, purl, &entry_for(eco, purl));
+            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
         assert_eq!(
             replaced("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
             [gnu, musl]
@@ -9463,7 +9517,121 @@ mod revert_dispatch_tests {
         let none: [&str; 0] = [];
         assert_eq!(replaced("gem", "pkg:gem/ffi@1.17.5?platform=ruby"), none);
         assert_eq!(replaced("gem", "pkg:gem/rack@3.1.16?platform=ruby"), none);
-        assert_eq!(replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"), none);
+        // Another ecosystem's entry replaces no gem's: only the entry of
+        // its own release (the next test).
+        assert_eq!(
+            replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"),
+            ["pkg:pypi/ffi@1.17.4"]
+        );
+    }
+
+    /// #2822, #2828: an entry filed under another spelling of the purl is
+    /// one the new entry replaces, and so is the entry the eject filed
+    /// for a PyPI release, under the purl with no artifact. Another
+    /// artifact, classifier, version or package is not.
+    #[test]
+    fn an_entry_replaces_the_entry_of_its_package_under_another_spelling() {
+        let wheel = "pkg:pypi/idna@3.7?artifact_id=py3-none-any-whl";
+        let ledger: HashMap<String, VendorEntry> = [
+            ("nuget", "pkg:nuget/newtonsoft.json@13.0.3"),
+            ("composer", "pkg:composer/psr/log@3.0.2"),
+            ("cargo", "pkg:cargo/lazy-static@1.4.0"),
+            ("npm", "pkg:npm/@scope/x@1.0.0"),
+            ("pypi", "pkg:pypi/six@1.16.0"),
+            ("pypi", wheel),
+            ("maven", "pkg:maven/org.example/lib@2.1"),
+        ]
+        .into_iter()
+        .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
+        .collect();
+        let replaced =
+            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
+        for (eco, candidate, filed) in [
+            (
+                "nuget",
+                "pkg:nuget/Newtonsoft.Json@13.0.3",
+                "pkg:nuget/newtonsoft.json@13.0.3",
+            ),
+            (
+                "composer",
+                "pkg:composer/psr/log@3.0.2.0",
+                "pkg:composer/psr/log@3.0.2",
+            ),
+            (
+                "composer",
+                "pkg:composer/psr/log@v3.0.2",
+                "pkg:composer/psr/log@3.0.2",
+            ),
+            (
+                "cargo",
+                "pkg:cargo/lazy_static@1.4.0",
+                "pkg:cargo/lazy-static@1.4.0",
+            ),
+            ("npm", "pkg:npm/%40scope/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
+            (
+                "pypi",
+                "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl",
+                "pkg:pypi/six@1.16.0",
+            ),
+            // The lock's spelling of the name and the version (PEP 503,
+            // PEP 440).
+            (
+                "pypi",
+                "pkg:pypi/Six@1.16?artifact_id=py2-py3-none-any-whl",
+                "pkg:pypi/six@1.16.0",
+            ),
+        ] {
+            assert_eq!(replaced(eco, candidate), [filed], "{candidate}");
+        }
+        let none: [&str; 0] = [];
+        for (eco, candidate) in [
+            // Its own key.
+            ("nuget", "pkg:nuget/newtonsoft.json@13.0.3"),
+            // Another artifact of the release, and the release with no
+            // artifact named, beside an entry that names one.
+            ("pypi", "pkg:pypi/idna@3.7?artifact_id=tar-gz"),
+            ("pypi", "pkg:pypi/idna@3.7"),
+            // A Maven classifier is another artifact of the release.
+            ("maven", "pkg:maven/org.example/lib@2.1?classifier=tests"),
+            // Another release, another package, another ecosystem.
+            ("cargo", "pkg:cargo/lazy_static@1.5.0"),
+            ("composer", "pkg:composer/psr/log@3.0.3.0"),
+            ("npm", "pkg:npm/@scope/y@1.0.0"),
+            ("gem", "pkg:gem/six@1.16.0?platform=ruby"),
+        ] {
+            assert_eq!(replaced(eco, candidate), none, "{candidate}");
+        }
+        // The entry of a re-vendored package under its own key is found
+        // by that key, not here.
+        assert_eq!(replaced("pypi", wheel), none);
+    }
+
+    /// The purl a patch record names is its hosted pin's release under
+    /// every spelling a lock or the service uses, and no other release.
+    #[test]
+    fn a_record_names_its_pins_release_under_another_spelling() {
+        for (patch, pin) in [
+            ("pkg:cargo/lazy_static@1.4.0", "pkg:cargo/lazy-static@1.4.0"),
+            ("pkg:composer/psr/log@3.0.2.0", "pkg:composer/psr/log@3.0.2"),
+            (
+                "pkg:nuget/Newtonsoft.Json@13.0.3",
+                "pkg:nuget/newtonsoft.json@13.0.3",
+            ),
+            ("pkg:npm/%40scope/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
+            (
+                "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl",
+                "pkg:pypi/six@1.16",
+            ),
+        ] {
+            assert!(names_the_pinned_release(patch, pin), "{patch} / {pin}");
+        }
+        for (patch, pin) in [
+            ("pkg:cargo/lazy_static@1.5.0", "pkg:cargo/lazy-static@1.4.0"),
+            ("pkg:pypi/six@1.17.0", "pkg:pypi/six@1.16"),
+            ("pkg:npm/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
+        ] {
+            assert!(!names_the_pinned_release(patch, pin), "{patch} / {pin}");
+        }
     }
 
     /// [`Discovery::vendor_entry_in_use`]'s fail-safe arm: with no file of
