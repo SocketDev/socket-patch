@@ -7047,7 +7047,7 @@ impl OwnBuildApply<'_> {
         // A refused source-record undo must not fall through to the old
         // binary-only repair. That would drop the backup while leaving
         // the source record's other changes installed.
-        let protected = protects_source_build(self.pkg_path, self.ruby_record).await;
+        let protected = protects_source_build(self.pkg_path, self.ruby_record, files).await;
         let replaced = if protected {
             Vec::new()
         } else {
@@ -7281,7 +7281,8 @@ impl<'a> RubyRecord<'a> {
 
     /// Of `records` (the manifest's records of one gem version), the ruby
     /// gem's, for the apply or the rollback of `key`. `None` when `key` is
-    /// that record itself or there is none.
+    /// that record itself or there is none. This is a manifest lookup.
+    /// Use [`Self::for_graft`] to identify a build in an installed copy.
     pub fn beside(
         key: &str,
         records: impl IntoIterator<Item = (&'a str, &'a HashMap<String, PatchFileInfo>)>,
@@ -7335,6 +7336,11 @@ impl<'a> RubyRecord<'a> {
             {
                 return None;
             }
+            if candidates.len() == 1
+                && platform_replaced_source_build(pkg_path, &marker, files, first.files).await
+            {
+                return None;
+            }
             built_for(&marker, files)
         } else {
             false
@@ -7362,6 +7368,11 @@ impl<'a> RubyRecord<'a> {
                     continue;
                 }
                 match crate::patch::file_hash::compute_file_git_sha256(pkg_path.join(path)).await {
+                    // A file the platform patch can account for does not
+                    // distinguish a sibling with an identical edit.
+                    Ok(hash)
+                        if own_matches
+                            && own.is_some_and(|files| platform_knows(files, path, &hash)) => {}
                     Ok(hash) if hash.eq_ignore_ascii_case(&entry.after_hash) => {
                         hits.insert((path, &entry.before_hash, &entry.after_hash));
                     }
@@ -7561,14 +7572,98 @@ fn graft_still_installed(copy: &GemCopy, marker: &BuildMarker, lib: &str) -> boo
         })
 }
 
-/// A caller can retain the sibling after a successful switch. Protect
-/// it only while its build is actually installed on this copy.
-async fn protects_source_build(pkg_path: &Path, ruby: Option<RubyRecord<'_>>) -> bool {
+/// A stale graft can only be discarded as a whole. No other backed-up
+/// file or absent build input may still need restoring.
+fn graft_is_covered(dir: &Path, marker: &BuildMarker) -> bool {
+    if !marker.grafted || marker.lib_artifacts.is_empty() || !marker.ext_artifacts.is_empty() {
+        return false;
+    }
+    let backup = dir.join(BACKUP_DIR);
+    if refuse_link(&backup, "a backup this tool made").is_err() {
+        return false;
+    }
+    match try_read_backup_info(&backup) {
+        Ok(Some(info)) => {
+            info.grafted
+                && info.absent_files.is_empty()
+                && info
+                    .lib_files
+                    .iter()
+                    .all(|path| marker.lib_artifacts.contains_key(path))
+        }
+        Ok(None) => matches!(try_entry_type(&backup), Ok(None)),
+        Err(_) => false,
+    }
+}
+
+/// A marker may survive an interrupted cleanup after a successful
+/// switch. Ignore it only when every recorded binary has been replaced
+/// by known platform content and no source-only edit is left installed.
+/// A hand edit, a partial switch or an unreadable file is not evidence
+/// of a completed switch.
+async fn platform_replaced_source_build(
+    dir: &Path,
+    marker: &BuildMarker,
+    platform: &HashMap<String, PatchFileInfo>,
+    source: &HashMap<String, PatchFileInfo>,
+) -> bool {
+    use crate::patch::file_hash::compute_file_git_sha256;
+
+    let (base, recorded) = (dir.to_owned(), marker.clone());
+    if !crate::utils::fs::run_blocking(move || graft_is_covered(&base, &recorded)).await {
+        return false;
+    }
+    for (path, built) in &marker.lib_artifacts {
+        if !is_safe_relative_subpath(path) {
+            return false;
+        }
+        let Ok(hash) = compute_file_git_sha256(dir.join(path)).await else {
+            return false;
+        };
+        if hash.eq_ignore_ascii_case(built) || !platform_knows(platform, path, &hash) {
+            return false;
+        }
+    }
+    for (file, entry) in source {
+        let path = normalize_file_path(file);
+        if !is_safe_relative_subpath(path) || entry.is_permissions_only() {
+            return false;
+        }
+        match compute_file_git_sha256(dir.join(path)).await {
+            Ok(hash)
+                if hash.eq_ignore_ascii_case(&entry.before_hash)
+                    || platform_knows(platform, path, &hash) => {}
+            Err(e) if crate::patch::apply::is_missing_path(&e) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn platform_knows(files: &HashMap<String, PatchFileInfo>, path: &str, hash: &str) -> bool {
+    files.iter().any(|(file, entry)| {
+        !entry.is_permissions_only()
+            && normalize_file_path(file) == path
+            && (hash.eq_ignore_ascii_case(&entry.before_hash)
+                || hash.eq_ignore_ascii_case(&entry.after_hash))
+    })
+}
+
+/// A caller can retain the sibling after a successful switch. Check
+/// the copy again before blocking a platform operation.
+async fn protects_source_build(
+    pkg_path: &Path,
+    ruby: Option<RubyRecord<'_>>,
+    platform: &HashMap<String, PatchFileInfo>,
+) -> bool {
     let Some(ruby) = ruby else { return false };
     let dir = pkg_path.to_owned();
-    crate::utils::fs::run_blocking(move || read_marker_sync(&dir))
-        .await
-        .is_some_and(|marker| built_for(&marker, ruby.files))
+    let Some(marker) = crate::utils::fs::run_blocking(move || read_marker_sync(&dir)).await else {
+        return false;
+    };
+    built_for(&marker, ruby.files)
+        && (ruby.ambiguous
+            || !platform_replaced_source_build(pkg_path, &marker, platform, ruby.files).await)
 }
 
 /// The marker records native inputs only. A source record can also
@@ -8103,7 +8198,7 @@ pub async fn rollback_gem_patch(
                 Err(why) => put_back_failed = Some(why),
             }
         }
-    } else if own_build && protects_source_build(pkg_path, ruby_record).await {
+    } else if own_build && protects_source_build(pkg_path, ruby_record, files).await {
         return protected_ruby_build(key, pkg_path);
     } else if dry_run {
         restored_first = replaced_build_files(pkg_path, key, files, blobs_path).await;
@@ -8131,6 +8226,38 @@ pub async fn rollback_gem_patch(
     if let Some(why) = put_back_failed {
         result.success = false;
         result.error = Some(format!("{RESTORE_FAILED_CODE}: {why}"));
+    }
+    // A completed switch can leave its old marker and backup behind.
+    // Once the platform rollback has put every original binary back,
+    // do not let restore_original_build overwrite it with a stale backup.
+    if result.success && !dry_run && !is_ruby_platform_record(key) {
+        if let Some(copy) = GemCopy::of(pkg_path) {
+            let files = files.clone();
+            crate::utils::fs::run_blocking(move || {
+                let Some(marker) = read_marker_sync(&copy.gem_dir) else {
+                    return;
+                };
+                if graft_is_covered(&copy.gem_dir, &marker)
+                    && marker.lib_artifacts.iter().all(|(rel, built)| {
+                        if !is_safe_relative_subpath(rel) {
+                            return false;
+                        }
+                        let Ok(hash) = compute_file_git_sha256_sync(&copy.gem_dir.join(rel)) else {
+                            return false;
+                        };
+                        !hash.eq_ignore_ascii_case(built)
+                            && files.iter().any(|(path, entry)| {
+                                !entry.is_permissions_only()
+                                    && normalize_file_path(path) == rel
+                                    && hash.eq_ignore_ascii_case(&entry.before_hash)
+                            })
+                    })
+                {
+                    drop_graft_leftovers(&copy, &files);
+                }
+            })
+            .await;
+        }
     }
     if dry_run && result.success {
         use crate::patch::rollback::{VerifyRollbackResult, VerifyRollbackStatus};
@@ -11820,6 +11947,123 @@ mod tests {
             }
             assert!(!copy.gem_dir.join(MARKER_FILE).exists());
             assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_earlier_platform_build_can_share_a_ruby_file_with_the_source_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (mut own, patched) = own_build_record(&blobs);
+        let mut ruby = ruby_build_record(&blobs);
+        for apply in [true, false] {
+            let copy = copy_with_a_build_over_the_records_binary(
+                &tmp.path().join(apply.to_string()),
+                &own,
+                &patched,
+            );
+            let shared = ruby_only_file(&copy, &blobs, true);
+            own.insert("lib/a.rb".to_string(), shared.clone());
+            ruby.insert("package/lib/a.rb".to_string(), shared);
+            let source = RubyRecord::for_graft(
+                &copy.gem_dir,
+                OWN_PURL,
+                [(OWN_PURL, &own), (RUBY_PURL, &ruby)],
+            )
+            .await;
+            assert!(
+                source.is_none(),
+                "the platform record accounts for the Ruby file"
+            );
+            if apply {
+                let result = apply_beside(&copy, &own, None, &blobs, false).await;
+                assert!(result.result.success, "{:?}", result.result.error);
+            } else {
+                let result = rollback_record(&copy, &own, &blobs, false).await;
+                assert!(result.success, "{:?}", result.error);
+            }
+            assert!(!copy.gem_dir.join(MARKER_FILE).exists());
+            assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_platform_switch_is_not_blocked_by_a_stale_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (old, patched) = own_build_record(&blobs);
+        let mut ruby = ruby_build_record(&blobs);
+        ruby.retain(|k, _| k == "ext/a/a.c");
+        let mut own = old.clone();
+        let newer = b"int a = 2;";
+        let hash = compute_git_sha256_from_bytes(newer);
+        std::fs::write(blobs.join(&hash), newer).unwrap();
+        own.get_mut("ext/a/a.c").unwrap().after_hash = hash;
+        for apply in [true, false] {
+            let copy = copy_with_a_build_over_the_records_binary(
+                &tmp.path().join(apply.to_string()),
+                &old,
+                &patched,
+            );
+            let dir = &copy.gem_dir;
+            let records = [(OWN_PURL, &own), (RUBY_PURL, &ruby)];
+            let source = RubyRecord::for_graft(dir, OWN_PURL, records).await.unwrap();
+            // A hand edit must never count as a completed switch.
+            std::fs::write(dir.join(GRAFTED), b"local edit").unwrap();
+            assert!(RubyRecord::for_graft(dir, OWN_PURL, records)
+                .await
+                .is_some());
+            for (path, bytes) in &patched {
+                std::fs::write(dir.join(path), bytes).unwrap();
+            }
+            std::fs::write(dir.join("ext/a/a.c"), newer).unwrap();
+            let saved = dir.join(BACKUP_DIR).join("lib").join(GRAFTED);
+            // The backup can itself contain a previous platform patch.
+            std::fs::copy(dir.join(GRAFTED), &saved).unwrap();
+            note_absent_files(&dir.join(BACKUP_DIR), &["ext/added.h".into()]).unwrap();
+            assert!(RubyRecord::for_graft(dir, OWN_PURL, records)
+                .await
+                .is_some());
+            let mut info = read_backup_info(&dir.join(BACKUP_DIR)).unwrap();
+            info.absent_files.clear();
+            write_backup_info(&dir.join(BACKUP_DIR), &info).unwrap();
+            assert!(RubyRecord::for_graft(dir, OWN_PURL, records)
+                .await
+                .is_none());
+            // The caller may have selected the sibling before the switch.
+            for dry in [true, false] {
+                if apply {
+                    let result = apply_beside(&copy, &own, Some(&ruby), &blobs, dry).await;
+                    assert!(result.result.success, "{:?}", result.result.error);
+                    assert_eq!(std::fs::read(dir.join("ext/a/a.c")).unwrap(), newer);
+                } else {
+                    let result = rollback_gem_patch(
+                        crate::utils::repo_root::ReadScope::Workspace,
+                        OWN_PURL,
+                        dir,
+                        &own,
+                        &blobs,
+                        dry,
+                        Some(source),
+                    )
+                    .await;
+                    assert!(result.success, "{:?}", result.error);
+                    if !dry {
+                        let env = RubyEnv {
+                            cwd: copy.home.clone(),
+                            rebuild: true,
+                            offline: true,
+                            progress: None,
+                        };
+                        assert_eq!(restore_original_build(dir, &env).await, Ok(false));
+                        assert_eq!(std::fs::read(dir.join(GRAFTED)).unwrap(), PREBUILT);
+                    }
+                }
+                if dry {
+                    assert!(dir.join(MARKER_FILE).exists());
+                    assert!(dir.join(BACKUP_DIR).exists());
+                }
+            }
         }
     }
 

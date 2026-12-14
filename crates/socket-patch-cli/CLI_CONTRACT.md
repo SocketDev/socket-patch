@@ -1472,8 +1472,12 @@ the platform record. It removes inputs the source patch added, restores files th
 source patch changed and recovers the prebuilt binaries from the backup. Shared files with
 identical fixes stay in place. For different fixes to the same input, the original comes
 from a verified before blob. The manifest retains the source record for other copies.
-Rolling back both records also undoes the source build. Rolling back only the platform
-record leaves the other record's build alone.
+Rolling back both records also undoes the source build. If the installed changes identify
+a separate source build, rolling back only the platform record keeps that build intact.
+The command reports a failure and exits with code 1. Roll back both records together.
+When both records share all their native inputs and the platform record accounts for
+every installed change, the marker cannot distinguish the two builds. In that case,
+platform rollback can restore the shared inputs and binaries.
 
 The build marker records the patched hashes of the native inputs. When several records
 match, including an unqualified gem and an explicit `?platform=ruby` record, the installed
@@ -1486,12 +1490,16 @@ The marker must match the installed binaries before either command can put them 
 unreadable marker leaves unknown binary contents alone, even with a verified backup.
 Each backed-up binary the platform record lists must match a hash the record accepts.
 Rollback requires the original hash. Other libraries return to their shipped contents.
+A leftover marker alone does not block a completed switch when the platform record
+accounts for the installed binaries and no source-only edits remain.
 
 The remaining files must pass a dry run. Both commands fetch any missing original blobs
-needed to undo the source patch when online. Apply keeps its downloads in a temporary
-directory. If an original is unavailable or damaged, the source build and its backup stay
-in place. A failure to stage an original leaves other packages free to apply. For a missing
-original, rerun `socket-patch apply` online or use `socket-patch repair`. Neither command
+needed to undo the source patch when online. Apply also checks for damaged originals
+and stages replacements in a temporary directory. If an original is unavailable or
+damaged, the source build and its backup stay in place. A failure to stage an original
+identifies the hash without printing the download URL. Other packages can still apply.
+For a missing original, rerun `socket-patch apply` online. For a damaged cached blob,
+run `socket-patch repair`. Neither command
 falls back to restoring just the binaries of an identified source record.
 
 A dry run previews these writes. An interrupted restore reports
