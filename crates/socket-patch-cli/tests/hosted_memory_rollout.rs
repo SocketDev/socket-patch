@@ -14,6 +14,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[path = "hosted_memory_common/mod.rs"]
 mod common;
+#[path = "hosted_memory_rollout/gem_paid_fix.rs"]
+mod gem_paid_fix;
 
 use common::{build_input, run_disk_args, run_disk_with, run_engine, sorted_redirect, ORG};
 

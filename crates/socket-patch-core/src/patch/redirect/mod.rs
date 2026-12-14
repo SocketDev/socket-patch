@@ -83,6 +83,7 @@ use crate::formats::pnpm::plan_hosted;
 use crate::formats::yarn::berry_entry::{render_pinned_entry, Pin};
 use crate::formats::yarn::berry_prune::{cut_descriptors, prune_unreferenced};
 pub(crate) use crate::formats::yarn::is_berry_lock;
+use crate::utils::purl::cargo_names_match;
 pub mod gradle;
 #[cfg(test)]
 use crate::formats::yarn::blocks::berry_bin_entries;
@@ -2112,6 +2113,59 @@ fn rewrite_cargo(
     rewrite_cargo_with(files, overrides, &CratesIoSource::Registry, result);
 }
 
+/// The spelling the project gives crate `name` (as a patch's purl names it,
+/// maybe folded: [`cargo_names_match`]) when it is another: the `name` of a
+/// `Cargo.lock` package of that crate, at `version` if the lock holds it
+/// there, else a dependency key (or its `package = "…"`) of a manifest.
+/// `None` when the project spells it `name`, or not at all.
+fn cargo_project_spelling(
+    lock: Option<&CargoHostedLock>,
+    manifests: &[(String, String)],
+    name: &str,
+    version: &str,
+) -> Option<String> {
+    // A registry entry already spelled `name` at the patch's version is
+    // the one the patch targets: no parse needed.
+    if lock.is_some_and(|lock| {
+        lock.text().contains(&format!(
+            "name = \"{name}\"\nversion = \"{version}\"\nsource = \""
+        ))
+    }) {
+        return None;
+    }
+    if let Some(model) = lock.and_then(CargoHostedLock::model) {
+        // The entry at the patch's version decides, a registry one first:
+        // a root or path package of the same folded name at another
+        // version (`lazy-static` 0.1.0) is not the dependency
+        // (`lazy_static` 1.4.0) the patch targets.
+        let same: Vec<_> = model
+            .packages()
+            .iter()
+            .filter(|p| cargo_names_match(&p.name, name))
+            .collect();
+        let at_version = |registry: bool| {
+            same.iter()
+                .find(|p| p.version == version && p.source.is_some() == registry)
+        };
+        if let Some(p) = at_version(true)
+            .or_else(|| at_version(false))
+            .or_else(|| same.iter().find(|p| p.source.is_some()))
+            .or(same.first())
+        {
+            return (p.name != name).then(|| p.name.clone());
+        }
+    }
+    for (_, text) in manifests {
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            continue;
+        };
+        if let Some(spelled) = crate::formats::cargo::manifest_dependency_spelling(&doc, name) {
+            return Some(spelled);
+        }
+    }
+    None
+}
+
 /// The cargo config the cargo rewriter writes for a project with `files`,
 /// from the project: the one the project's cargo reads.
 ///
@@ -2246,6 +2300,21 @@ fn rewrite_cargo_with(
         }
         return;
     }
+    // The served purl may carry the folded crate name (`lazy-static`) of a
+    // crate the project spells `lazy_static`: every lookup and edit below
+    // takes the project's own spelling.
+    let cargo: Vec<DepOverride> = cargo
+        .into_iter()
+        .map(|dep| {
+            let mut dep = dep.clone();
+            if let Some(spelled) =
+                cargo_project_spelling(cargo_lock.as_ref(), &manifests, &dep.name, &dep.version)
+            {
+                dep.name = spelled;
+            }
+            dep
+        })
+        .collect();
     let (mut lock_changed, mut config_changed) = (false, false);
     // The manifests as they arrived: a generation they pin that the final
     // manifests no longer do was superseded by this run (see below).
@@ -2421,7 +2490,8 @@ fn rewrite_cargo_with(
                     &dep.name,
                     &dep.version,
                     manifests.len(),
-                    lock_model,
+                    cargo_lock.as_ref(),
+                    &manifest_packages,
                 ),
             });
             continue;
@@ -2694,32 +2764,94 @@ pub(crate) fn is_cargo_member_manifest_key(key: &str) -> bool {
 /// dependency: a `registry = "…"` pin reaches only the declaration it sits
 /// on, so hosted mode cannot redirect it at all — say so, and name the mode
 /// that can (vendored `[patch.crates-io]` applies to the whole graph).
+///
+/// "Declare it directly" is a remedy only when it would work. A lock
+/// package no pin can reach (a registry or git crate, or a path package
+/// whose manifest this run did not read) that depends on the crate keeps
+/// depending on it once the project declares it too, and the next run
+/// refuses the crate as `redirect_cargo_transitive_dependents` (#2659). The
+/// warning then names those packages and vendored mode alone. Only a lock
+/// whose every dependent is one of `project_packages` (a declaration that
+/// was removed and not relocked yet) still offers the declaration.
 fn cargo_not_declared_detail(
     crate_name: &str,
     version: &str,
     manifests: usize,
-    lock: Option<&CargoLock>,
+    lock: Option<&CargoHostedLock>,
+    project_packages: &[Option<(String, String)>],
 ) -> String {
     let scope = if manifests > 1 {
         format!("any of the {manifests} workspace manifests")
     } else {
         "Cargo.toml".to_string()
     };
-    let transitive = cargo_lock_holds(lock, crate_name, version);
-    if transitive {
-        format!(
+    let transitive = cargo_lock_holds(lock.and_then(CargoHostedLock::model), crate_name, version);
+    if !transitive {
+        return format!(
+            "no [dependencies] entry for {crate_name} in {scope}; dependency skipped \
+             (nothing rewritten)"
+        );
+    }
+    let project: std::collections::BTreeSet<(&str, &str)> = project_packages
+        .iter()
+        .flatten()
+        .map(|(name, version)| (name.as_str(), version.as_str()))
+        .collect();
+    let unreachable = lock
+        .map(|lock| cargo_unpinnable_dependents(lock, crate_name, version, &project))
+        .unwrap_or_default();
+    if unreachable.is_empty() {
+        // A pin reaches only the packages that declare the crate, so when
+        // several of the project's packages depend on it, each of them has
+        // to declare it, or the next run refuses the rest as
+        // `redirect_cargo_transitive_dependents`.
+        let dependents: Vec<String> = lock
+            .and_then(CargoHostedLock::model)
+            .map(|model| {
+                model
+                    .dependents(crate_name, version)
+                    .map(|p| format!("{} {}", p.name, p.version))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let declare = if dependents.len() > 1 {
+            format!(
+                "declare it directly in each of {} and re-run",
+                cargo_names_shown(&dependents)
+            )
+        } else {
+            "declare it directly and re-run".to_string()
+        };
+        return format!(
             "{crate_name}@{version} is a transitive-only dependency (Cargo.lock resolves it, \
              but no [dependencies] entry in {scope} declares it); hosted mode can pin only \
              direct dependencies, so it was NOT redirected and stays unpatched — patch it with \
-             `socket-patch scan --mode vendored`, or declare it directly and re-run \
-             (nothing rewritten)"
-        )
-    } else {
-        format!(
-            "no [dependencies] entry for {crate_name} in {scope}; dependency skipped \
-             (nothing rewritten)"
-        )
+             `socket-patch scan --mode vendored`, or {declare} (nothing rewritten)"
+        );
     }
+    let names = cargo_names_shown(&unreachable);
+    format!(
+        "{crate_name}@{version} is a transitive-only dependency (Cargo.lock resolves it for \
+         {names}, but no [dependencies] entry in {scope} declares it); hosted mode can pin only \
+         direct dependencies, and declaring it would not help, because a pin would not reach \
+         {names}, so it was NOT redirected and stays unpatched — patch it with \
+         `socket-patch scan --mode vendored` (nothing rewritten)"
+    )
+}
+
+/// At most five of `names`, comma-separated, then "and N more".
+fn cargo_names_shown(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown = names
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        shown.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    shown
 }
 
 /// The refusal for a crate every declaration of which requires another
@@ -3073,16 +3205,7 @@ fn cargo_lockless_other_dependencies(
 
 /// The refusal for a lockless project that declares other dependencies.
 fn cargo_lockless_dependents_detail(crate_name: &str, version: &str, others: &[String]) -> String {
-    const SHOWN: usize = 5;
-    let mut names = others
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if others.len() > SHOWN {
-        names.push_str(&format!(" and {} more", others.len() - SHOWN));
-    }
+    let names = cargo_names_shown(others);
     format!(
         "this project has no Cargo.lock, so nothing says whether {names} also pull in \
          {crate_name}@{version}; a `registry = …` pin reaches only the declarations it sits \
@@ -3099,16 +3222,7 @@ fn cargo_transitive_dependents_detail(
     version: &str,
     blocking: &[String],
 ) -> String {
-    const SHOWN: usize = 5;
-    let mut names = blocking
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if blocking.len() > SHOWN {
-        names.push_str(&format!(" and {} more", blocking.len() - SHOWN));
-    }
+    let names = cargo_names_shown(blocking);
     format!(
         "{crate_name}@{version} is also a dependency of {names} in Cargo.lock; a `registry = …` \
          pin reaches only the declarations it sits on, so those would keep resolving \
@@ -22629,6 +22743,94 @@ mod tests {
         }
     }
 
+    /// A root package spelled exactly as the folded purl (`lazy-static`
+    /// 0.1.0) is not the registry dependency (`lazy_static` 1.4.0) the
+    /// patch targets: the lock entry at the patch's version decides.
+    #[test]
+    fn cargo_spelling_takes_the_lock_entry_at_the_patch_version() {
+        let lock = CargoHostedLock::new(
+            "version = 3\n\n\
+             [[package]]\nname = \"lazy-static\"\nversion = \"0.1.0\"\ndependencies = [\n \"lazy_static\",\n]\n\n\
+             [[package]]\nname = \"lazy_static\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                .to_string(),
+        );
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "1.4.0").as_deref(),
+            Some("lazy_static")
+        );
+        // The root package itself keeps its own spelling.
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "0.1.0"),
+            None
+        );
+    }
+
+    /// The served purl may name the crate by its folded name (`lazy-static`,
+    /// `inflector`): the redirect pins the dependency the project declares
+    /// and locks as `lazy_static` (`Inflector`), writing only that spelling,
+    /// and a re-run over its output is a no-op.
+    #[test]
+    fn cargo_folded_override_name_pins_the_projects_spelling() {
+        for (spelled, folded, locked) in [
+            ("lazy_static", "lazy-static", true),
+            ("Inflector", "inflector", true),
+            // No lock: the manifest's dependency key spells it.
+            ("lazy_static", "lazy-static", false),
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "Cargo.toml".to_string(),
+                format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{spelled} = \"1.0.190\"\n"
+                ),
+            );
+            if locked {
+                files.insert(
+                    "Cargo.lock".to_string(),
+                    format!(
+                        "version = 3\n\n[[package]]\nname = \"{spelled}\"\nversion = \"1.0.190\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"91f70896d6720bc714a4a57d22fc91f1db634680e65c8efe13323f1fa38d53f5\"\n"
+                    ),
+                );
+            }
+            let mut dep = cargo_sparse_override();
+            dep.name = folded.into();
+            if let Some(ov) = dep.registry_override.as_mut() {
+                ov.identifiers.name = folded.into();
+            }
+            let overrides = vec![dep];
+            let first = rewrite_registry_redirect(&files, &overrides);
+            assert!(first.warnings.is_empty(), "{spelled}: {:?}", first.warnings);
+            assert!(
+                first.confirmed_cargo_uuids.contains(CARGO_UUID),
+                "{spelled}: not confirmed"
+            );
+            let toml = &first.files["Cargo.toml"];
+            assert_eq!(
+                cargo_socket_registry_pin(toml, spelled),
+                Some(cargo_reg()),
+                "{toml}"
+            );
+            assert!(!toml.contains(folded), "{toml}");
+            if locked {
+                let lock = &first.files["Cargo.lock"];
+                assert!(lock.contains(&format!("name = \"{spelled}\"")), "{lock}");
+                assert!(lock.contains(&cargo_index_url()), "{lock}");
+                assert!(!lock.contains(folded), "{lock}");
+            }
+
+            let mut again = files.clone();
+            for (name, content) in &first.files {
+                again.insert(name.clone(), content.clone());
+            }
+            let second = rewrite_registry_redirect(&again, &overrides);
+            assert!(
+                second.files.is_empty() && second.warnings.is_empty(),
+                "{spelled}: re-run must be a no-op: {:?}",
+                second.warnings
+            );
+        }
+    }
+
     /// A re-run over already-redirected cargo output must be SILENT: the
     /// Cargo.toml dep already carries `registry = "socket-patch-…"`, which is
     /// "already redirected", not "dependency missing" — warning
@@ -24770,6 +24972,108 @@ mod tests {
             "{:?}",
             r.warnings
         );
+    }
+
+    /// The transitive-only warning offers "declare it directly" only when
+    /// the next scan would accept that. REGRESSION (#2659): it always did,
+    /// and a user who declared a crate that a registry crate pulls in was
+    /// refused again, as `redirect_cargo_transitive_dependents`.
+    #[test]
+    fn cargo_transitive_only_warning_names_only_remedies_that_work() {
+        const UNDECLARED: &str =
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nother = \"1\"\n";
+        const DECLARED: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\nother = \"1\"\nserde = \"1.0.190\"\n";
+        let lock =
+            |dependents: &str| format!("{}{dependents}", cargo_lock_with("serde", "1.0.190"));
+        let scan = |toml: &str, lock: &str| {
+            let mut files = cargo_files(toml);
+            files.insert("Cargo.lock".to_string(), lock.to_string());
+            rewrite_registry_redirect(&files, &[cargo_sparse_override()])
+        };
+
+        // A registry crate pulls serde in: no declaration makes it pinnable.
+        let registry = lock(
+            "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"other\",\n]\n\
+             \n[[package]]\nname = \"other\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+             dependencies = [\n \"serde\",\n]\n",
+        );
+        let r = scan(UNDECLARED, &registry);
+        assert_eq!(warning_codes(&r), vec!["redirect_cargo_toml_dep_not_found"]);
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("Cargo.lock resolves it for other 1.0.0 (registry)")
+                && detail.contains("a pin would not reach other 1.0.0 (registry)")
+                && detail.contains("patch it with `socket-patch scan --mode vendored` (nothing"),
+            "{detail}"
+        );
+        assert!(!detail.contains("or declare it directly"), "{detail}");
+        // What the old wording sent the user to: refused again.
+        let r = scan(
+            DECLARED,
+            &registry.replace(" \"other\",\n", " \"other\",\n \"serde\",\n"),
+        );
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_cargo_transitive_dependents"]
+        );
+        assert!(r.confirmed_cargo_uuids.is_empty());
+
+        // Only the project's own package depends on serde (its declaration
+        // was removed and the lock not rebuilt): declaring it does work, so
+        // the warning still says so.
+        let stale = lock(
+            "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"other\",\n \"serde\",\n]\n\
+             \n[[package]]\nname = \"other\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        );
+        let r = scan(UNDECLARED, &stale);
+        assert_eq!(warning_codes(&r), vec!["redirect_cargo_toml_dep_not_found"]);
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("or declare it directly and re-run") && !detail.contains("would not"),
+            "{detail}"
+        );
+        let r = scan(DECLARED, &stale);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.confirmed_cargo_uuids.len(), 1);
+
+        // Two workspace members depend on serde: a pin reaches only the
+        // packages that declare it, so the warning names each of them.
+        const MEMBER_B: &str = "[package]\nname = \"b\"\nversion = \"0.1.0\"\n";
+        let two = lock(
+            "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"serde\",\n]\n\
+             \n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"serde\",\n]\n",
+        );
+        let workspace = |app: &str, b: &str| {
+            let mut files = cargo_files(&format!("[workspace]\nmembers = [\"b\"]\n\n{app}"));
+            files.insert("b/Cargo.toml".to_string(), b.to_string());
+            files.insert("Cargo.lock".to_string(), two.clone());
+            rewrite_registry_redirect(&files, &[cargo_sparse_override()])
+        };
+        let r = workspace(UNDECLARED, MEMBER_B);
+        assert_eq!(warning_codes(&r), vec!["redirect_cargo_toml_dep_not_found"]);
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("or declare it directly in each of app 0.1.0, b 0.1.0 and re-run"),
+            "{detail}"
+        );
+        // Declaring it in only one member is refused; in each, accepted.
+        let r = workspace(DECLARED, MEMBER_B);
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_cargo_transitive_dependents"]
+        );
+        let r = workspace(
+            DECLARED,
+            &format!("{MEMBER_B}\n[dependencies]\nserde = \"1.0.190\"\n"),
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.confirmed_cargo_uuids.len(), 1);
     }
 
     /// A cargo dep whose override kind is not `cargo-sparse` warns (the TS

@@ -434,6 +434,92 @@ fn a_lockfile_below_outweighs_the_root_lockfile() {
     );
 }
 
+/// A project in `dir` whose `package-lock.json` names `widget` at
+/// `version` only as the copy its devDependency `host` ships in its own
+/// tarball (`inBundle: true`). Nothing is installed.
+fn write_bundling_widget_project(dir: &Path, version: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let project = json!({
+        "name": "sub", "version": "1.0.0",
+        "devDependencies": { "host": "file:host-1.0.0.tgz" }
+    });
+    std::fs::write(
+        dir.join("package.json"),
+        serde_json::to_vec_pretty(&project).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "sub",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": project,
+                "node_modules/host": {
+                    "version": "1.0.0",
+                    "resolved": "file:host-1.0.0.tgz",
+                    "bundleDependencies": ["widget"],
+                    "dev": true,
+                    "dependencies": { "widget": version }
+                },
+                "node_modules/host/node_modules/widget": {
+                    "version": version,
+                    "dev": true,
+                    "inBundle": true
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// #2610: the lock of a project below counts a copy a dependency bundles
+/// as it counts any other entry. `functions/`'s lock names `widget@1.0.0`
+/// only inside `host`'s bundle, so the root's 2.0.0 does not make the
+/// record stale and no run names the command that would delete it. It
+/// stays not installed, as an entry of that lock which is not bundled
+/// does, and once `functions/` is installed the record is what patches
+/// the bundled copy.
+#[test]
+fn a_bundled_copy_a_lockfile_below_names_keeps_the_record_from_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    let functions = tmp.path().join("functions");
+    write_bundling_widget_project(&functions, "1.0.0");
+    write_patches(tmp.path(), &[STALE, LIVE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(event_for(&v, LIVE)["action"], "applied", "{v}");
+    assert_eq!(
+        event_for(&v, STALE)["errorCode"],
+        "package_not_installed",
+        "functions/package-lock.json names the bundled widget@1.0.0; {v}"
+    );
+
+    let (code, _stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        !stderr.contains("stale") && !stderr.contains("scan --prune"),
+        "{stderr}"
+    );
+
+    install_npm_pkg(&functions, "host", "1.0.0", None);
+    let copy = install_npm_pkg(
+        &functions.join("node_modules/host"),
+        "widget",
+        "1.0.0",
+        Some(MM_BEFORE),
+    );
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(copy).unwrap(), MM_AFTER);
+}
+
 /// Control: a lockfile below that resolves another version only is no
 /// reason to keep the record. Every lockfile and the installed tree agree
 /// that the checkout moved off 1.0.0.

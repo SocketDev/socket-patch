@@ -283,8 +283,9 @@ fn partial_multi_variant_failure_fails_the_command() {
         .expect("write decoy blob B");
 
     let base = format!("pkg:pypi/{PYPI_PACKAGE}@{PYPI_VERSION}");
-    let variant_a = format!("{base}?artifact_id=six-{PYPI_VERSION}-py2.py3-none-any.whl");
-    let variant_b = format!("{base}?artifact_id=six-{PYPI_VERSION}.tar.gz");
+    // Ids that name no wheel, so neither record is set aside for the other.
+    let variant_a = format!("{base}?artifact_id=variant-a");
+    let variant_b = format!("{base}?artifact_id=variant-b");
     let key_a = variant_a.clone();
     let key_b = variant_b.clone();
     let manifest = serde_json::json!({

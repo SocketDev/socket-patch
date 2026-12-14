@@ -282,7 +282,8 @@ impl VendorPreview {
 /// refuses before any download
 /// ([`socket_patch_core::vendor::refusals::vendor_refusals`]: the npm
 /// flavor gates, the package-lock project refusal, a hosted pnpm pin's
-/// takeover (#853) and the npm / cargo lock-text gates, #1976), for PyPI
+/// takeover (#853), the npm lock-text gates (#1976) and every refusal the
+/// cargo backend raises before it asks the patch service, #2554), for PyPI
 /// purls the PyPI backend's wiring guards refuse ([`pypi_refusals`],
 /// #891), and for the gem hosted→vendored takeover refusals
 /// ([`crate::commands::vendor::gem_takeover_preview_refusals`]). The
@@ -292,7 +293,9 @@ impl VendorPreview {
 /// ledger (the PyPI one may also probe `pipenv --version` and list Hatch
 /// environments, as the wet run's guards do; the lock-text gates read the
 /// lock, the manifest and, for a refused package the lock does not resolve
-/// to a registry source, the installed tree).
+/// to a registry source, the installed tree; the cargo ones also read the
+/// project's `vendor/` tree, the manifests above it and the cargo config
+/// chain).
 ///
 /// The one answer to "which selected patches would the wet run refuse?":
 /// the dry-run rows and the rollout planning pass
