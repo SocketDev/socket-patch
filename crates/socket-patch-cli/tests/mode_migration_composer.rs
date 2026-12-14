@@ -430,6 +430,10 @@ async fn ejected_project(server: &MockServer, base: &Path) -> std::path::PathBuf
 /// copy and the lock's path, all under the lock's spelling of the release.
 /// Projects ejected by an earlier release hold this state.
 fn as_ejected_by_an_earlier_release(root: &Path) {
+    // A build from before the fix leaves this state itself.
+    if ledger(root) == [(PURL.to_string(), UUID.to_string())] {
+        return;
+    }
     let copies = root.join(format!(".socket/vendor/composer/{UUID}/psr"));
     std::fs::rename(copies.join("log@3.0.2.0"), copies.join("log@3.0.2")).unwrap();
     for rel in [".socket/vendor/state.json", "composer.lock"] {
@@ -555,6 +559,113 @@ async fn a_newer_patch_after_the_eject_replaces_its_entry_and_rollback_restores_
                 .join(format!(".socket/vendor/composer/{UUID}"))
                 .exists(),
             "{tag}: the first patch's copy is swept"
+        );
+
+        let (code, env) = run_json(
+            &root,
+            &["rollback", "--yes", "--patch-server-url", &uri],
+            &server,
+        );
+        assert_eq!(code, 0, "{tag}: rollback: {env:#}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("composer.lock")).unwrap(),
+            original_lock(),
+            "{tag}: rollback restores the registry entry byte for byte"
+        );
+        assert_eq!(ledger(&root), [], "{tag}: no ledger entry is left");
+    }
+}
+
+/// Copy the files under `from` that `to` lacks.
+fn copy_missing(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if src.is_dir() {
+            copy_missing(&src, &dst);
+        } else if !dst.exists() {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// Run `scan --mode vendored` over a project in the state of
+/// [`as_ejected_by_an_earlier_release`] and leave what that scan left
+/// before a vendored write replaced an entry under another spelling: the
+/// eject's entry and its copy still there, beside the scan's entry, which
+/// holds no pre-vendor original (only the eject's entry has the registry
+/// `dist`). Projects that scanned after their eject on an earlier release
+/// hold this state.
+fn as_scanned_by_an_earlier_release(root: &Path, server: &MockServer) {
+    let state_path = root.join(".socket/vendor/state.json");
+    let read =
+        || -> Value { serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap() };
+    let ejected = read()["entries"][PURL].clone();
+    assert!(ejected.is_object(), "the eject's entry: {:#}", read());
+    let dir = root.join(format!(".socket/vendor/composer/{UUID}"));
+    let saved = tempfile::tempdir().unwrap();
+    copy_missing(&dir, saved.path());
+
+    let uri = server.uri();
+    let (code, env) = run_json(root, &scan_vendored_args(&uri, &[]), server);
+    assert_eq!(code, 0, "scan --mode vendored: {env:#}");
+
+    copy_missing(saved.path(), &dir);
+    let mut state = read();
+    let entries = state["entries"].as_object_mut().unwrap();
+    for wiring in entries[PADDED]["wiring"].as_array_mut().unwrap() {
+        wiring.as_object_mut().unwrap().remove("original");
+    }
+    entries.insert(PURL.to_string(), ejected);
+    std::fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+}
+
+/// #2828: a project that ran a vendored scan after its eject on an earlier
+/// release already holds two entries of the package. A scan that finds the
+/// package in sync folds the eject's entry into the one in force, so its
+/// `--prune` no longer reverts the entry nothing wires (which put the
+/// registry entry back in `composer.lock` and, with both copies under one
+/// patch uuid, removed the copy the lock installs), and `rollback` has the
+/// registry `dist` to restore.
+#[tokio::test]
+async fn a_scan_folds_the_two_entries_an_earlier_release_left() {
+    for (tag, newer) in [("the same patch", false), ("a newer patch", true)] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = ejected_project(&server, tmp.path()).await;
+        as_ejected_by_an_earlier_release(&root);
+        let (uuid, patched) = if newer {
+            mount_patch(&server, UUID_NEWER, PADDED, PATCHED_NEWER, 1).await;
+            let view = patch_view(UUID_NEWER, PADDED, PATCHED_NEWER);
+            prebuilt_common::mount_view(&server, &view, None).await;
+            (UUID_NEWER, PATCHED_NEWER)
+        } else {
+            (UUID, PATCHED)
+        };
+        as_scanned_by_an_earlier_release(&root, &server);
+        assert_eq!(
+            ledger(&root),
+            [
+                (PURL.to_string(), UUID.to_string()),
+                (PADDED.to_string(), uuid.to_string())
+            ],
+            "{tag}: the two entries an earlier release left"
+        );
+
+        let uri = server.uri();
+        let (code, env) = run_json(&root, &scan_vendored_args(&uri, &["--prune"]), &server);
+        assert_eq!(code, 0, "{tag}: scan --mode vendored --prune: {env:#}");
+        assert_vendored_once(&root, &server, uuid, patched, tag);
+        assert!(
+            !env.to_string().contains("vendor_reverted"),
+            "{tag}: the prune reverts nothing: {env:#}"
+        );
+        assert_eq!(
+            root.join(format!(".socket/vendor/composer/{UUID}"))
+                .exists(),
+            !newer,
+            "{tag}: the directory of a patch no entry names is swept"
         );
 
         let (code, env) = run_json(
