@@ -83,6 +83,7 @@ use crate::formats::pnpm::plan_hosted;
 use crate::formats::yarn::berry_entry::{render_pinned_entry, Pin};
 use crate::formats::yarn::berry_prune::{cut_descriptors, prune_unreferenced};
 pub(crate) use crate::formats::yarn::is_berry_lock;
+use crate::utils::purl::cargo_names_match;
 pub mod gradle;
 #[cfg(test)]
 use crate::formats::yarn::blocks::berry_bin_entries;
@@ -2117,6 +2118,59 @@ fn rewrite_cargo(
     rewrite_cargo_with(files, overrides, &CratesIoSource::Registry, result);
 }
 
+/// The spelling the project gives crate `name` (as a patch's purl names it,
+/// maybe folded: [`cargo_names_match`]) when it is another: the `name` of a
+/// `Cargo.lock` package of that crate, at `version` if the lock holds it
+/// there, else a dependency key (or its `package = "…"`) of a manifest.
+/// `None` when the project spells it `name`, or not at all.
+fn cargo_project_spelling(
+    lock: Option<&CargoHostedLock>,
+    manifests: &[(String, String)],
+    name: &str,
+    version: &str,
+) -> Option<String> {
+    // A registry entry already spelled `name` at the patch's version is
+    // the one the patch targets: no parse needed.
+    if lock.is_some_and(|lock| {
+        lock.text().contains(&format!(
+            "name = \"{name}\"\nversion = \"{version}\"\nsource = \""
+        ))
+    }) {
+        return None;
+    }
+    if let Some(model) = lock.and_then(CargoHostedLock::model) {
+        // The entry at the patch's version decides, a registry one first:
+        // a root or path package of the same folded name at another
+        // version (`lazy-static` 0.1.0) is not the dependency
+        // (`lazy_static` 1.4.0) the patch targets.
+        let same: Vec<_> = model
+            .packages()
+            .iter()
+            .filter(|p| cargo_names_match(&p.name, name))
+            .collect();
+        let at_version = |registry: bool| {
+            same.iter()
+                .find(|p| p.version == version && p.source.is_some() == registry)
+        };
+        if let Some(p) = at_version(true)
+            .or_else(|| at_version(false))
+            .or_else(|| same.iter().find(|p| p.source.is_some()))
+            .or(same.first())
+        {
+            return (p.name != name).then(|| p.name.clone());
+        }
+    }
+    for (_, text) in manifests {
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            continue;
+        };
+        if let Some(spelled) = crate::formats::cargo::manifest_dependency_spelling(&doc, name) {
+            return Some(spelled);
+        }
+    }
+    None
+}
+
 /// The cargo config the cargo rewriter writes for a project with `files`,
 /// from the project: the one the project's cargo reads.
 ///
@@ -2251,6 +2305,21 @@ fn rewrite_cargo_with(
         }
         return;
     }
+    // The served purl may carry the folded crate name (`lazy-static`) of a
+    // crate the project spells `lazy_static`: every lookup and edit below
+    // takes the project's own spelling.
+    let cargo: Vec<DepOverride> = cargo
+        .into_iter()
+        .map(|dep| {
+            let mut dep = dep.clone();
+            if let Some(spelled) =
+                cargo_project_spelling(cargo_lock.as_ref(), &manifests, &dep.name, &dep.version)
+            {
+                dep.name = spelled;
+            }
+            dep
+        })
+        .collect();
     let (mut lock_changed, mut config_changed) = (false, false);
     // The manifests as they arrived: a generation they pin that the final
     // manifests no longer do was superseded by this run (see below).
@@ -22631,6 +22700,94 @@ mod tests {
                 },
             }),
             integrity: Integrity::default(),
+        }
+    }
+
+    /// A root package spelled exactly as the folded purl (`lazy-static`
+    /// 0.1.0) is not the registry dependency (`lazy_static` 1.4.0) the
+    /// patch targets: the lock entry at the patch's version decides.
+    #[test]
+    fn cargo_spelling_takes_the_lock_entry_at_the_patch_version() {
+        let lock = CargoHostedLock::new(
+            "version = 3\n\n\
+             [[package]]\nname = \"lazy-static\"\nversion = \"0.1.0\"\ndependencies = [\n \"lazy_static\",\n]\n\n\
+             [[package]]\nname = \"lazy_static\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                .to_string(),
+        );
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "1.4.0").as_deref(),
+            Some("lazy_static")
+        );
+        // The root package itself keeps its own spelling.
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "0.1.0"),
+            None
+        );
+    }
+
+    /// The served purl may name the crate by its folded name (`lazy-static`,
+    /// `inflector`): the redirect pins the dependency the project declares
+    /// and locks as `lazy_static` (`Inflector`), writing only that spelling,
+    /// and a re-run over its output is a no-op.
+    #[test]
+    fn cargo_folded_override_name_pins_the_projects_spelling() {
+        for (spelled, folded, locked) in [
+            ("lazy_static", "lazy-static", true),
+            ("Inflector", "inflector", true),
+            // No lock: the manifest's dependency key spells it.
+            ("lazy_static", "lazy-static", false),
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert(
+                "Cargo.toml".to_string(),
+                format!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{spelled} = \"1.0.190\"\n"
+                ),
+            );
+            if locked {
+                files.insert(
+                    "Cargo.lock".to_string(),
+                    format!(
+                        "version = 3\n\n[[package]]\nname = \"{spelled}\"\nversion = \"1.0.190\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"91f70896d6720bc714a4a57d22fc91f1db634680e65c8efe13323f1fa38d53f5\"\n"
+                    ),
+                );
+            }
+            let mut dep = cargo_sparse_override();
+            dep.name = folded.into();
+            if let Some(ov) = dep.registry_override.as_mut() {
+                ov.identifiers.name = folded.into();
+            }
+            let overrides = vec![dep];
+            let first = rewrite_registry_redirect(&files, &overrides);
+            assert!(first.warnings.is_empty(), "{spelled}: {:?}", first.warnings);
+            assert!(
+                first.confirmed_cargo_uuids.contains(CARGO_UUID),
+                "{spelled}: not confirmed"
+            );
+            let toml = &first.files["Cargo.toml"];
+            assert_eq!(
+                cargo_socket_registry_pin(toml, spelled),
+                Some(cargo_reg()),
+                "{toml}"
+            );
+            assert!(!toml.contains(folded), "{toml}");
+            if locked {
+                let lock = &first.files["Cargo.lock"];
+                assert!(lock.contains(&format!("name = \"{spelled}\"")), "{lock}");
+                assert!(lock.contains(&cargo_index_url()), "{lock}");
+                assert!(!lock.contains(folded), "{lock}");
+            }
+
+            let mut again = files.clone();
+            for (name, content) in &first.files {
+                again.insert(name.clone(), content.clone());
+            }
+            let second = rewrite_registry_redirect(&again, &overrides);
+            assert!(
+                second.files.is_empty() && second.warnings.is_empty(),
+                "{spelled}: re-run must be a no-op: {:?}",
+                second.warnings
+            );
         }
     }
 
