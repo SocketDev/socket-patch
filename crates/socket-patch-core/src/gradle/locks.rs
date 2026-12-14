@@ -216,6 +216,7 @@ fn entry_parts(body: &str) -> (&str, &str) {
 /// `to_v` is already locked, merge the configurations into its line and
 /// remove the `from_v` line. Removing an unterminated final line consumes
 /// one separator, leaving any preceding blank lines in place.
+/// A matching entry keeps its original bytes if the versions are equal.
 /// Returns `None` when `from_v` is not locked.
 pub fn rewrite_entry(
     text: &str,
@@ -344,6 +345,9 @@ fn rewrite_one(text: &str, from: &str, to: &str) -> Option<String> {
     let lines = || body.split_inclusive('\n');
     if !lines().any(|line| coordinates(line) == from) {
         return None;
+    }
+    if from == to {
+        return Some(text.to_owned());
     }
     let Some(keep) = lines().position(|line| coordinates(line) == to) else {
         return Some(replace_lines(text, to.len(), |c| (c == from).then_some(to)));
@@ -476,6 +480,21 @@ empty=annotationProcessor,testAnnotationProcessor
             rewrite_entry(SINGLE, "com.socketfixture", "victi", "1.10.0", "x"),
             None
         );
+    }
+
+    #[test]
+    fn rewriting_to_the_same_version_keeps_every_entry() {
+        for text in [
+            "g:a:1",
+            "\u{feff}g:a:1=runtime\r\ng:b:2=api\r\n",
+            "g:b:2\n  g:a:1=runtime,api\ng:a:1=test",
+        ] {
+            assert_eq!(
+                rewrite_entry(text, "g", "a", "1", "1").as_deref(),
+                Some(text)
+            );
+        }
+        assert_eq!(rewrite_entry("g:a:2\n", "g", "a", "1", "1"), None);
     }
 
     #[test]
