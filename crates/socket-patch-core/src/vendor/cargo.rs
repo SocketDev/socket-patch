@@ -526,7 +526,9 @@ async fn cargo_prelude(
     // A copy of THIS crate@version committed by an earlier Socket run (any
     // uuid) while no wiring points at it: a pre-v5 project whose config
     // `[patch]` key a second vendored version overwrote. Its lock entry is
-    // already detached — exactly the shape this run produces.
+    // already detached — exactly the shape this run produces. That holds
+    // while there is a lock to read it from: with none, the copy is refused
+    // below like a crate never vendored, in its own words.
     let prior_socket_copy = socket_copy_present(project_root, name, version).await;
     // (e) No `Cargo.lock`: nothing says which version of the crate this
     // project builds. The copy the caller found may be one another project
@@ -541,17 +543,42 @@ async fn cargo_prelude(
     //
     // A lock that is there but cannot be read says as little, and the wet
     // run would only fail on it after the download and the manifest edit.
+    // One with no `[[package]]` entries is no lock either (cargo writes an
+    // entry for the project itself).
+    //
+    // The leftover copy dir is told apart only in the wording: an earlier
+    // Socket run vendored it here, so it is not "another project's copy".
     let wired_before = prior_manifest_path.is_some() || !legacy_paths.is_empty();
     if !wired_before {
-        match cargo_lock::probe_lock_entry(project_root, name, version).await {
+        let whose = if prior_socket_copy {
+            format!(
+                "the copy of {name} {version} under .socket/vendor has no `[patch]` entry \
+                 pointing at it"
+            )
+        } else {
+            format!(
+                "{name} {version} may be another project's copy in cargo's shared registry \
+                 cache"
+            )
+        };
+        let probe = match cargo_lock::probe_lock_entry(project_root, name, version).await {
+            cargo_lock::LockEntryProbe::EntryMissing
+                if cargo_lock::read_locked_versions(project_root)
+                    .await
+                    .is_none() =>
+            {
+                cargo_lock::LockEntryProbe::Unreadable
+            }
+            probe => probe,
+        };
+        match probe {
             cargo_lock::LockEntryProbe::NoLockfile => {
                 return Err(refused(
                     NO_LOCKFILE,
                     format!(
                         "this project has no Cargo.lock, so nothing says which version of \
-                         {name} it builds ({name} {version} may be another project's copy in \
-                         cargo's shared registry cache); run `cargo generate-lockfile`, then \
-                         run this again"
+                         {name} it builds ({whose}); run `cargo generate-lockfile`, then run \
+                         this again"
                     ),
                 ));
             }
@@ -2816,18 +2843,21 @@ mod tests {
 
         // A lock that is there but cannot be read says as little: refused
         // before the download too, with the lock named as what to repair.
-        tokio::fs::write(root.join("Cargo.lock"), "<<<<<<< HEAD\n")
-            .await
-            .unwrap();
-        for dry_run in [true, false] {
-            let detail = expect_refused(
-                run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
-                NO_LOCKFILE,
-            );
-            assert!(
-                detail.contains("cannot be read") && detail.contains("repair Cargo.lock"),
-                "{detail}"
-            );
+        // So does one with no `[[package]]` entries (an empty file).
+        for unreadable in ["<<<<<<< HEAD\n", "", "version = 4\n"] {
+            tokio::fs::write(root.join("Cargo.lock"), unreadable)
+                .await
+                .unwrap();
+            for dry_run in [true, false] {
+                let detail = expect_refused(
+                    run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
+                    NO_LOCKFILE,
+                );
+                assert!(
+                    detail.contains("cannot be read") && detail.contains("repair Cargo.lock"),
+                    "{unreadable:?}: {detail}"
+                );
+            }
         }
         assert_eq!(
             tokio::fs::read(root.join("Cargo.toml")).await.unwrap(),
@@ -2856,9 +2886,16 @@ mod tests {
         assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
 
         for dry_run in [true, false] {
-            expect_refused(
+            let detail = expect_refused(
                 run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
                 NO_LOCKFILE,
+            );
+            // The copy is this project's own: it is not called another
+            // project's.
+            assert!(
+                detail.contains("under .socket/vendor has no `[patch]` entry")
+                    && !detail.contains("another project's"),
+                "{detail}"
             );
         }
         assert_eq!(

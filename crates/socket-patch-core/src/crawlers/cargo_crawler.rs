@@ -32,6 +32,10 @@ pub enum LocklessCargo {
     /// A `Cargo.lock` is there and cannot be read as one (unreadable, not
     /// a regular file, or not TOML).
     UnreadableLock,
+    /// No lock scopes the crawl, and the `Cargo.toml` cannot be read as a
+    /// manifest either, so nothing says whether this is a project root or
+    /// a member of a workspace whose root holds the lock.
+    UnreadableManifest,
 }
 
 impl CargoCrawler {
@@ -108,22 +112,29 @@ impl CargoCrawler {
     /// crate, most of them left there by other projects (#2577). `None`
     /// for every other directory. A workspace member is not such a
     /// project: its lock is the workspace root's, and hosted and vendored
-    /// mode send that run to the root. A `Cargo.toml` that does not parse
-    /// still marks a Cargo project.
+    /// mode send that run to the root. A `Cargo.toml` that cannot be read
+    /// as a manifest still marks a Cargo project, one that cannot be told
+    /// from a member.
     pub async fn lockless_project(&self, options: &CrawlerOptions) -> Option<LocklessCargo> {
         if !source_roots(options).await.1 || lock_scope(&options.cwd).await.is_some() {
             return None;
         }
-        let text = crate::utils::fs::read_regular_to_string(&options.cwd.join("Cargo.toml"))
-            .await
-            .ok()?;
-        if let Ok(doc) = crate::vendor::cargo_manifest::parse_manifest(&text) {
-            if crate::vendor::cargo::workspace_root_refusal(&options.cwd, &doc, "")
-                .await
-                .is_some()
-            {
-                return None;
+        // No `Cargo.toml` at all: the unreadable `Cargo.lock` is what made
+        // this a Cargo project.
+        match crate::utils::fs::read_regular_to_string(&options.cwd.join("Cargo.toml")).await {
+            Ok(text) => {
+                let Ok(doc) = crate::vendor::cargo_manifest::parse_manifest(&text) else {
+                    return Some(LocklessCargo::UnreadableManifest);
+                };
+                if crate::vendor::cargo::workspace_root_refusal(&options.cwd, &doc, "")
+                    .await
+                    .is_some()
+                {
+                    return None;
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Some(LocklessCargo::UnreadableManifest),
         }
         Some(
             match tokio::fs::symlink_metadata(options.cwd.join("Cargo.lock")).await {
@@ -1507,9 +1518,24 @@ version = "fake"
             };
             assert_eq!(crawler.lockless_project(&global).await, None);
 
-            // A lock that is not TOML scopes nothing either.
+            // A lock that is not TOML scopes nothing either, with or
+            // without a manifest beside it.
             write(&root.join("Cargo.lock"), "not = [toml");
             assert_eq!(lockless(root).await, Some(LocklessCargo::UnreadableLock));
+            std::fs::remove_file(root.join("Cargo.toml")).unwrap();
+            assert_eq!(lockless(root).await, Some(LocklessCargo::UnreadableLock));
+            assert_eq!(crawler.crawl_all(&local(root)).await.len(), 5);
+            write(&root.join("Cargo.toml"), manifest);
+            // A lock with no `[[package]]` entries is TOML: it scopes the
+            // crawl to nothing, so no cached crate is reported for it.
+            for empty in ["", "version = 4\n"] {
+                write(&root.join("Cargo.lock"), empty);
+                assert_eq!(lockless(root).await, None, "{empty:?}");
+                assert!(
+                    crawler.crawl_all(&local(root)).await.is_empty(),
+                    "{empty:?}"
+                );
+            }
             write(
                 &root.join("Cargo.lock"),
                 &lock(&[("serde", "1.0.200", Some(CRATES_IO))]),
@@ -1527,11 +1553,25 @@ version = "fake"
             std::fs::remove_file(root.join(".cargo/config.toml")).unwrap();
             assert_eq!(lockless(root).await, Some(LocklessCargo::NoLock));
 
-            // A manifest that does not parse still marks a Cargo project:
-            // the crawl walks the whole cache for it too.
-            write(&root.join("Cargo.toml"), "[package\nname = \"app\"\n");
-            assert_eq!(lockless(root).await, Some(LocklessCargo::NoLock));
-            assert_eq!(crawler.crawl_all(&local(root)).await.len(), 5);
+            // A manifest that cannot be read as one (not TOML, not text)
+            // still marks a Cargo project: the crawl walks the whole cache
+            // for it too. It may be a workspace member, so it is not
+            // called a project with no lock.
+            for broken in [&b"[package\nname = \"app\"\n"[..], &[0xff, 0xfe, 0x00][..]] {
+                std::fs::write(root.join("Cargo.toml"), broken).unwrap();
+                assert_eq!(
+                    lockless(root).await,
+                    Some(LocklessCargo::UnreadableManifest),
+                    "{broken:?}"
+                );
+                assert_eq!(crawler.crawl_all(&local(root)).await.len(), 5);
+            }
+            // With a lock the crawl is scoped whatever the manifest says.
+            write(
+                &root.join("Cargo.lock"),
+                &lock(&[("serde", "1.0.200", Some(CRATES_IO))]),
+            );
+            assert_eq!(lockless(root).await, None);
 
             // A workspace member has no lock of its own by design.
             let workspace = tempfile::tempdir().unwrap();
@@ -1542,6 +1582,11 @@ version = "fake"
             let member = workspace.path().join("member");
             write(&member.join("Cargo.toml"), manifest);
             assert_eq!(lockless(&member).await, None);
+            write(&member.join("Cargo.toml"), "[package\n");
+            assert_eq!(
+                lockless(&member).await,
+                Some(LocklessCargo::UnreadableManifest)
+            );
             assert_eq!(
                 lockless(workspace.path()).await,
                 Some(LocklessCargo::NoLock)

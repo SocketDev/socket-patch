@@ -3520,8 +3520,9 @@ async fn unattributed_pins(
         })
         .map(|pin| {
             let create = match pin.ecosystem.as_str() {
+                // A Cargo pin is never confirmed without a `Cargo.lock`
+                // (`redirect_cargo_no_lockfile`), so none reaches here.
                 "nuget" => "create packages.lock.json (`dotnet restore --use-lock-file`)",
-                "cargo" => "create Cargo.lock (`cargo generate-lockfile`)",
                 _ => "create the lockfile",
             };
             warning(

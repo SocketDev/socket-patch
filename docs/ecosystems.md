@@ -4154,7 +4154,9 @@ A library that keeps `Cargo.lock` out of version control has none on a fresh clo
 A crate it already vendors stays in sync there, and can be checked, updated and
 reverted, so vendored mode needs the lock only to take a new crate. A hosted pin
 already in `Cargo.toml` stays as it is, and hosted mode does nothing more with it
-until the lock exists.
+until the lock exists. The one exception: if the cargo config has lost the pin's
+`[registries.socket-patch-<uuid>]` block, `get` puts it back, because cargo cannot
+load the manifest without it and `cargo generate-lockfile` would fail.
 
 ## Cargo: vendored wiring in Cargo.toml
 

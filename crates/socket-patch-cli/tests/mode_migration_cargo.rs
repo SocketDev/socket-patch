@@ -1710,13 +1710,15 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
     std::fs::write(proj.join("local-dep/src/lib.rs"), "pub fn user_fork() {}\n").unwrap();
     let overridden = format!("{manifest}\n[patch.crates-io]\n{DEP} = {{ path = \"local-dep\" }}\n");
     std::fs::write(proj.join("Cargo.toml"), &overridden).unwrap();
-    // The consent gate answers first; with the conflict accepted, the
-    // rewriter still refuses to replace the override.
-    for (flags, want) in [
-        (&[][..], "user_patch_conflict"),
+    // The consent gate answers first and fails the run; with the conflict
+    // accepted, the rewriter still refuses to replace the override, as a
+    // warning.
+    for (flags, want, exit) in [
+        (&[][..], "user_patch_conflict", 1),
         (
             &["--allow-patch-conflicts"][..],
             "redirect_cargo_dep_overridden",
+            0,
         ),
     ] {
         let mut args = vec!["get", UUID_H, "--mode", "hosted", "--json", "--yes"];
@@ -1727,10 +1729,42 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
             stdout.contains(want),
             "get over a user override, {flags:?} (exit {code}): {stdout}\n{stderr}"
         );
+        assert_eq!(code, exit, "{flags:?}: {stdout}\n{stderr}");
         assert_eq!(read(&proj, "Cargo.toml"), overridden, "{stdout}");
         assert!(!proj.join(".cargo/config.toml").exists(), "{stdout}");
     }
     std::fs::write(proj.join("Cargo.toml"), &manifest).unwrap();
+
+    // The same override in the project's cargo config, under the index-URL
+    // spelling (cargo merges `[patch]` from the config chain): the manifest
+    // says nothing, and the redirect is still refused over the override
+    // rather than for the missing lock.
+    let config = format!(
+        "[patch.\"https://github.com/rust-lang/crates.io-index\"]\n\
+         {DEP} = {{ path = \"local-dep\" }}\n"
+    );
+    std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+    std::fs::write(proj.join(".cargo/config.toml"), &config).unwrap();
+    let mut args = vec![
+        "get",
+        UUID_H,
+        "--mode",
+        "hosted",
+        "--json",
+        "--yes",
+        "--allow-patch-conflicts",
+    ];
+    args.extend(api);
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert!(
+        stdout.contains("redirect_cargo_dep_overridden")
+            && !stdout.contains("redirect_cargo_no_lockfile"),
+        "get over a config override (exit {code}): {stdout}\n{stderr}"
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(read(&proj, "Cargo.toml"), manifest, "{stdout}");
+    assert_eq!(read(&proj, ".cargo/config.toml"), config, "{stdout}");
+    std::fs::remove_dir_all(proj.join(".cargo")).unwrap();
     std::fs::remove_dir_all(proj.join("local-dep")).unwrap();
 
     // With the lock back, the same scan vendors the crate.
@@ -1899,6 +1933,28 @@ async fn existing_wiring_survives_a_missing_lock() {
         (read(&proj, "Cargo.toml"), read(&proj, ".cargo/config.toml")),
         pinned,
         "get leaves the pin in place: {stdout}"
+    );
+    assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
+
+    // The registry's definition lost (a config file left out of the
+    // commit): cargo cannot load the manifest then, so not even
+    // `cargo generate-lockfile` runs. `get` puts the definition back and
+    // leaves the pin unconfirmed; cargo can then write the lock.
+    std::fs::remove_file(proj.join(".cargo/config.toml")).unwrap();
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert_eq!(code, 0, "get, definition lost: {stdout}\n{stderr}");
+    let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+    assert_eq!(
+        warning_codes(&env),
+        vec!["redirect_cargo_no_lockfile".to_string()],
+        "{stdout}"
+    );
+    assert!(stdout.contains("was put back"), "{stdout}");
+    assert_eq!(hosted_pinned(&env), 0, "not confirmed: {stdout}");
+    assert_eq!(
+        (read(&proj, "Cargo.toml"), read(&proj, ".cargo/config.toml")),
+        pinned,
+        "the definition is back as it was: {stdout}"
     );
     assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
 }

@@ -2542,6 +2542,11 @@ fn rewrite_cargo_with(
         enum LockCommit<'a> {
             Write(PlannedRepoint<'a>),
             InPlace,
+            /// No lock, and every declaration already carries THIS patch's
+            /// registry: the pin stays unconfirmed, and only a registry
+            /// definition gone missing is put back (the manifests that
+            /// hold the pin are named in the warning).
+            Unconfirmed(Vec<String>),
         }
         let lock_commit = if let Some(lock) = cargo_lock.as_mut() {
             // A lock that does not parse never reaches here: the dependents
@@ -2599,32 +2604,40 @@ fn rewrite_cargo_with(
             // or by a release before #2577) is in the same position: it
             // stays where it is, and is neither confirmed nor moved to a
             // newer patch until a lock says what the project resolves.
-            let pinned = manifests
+            let pins: Vec<(&String, String)> = manifests
                 .iter()
-                .any(|(_, t)| CargoRegistryPins::of(t).pin_for(&dep.name).is_some());
-            let detail = if pinned {
-                format!(
-                    "this project has no Cargo.lock, so nothing says what {name} resolves \
-                     to or what else depends on it; the Socket registry pin already in \
-                     Cargo.toml is left as it is (nothing rewritten). Run `cargo \
-                     generate-lockfile`, then run this again",
-                    name = dep.name
-                )
+                .filter_map(|(path, t)| Some((path, CargoRegistryPins::of(t).pin_for(&dep.name)?)))
+                .collect();
+            let holders: Vec<String> = pins.iter().map(|(path, _)| (*path).clone()).collect();
+            if !pins.is_empty()
+                && pins.iter().all(|(_, pin)| *pin == reg)
+                && toml_plans.iter().all(|(_, plan)| !plan.changed)
+            {
+                // Every pin is to this patch. Cargo cannot load a manifest
+                // whose registry the config does not define, so not even
+                // `cargo generate-lockfile` would run: the definition is
+                // still put back below. (A pin to an earlier patch names
+                // that patch's registry, which this run cannot define.)
+                LockCommit::Unconfirmed(holders)
             } else {
-                format!(
-                    "this project has no Cargo.lock, so nothing says which version of {name} \
-                     it builds ({name} {version} may be another project's copy in cargo's \
-                     shared registry cache); redirect skipped (nothing rewritten). Run `cargo \
-                     generate-lockfile`, then run this again",
-                    name = dep.name,
-                    version = dep.version
-                )
-            };
-            result.warnings.push(RewriteWarning {
-                code: "redirect_cargo_no_lockfile".into(),
-                detail,
-            });
-            continue;
+                let detail = if holders.is_empty() {
+                    format!(
+                        "this project has no Cargo.lock, so nothing says which version of \
+                         {name} it builds ({name} {version} may be another project's copy in \
+                         cargo's shared registry cache); redirect skipped (nothing rewritten). \
+                         Run `cargo generate-lockfile`, then run this again",
+                        name = dep.name,
+                        version = dep.version
+                    )
+                } else {
+                    cargo_lockless_pin_detail(&dep.name, &holders, false)
+                };
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_cargo_no_lockfile".into(),
+                    detail,
+                });
+                continue;
+            }
         };
 
         // 3. Plan the managed `[registries.…]` block (never fails; `None`
@@ -2649,6 +2662,7 @@ fn rewrite_cargo_with(
         // COMMIT — everything planned, nothing can fail past this point, so
         // the three files change together or not at all. Edit order matches
         // the historical ledger order: config, manifest, lock.
+        let restored_config = config_plan.is_some();
         if let Some(plan) = config_plan {
             cargo_config = plan.content;
             result.edits.push(plan.edit);
@@ -2668,6 +2682,13 @@ fn rewrite_cargo_with(
                 lock_changed = true;
             }
             LockCommit::InPlace => {}
+            LockCommit::Unconfirmed(holders) => {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_cargo_no_lockfile".into(),
+                    detail: cargo_lockless_pin_detail(&dep.name, &holders, restored_config),
+                });
+                continue;
+            }
         }
         result.confirmed_cargo_uuids.insert(dep.patch_uuid.clone());
     }
@@ -3102,6 +3123,29 @@ fn cargo_unpinnable_dependents(
         }
     }
     out
+}
+
+/// The `redirect_cargo_no_lockfile` detail for a crate the manifests in
+/// `holders` already pin to a Socket registry while the project has no
+/// `Cargo.lock`: the pin is left as it is, unconfirmed. `restored_config`:
+/// this run put the registry's missing definition back in the cargo config.
+fn cargo_lockless_pin_detail(
+    crate_name: &str,
+    holders: &[String],
+    restored_config: bool,
+) -> String {
+    let restored = if restored_config {
+        " The registry's definition was missing from the cargo config and was put back, so \
+         cargo can load the manifest again."
+    } else {
+        ""
+    };
+    format!(
+        "this project has no Cargo.lock, so nothing says what {crate_name} resolves to or \
+         what else depends on it; the Socket registry pin already in {} is left as it is, \
+         not confirmed.{restored} Run `cargo generate-lockfile`, then run this again",
+        holders.join(", ")
+    )
 }
 
 /// The refusal for a crate other lock packages also depend on.
@@ -23181,27 +23225,79 @@ source = { registry = "https://pypi.org/simple" }
         refused(files);
 
         // A pin already in the manifest, to this patch or to an earlier
-        // one, stays as it is: nothing is written, it is not confirmed and
-        // not moved, and the detail says the pin was left.
-        for registry in [
-            cargo_reg(),
-            "socket-patch-00000000-0000-4000-8000-000000000000".to_string(),
-        ] {
-            let pinned = one(&format!(
+        // one, stays as it is: the manifest is not written, the pin is not
+        // confirmed and not moved, and the detail names the manifest that
+        // holds it.
+        let pinned_to = |registry: &str| {
+            format!(
                 "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \"{registry}\" }}\n"
-            ));
-            let r = rewrite_registry_redirect(&pinned, &[cargo_sparse_override()]);
-            assert!(r.files.is_empty() && r.edits.is_empty(), "{registry}");
-            assert!(r.confirmed_cargo_uuids.is_empty(), "{registry}");
-            assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
-            let detail = &r.warnings[0].detail;
+            )
+        };
+        let left = |r: &RewriteResult| {
+            assert!(r.confirmed_cargo_uuids.is_empty());
+            assert!(!r.files.contains_key("Cargo.toml"), "{:?}", r.files.keys());
+            assert_eq!(warning_codes(r), vec!["redirect_cargo_no_lockfile"]);
+            let detail = r.warnings[0].detail.clone();
             assert!(
                 detail.contains("pin already in Cargo.toml is left as it is")
                     && detail.contains("cargo generate-lockfile")
                     && !detail.contains("another project's copy"),
                 "{detail}"
             );
-        }
+            detail
+        };
+        // An earlier patch: nothing at all is written.
+        let earlier = "socket-patch-00000000-0000-4000-8000-000000000000";
+        let r = rewrite_registry_redirect(&one(&pinned_to(earlier)), &[cargo_sparse_override()]);
+        assert!(r.files.is_empty() && r.edits.is_empty());
+        assert!(!left(&r).contains("put back"));
+        // The same pin on a declaration the planner leaves alone (its
+        // requirement excludes this patch's version): this patch's
+        // registry is referenced by nothing, so it is not defined.
+        let excluded = pinned_to(earlier).replace("\"1.0.190\"", "\"=1.0.100\"");
+        let r = rewrite_registry_redirect(&one(&excluded), &[cargo_sparse_override()]);
+        assert!(
+            r.files.is_empty() && r.edits.is_empty(),
+            "{:?}",
+            r.files.keys()
+        );
+        assert!(r.confirmed_cargo_uuids.is_empty());
+        // This patch, its registry not defined in the cargo config: cargo
+        // could not even load the manifest, so the definition is put back,
+        // and the pin still is not confirmed.
+        let r =
+            rewrite_registry_redirect(&one(&pinned_to(&cargo_reg())), &[cargo_sparse_override()]);
+        assert_eq!(
+            r.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![".cargo/config.toml"]
+        );
+        assert!(left(&r).contains("put back"));
+        // With the definition in place nothing is written.
+        let mut healthy = one(&pinned_to(&cargo_reg()));
+        healthy.insert(
+            ".cargo/config.toml".into(),
+            r.files[".cargo/config.toml"].clone(),
+        );
+        let r = rewrite_registry_redirect(&healthy, &[cargo_sparse_override()]);
+        assert!(r.files.is_empty() && r.edits.is_empty());
+        assert!(!left(&r).contains("put back"));
+        // A pin in a member manifest is named by its path.
+        let mut files = one("[workspace]\nmembers = [\"b\"]\n");
+        files.insert(
+            "b/Cargo.toml".to_string(),
+            pinned_to(&cargo_reg()).replace("\"app\"", "\"b\""),
+        );
+        files.insert(
+            ".cargo/config.toml".into(),
+            healthy[".cargo/config.toml"].clone(),
+        );
+        let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(r.files.is_empty() && r.confirmed_cargo_uuids.is_empty());
+        assert!(
+            r.warnings[0].detail.contains("pin already in b/Cargo.toml"),
+            "{:?}",
+            r.warnings
+        );
 
         // The lock is what changes the answer.
         let r = rewrite_registry_redirect(

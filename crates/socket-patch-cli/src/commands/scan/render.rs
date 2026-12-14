@@ -464,7 +464,10 @@ pub(super) const CARGO_NO_LOCKFILE: &str = "cargo_no_lockfile";
 /// the scan dropped: none on a machine that never built the project. Only
 /// those are left out (a crate the project already vendors is still found
 /// through the vendor ledger), and a lock that is there but unreadable
-/// needs repairing before `cargo generate-lockfile` can help.
+/// needs repairing before `cargo generate-lockfile` can help. A manifest
+/// that cannot be read may be a workspace member's (the lock is the
+/// root's), so that detail does not call the directory a project with no
+/// lock.
 pub(super) fn cargo_no_lockfile_detail(
     why: socket_patch_core::crawlers::LocklessCargo,
     left_out: usize,
@@ -489,6 +492,11 @@ pub(super) fn cargo_no_lockfile_detail(
             "this Cargo project's Cargo.lock cannot be read as a lockfile, so nothing says \
              which crate versions it builds.{cache} Repair Cargo.lock, or delete it and run \
              `cargo generate-lockfile`, then scan again"
+        ),
+        LocklessCargo::UnreadableManifest => format!(
+            "the Cargo.toml here cannot be read as a manifest, and no Cargo.lock beside it \
+             says which crate versions the project builds.{cache} Repair Cargo.toml and scan \
+             again"
         ),
     }
 }

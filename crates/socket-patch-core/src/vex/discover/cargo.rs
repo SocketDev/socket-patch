@@ -1407,9 +1407,9 @@ fn unpatched_twins(ctx: &DiscoverCtx<'_>, lock: &Lock, out: &mut Discovery) {
 /// (no exact version to attest), and malformed `socket-patch-*` names. One
 /// diagnostic per crate and patch, naming every manifest that pins it.
 ///
-/// With NO `Cargo.lock` at all (a library that gitignores it; `rewrite_cargo`
-/// supports that state — `LockCommit::Absent` — and writes only the pin and
-/// the registry definition) a pin is still live wiring for the crate: no
+/// With NO `Cargo.lock` at all (a library that gitignores it; a pin
+/// written while there was a lock stays in the manifest, and the rewriter
+/// leaves it there, unconfirmed) a pin is still live wiring for the crate: no
 /// declaration routes it to another Socket registry, the project config
 /// defines that registry on the Socket host for the same `U`, and that
 /// registry serves only the patched version. It is recorded as ONE
