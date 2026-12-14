@@ -221,23 +221,13 @@ async fn project_config_of<'a>(
     cache.as_ref().expect("filled above")
 }
 
-pub(super) async fn requirements_uv_settings(
-    root: &Path,
-) -> Result<Vec<(String, toml_edit::Table)>, Failure> {
+pub(super) async fn requirements_uv_settings(root: &Path) -> Vec<(String, toml_edit::Table)> {
     let mut cache = None;
-    let config = project_config_of(root, &mut cache).await;
-    if let Some(why) = ancestor_settings_unknown(root, config) {
-        return Err((
-            "pypi_uv_ancestor_settings",
-            format!("requirements.txt: {why}"),
-        ));
-    }
-    let (pyproject, uv_toml, ancestor) = config;
-    Ok(
-        root_uv_settings(uv_toml.as_deref(), pyproject.as_deref(), ancestor.as_ref())
-            .into_iter()
-            .collect(),
-    )
+    // A marker above the checkout is no evidence that uv installs this pip file.
+    let (pyproject, uv_toml, ancestor) = project_config_of(root, &mut cache).await;
+    root_uv_settings(uv_toml.as_deref(), pyproject.as_deref(), ancestor.as_ref())
+        .into_iter()
+        .collect()
 }
 
 /// [`load_python_locks`] over `paths` only. `uv_pip`: uv installs the
@@ -1599,8 +1589,8 @@ pub(super) async fn revert_python_locks(
     let package_name = package
         .as_ref()
         .map(|(name, _)| canonicalize_pypi_name(name));
-    let mut restore =
-        UvRestoreSpec::new(package.as_ref().map_or("", |(_, version)| version.as_ref()));
+    let version = package.as_ref().map_or("", |(_, version)| version.as_ref());
+    let mut relock_warnings = Vec::new();
     let mut script_texts = std::collections::BTreeMap::new();
     for record in entry.wiring.iter().filter(|r| r.kind == KIND) {
         if let Some(script) = script_of_lock(&record.file) {
@@ -1700,6 +1690,7 @@ pub(super) async fn revert_python_locks(
         // NOW, never the recorded one blindly (the script-lock twin of
         // #840).
         let respelled;
+        let mut restore = UvRestoreSpec::new(version);
         let original = match (
             record.kind == KIND,
             script_texts.get(record.file.as_str()),
@@ -1714,6 +1705,9 @@ pub(super) async fn revert_python_locks(
                 &mut restore,
             ) {
                 Ok(text) => {
+                    if let Some(detail) = restore.warning {
+                        relock_warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
+                    }
                     respelled = text;
                     respelled.as_str()
                 }
@@ -1794,11 +1788,7 @@ pub(super) async fn revert_python_locks(
                 return unconfined(entry, file, &why);
             }
         }
-    }
-    if !drift_kept {
-        if let Some(detail) = restore.warning {
-            warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
-        }
+        warnings.extend(relock_warnings);
     }
     if !dry_run && !drift_kept {
         // A refused write fails the revert outright: the artifact and the
@@ -3507,6 +3497,32 @@ mod tests {
             ],
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn script_revert_reports_each_lock_that_needs_resolving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let entry = vendor_two_scripts(root).await;
+        for rel in ["a.py", "b.py"] {
+            let path = root.join(rel);
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, text.replace("one==1", "one>=2")).unwrap();
+        }
+        let outcome = revert_python_locks(&entry, root, false).await;
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(outcome.warnings.len(), 2, "{outcome:?}");
+        for rel in ["a.py", "b.py"] {
+            assert!(outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == UV_REQUIREMENT_CHANGED
+                    && w.detail.contains(&format!("uv lock --script {rel}"))));
+            assert_eq!(
+                std::fs::read_to_string(root.join(format!("{rel}.lock"))).unwrap(),
+                SCRIPT_LOCK
+            );
+        }
     }
 
     fn assert_a_restored(root: &Path) {

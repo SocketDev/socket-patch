@@ -10,6 +10,7 @@ use crate::utils::requirements::{parse_requirement, requirement_name, Requiremen
 use crate::vendor::state::{VendorEntry, WiringAction};
 
 pub(crate) const INCLUDED_NO_BINARY: &str = "<socket-patch:requirements-no-binary>";
+pub(crate) const UNREADABLE_INCLUDE: &str = "<socket-patch:requirements-unreadable-include>";
 
 pub(super) struct LogicalRequirement {
     pub(super) original: String,
@@ -324,10 +325,18 @@ pub(crate) fn rewrite(
                 }
             }
             matched = true;
-            if let Some(detail) = files
-                .get(super::UV_ANCESTOR_OUTSIDE_KEY)
-                .cloned()
-                .or_else(|| super::upstream::requirements_no_binary(&target, &options, &settings))
+            if let Some(why) = files.get(UNREADABLE_INCLUDE) {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_requirements_include_unreadable".into(),
+                    detail: format!(
+                        "Could not check whether requirements.txt permits wheels for {target}. \
+                         Provide the included file and scan again ({why})."
+                    ),
+                });
+                break;
+            }
+            if let Some(detail) =
+                super::upstream::requirements_no_binary(&target, &options, &settings)
             {
                 result.warnings.push(RewriteWarning {
                     code: "redirect_requirements_no_binary".into(),
@@ -598,6 +607,62 @@ mod tests {
 
     fn input(text: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("requirements.txt".into(), text.into())])
+    }
+
+    #[test]
+    fn requirements_ignore_uv_marker_outside_the_checkout() {
+        let mut files = input("requests==2.28.1\n");
+        files.insert(
+            super::super::UV_ANCESTOR_OUTSIDE_KEY.into(),
+            "../pyproject.toml".into(),
+        );
+        let result = rewrite_registry_redirect(&files, &[patch()]);
+        assert!(result.files.contains_key("requirements.txt"));
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[tokio::test]
+    async fn requirements_missing_include_never_confirms_an_unchecked_wheel() {
+        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
+        let mut project = MemoryProject::new();
+        project.insert_text("requirements.txt", "-r nested.in\nrequests==2.28.1\n");
+        for (included, expected) in [
+            (None, Some("redirect_requirements_include_unreadable")),
+            (
+                Some("--no-binary requests\n"),
+                Some("redirect_requirements_no_binary"),
+            ),
+            (Some("--no-binary idna\n"), None),
+        ] {
+            if let Some(content) = included {
+                project.insert_text("nested.in", content);
+            }
+            let candidates = crate::hosted::engine::read_candidate_files(
+                &ProjectView::Memory(&project),
+                &BTreeSet::new(),
+                &[],
+            )
+            .await;
+            let result = rewrite_registry_redirect(&candidates.files, &[patch()]);
+            assert_eq!(
+                result.files.contains_key("requirements.txt"),
+                expected.is_none()
+            );
+            assert_eq!(
+                result.confirmed_requirements_uuids.is_empty(),
+                expected.is_some()
+            );
+            if let Some(code) = expected {
+                assert!(
+                    result
+                        .warnings
+                        .iter()
+                        .any(|w| w.code == code && w.detail.contains("nested.in")),
+                    "{:?}",
+                    result.warnings
+                );
+            }
+        }
     }
 
     #[test]

@@ -2426,10 +2426,37 @@ impl<'a> UvRestoreSpec<'a> {
         }
     }
 
-    fn admits(&mut self, rel: &str, name: &str, clauses: &[String]) -> bool {
-        if crate::utils::pep440::admits_version(clauses, self.version) {
+    fn admits(
+        &mut self,
+        meta: &Metadata,
+        declared: Declared<'_>,
+        name: &str,
+        marker: Option<&str>,
+        clauses: &[String],
+    ) -> bool {
+        if crate::utils::pep440::admits_version(clauses, self.version) != Some(false) {
             return true;
         }
+        // uv records the original declaration even when a user's override
+        // replaces it during resolution. The override itself must still fit.
+        if matches!(
+            declared,
+            Declared::Dist | Declared::Dev(_) | Declared::Manifest("requirements")
+        ) && declarations(meta, Declared::Manifest("overrides"))
+            .iter()
+            .any(|d| {
+                canonicalize_pypi_name(pep508_name(d.spec)) == canonicalize_pypi_name(name)
+                    && d.spec.split_once(';').is_none_or(|(_, condition)| {
+                        marker.is_some_and(|m| marker_key(m) == marker_key(condition))
+                    })
+                    && spec_clauses(d.spec).is_ok_and(|overrides| {
+                        crate::utils::pep440::admits_version(&overrides, self.version) == Some(true)
+                    })
+            })
+        {
+            return true;
+        }
+        let rel = &meta.rel;
         let command = if rel.ends_with(".py") {
             format!("uv lock --script {rel}")
         } else {
@@ -2535,7 +2562,9 @@ pub(crate) fn respell_lock_specifier(
         c.sort();
         c
     };
-    if sorted(&clauses) == sorted(&recorded) || !restore.admits(rel, name, &clauses) {
+    if sorted(&clauses) == sorted(&recorded)
+        || !restore.admits(&meta, declared, name, marker, &clauses)
+    {
         return Ok(None);
     }
     match clauses.as_slice() {
@@ -2581,7 +2610,7 @@ pub(crate) fn declared_lock_specifier(
     };
     match declared_clauses(&meta, declared, name, marker)? {
         None => Err(format!("pyproject.toml no longer declares {name}")),
-        Some(clauses) if !restore.admits(&meta.rel, name, &clauses) => {
+        Some(clauses) if !restore.admits(&meta, declared, name, marker, &clauses) => {
             Ok(Some(format!("=={}", restore.version)))
         }
         Some(clauses) => match clauses.as_slice() {
@@ -2691,7 +2720,7 @@ fn restore_requirement_array(
             )
         })?;
         let specifier = match clauses.as_slice() {
-            _ if !restore.admits(&meta.rel, &hit.name, &clauses) => {
+            _ if !restore.admits(meta, declared, &hit.name, marker, &clauses) => {
                 Some(format!("=={}", hit.version))
             }
             [] => None,
@@ -3330,6 +3359,58 @@ mod declaration_tests {
             let out = unwind(&py, &lock_text).unwrap();
             assert!(out.contains(&spec("==1.16.0", None)), "{out}");
         }
+    }
+
+    #[test]
+    fn user_override_can_resolve_outside_the_dependency_range() {
+        let py = format!("{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\noverride-dependencies = [\"Six==1.16.0\"]\n");
+        let text = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None)
+        );
+        let out = unwind(&py, &text).unwrap();
+        assert!(
+            out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("overrides = [{}]", spec("==1.16.0", None))),
+            "{out}"
+        );
+        let mut restore = UvRestoreSpec::new("1.16.0");
+        let specifier = respell_lock_specifier(
+            &py,
+            "pyproject.toml",
+            LockRequirementArray::RequiresDist,
+            "six",
+            Some(">=1.15"),
+            None,
+            &mut restore,
+        )
+        .unwrap();
+        assert_eq!(specifier, Some(Some(">=1.17".into())));
+        assert!(restore.warning.is_none());
+        let other = py.replace("Six==1.16.0", "idna==1.16.0");
+        assert!(unwind(&other, &lock(&[six(None)], &[]))
+            .unwrap()
+            .contains(&spec("==1.16.0", None)));
+    }
+
+    #[test]
+    fn unknown_pin_does_not_generate_an_empty_exact_specifier() {
+        let py = format!("{HEAD}dependencies = [\"six>=1.17\"]\n");
+        let mut restore = UvRestoreSpec::new("");
+        let specifier = declared_lock_specifier(
+            &py,
+            LockRequirementArray::RequiresDist,
+            "six",
+            None,
+            &mut restore,
+        )
+        .unwrap();
+        assert_eq!(specifier.as_deref(), Some(">=1.17"));
+        assert!(restore.warning.is_none());
     }
 
     /// #411: the lock's `[manifest] overrides` record of a user's own

@@ -193,7 +193,8 @@ fn classify(
     }
     if !rel.contains('/') {
         if rel == crate::utils::python_script::UV_TOML
-            && root_files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS)
+            && (root_files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS)
+                || root_files.iter().any(|file| is_python_lock_name(file)))
         {
             return Some(Need::Text);
         }
@@ -632,6 +633,7 @@ pub fn candidate_files() -> Vec<String> {
         "*.py (beside *.py.lock)",
         "pylock.toml",
         "pylock.*.toml",
+        crate::utils::python_script::UV_TOML,
         "pnpm-lock.*.yaml (presence only)",
         "MODULE.bazel, **/*.MODULE.bazel and WORKSPACE files (beside pnpm-lock.yaml or \
          pnpm-workspace.yaml)",
@@ -653,6 +655,28 @@ mod tests {
             mode: "100644".into(),
             kind: "blob".into(),
             size: Some(10),
+        }
+    }
+
+    #[test]
+    fn selects_uv_settings_for_all_python_installer_inputs() {
+        assert!(candidate_files().contains(&"uv.toml".into()));
+        for name in [
+            "requirements.txt",
+            "uv.lock",
+            "job.py.lock",
+            "pylock.toml",
+            "pylock.dev.toml",
+        ] {
+            let options = SelectOptions {
+                project_roots: Some(vec![String::new()]),
+                ..Default::default()
+            };
+            let selected = select_paths(&[blob(name), blob("uv.toml")], &options);
+            assert!(
+                selected.fetch_text.iter().any(|rel| rel == "uv.toml"),
+                "{name}"
+            );
         }
     }
 

@@ -199,9 +199,12 @@ impl Version {
     }
 }
 
-/// Check a restored pin against the public version clauses uv can respell.
-pub(crate) fn admits_version(clauses: &[String], version: &str) -> bool {
-    parse(version).is_some_and(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
+/// An unreadable pin provides no evidence of a conflicting requirement.
+pub(crate) fn admits_version(clauses: &[String], version: &str) -> Option<bool> {
+    if clauses.is_empty() {
+        return Some(true);
+    }
+    parse(version).map(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
 }
 
 /// Whether `text` is a valid PEP 440 version.
@@ -295,6 +298,8 @@ mod tests {
 
     #[test]
     fn check_restored_version_against_uv_clauses() {
+        assert_eq!(admits_version(&[], ""), Some(true));
+        assert_eq!(admits_version(&[">=1".into()], "bad"), None);
         for (version, spec, accepted) in [
             ("1.16.0", ">=1.15,<2", true),
             ("1.16.0", ">=1.17,<2", false),
@@ -321,7 +326,7 @@ mod tests {
             let clauses: Vec<_> = spec.split(',').map(str::to_string).collect();
             assert_eq!(
                 admits_version(&clauses, version),
-                accepted,
+                Some(accepted),
                 "{version} {spec}"
             );
         }

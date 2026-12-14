@@ -1915,12 +1915,18 @@ pub async fn read_candidate_files_in(
         if !crate::vendor::pypi_requirements::requirements_includes(PYPI_REQUIREMENTS, text)
             .is_empty()
         {
-            let options = crate::vendor::pypi_requirements::included_no_binary_options(*view).await;
-            if !options.is_empty() {
-                out.files.insert(
-                    crate::patch::redirect::requirements::INCLUDED_NO_BINARY.to_string(),
-                    serde_json::to_string(&options).expect("pairs of strings serialize"),
-                );
+            use crate::patch::redirect::requirements::{INCLUDED_NO_BINARY, UNREADABLE_INCLUDE};
+            match crate::vendor::pypi_requirements::included_no_binary_options(*view).await {
+                Ok(options) if !options.is_empty() => {
+                    out.files.insert(
+                        INCLUDED_NO_BINARY.to_string(),
+                        serde_json::to_string(&options).expect("pairs of strings serialize"),
+                    );
+                }
+                Err(why) => {
+                    out.files.insert(UNREADABLE_INCLUDE.to_string(), why);
+                }
+                Ok(_) => {}
             }
         }
     }

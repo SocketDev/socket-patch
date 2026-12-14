@@ -300,7 +300,7 @@ pub(super) async fn preflight_requirements(
     let files = collect_requirements_files(root).await?;
     for file in &files {
         if let Some(found) = vendored_uuid_for(&file.content, canon_name) {
-            refuse_no_binary(root, &files, canon_name).await?;
+            // A direct wheel is already required. Keep pip installs eligible for updates.
             if found == record_uuid {
                 return Ok(RequirementsTarget::InSync {
                     pin: wired_pin_in(&file.content, canon_name, record_uuid),
@@ -771,7 +771,6 @@ pub(super) async fn rewire_requirements(
 ) -> Result<Vec<WiringRecord>, (&'static str, String)> {
     check_line_tokens(rel_wheel, wheel_sha256_hex)?;
     let files = collect_requirements_files(root).await?;
-    refuse_no_binary(root, &files, canon_name).await?;
     let plan = plan_rewire(
         &files,
         prev,
@@ -1523,7 +1522,7 @@ async fn refuse_no_binary(
     files: &[ReqFile],
     name: &str,
 ) -> Result<(), (&'static str, String)> {
-    let settings = super::pypi_lock::requirements_uv_settings(root).await?;
+    let settings = super::pypi_lock::requirements_uv_settings(root).await;
     let options: Vec<_> = files
         .iter()
         .flat_map(|f| no_binary_options(&f.rel, &f.content))
@@ -1538,19 +1537,17 @@ async fn refuse_no_binary(
 
 pub(crate) async fn included_no_binary_options(
     view: crate::vendor::lock_inventory::ProjectView<'_>,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, String> {
     let mut options = Vec::new();
-    let _ = walk_requirements_tree(view, decode_requirements, |rel, read| {
-        let Ok(content) = read else {
-            return Ok::<_, ()>(false);
-        };
+    walk_requirements_tree(view, decode_requirements, |rel, read| {
+        let content = read.map_err(|error| format!("{rel}: {error}"))?;
         if rel != "requirements.txt" {
             options.extend(no_binary_options(rel, &content));
         }
-        Ok(true)
+        Ok::<_, String>(true)
     })
-    .await;
-    options
+    .await?;
+    Ok(options)
 }
 
 /// Walk the root `requirements.txt` plus its `-r`/`--requirement` includes
@@ -2081,6 +2078,48 @@ fn nested_file_with(text: &str, env: impl Fn(&str) -> Option<String>) -> Option<
 mod tests {
     use super::*;
     use crate::vendor::state::VendorArtifact;
+
+    #[tokio::test]
+    async fn requirements_no_binary_preserves_existing_pip_wheel_updates() {
+        let tmp = write_root("six==1.16.0\n").await;
+        let root = tmp.path();
+        let records = wire_requirements(root, "six", "1.16.0", REL_WHEEL, SHA)
+            .await
+            .unwrap();
+        let wired = read_root(root).await;
+        tokio::fs::write(
+            root.join("requirements.txt"),
+            format!("--no-binary :all:\n{wired}"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            preflight_requirements(root, "six", "1.16.0", UUID).await,
+            Ok(RequirementsTarget::InSync { .. })
+        ));
+        let newer = REL_WHEEL.replace(UUID, OTHER_UUID);
+        rewire_requirements(root, &entry_for(records), "six", "1.16.0", &newer, SHA)
+            .await
+            .unwrap();
+        assert!(read_root(root).await.contains(&newer));
+    }
+
+    #[tokio::test]
+    async fn requirements_ignore_pyproject_above_a_nested_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            tmp.path().join("pyproject.toml"),
+            "[project]\nname='other'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("requirements.txt"), "six==1.16.0\n").unwrap();
+        assert!(matches!(
+            preflight_requirements(&root, "six", "1.16.0", UUID).await,
+            Ok(RequirementsTarget::Fresh)
+        ));
+    }
 
     #[tokio::test]
     async fn requirements_no_binary_guards_both_the_plan_and_the_write() {
