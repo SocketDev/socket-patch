@@ -125,6 +125,176 @@ async fn shrinkwrap_wins_over_package_lock() {
     assert!(!entries.iter().any(|e| e.name == "left-pad"));
 }
 
+/// The lock npm 10.9.9 writes when `host` ships `left-pad@1.3.0` in its
+/// own tarball and the project uses `left-pad@1.2.0` itself.
+const BUNDLING_LOCK: &str = r#"{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": { "left-pad": "1.2.0" },
+      "devDependencies": { "host": "file:host-1.0.0.tgz" }
+    },
+    "node_modules/host": {
+      "version": "1.0.0",
+      "resolved": "file:host-1.0.0.tgz",
+      "integrity": "sha512-q2kd8tM04zuXebB9bH8BF7YDulJA4nZNI9Ri7ydnoLok+oZTh/r/PKznDAC9U2J4kqPiYDzrHY5VeJNbbdTbPg==",
+      "bundleDependencies": ["left-pad"],
+      "dev": true,
+      "dependencies": { "left-pad": "1.3.0" }
+    },
+    "node_modules/host/node_modules/left-pad": {
+      "version": "1.3.0",
+      "dev": true,
+      "inBundle": true,
+      "license": "WTFPL"
+    },
+    "node_modules/left-pad": {
+      "version": "1.2.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.2.0.tgz",
+      "integrity": "sha512-OQadpCyFCT/VLniZQgym8d3/ofIJtuZyw2ibsVeIUOexKgW/osn8+mMFJbwGMPeDC4GnLzD8q115WPCDx4YRWg==",
+      "license": "WTFPL"
+    }
+  }
+}
+"#;
+
+/// #2610: the inventory leaves out the copy a dependency bundles, and
+/// `npm_bundled_purls_in` names it: between them they hold every release
+/// the lock resolves, each once.
+#[tokio::test]
+async fn bundled_copies_are_named_beside_the_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "package-lock.json", BUNDLING_LOCK).await;
+    let view = ProjectView::Disk(tmp.path());
+
+    let listed: Vec<String> = inventory_project(tmp.path())
+        .await
+        .into_iter()
+        .map(|e| e.purl)
+        .collect();
+    assert_eq!(listed, ["pkg:npm/host@1.0.0", "pkg:npm/left-pad@1.2.0"]);
+    assert_eq!(
+        npm_bundled_purls_in(&view).await,
+        ["pkg:npm/left-pad@1.3.0"]
+    );
+
+    // The shared fixture: a scoped name, one copy under two bundlers, an
+    // unsafe version and a version-less node.
+    write(
+        tmp.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": { "name": "app", "version": "1.0.0" },
+            "node_modules/a": { "version": "1.0.0", "bundleDependencies": ["@s/x", "evil", "bare"] },
+            "node_modules/a/node_modules/@s/x": { "version": "2.0.0", "inBundle": true },
+            "node_modules/a/node_modules/evil": { "version": "../../escape", "inBundle": true },
+            "node_modules/a/node_modules/bare": { "inBundle": true },
+            "node_modules/b": { "version": "1.0.0", "bundleDependencies": ["@s/x"] },
+            "node_modules/b/node_modules/@s/x": { "version": "2.0.0", "inBundle": true }
+        } }"#,
+    )
+    .await;
+    assert_eq!(npm_bundled_purls_in(&view).await, ["pkg:npm/@s/x@2.0.0"]);
+}
+
+/// A copy the root project bundles installs from the lock like any other
+/// entry (#1618), so the inventory holds it and it is not named twice.
+#[tokio::test]
+async fn a_root_bundle_is_inventoried_and_not_a_bundled_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": { "name": "app", "version": "1.0.0", "bundleDependencies": ["left-pad"],
+                  "dependencies": { "left-pad": "1.3.0" } },
+            "node_modules/left-pad": { "version": "1.3.0", "inBundle": true,
+              "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz" }
+        } }"#,
+    )
+    .await;
+    let listed: Vec<String> = inventory_project(tmp.path())
+        .await
+        .into_iter()
+        .map(|e| e.purl)
+        .collect();
+    assert_eq!(listed, ["pkg:npm/left-pad@1.3.0"]);
+    assert!(npm_bundled_purls_in(&ProjectView::Disk(tmp.path()))
+        .await
+        .is_empty());
+}
+
+/// The bundled copies are read from the lock the inventory reads: the
+/// shrinkwrap before `package-lock.json`, no lock that another manager's
+/// lock shadows, and (like the inventory) no lockfileVersion 1 tree.
+#[tokio::test]
+async fn bundled_copies_come_from_the_lock_the_inventory_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let view = ProjectView::Disk(tmp.path());
+    assert!(npm_bundled_purls_in(&view).await.is_empty(), "no lock");
+
+    write(tmp.path(), "package-lock.json", BUNDLING_LOCK).await;
+    write(
+        tmp.path(),
+        "npm-shrinkwrap.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": { "name": "app", "version": "1.0.0" },
+            "node_modules/host": { "version": "1.0.0", "bundleDependencies": ["right-pad"] },
+            "node_modules/host/node_modules/right-pad": { "version": "9.9.9", "inBundle": true }
+        } }"#,
+    )
+    .await;
+    assert_eq!(
+        npm_bundled_purls_in(&view).await,
+        ["pkg:npm/right-pad@9.9.9"]
+    );
+    tokio::fs::remove_file(tmp.path().join("npm-shrinkwrap.json"))
+        .await
+        .unwrap();
+
+    // A pnpm project that kept a `package-lock.json` from before its
+    // migration: pnpm installs nothing from it.
+    write(
+        tmp.path(),
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n",
+    )
+    .await;
+    assert!(npm_bundled_purls_in(&view).await.is_empty(), "pnpm governs");
+
+    // A pnpm lock the probe refuses beside the live npm lock (a pnpm to
+    // npm migration): the router falls back to the npm lock, and so do
+    // its bundled copies.
+    write(tmp.path(), "pnpm-lock.yaml", PNPM_LOCK_V53_STALE).await;
+    let (flavor, _) = inventory_npm_lock(tmp.path()).await.unwrap().unwrap();
+    assert_eq!(flavor, NpmLockFlavor::PackageLock);
+    assert_eq!(
+        npm_bundled_purls_in(&view).await,
+        ["pkg:npm/left-pad@1.3.0"]
+    );
+    tokio::fs::remove_file(tmp.path().join("pnpm-lock.yaml"))
+        .await
+        .unwrap();
+
+    write(
+        tmp.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 1, "dependencies": {
+            "host": { "version": "1.0.0", "dependencies": {
+                "left-pad": { "version": "1.3.0", "bundled": true } } } } }"#,
+    )
+    .await;
+    assert!(
+        npm_bundled_purls_in(&view).await.is_empty(),
+        "a v1 lock has no inventory either"
+    );
+}
+
 #[tokio::test]
 async fn legacy_v1_lock_without_packages_map_yields_none() {
     let tmp = tempfile::tempdir().unwrap();

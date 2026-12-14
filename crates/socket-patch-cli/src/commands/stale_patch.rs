@@ -429,26 +429,16 @@ fn any_gem<'a>(mut purls: impl Iterator<Item = &'a String>) -> bool {
 }
 
 /// The releases the lockfiles of the project at `common.cwd` resolve, as
-/// the stale rule reads them: the lock inventory and what it leaves out
-/// though the lock names it. `gems` says whether a gem is asked about:
-/// the Bundler lock's other sections are read only then.
+/// the stale rule reads them: the set `apply` and the prunes go by
+/// ([`ProjectContext::lock_resolved`], the lock inventory and what it
+/// leaves out though the lock names it), and the versions the Bundler
+/// lock's other sections list. `gems` says whether a gem is asked about:
+/// those sections are read only then.
+///
+/// [`ProjectContext::lock_resolved`]: crate::commands::context::ProjectContext::lock_resolved
 async fn locked_releases(common: &GlobalArgs, gems: bool) -> Vec<PurlKey> {
     let ctx = crate::commands::context::ProjectContext::new(common);
-    let mut locked: Vec<PurlKey> = ctx
-        .locks()
-        .await
-        .entries
-        .iter()
-        .map(|entry| PurlKey::new(&entry.purl))
-        .collect();
-    // A gem the lock resolves only as platform builds is left out of
-    // the inventory, and is resolved all the same.
-    locked.extend(
-        ctx.gem_platform_only_purls()
-            .await
-            .iter()
-            .map(|purl| PurlKey::new(purl)),
-    );
+    let mut locked: Vec<PurlKey> = ctx.lock_resolved().await.into_iter().collect();
     // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
     // it too, and the lock lists its version all the same: the gem copy
     // filter goes by every section, and so does this.
