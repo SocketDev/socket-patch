@@ -418,11 +418,11 @@ pub fn gemfile_lockfile(contents: &str) -> Option<GemfileLockfile> {
 
 /// The literal paths a Gemfile hands to `eval_gemfile`, as written
 /// (bundler reads a relative one against the evaluating file's directory).
-/// A computed path is left out. The flag records whether all arguments
-/// were plain literals so callers can detect a partial read.
+/// A computed path is left out. The flag records whether every include
+/// could be read by following literal paths alone.
 pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
-    let mut complete = true;
+    let mut complete = !evaluates_ruby_source(contents);
     for (_, _, code) in code_lines(contents) {
         for at in ident_positions(code, "eval_gemfile") {
             let arg = code[at + "eval_gemfile".len()..].trim_start();
@@ -436,6 +436,35 @@ pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
         }
     }
     (out, complete)
+}
+
+/// `instance_eval(File.read(...))` and `eval` can run declarations that
+/// are not in this file. Never evaluate Ruby or follow the paths it reads.
+fn evaluates_ruby_source(text: &str) -> bool {
+    use super::ruby::{is_ident_byte, masked_source, source_call_args};
+
+    if !text.contains("eval") {
+        return false;
+    }
+    masked_source(text).lines().any(|line| {
+        line.match_indices("eval").any(|(at, word)| {
+            // Allow a receiver (`self.instance_eval`, `Kernel.eval`).
+            let prefix = &line[..at];
+            let prefix = prefix.strip_suffix("instance_").unwrap_or(prefix);
+            if prefix
+                .bytes()
+                .next_back()
+                .is_some_and(|c| is_ident_byte(c) || matches!(c, b':' | b'@' | b'$'))
+            {
+                return false;
+            }
+            let rest = &line[at + word.len()..];
+            // An inline block is visible to the declaration reader.
+            source_call_args(rest).is_some()
+                && !rest.trim_start().starts_with('{')
+                && rest.split_whitespace().next() != Some("do")
+        })
+    })
 }
 
 /// What follows a `lockfile` that starts its statement: the call it makes,
