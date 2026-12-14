@@ -2,12 +2,14 @@
 //! hand-written `name==X` pin — and the normalized spelling
 //! (`normalize`) that uv.lock, wheel METADATA and PyPI record.
 //!
-//! No ordering is implemented: the writers that rewrite a pin need to know
-//! whether `==X` selects exactly the release being patched, and under PEP 440
+//! The writers that rewrite a pin need to know whether `==X` selects
+//! exactly the release being patched, and under PEP 440
 //! that ignores case, leading zeros, trailing `.0` release segments and the
 //! alternate pre/post/dev spellings (`1.16` == `1.16.0` == `01.16.0.0`,
 //! `1.0RC1` == `1.0rc1` == `1.0-c1`). Arbitrary equality (`===`) is plain
 //! string equality and is not handled here.
+
+use std::cmp::Ordering;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -122,6 +124,177 @@ pub(crate) fn versions_equal(a: &str, b: &str) -> bool {
     }
 }
 
+fn numeric_key(digits: &str) -> (usize, &str) {
+    (digits.len(), digits)
+}
+
+impl Version {
+    fn release_cmp(&self, other: &Self, len: usize) -> Ordering {
+        fn segment(v: &Version, i: usize) -> &str {
+            v.release.get(i).map_or("0", String::as_str)
+        }
+        numeric_key(&self.epoch)
+            .cmp(&numeric_key(&other.epoch))
+            .then_with(|| {
+                (0..len)
+                    .map(|i| numeric_key(segment(self, i)).cmp(&numeric_key(segment(other, i))))
+                    .find(|order| !order.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            })
+    }
+
+    fn suffix_cmp(&self, other: &Self) -> Ordering {
+        // A dev release without a pre/post segment precedes even alpha.
+        fn pre_key(v: &Version) -> (u8, &str, (usize, &str)) {
+            match &v.pre {
+                None if v.post.is_none() && v.dev.is_some() => (0, "", numeric_key("0")),
+                Some((tag, n)) => (1, tag, numeric_key(n)),
+                None => (2, "", numeric_key("0")),
+            }
+        }
+        let post = self.post.as_deref().map(numeric_key);
+        let other_post = other.post.as_deref().map(numeric_key);
+        let dev = (self.dev.is_none(), self.dev.as_deref().map(numeric_key));
+        let other_dev = (other.dev.is_none(), other.dev.as_deref().map(numeric_key));
+        (pre_key(self), post, dev).cmp(&(pre_key(other), other_post, other_dev))
+    }
+
+    fn matches_clause(&self, clause: &str) -> bool {
+        let Some(op) = ["==", "!=", "~=", "<=", ">=", "<", ">"]
+            .into_iter()
+            .find(|op| clause.starts_with(op))
+        else {
+            return false;
+        };
+        let text = &clause[op.len()..];
+        let prefix = text.strip_suffix(".*");
+        let Some(bound) = parse(prefix.unwrap_or(text)) else {
+            return false;
+        };
+        if prefix.is_some() {
+            let same = self.release_cmp(&bound, bound.release.len()).is_eq();
+            return matches!(op, "==" | "!=") && (same == (op == "=="));
+        }
+        let release = self.release_cmp(&bound, self.release.len().max(bound.release.len()));
+        // Rollback can respell only public specifiers. Candidate local
+        // labels have no bearing on a comparison to a public bound.
+        let order = release.then_with(|| self.suffix_cmp(&bound));
+        match op {
+            "==" => order.is_eq(),
+            "!=" => !order.is_eq(),
+            ">=" => order.is_ge(),
+            "<=" => order.is_le(),
+            "<" => {
+                // For a stable upper bound uv excludes prereleases below
+                // the final release. A dev build of a post-release is later.
+                let before_final =
+                    self.pre.is_some() || (self.dev.is_some() && self.post.is_none());
+                order.is_lt()
+                    && !(release.is_eq()
+                        && before_final
+                        && bound.pre.is_none()
+                        && bound.dev.is_none())
+            }
+            ">" => {
+                // Exclude post-releases of the bound itself. A later rc
+                // or final version can have its own post-releases. Local
+                // labels already compare equal to their public version.
+                order.is_gt()
+                    && !(release.is_eq()
+                        && self.pre == bound.pre
+                        && self.post.is_some()
+                        && bound.post.is_none()
+                        && bound.dev.is_none())
+            }
+            "~=" => {
+                bound.release.len() >= 2
+                    && order.is_ge()
+                    && self.release_cmp(&bound, bound.release.len() - 1).is_eq()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// An unreadable pin provides no evidence of a conflicting requirement.
+pub(crate) fn admits_version(clauses: &[String], version: &str) -> Option<bool> {
+    if clauses.is_empty() {
+        return Some(true);
+    }
+    parse(version).map(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
+}
+
+/// Prove two numeric release clauses disjoint. A wildcard covers its
+/// whole prefix, a compatible release covers the prefix up to the last
+/// component, and an exclusion can leave two ranges to check. Unknown
+/// syntax, prereleases and overflow never exclude a marker branch.
+pub(crate) fn disjoint_release_bounds(a: &str, b: &str) -> bool {
+    use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
+    type Interval = (Bound<Version>, Bound<Version>);
+    fn intervals(text: &str) -> Option<Vec<Interval>> {
+        let text = text.trim();
+        let op = ["==", "!=", "~=", ">=", "<=", ">", "<"]
+            .into_iter()
+            .find(|op| text.starts_with(op))?;
+        let raw = text[op.len()..].trim();
+        let prefix = raw.strip_suffix(".*");
+        if prefix.is_some() && !matches!(op, "==" | "!=") {
+            return None;
+        }
+        let value = prefix.unwrap_or(raw);
+        if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        let v = parse(value)?;
+        if prefix.is_some() || op == "~=" {
+            let mut next = parse(value)?;
+            if op == "~=" {
+                next.release.pop();
+            }
+            let last = next.release.last_mut()?;
+            *last = last.parse::<u64>().ok()?.checked_add(1)?.to_string();
+            return Some(if op == "!=" {
+                vec![(Unbounded, Excluded(v)), (Included(next), Unbounded)]
+            } else {
+                vec![(Included(v), Excluded(next))]
+            });
+        }
+        Some(match op {
+            "<" => vec![(Unbounded, Excluded(v))],
+            "<=" => vec![(Unbounded, Included(v))],
+            ">" => vec![(Excluded(v), Unbounded)],
+            ">=" => vec![(Included(v), Unbounded)],
+            "==" => vec![(Included(v), Included(parse(value)?))],
+            "!=" => vec![
+                (Unbounded, Excluded(v)),
+                (Excluded(parse(value)?), Unbounded),
+            ],
+            _ => return None,
+        })
+    }
+
+    fn before(end: &Bound<Version>, start: &Bound<Version>) -> bool {
+        let (Included(x) | Excluded(x), Included(y) | Excluded(y)) = (end, start) else {
+            return false;
+        };
+        match x.release_cmp(y, x.release.len().max(y.release.len())) {
+            Ordering::Less => true,
+            Ordering::Equal => matches!(end, Excluded(_)) || matches!(start, Excluded(_)),
+            Ordering::Greater => false,
+        }
+    }
+
+    let Some((left, right)) = intervals(a).zip(intervals(b)) else {
+        return false;
+    };
+    left.iter().all(|(lo, hi)| {
+        right
+            .iter()
+            .all(|(other_lo, other_hi)| before(hi, other_lo) || before(other_hi, lo))
+    })
+}
+
 /// Whether `text` is a valid PEP 440 version.
 pub(crate) fn is_valid(text: &str) -> bool {
     parse(text).is_some()
@@ -210,6 +383,94 @@ pub(crate) fn equivalent_release_spellings(version: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_bounds_must_prove_the_ranges_disjoint() {
+        for (a, b, disjoint) in [
+            ("<3.9", ">=3.9.0", true),
+            ("<=3.9", ">=3.9", false),
+            ("<=3.9", "> 3.9", true),
+            ("<3.9", ">=3.10", true),
+            ("<3.10", ">=3.9", false),
+            ("<3.9", "<3.10", false),
+            ("==3.9", "<3.9", true),
+            ("==3.9", ">=3.9", false),
+            ("==3.9.*", ">3.9", false),
+            ("==3.8.*", ">=3.9", true),
+            ("==3.8.*", ">=3.8.5", false),
+            ("==3.8.*", "!=3.8.*", true),
+            ("!=3.8.*", "==3.8.5", true),
+            ("!=3.8.*", "==3.*", false),
+            ("!=3.8.5", "==3.8.5", true),
+            ("!=3.8.5", "==3.8.*", false),
+            ("~=3.9", ">=4", true),
+            ("~=3.9", "==3.13.*", false),
+            ("~=3.9.1", ">=3.10", true),
+            ("~=3.9.1", "<3.9.1", true),
+            ("~=3.9.1", "<=3.9.1", false),
+            ("~=3.9.1", "!=3.9.*", true),
+            ("~=3", "<3", false),
+            ("<3.9.*", ">=3.9", false),
+            ("==18446744073709551615.*", "<3", false),
+            ("<3.9", ">=3.9rc1", false),
+            ("<3.9", ">=3..10", false),
+        ] {
+            assert_eq!(disjoint_release_bounds(a, b), disjoint, "{a} {b}");
+            assert_eq!(disjoint_release_bounds(b, a), disjoint, "{b} {a}");
+        }
+    }
+
+    #[test]
+    fn check_restored_version_against_uv_clauses() {
+        assert_eq!(admits_version(&[], ""), Some(true));
+        assert_eq!(admits_version(&[">=1".into()], "bad"), None);
+        for (version, spec, accepted) in [
+            ("1.16.0", ">=1.15,<2", true),
+            ("1.16.0", ">=1.17,<2", false),
+            ("1.16.0", "!=1.16", false),
+            ("1.16", "==1.16.0.*", true),
+            ("1.16.0", "!=1.16.*", false),
+            ("1.16.0", "==1.1.*", false),
+            ("1.16.0", "~=1.15", true),
+            ("1.16.0", "~=1.15.0", false),
+            ("1.16.0+cpu", "==1.16", true),
+            ("1.16.dev0", "<1.16a1", true),
+            ("1.16rc1", "<1.16", false),
+            ("1.16b12", ">1.16b9", true),
+            ("1.16.post1", ">1.16", false),
+            ("1.16.post1", ">1.16.post0", true),
+            ("1.16.post1.dev1", "<=1.16.post1", true),
+            // Checked with uv 0.11.19 resolving local wheels via
+            // `uv pip install --dry-run --prerelease allow --no-index`.
+            ("1.16.post1", ">1.16rc1", true),
+            ("1.16rc2.post1", ">1.16rc1", true),
+            ("1.16rc1.post1", ">1.16rc1", false),
+            ("1.16rc1.post1", ">1.16rc1.dev1", true),
+            ("1.16+cpu", ">1.16rc1", true),
+            ("1.16+cpu", ">1.16", false),
+            ("1.16+cpu", "!=1.16", false),
+            ("1.16+cpu", "<=1.16", true),
+            ("1.16rc1", ">=1.15", true),
+            ("1.16rc1", "<=1.16", true),
+            ("1.16rc1", ">=1.16", false),
+            ("1.16.post0.dev1", "<1.16.post1", true),
+            ("1.16.post1.dev1", "<1.16.post1", true),
+            ("1.16rc1", "<1.16.post1", false),
+            ("1!1.2", "==1.*", false),
+            (
+                "1234567891234567890123456789",
+                ">999999999999999999999",
+                true,
+            ),
+        ] {
+            let clauses: Vec<_> = spec.split(',').map(str::to_string).collect();
+            assert_eq!(
+                admits_version(&clauses, version),
+                Some(accepted),
+                "{version} {spec}"
+            );
+        }
+    }
 
     #[test]
     fn equal_spellings_of_one_release() {

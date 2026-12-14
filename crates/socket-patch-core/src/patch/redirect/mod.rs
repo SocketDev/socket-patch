@@ -7739,7 +7739,7 @@ pub const UV_ANCESTOR_CONFIG_KEY: &str = "<socket-patch:uv-ancestor-config>";
 /// project, script and `uv pip` lock wiring refuses.
 pub const UV_ANCESTOR_OUTSIDE_KEY: &str = "<socket-patch:uv-ancestor-outside>";
 
-/// The uv settings `uv pip` reads for a PEP 751 lock in the root
+/// The uv settings `uv pip` reads for a PEP 751 lock or requirements file
 /// ([`upstream::root_uv_settings`]), with the settings file above the root
 /// the engine hands over under [`UV_ANCESTOR_CONFIG_KEY`]. A user- or
 /// system-level `uv.toml` belongs to the machine that installs, which the
