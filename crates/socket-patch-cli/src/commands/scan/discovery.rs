@@ -14,7 +14,9 @@ use socket_patch_core::crawlers::{CrawledPackage, Ecosystem};
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::concurrent::{api_concurrency_for, ordered_concurrent};
-use socket_patch_core::utils::purl::{canonical_purl, purl_name_version, strip_purl_qualifiers};
+use socket_patch_core::utils::purl::{
+    canonical_purl, gem_platform_qualifier, purl_name_version, strip_purl_qualifiers,
+};
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::lock_inventory::{LockfileEntry, UnsupportedNpmLayout};
 use socket_patch_core::vendor::VendorState;
@@ -500,6 +502,31 @@ pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
     (mismatched, views)
 }
 
+/// A hosted pin may have superseded a vendor record filed under another
+/// spelling of its release. Remove only those vendor copies from the batch
+/// comparison, retaining the original manifest and every live pin. The
+/// by-package lookup has its own index over the full set of records.
+pub(super) fn exclude_shadowed_vendor_records(
+    merged: &mut PatchManifest,
+    manifest: Option<&PatchManifest>,
+    vendor: &VendorState,
+    hosted: &[(String, String)],
+) {
+    if hosted.is_empty() || vendor.entries.is_empty() {
+        return;
+    }
+    let pins: HashSet<_> = hosted.iter().map(|(key, _)| key).collect();
+    let releases: HashSet<_> = pins.iter().map(|key| PurlKey::new(key)).collect();
+    for key in vendor.entries.keys() {
+        if !pins.contains(key)
+            && !manifest.is_some_and(|m| m.patches.contains_key(key))
+            && releases.contains(&PurlKey::new(key))
+        {
+            merged.patches.remove(key);
+        }
+    }
+}
+
 /// Batch fallback for packages without a by-package offer. Report one
 /// update when the top candidate supersedes any recorded variant.
 pub(super) fn detect_updates(
@@ -509,29 +536,22 @@ pub(super) fn detect_updates(
     let Some(manifest) = existing_manifest.filter(|m| !m.patches.is_empty()) else {
         return Vec::new();
     };
-    // Index spelling differences only for packages with no literal entry.
-    // Qualified records can also coexist with a bare hosted pin, so keep
-    // those separately. Neither index is built for a stale literal hit.
+    // A live literal record can coexist with a stale manifest record in
+    // another spelling, including an encoded npm scope or a wheel qualifier.
+    // Index the spellings of this batch once, on the first non-stale literal
+    // or miss. A stale literal always wins without a lookup.
     let by_release = std::cell::LazyCell::new(|| {
         let mut index: HashMap<_, Vec<_>> = packages
             .iter()
-            .filter(|p| !p.patches.is_empty() && !manifest.patches.contains_key(&p.purl))
+            .filter(|p| !p.patches.is_empty())
             .map(|p| (PurlKey::new(&p.purl), Vec::new()))
             .collect();
-        let mut variants: HashMap<_, Vec<_>> = HashMap::new();
         for (purl, record) in &manifest.patches {
-            if purl.contains(['?', '#']) {
-                variants
-                    .entry(PurlKey::new(purl))
-                    .or_default()
-                    .push((purl, record));
-            } else if !index.is_empty() {
-                if let Some(twins) = index.get_mut(&PurlKey::new(purl)) {
-                    twins.push((purl, record));
-                }
+            if let Some(twins) = index.get_mut(&PurlKey::new(purl)) {
+                twins.push((purl, record));
             }
         }
-        (index, variants)
+        index
     });
     let mut updates = Vec::new();
     for pkg in packages {
@@ -563,23 +583,25 @@ pub(super) fn detect_updates(
                         .get(record.uuid.as_str())
                         .is_none_or(|p| batch_supersedes(candidate, p)))
         };
-        // Prefer a stale literal key. Otherwise check each qualified
-        // variant (wheel, sdist, gem platform), even when a hosted pin
-        // already records the candidate. Choose the first stale spelling
-        // in lexical order so HashMap iteration never decides old_uuid.
+        // Prefer the stale literal, then the first stale spelling in
+        // lexical order so HashMap iteration never decides old_uuid.
         let literal = manifest.patches.get(&pkg.purl);
         let existing = literal.filter(|r| stale(r)).or_else(|| {
-            let (spellings, variants) = &*by_release;
-            if literal.is_some() && variants.is_empty() {
+            let twins = by_release.get(&PurlKey::new(&pkg.purl))?;
+            // Platform builds of one gem fix have distinct UUIDs. The
+            // batch carries no link to the underlying fix. Prefer the
+            // matching platform (including ruby) and leave comparisons
+            // across builds to the detailed offers.
+            let is_gem = Ecosystem::from_purl(&pkg.purl) == Some(Ecosystem::Gem);
+            let platform =
+                |purl: &str| gem_platform_qualifier(purl) == gem_platform_qualifier(&pkg.purl);
+            let matching_build = is_gem && twins.iter().any(|(p, _)| platform(p));
+            if is_gem && !matching_build && twins.iter().any(|(_, r)| r.uuid == candidate.uuid) {
                 return None;
             }
-            let key = PurlKey::new(&pkg.purl);
-            variants
-                .get(&key)
-                .into_iter()
-                .chain(spellings.get(&key).filter(|_| literal.is_none()))
-                .flatten()
-                .filter(|(_, record)| stale(record))
+            twins
+                .iter()
+                .filter(|(p, record)| (!matching_build || platform(p)) && stale(record))
                 .min_by_key(|(key, _)| *key)
                 .map(|(_, v)| *v)
         });
@@ -1368,19 +1390,90 @@ mod tests {
 
     #[test]
     fn detect_updates_ignores_equal_ranked_twins_without_hiding_a_stale_one() {
-        let purl = "pkg:gem/foo@1.0";
+        let purl = "pkg:pypi/foo@1.0";
         let packages = [batch_with(purl, &["current", "sibling"])];
-        let manifest =
-            manifest_with(&[(purl, "current"), ("pkg:gem/foo@1.0?platform=a", "sibling")]);
+        let manifest = manifest_with(&[
+            (purl, "current"),
+            ("pkg:pypi/foo@1.0?artifact_id=a", "sibling"),
+        ]);
         assert!(detect_updates(Some(&manifest), &packages).is_empty());
         let manifest = manifest_with(&[
             (purl, "current"),
-            ("pkg:gem/foo@1.0?platform=a", "sibling"),
-            ("pkg:gem/foo@1.0?platform=b", "old"),
+            ("pkg:pypi/foo@1.0?artifact_id=a", "sibling"),
+            ("pkg:pypi/foo@1.0?artifact_id=b", "old"),
         ]);
         let updates = detect_updates(Some(&manifest), &packages);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].old_uuid, "old");
+    }
+
+    #[test]
+    fn detect_updates_checks_manifest_spellings_beside_a_current_literal() {
+        for (bare, spelling) in [
+            ("pkg:npm/@scope/x@1.0", "pkg:npm/%40scope/x@1.0"),
+            ("pkg:composer/foo/bar@1.0.0", "pkg:composer/foo/bar@1.0.0.0"),
+        ] {
+            let manifest = manifest_with(&[(spelling, "old")]);
+            let hosted = pins(&[(bare, "current")]);
+            let merged = merge_ledger_records_for_updates(Some(&manifest), None, &hosted);
+            let updates = detect_updates(merged.as_deref(), &[batch_with(bare, &["current"])]);
+            assert_eq!(updates.len(), 1, "{bare}");
+            assert_eq!(updates[0].old_uuid, "old");
+        }
+    }
+
+    #[test]
+    fn detect_updates_does_not_infer_a_different_fix_from_a_gem_build_uuid() {
+        let bare = "pkg:gem/foo@1.0";
+        let build = "pkg:gem/foo@1.0?platform=arm64-darwin";
+        for source in [bare, "pkg:gem/foo@1.0?platform=ruby"] {
+            let manifest = manifest_with(&[(source, "current"), (build, "build")]);
+            let packages = [batch_with(bare, &["current"])];
+            assert!(detect_updates(Some(&manifest), &packages).is_empty());
+            let packages = [batch_with(bare, &["new"])];
+            let updates = detect_updates(Some(&manifest), &packages);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].old_uuid, "current");
+        }
+    }
+
+    #[test]
+    fn detect_updates_excludes_only_superseded_vendor_copies() {
+        let bare = "pkg:pypi/foo@1.0";
+        let wheel = "pkg:pypi/Foo@1.0?artifact_id=wheel";
+        let other = "pkg:pypi/foo@2.0";
+        let hosted = pins(&[(bare, "current")]);
+        let vendor = vendor_ledger_with(&[
+            (bare, "old-pin", true),
+            (wheel, "old-wheel", true),
+            (other, "other-release", true),
+        ]);
+        let manifest = manifest_with(&[(wheel, "manifest")]);
+        for existing in [None, Some(&manifest)] {
+            let mut merged = merge_ledger_records_for_updates(existing, Some(&vendor), &hosted)
+                .unwrap()
+                .into_owned();
+            let index =
+                socket_patch_core::rollout::stage::RecordedIndex::new(Some(&merged), &hosted);
+            exclude_shadowed_vendor_records(&mut merged, existing, &vendor, &hosted);
+            assert_eq!(merged.patches[bare].uuid, "current");
+            assert_eq!(merged.patches[other].uuid, "other-release");
+            assert_eq!(
+                index.uuids(wheel),
+                [if existing.is_some() {
+                    "manifest"
+                } else {
+                    "old-wheel"
+                }]
+            );
+            let updates = detect_updates(Some(&merged), &[batch_with(bare, &["current"])]);
+            if existing.is_some() {
+                assert_eq!(updates.len(), 1);
+                assert_eq!(updates[0].old_uuid, "manifest");
+            } else {
+                assert!(updates.is_empty(), "{updates:?}");
+            }
+        }
     }
 
     #[test]

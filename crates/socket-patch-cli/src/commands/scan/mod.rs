@@ -3735,13 +3735,20 @@ async fn scan_project(
     )
     .await;
 
-    let mut updates = detect_updates(update_manifest.as_deref(), &all_packages_with_patches);
-    policy.set_update_purls(updates.iter().map(|u| u.purl.as_str()));
+    let index = rollout::RecordedIndex::new(update_manifest.as_deref(), &hosted_pins)
+        .with_unlocked_pins(hosted_unlocked_pins);
+    let mut update_manifest = update_manifest;
+    if let (Some(std::borrow::Cow::Owned(merged)), Ok(vendor)) =
+        (&mut update_manifest, vendor_state)
+    {
+        discovery::exclude_shadowed_vendor_records(merged, existing_manifest, vendor, &hosted_pins);
+    }
     let recorded = rollout::RecordedState {
         manifest: update_manifest.as_deref(),
-        index: rollout::RecordedIndex::new(update_manifest.as_deref(), &hosted_pins)
-            .with_unlocked_pins(hosted_unlocked_pins),
+        index,
     };
+    let mut updates = detect_updates(recorded.manifest, &all_packages_with_patches);
+    policy.set_update_purls(updates.iter().map(|u| u.purl.as_str()));
 
     // The hosted-wiring probes below take `all_purls` (POST-filter: only
     // packages this run covered), unlike the PRE-filter `scanned_purls`
