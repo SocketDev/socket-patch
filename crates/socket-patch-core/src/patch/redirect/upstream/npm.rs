@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::client::NpmDist;
 use super::{by_uuid, read_or_refuse, refuse_all_in, Ctx, FormatResult, HostedPin, View};
+use crate::formats::pnpm::PnpmLock;
 use crate::vendor::lock_inventory::{npm_lock_entries, NpmLockEntry};
 
 /// Resolve the dist of every `(uuid, name, version)` wanted from the
@@ -1312,14 +1313,20 @@ pub(crate) fn pnpm_settings_major(text: &str, pm_major: Option<u32>) -> Option<u
     use crate::formats::pnpm::grammar::{documents, PnpmDocument};
     use crate::formats::pnpm::lock_version_major;
 
+    if pm_major.is_some() {
+        return pm_major;
+    }
     let legacy_lock = lock_version_major(text).is_some_and(|major| major < 9)
         || text
             .lines()
             .any(|line| line.starts_with("shrinkwrapVersion:"));
-    let env_document = documents(text).iter().any(|(_, k)| *k == PnpmDocument::Env);
-    pm_major
-        .or(legacy_lock.then_some(8))
-        .or(env_document.then_some(11))
+    if legacy_lock {
+        return Some(8);
+    }
+    documents(text)
+        .iter()
+        .any(|(_, k)| *k == PnpmDocument::Env)
+        .then_some(11)
 }
 
 /// The value of `key` in the top-level block mapping `section` of the YAML
@@ -1466,8 +1473,7 @@ impl PnpmTarballGuess {
 /// both (the workspace file wins). Strongest signal first:
 ///
 /// 1. the lock's own unpinned registry resolutions ([`pnpm_lock_tarball_evidence`]);
-/// 2. the settings file the installed pnpm major (`pm_major`, or a pre-9
-///    lock / shrinkwrap, which only pnpm <= 8 writes) reads;
+/// 2. the settings file the installed or inferred pnpm major ([`pnpm_settings_major`]) reads;
 /// 3. with neither, pnpm 10's reading (workspace file, else `.npmrc`).
 ///    That covers a lock with no sibling install record (a fresh clone, a
 ///    Rush lock whose node_modules lives in common/temp) and only pinned
@@ -1477,19 +1483,18 @@ impl PnpmTarballGuess {
 ///    workspace file only) differs from pnpm 10's, the result says so
 ///    ([`PnpmIncludeTarball::guess`]) so the restore can warn.
 fn pnpm_include_tarball(
-    text: &str,
+    lock: &PnpmLock<'_>,
     workspace: Option<&str>,
     npmrc: Option<&str>,
-    pm_major: Option<u32>,
+    major: Option<u32>,
     scoped_tarballs: bool,
     is_hosted: impl Fn(&str) -> bool,
 ) -> PnpmIncludeTarball {
     use super::super::npmrc::npmrc_top_level_value;
 
-    let major = pnpm_settings_major(text, pm_major);
     let registry =
         |name: &str| pnpm_tarball_registry(workspace, npmrc, major, scoped_tarballs, name);
-    if let Some(on) = pnpm_lock_tarball_evidence(text, registry, is_hosted) {
+    if let Some(on) = pnpm_lock_tarball_evidence(lock, registry, is_hosted) {
         return PnpmIncludeTarball { on, guess: None };
     }
     // js-yaml reads `True` / `TRUE` as true too; `.npmrc` (ini + nopt)
@@ -1539,14 +1544,14 @@ fn pnpm_include_tarball(
 /// the project documents count: pnpm 11+'s env lockfile document records its
 /// resolutions bare whatever the setting.
 fn pnpm_lock_tarball_evidence(
-    text: &str,
+    lock: &PnpmLock<'_>,
     registry: impl Fn(&str) -> Option<String>,
     is_hosted: impl Fn(&str) -> bool,
 ) -> Option<bool> {
-    use crate::formats::pnpm::{classify_pnpm_key, PnpmDocument, PnpmKey, PnpmLock};
+    use crate::formats::pnpm::{classify_pnpm_key, PnpmDocument, PnpmKey};
 
     let mut derived = false;
-    for package in PnpmLock::parse(text).packages_of(PnpmDocument::Project) {
+    for package in lock.packages_of(PnpmDocument::Project) {
         let PnpmKey::Registry { name, version } = classify_pnpm_key(package.key) else {
             continue;
         };
@@ -1835,10 +1840,10 @@ fn pnpm_tarball_guess_warning(
 async fn pnpm_tarball_policy(
     view: &mut View<'_>,
     rel: &str,
-    text: &str,
+    lock: &PnpmLock<'_>,
+    dir_prefix: String,
     ctx: &Ctx<'_>,
 ) -> PnpmTarballPolicy {
-    let dir_prefix = pnpm_settings_prefix(view, rel).await;
     let lock_prefix = match rel.rsplit_once('/') {
         Some((dir, _)) => format!("{dir}/"),
         None => String::new(),
@@ -1876,13 +1881,13 @@ async fn pnpm_tarball_policy(
                 .and_then(package_json_pnpm_version),
         }
     };
-    let pm_major = pm_version.map(|(major, _)| major);
+    let major = pnpm_settings_major(lock.text(), pm_version.map(|(major, _)| major));
     let scoped_tarballs = pnpm_records_scoped_tarballs(pm_version);
     let include = pnpm_include_tarball(
-        text,
+        lock,
         workspace.as_deref(),
         npmrc.as_deref(),
-        pm_major,
+        major,
         scoped_tarballs,
         |url| ctx.hosted_uuid(url).is_some(),
     );
@@ -1892,7 +1897,7 @@ async fn pnpm_tarball_policy(
         rush,
         workspace,
         npmrc,
-        major: pnpm_settings_major(text, pm_major),
+        major,
         scoped_tarballs,
         settings_prefix: dir_prefix,
     }
@@ -1906,7 +1911,7 @@ pub(crate) async fn restore_pnpm_locks(
 ) -> FormatResult {
     use crate::formats::pnpm::named_registries::Owned;
     use crate::formats::pnpm::registry_alias::{manifest_specifier, OverrideLock};
-    use crate::formats::pnpm::{grammar as pnpm, PnpmDocument, PnpmLock};
+    use crate::formats::pnpm::{grammar as pnpm, PnpmDocument};
 
     let mut result = FormatResult::default();
     let pins = by_uuid(pins);
@@ -1914,9 +1919,10 @@ pub(crate) async fn restore_pnpm_locks(
         let Some(text) = read_or_refuse(view, rel, &pins, &mut result).await else {
             continue;
         };
-        // (resolution range, uuid, name, version, rebuilt-without-integrity)
-        let mut hits: Vec<(std::ops::Range<usize>, String, String, String)> = Vec::new();
         let lock = PnpmLock::parse(&text);
+        // Keep each matched resolution in lock order, including peer variants
+        // and copies of the same pin in different documents.
+        let mut hits = Vec::new();
         for package in lock.packages() {
             let (entry, Some(resolution)) = (&package.entry, &package.resolution) else {
                 continue;
@@ -1941,11 +1947,16 @@ pub(crate) async fn restore_pnpm_locks(
                 );
                 continue;
             }
-            hits.push((resolution.range.clone(), uuid, name, version));
+            hits.push((resolution, package.document, uuid, (name, version)));
         }
-        let wanted = hits
+        if hits.is_empty() {
+            continue;
+        }
+        // Registry checks and lookups apply once per pin, however many
+        // resolutions point at it.
+        let wanted: BTreeSet<_> = hits
             .iter()
-            .map(|(_, u, n, v)| (u.clone(), n.clone(), v.clone()))
+            .map(|(.., uuid, (name, version))| (uuid.clone(), name.clone(), version.clone()))
             .collect();
         // pnpm reads a member's settings from its workspace root; one
         // above the repository root is never read, so the restore cannot
@@ -1968,7 +1979,7 @@ pub(crate) async fn restore_pnpm_locks(
                 file.display(),
                 bound.refusal(&file)
             );
-            for (_, uuid, ..) in &hits {
+            for (uuid, ..) in &wanted {
                 result.refuse(uuid, why.clone());
             }
             continue;
@@ -1978,20 +1989,31 @@ pub(crate) async fn restore_pnpm_locks(
         // each importer's specifier go back with the resolution, or the pin
         // stays as it is. What an importer asked for is only in its
         // package.json.
-        let workspace = read_sibling(view, &prefix, "pnpm-workspace.yaml").await;
-        let owned = Owned::of(workspace.as_deref(), &|origin| {
+        let policy = pnpm_tarball_policy(view, rel, &lock, prefix, ctx).await;
+        let owned = Owned::of(policy.workspace.as_deref(), &|origin| {
             crate::origin::on_patch_server_origin(origin, ctx.origins)
         });
         let routed = match OverrideLock::parse(&text, &owned) {
-            Ok(lock) => Some(lock).filter(|lock| !lock.aliased().is_empty()),
+            Ok(lock) => {
+                let held = lock.aliased();
+                (!held.is_empty()).then_some((lock, held))
+            }
             // A lock the route's edits cannot follow: a pin it keys by a
             // registry cannot go back whole (the key and its references
             // would stay), so it stays as it is.
             Err(why) => {
-                for (_, uuid, name, version) in &hits {
-                    let keyed_by_registry = lock.packages().iter().any(|package| {
-                        pnpm::suffix(package.entry.key, name, version).is_none()
-                            && pnpm::hosted_suffix(package.entry.key, name, version).is_some()
+                // Only a key with a `registry:version` can name a registry.
+                // Check the whole lock, including entries without a tarball.
+                let registry_keys: Vec<_> = lock
+                    .packages()
+                    .iter()
+                    .map(|package| package.entry.key)
+                    .filter(|key| key.contains(':'))
+                    .collect();
+                for (uuid, name, version) in &wanted {
+                    let keyed_by_registry = registry_keys.iter().any(|key| {
+                        pnpm::suffix(key, name, version).is_none()
+                            && pnpm::hosted_suffix(key, name, version).is_some()
                     });
                     if keyed_by_registry {
                         result.refuse(uuid, format!("{rel} {why}"));
@@ -2004,13 +2026,13 @@ pub(crate) async fn restore_pnpm_locks(
         // of the workspace file, which every lock of the workspace is
         // installed by. When they cannot all be accounted for, the pin
         // stays hosted rather than leave half of a route behind.
-        if routed.is_some() && prefix.is_empty() {
+        if routed.is_some() && policy.settings_prefix.is_empty() {
             if let Some(why) = route_unsettled(view, &owned).await {
-                for (_, uuid, ..) in &hits {
+                for (uuid, ..) in &wanted {
                     result.refuse(
                         uuid,
                         format!(
-                            "its registry route in pnpm-workspace.yaml cannot be taken out                              with it: {why}"
+                            "its registry route in pnpm-workspace.yaml cannot be taken out with it: {why}"
                         ),
                     );
                 }
@@ -2019,7 +2041,7 @@ pub(crate) async fn restore_pnpm_locks(
         let mut manifests: BTreeMap<String, String> = BTreeMap::new();
         // uuid → the routed release it pins here.
         let mut aliased: BTreeMap<String, (String, String)> = BTreeMap::new();
-        if let Some(lock) = &routed {
+        if let Some((lock, held)) = &routed {
             let dir = rel.rfind('/').map_or("", |at| &rel[..=at]);
             for importer in lock.importers() {
                 let manifest = match importer.as_str() {
@@ -2030,13 +2052,9 @@ pub(crate) async fn restore_pnpm_locks(
                     manifests.insert(importer, manifest);
                 }
             }
-            let held = lock.aliased();
-            for (_, uuid, name, version) in &hits {
-                if !held
-                    .iter()
-                    .any(|pin| pin.name == *name && pin.version == *version)
-                    || aliased.contains_key(uuid)
-                {
+            let held: BTreeSet<_> = held.iter().map(|pin| (&pin.name, &pin.version)).collect();
+            for (uuid, name, version) in &wanted {
+                if !held.contains(&(name, version)) {
                     continue;
                 }
                 let mut probe = lock.clone();
@@ -2054,34 +2072,25 @@ pub(crate) async fn restore_pnpm_locks(
                 }
             }
         }
-        let policy = pnpm_tarball_policy(view, rel, &text, ctx).await;
         let dists = fetch_dists_on(&wanted, |name| policy.registry(name), ctx, &mut result).await;
-        let mut splices: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-        // (uuid, name@version whose `tarball:` only the guessed setting decided)
-        let mut handled: Vec<(String, Option<String>)> = Vec::new();
-        for package in lock.packages() {
-            let Some(resolution) = &package.resolution else {
-                continue;
-            };
+        let mut splices = Vec::new();
+        for (resolution, document, uuid, release) in hits {
             // pnpm 11+ records the env lockfile document's resolutions bare
             // whatever `lockfileIncludeTarballUrl` says (see
             // `pnpm_tarball_policy`): only a URL it cannot derive gets
             // `tarball:` there.
-            let in_env = package.document == PnpmDocument::Env;
-            let Some((_, uuid, name, version)) = hits.iter().find(|(r, ..)| *r == resolution.range)
-            else {
-                continue;
-            };
-            if result.refused.contains_key(uuid) {
+            let in_env = document == PnpmDocument::Env;
+            if result.refused.contains_key(&uuid) {
                 continue;
             }
-            let Some(found) = dists.get(&(name.clone(), version.clone())) else {
+            let Some(found) = dists.get(&release) else {
                 continue;
             };
+            let (name, version) = &release;
             let dist = &found.dist;
             let Some(integrity) = dist.integrity.as_deref() else {
                 result.refuse(
-                    uuid,
+                    &uuid,
                     format!("the registry records no integrity for {name}@{version}"),
                 );
                 continue;
@@ -2089,32 +2098,23 @@ pub(crate) async fn restore_pnpm_locks(
             // pnpm records `tarball:` under lockfileIncludeTarballUrl and for
             // a URL it cannot derive from the registry (#557).
             let derived = policy.derives_tarball(name, version, &dist.tarball, found.from_project);
-            let restored = if (policy.always && !in_env) || !derived {
-                resolution.rewrite(integrity, &dist.tarball)
-            } else {
-                resolution.restore(integrity)
-            };
+            let tarball = ((policy.always && !in_env) || !derived).then_some(dist.tarball.as_str());
+            let restored = resolution.rewrite(integrity, tarball);
             // A URL pnpm records anyway is no guess, and neither is an env
             // document entry.
             let guessed =
                 (policy.guess.is_some() && derived && !in_env).then(|| format!("{name}@{version}"));
-            splices.push((resolution.range.clone(), restored));
-            handled.push((uuid.clone(), guessed));
+            splices.push((resolution.range.clone(), restored, uuid, guessed));
         }
         // A refusal recorded after a splice was planned (a second instance
         // of the same pin) drops that pin's splices too.
-        let kept: Vec<_> = splices
-            .into_iter()
-            .zip(&handled)
-            .filter(|(_, (u, _))| !result.refused.contains_key(u))
-            .collect();
-        let mut guessed: Vec<&str> = kept.iter().filter_map(|(_, (_, g))| g.as_deref()).collect();
-        guessed.sort_unstable();
-        guessed.dedup();
-        let splices: Vec<_> = kept.into_iter().map(|(s, _)| s).collect();
+        splices.retain(|(_, _, uuid, _)| !result.refused.contains_key(uuid));
         if splices.is_empty() {
             continue;
         }
+        let mut guessed: Vec<_> = splices.iter().filter_map(|(.., g)| g.as_deref()).collect();
+        guessed.sort_unstable();
+        guessed.dedup();
         if let Some(guess) = policy.guess.filter(|_| !guessed.is_empty()) {
             result.warnings.push((
                 "upstream_pnpm_tarball_setting_guessed",
@@ -2129,19 +2129,14 @@ pub(crate) async fn restore_pnpm_locks(
         }
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
-        let mut sorted = splices;
-        sorted.sort_by_key(|(r, _)| r.start);
-        for (range, replacement) in sorted {
+        let mut restored = Vec::with_capacity(splices.len());
+        for (range, replacement, uuid, _) in splices {
             out.push_str(&text[cursor..range.start]);
             out.push_str(&replacement);
             cursor = range.end;
+            restored.push(uuid);
         }
         out.push_str(&text[cursor..]);
-        let restored: Vec<String> = handled
-            .into_iter()
-            .map(|(uuid, _)| uuid)
-            .filter(|uuid| !result.refused.contains_key(uuid))
-            .collect();
         let unpin: BTreeSet<&(String, String)> = restored
             .iter()
             .filter_map(|uuid| aliased.get(uuid))
@@ -3251,6 +3246,7 @@ mod tests {
         rush_json_pnpm_version, rush_lock_root, split_userinfo, yaml_top_level_value,
         yarn_expand_env, PnpmTarballGuess, PnpmTarballPolicy, ProjectDist,
     };
+    use crate::formats::pnpm::PnpmLock;
     use crate::patch::redirect::upstream::client::NpmDist;
 
     /// #1220: a restore with many npm pins never has more lookups in
@@ -3977,14 +3973,24 @@ mod tests {
         )
     }
 
+    fn setting(
+        text: &str,
+        ws: Option<&str>,
+        rc: Option<&str>,
+        major: Option<u32>,
+    ) -> super::PnpmIncludeTarball {
+        let major = super::pnpm_settings_major(text, major);
+        pnpm_include_tarball(&PnpmLock::parse(text), ws, rc, major, false, |url| {
+            url == HOSTED
+        })
+    }
+
     fn include(text: &str, ws: Option<&str>, rc: Option<&str>, major: Option<u32>) -> bool {
-        pnpm_include_tarball(text, ws, rc, major, false, |url| url == HOSTED).on
+        setting(text, ws, rc, major).on
     }
 
     fn guessed(text: &str, ws: Option<&str>, rc: Option<&str>, major: Option<u32>) -> bool {
-        pnpm_include_tarball(text, ws, rc, major, false, |url| url == HOSTED)
-            .guess
-            .is_some()
+        setting(text, ws, rc, major).guess.is_some()
     }
 
     /// #902 tier 3: with no lock evidence and no pnpm major, the settings
@@ -4308,7 +4314,8 @@ mod tests {
              snapshots:\n  '@s/a@1.0.0': {{}}\n"
         );
         let rc = "@s:registry=https://s.example/\n";
-        let on = |quirk| pnpm_include_tarball(&text, None, Some(rc), Some(12), quirk, |_| false).on;
+        let lock = PnpmLock::parse(&text);
+        let on = |quirk| pnpm_include_tarball(&lock, None, Some(rc), Some(12), quirk, |_| false).on;
         assert!(on(false));
         assert!(!on(true));
         let derives = |rc: &str, quirk| {
@@ -4731,9 +4738,10 @@ mod tests {
                     resolution: {integrity: sha512-AAAA, tarball: \
                     https://registry.npmjs.org/a/-/a-1.0.0.tgz}\n";
         let mirror = |_: &str| Some("https://r.example/npm".to_string());
-        assert_eq!(pnpm_lock_tarball_evidence(lock, mirror, |_| false), None);
+        let lock = PnpmLock::parse(lock);
+        assert_eq!(pnpm_lock_tarball_evidence(&lock, mirror, |_| false), None);
         assert_eq!(
-            pnpm_lock_tarball_evidence(lock, |_| None, |_| false),
+            pnpm_lock_tarball_evidence(&lock, |_| None, |_| false),
             Some(true)
         );
     }

@@ -8,8 +8,7 @@
 //! commas and re-lays flags and trailing slots on later saves, so the
 //! revert ([`revert_vlt_slots`]) works slot by slot.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -334,12 +333,7 @@ fn ledger_key(name: &str, version: &str, extra: Option<&str>) -> String {
 /// The one nodes-section line index keyed `id` that parses under the node
 /// grammar with slot [1] naming `name`; `None` when there are zero or
 /// several lines with that key, or the one line is outside the grammar.
-fn instance_line(
-    lines: &[Cow<'_, str>],
-    span: Option<SectionSpan>,
-    id: &str,
-    name: &str,
-) -> Option<usize> {
+fn instance_line(lines: &[&str], span: Option<SectionSpan>, id: &str, name: &str) -> Option<usize> {
     let span = span?;
     let prefix = format!("    \"{id}\": ");
     let mut found = span
@@ -349,7 +343,7 @@ fn instance_line(
     if found.next().is_some() {
         return None;
     }
-    let line = parse_node_line(&lines[idx])?;
+    let line = parse_node_line(lines[idx])?;
     (line.entry.key == id && line.entry.name().as_deref() == Some(name)).then_some(idx)
 }
 
@@ -359,6 +353,7 @@ struct PinCheck<'a> {
     dep: &'a DepOverride,
     ids: Vec<&'a str>,
     sha512: &'a str,
+    splices: Vec<Splice>,
     warning_at: usize,
 }
 
@@ -371,28 +366,58 @@ impl PinCheck<'_> {
             })
         })
     }
+}
 
-    fn superseded(&self, winner: &Self) -> RewriteWarning {
-        // Grant URLs carry credentials. Only show canonical patch IDs.
-        let label = |uuid: &str| {
-            if crate::patch::path_safety::is_canonical_uuid(uuid) {
-                format!(" ({uuid})")
-            } else {
-                String::new()
-            }
-        };
-        RewriteWarning {
-            code: "redirect_vlt_unsupported_lock_key".into(),
-            detail: format!(
-                "vlt-lock.json can hold only one pin for {}@{}. The later patch{} superseded \
-                 the earlier patch{}",
-                full_name(self.dep),
-                self.dep.version,
-                label(&winner.dep.patch_uuid),
-                label(&self.dep.patch_uuid),
-            ),
+fn pin_conflict(dep: &DepOverride, winner: Option<&DepOverride>) -> RewriteWarning {
+    // Grant URLs carry credentials. Only show canonical patch IDs.
+    let label = |uuid: &str| {
+        if crate::patch::path_safety::is_canonical_uuid(uuid) {
+            format!(" ({uuid})")
+        } else {
+            String::new()
         }
+    };
+    let name = full_name(dep);
+    let version = &dep.version;
+    let earlier = label(&dep.patch_uuid);
+    let detail = match winner {
+        Some(winner) => format!(
+            "vlt-lock.json can hold only one pin for {name}@{version}. The later patch{} \
+             superseded the earlier patch{earlier}",
+            label(&winner.patch_uuid),
+        ),
+        None => format!(
+            "vlt-lock.json received conflicting sha512 digests for {name}@{version} \
+             under the same patch{earlier}"
+        ),
+    };
+    RewriteWarning {
+        code: "redirect_vlt_unsupported_lock_key".into(),
+        detail,
     }
+}
+
+fn grant_sha512(dep: &DepOverride) -> Option<&str> {
+    dep.integrity.sha512.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Position of the first invalid grant for each refused patch. Different
+/// releases can have different tarballs even under the same patch UUID.
+/// A missing or inconsistent digest invalidates the patch before splicing.
+fn invalid_grants<'a>(npm: &[(&'a DepOverride, String)]) -> HashMap<&'a str, usize> {
+    let mut invalid = HashMap::new();
+    let mut digests = HashMap::new();
+    for (index, (dep, name)) in npm.iter().enumerate() {
+        let uuid = dep.patch_uuid.as_str();
+        if let Some(sha512) = grant_sha512(dep) {
+            let key = (uuid, name, &dep.version);
+            if *digests.entry(key).or_insert(sha512) == sha512 {
+                continue;
+            }
+        }
+        invalid.entry(uuid).or_insert(index);
+    }
+    invalid
 }
 
 /// Read only the requested tuples from an already sniffed lock with node
@@ -421,31 +446,29 @@ struct Splice {
     edit: FileEdit,
 }
 
-fn unsupported_key(result: &mut RewriteResult, dep: &DepOverride, id: &str) {
-    result.warnings.push(RewriteWarning {
+fn unsupported_key(id: &str) -> RewriteWarning {
+    RewriteWarning {
         code: "redirect_vlt_unsupported_lock_key".into(),
         detail: format!(
             "vlt-lock.json entry {id} cannot be rewritten safely; re-save the lock with `vlt \
              install`"
         ),
-    });
-    result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
+    }
 }
 
-/// Rewrite one override's default-registry instances, or none of them.
-/// With a batch pending, defer the check of the rendered lock.
-fn rewrite_dep<'a>(
+/// Plan all instances against the original lock, including the ones that
+/// already match and need confirmation without an edit.
+fn plan_dep<'a>(
     lock: &'a HostedLock,
-    lines: &mut [Cow<'_, str>],
+    lines: &[&str],
     dep: &'a DepOverride,
+    name: &str,
     result: &mut RewriteResult,
     checks: &mut Vec<PinCheck<'a>>,
-    batch: bool,
 ) {
-    let name = full_name(dep);
     let version = dep.version.as_str();
 
-    let (defaults, foreign) = partition_instances(lock, &name, version);
+    let (defaults, foreign) = partition_instances(lock, name, version);
     if !foreign.is_empty() {
         result.vlt_foreign_uuids.insert(dep.patch_uuid.clone());
         result.warnings.push(RewriteWarning {
@@ -457,7 +480,7 @@ fn rewrite_dep<'a>(
             ),
         });
     }
-    let outside = outside_instances(lock, &name, version);
+    let outside = outside_instances(lock, name, version);
     if !outside.is_empty() {
         result.vlt_foreign_uuids.insert(dep.patch_uuid.clone());
         result.warnings.push(RewriteWarning {
@@ -469,19 +492,19 @@ fn rewrite_dep<'a>(
             ),
         });
     }
-    let Some(sha512) = dep.integrity.sha512.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(sha512) = grant_sha512(dep) else {
         result.warnings.push(RewriteWarning {
             code: "redirect_vlt_missing_sha512".into(),
             detail: format!(
                 "hosted artifact for {} has no sha512 integrity; retry later",
-                npm_purl(&name, version)
+                npm_purl(name, version)
             ),
         });
         result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
         return;
     };
     if defaults.is_empty() {
-        let warning = if has_vendored_node(lock, &name, version) {
+        let warning = if has_vendored_node(lock, name, version) {
             RewriteWarning {
                 code: "redirect_vlt_entry_vendored".into(),
                 detail: format!(
@@ -509,10 +532,11 @@ fn rewrite_dep<'a>(
 
     let mut located: Vec<(usize, &str)> = Vec::new();
     for &id in &defaults {
-        match instance_line(lines, lock.nodes, id, &name) {
+        match instance_line(lines, lock.nodes, id, name) {
             Some(idx) => located.push((idx, id)),
             None => {
-                unsupported_key(result, dep, id);
+                result.warnings.push(unsupported_key(id));
+                result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
                 return;
             }
         }
@@ -523,7 +547,7 @@ fn rewrite_dep<'a>(
     let s3 = serde_json::to_string(&dep.artifact_url).expect("a str serializes to JSON infallibly");
     let mut splices: Vec<Splice> = Vec::new();
     for &(idx, id) in &located {
-        let line = parse_node_line(&lines[idx]).expect("instance_line parsed this line");
+        let line = parse_node_line(lines[idx]).expect("instance_line parsed this line");
         let elems = &line.entry.elems;
         // The hosted artifact is a `.tgz`, so a node that resolved vlt
         // 1.3's `.tar.br` alternate drops the brotli bit with its URL, as
@@ -546,35 +570,202 @@ fn rewrite_dep<'a>(
                 path: VLT_LOCK.into(),
                 kind: KIND.into(),
                 action: "rewritten".into(),
-                key: Some(ledger_key(&name, version, extra.as_deref())),
+                key: Some(ledger_key(name, version, extra.as_deref())),
                 original: Some(Value::String(line.entry.entry_text())),
                 new: Some(Value::String(new_text)),
             },
         });
     }
 
-    let check = PinCheck {
+    checks.push(PinCheck {
         dep,
         ids: defaults,
         sha512,
+        splices,
         warning_at: result.warnings.len(),
-    };
-    if !batch {
-        let mut candidate: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
-        for splice in &splices {
-            candidate[splice.line] = &splice.text;
+    });
+}
+
+/// Discard only requests beaten by a patch that cannot itself be
+/// displaced. Even a matching grant may change when the current owner
+/// loses on another release and exposes an intervening request.
+fn settled_conflicts(
+    checks: &[PinCheck<'_>],
+    last: &[usize],
+    winners: &HashMap<&str, usize>,
+    conflicts: &[(usize, usize)],
+) -> Vec<(usize, RewriteWarning)> {
+    let uuid = |i: usize| checks[i].dep.patch_uuid.as_str();
+    let owner = |i: usize| winners[checks[i].ids[0]];
+    let mut blocked = HashMap::new();
+    for &(i, _) in conflicts {
+        blocked.insert(uuid(i), i);
+    }
+    // Record one reason each provisional owner depends on an unresolved
+    // grant. A matching pair without a disputed pin needs no decision.
+    loop {
+        let before = blocked.len();
+        for &i in last {
+            if blocked.contains_key(uuid(owner(i))) {
+                blocked.entry(uuid(i)).or_insert(i);
+            }
         }
-        let nodes = parse_nodes_of(&candidate.join("\n"), check.ids.iter().copied());
-        if !nodes.is_some_and(|nodes| check.matches(&nodes)) {
-            unsupported_key(result, dep, located[0].1);
-            return;
+        if blocked.len() == before {
+            break;
         }
     }
+    let settled: Vec<_> = conflicts
+        .iter()
+        .filter(|&&(_, winner)| !blocked.contains_key(uuid(winner)))
+        .map(|&(i, winner)| (i, pin_conflict(checks[i].dep, Some(checks[winner].dep))))
+        .collect();
+    if !settled.is_empty() {
+        return settled;
+    }
 
-    checks.push(check);
-    for splice in splices {
-        lines[splice.line] = Cow::Owned(splice.text);
-        result.edits.push(splice.edit);
+    // No settled winner. Follow the reasons to a cycle (for example A
+    // beats B on x, B beats A on y). Refuse that cycle together, leaving
+    // unrelated earlier requests eligible for the next pass.
+    let mut path = Vec::new();
+    let mut visited = HashMap::new();
+    let mut cursor = uuid(conflicts[0].0);
+    let start = loop {
+        if let Some(first) = visited.insert(cursor, path.len()) {
+            break first;
+        }
+        let i = blocked[cursor];
+        path.push(i);
+        cursor = uuid(owner(i));
+    };
+    path[start..]
+        .iter()
+        .map(|&i| {
+            let dep = checks[i].dep;
+            let detail = format!(
+                "vlt-lock.json cannot apply all pins for {}@{} because the requested patches \
+                 have incompatible priorities across releases",
+                full_name(dep),
+                dep.version
+            );
+            (
+                i,
+                RewriteWarning {
+                    code: "redirect_vlt_unsupported_lock_key".into(),
+                    detail,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Only splice the last eligible request for each release. The node IDs
+/// of a release are non-empty and in lock order, so the first identifies
+/// the whole group. A patch must be eligible on all its releases before
+/// it can displace another patch. Validate the rendered slots together,
+/// including unchanged pins and keys shadowed in the parsed lock.
+fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mut RewriteResult) {
+    if checks.is_empty() {
+        return;
+    }
+    let select = |refused: &BTreeSet<String>| {
+        let mut winners = HashMap::new();
+        for (index, check) in checks.iter().enumerate() {
+            if !refused.contains(&check.dep.patch_uuid) {
+                winners.insert(check.ids[0], index);
+            }
+        }
+        winners
+    };
+    let render = |winners: &HashMap<&str, usize>| {
+        let mut output = None;
+        for &index in winners.values() {
+            for splice in &checks[index].splices {
+                output.get_or_insert_with(|| lines.to_vec())[splice.line] = splice.text.as_str();
+            }
+        }
+        output.map(|lines| lines.join("\n"))
+    };
+    let mut last: Vec<_> = (0..checks.len()).rev().collect();
+    let mut warnings = Vec::new();
+    let (winners, rendered) = loop {
+        let winners = select(&result.refused_vlt_uuids);
+        if winners.is_empty() {
+            break (winners, None);
+        }
+        last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
+        let rendered = render(&winners);
+        let ids = winners
+            .values()
+            .flat_map(|&index| checks[index].ids.iter().copied());
+        let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
+        let mut unsupported = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut losing = HashSet::new();
+        for &i in &last {
+            let check = &checks[i];
+            let index = winners[check.ids[0]];
+            let winner = &checks[index];
+            if !nodes.as_ref().is_some_and(|n| winner.matches(n)) {
+                unsupported.push(i);
+            } else if check.sha512 != winner.sha512
+                || check.dep.artifact_url != winner.dep.artifact_url
+            {
+                losing.insert(&check.dep.patch_uuid);
+                conflicts.push((i, index));
+            }
+        }
+        // A shadowed or unreadable group cannot choose a winner. Withdraw
+        // every affected patch before attributing any supersessions.
+        if !unsupported.is_empty() {
+            for i in unsupported {
+                result
+                    .refused_vlt_uuids
+                    .insert(checks[i].dep.patch_uuid.clone());
+                warnings.push((i, unsupported_key(checks[i].ids[0])));
+            }
+            continue;
+        }
+
+        if winners
+            .values()
+            .any(|&i| losing.contains(&checks[i].dep.patch_uuid))
+        {
+            for (i, warning) in settled_conflicts(&checks, &last, &winners, &conflicts) {
+                result
+                    .refused_vlt_uuids
+                    .insert(checks[i].dep.patch_uuid.clone());
+                warnings.push((i, warning));
+            }
+            continue;
+        }
+        for (i, winner) in conflicts {
+            result
+                .refused_vlt_uuids
+                .insert(checks[i].dep.patch_uuid.clone());
+            warnings.push((i, pin_conflict(checks[i].dep, Some(checks[winner].dep))));
+        }
+        for &i in &last {
+            let uuid = &checks[i].dep.patch_uuid;
+            if !losing.contains(uuid) {
+                result.confirmed_vlt_uuids.insert(uuid.clone());
+            }
+        }
+        break (winners, rendered);
+    };
+    warnings.sort_unstable_by_key(|(i, _)| *i);
+    for (i, warning) in warnings.into_iter().rev() {
+        result.warnings.insert(checks[i].warning_at, warning);
+    }
+    // Publish original-to-final edits in winning request order.
+    if let Some(rendered) = rendered {
+        result.files.insert(VLT_LOCK.into(), rendered);
+        for (index, check) in checks.into_iter().enumerate() {
+            if winners.get(check.ids[0]) == Some(&index) {
+                result
+                    .edits
+                    .extend(check.splices.into_iter().map(|s| s.edit));
+            }
+        }
     }
 }
 
@@ -586,8 +777,7 @@ pub(super) fn rewrite_vlt_lock(
     bun_lockb_present: bool,
     result: &mut RewriteResult,
 ) {
-    let npm: Vec<&DepOverride> = overrides.iter().filter(|o| o.ecosystem == "npm").collect();
-    if npm.is_empty() {
+    if !overrides.iter().any(|dep| dep.ecosystem == "npm") {
         return;
     }
     let Some(text) = files.get(VLT_LOCK) else {
@@ -612,65 +802,41 @@ pub(super) fn rewrite_vlt_lock(
         .warnings
         .extend(lock_level_warnings(&lock, files, bun_lockb_present));
 
-    // Check all pins together. If a shadowed key or competing request
-    // breaks the batch, start again with each override checked in order.
-    // Only the accepted attempt contributes edits, warnings or UUIDs.
-    'attempt: for batch in [true, false] {
-        let mut attempt = RewriteResult::default();
-        let mut checks = Vec::new();
-        let mut lines: Vec<_> = split_lines(text).into_iter().map(Cow::Borrowed).collect();
-        for &dep in &npm {
-            rewrite_dep(&lock, &mut lines, dep, &mut attempt, &mut checks, batch);
-        }
-        let rendered = (!attempt.edits.is_empty()).then(|| lines.join("\n"));
-        if !checks.is_empty() {
-            // Even in the ordered retry, a later grant can overwrite a pin
-            // that passed its own check. Only the final slots can confirm it.
-            let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
-            let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
-            // Insert late refusals in reverse so each warning stays with
-            // its override without shifting earlier insertion points.
-            let mut seen = HashSet::new();
-            for check in checks.iter().rev() {
-                // On retry, a patch may have requested several URLs or
-                // digests for the same nodes. Only its last accepted
-                // request can confirm or refuse that patch.
-                if !batch && !seen.insert((check.dep.patch_uuid.as_str(), check.ids.as_slice())) {
-                    continue;
-                }
-                if nodes.as_ref().is_some_and(|nodes| check.matches(nodes)) {
-                    attempt
-                        .confirmed_vlt_uuids
-                        .insert(check.dep.patch_uuid.clone());
-                } else if batch {
-                    continue 'attempt;
-                } else {
-                    // Every accepted pin passed its own check on the retry.
-                    // The last accepted grant for the same nodes won.
-                    let winner = checks
-                        .iter()
-                        .rfind(|pin| pin.ids == check.ids)
-                        .expect("the checks include this pin");
-                    attempt
-                        .warnings
-                        .insert(check.warning_at, check.superseded(winner));
-                    attempt
-                        .refused_vlt_uuids
-                        .insert(check.dep.patch_uuid.clone());
-                }
+    let npm: Vec<_> = overrides
+        .iter()
+        .filter(|dep| dep.ecosystem == "npm")
+        .map(|dep| (dep, full_name(dep)))
+        .collect();
+    let invalid = invalid_grants(&npm);
+    let lines = split_lines(text);
+    let mut checks = Vec::new();
+    // Plan only the current URL for a patch and release. That avoids
+    // repeating a full lock search and its warnings on every refresh.
+    // A refused UUID instead reports the first invalid grant.
+    let mut seen = HashSet::new();
+    let requests: Vec<_> = npm
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(i, (dep, name))| {
+            let uuid = dep.patch_uuid.as_str();
+            match invalid.get(uuid) {
+                Some(bad) => bad == i,
+                None => seen.insert((uuid, name, &dep.version)),
             }
+        })
+        .collect();
+    for (_, (dep, name)) in requests.into_iter().rev() {
+        if invalid.contains_key(dep.patch_uuid.as_str()) && grant_sha512(dep).is_some() {
+            result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
+            result.warnings.push(pin_conflict(dep, None));
+            continue;
         }
-        // Store repair reads only the confirmations. A refusal for the same
-        // UUID takes precedence even when another grant passed its slot check.
-        for uuid in &attempt.refused_vlt_uuids {
-            attempt.confirmed_vlt_uuids.remove(uuid);
-        }
-        if let Some(rendered) = rendered {
-            attempt.files.insert(VLT_LOCK.into(), rendered);
-        }
-        super::merge_group_delta(result, attempt);
-        break;
+        // Missing digests use plan_dep's existing warning.
+        plan_dep(&lock, &lines, dep, name, result, &mut checks);
     }
+    checks.retain(|check| !result.refused_vlt_uuids.contains(&check.dep.patch_uuid));
+    apply_pins(text, &lines, checks, result);
 }
 
 #[cfg(test)]
@@ -1063,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn competing_pins_keep_edit_order_but_confirm_only_the_final_slots() {
+    fn competing_pins_record_only_the_final_edit_and_confirm_its_slots() {
         const FIRST: &str = "11111111-1111-4111-8111-111111111111";
         const SECOND: &str = "22222222-2222-4222-8222-222222222222";
         let lock = lock_with(&[
@@ -1092,8 +1258,11 @@ mod tests {
              (22222222-2222-4222-8222-222222222222) superseded the earlier patch \
              (11111111-1111-4111-8111-111111111111)"
         );
-        assert_eq!(result.edits.len(), 2);
-        assert_eq!(result.edits[0].new, result.edits[1].original);
+        assert_eq!(result.edits.len(), 1);
+        assert_eq!(
+            result.edits[0].original,
+            Some(Value::String(registry_entry()))
+        );
         assert!(result.files[VLT_LOCK].contains("sha512-NEXT"));
         assert!(!result.confirmed_vlt_uuids.contains(FIRST));
         assert!(result.refused_vlt_uuids.contains(FIRST));
@@ -1124,8 +1293,17 @@ mod tests {
         ] {
             let result = crate::patch::redirect::rewrite_registry_redirect(&files, &grants);
             let winner = grants.last().unwrap();
-            assert_eq!(result.edits.len(), grants.len());
+            assert_eq!(result.edits.len(), 1);
+            assert_eq!(
+                result.edits[0].original,
+                Some(Value::String(registry_entry()))
+            );
             assert!(result.files[VLT_LOCK].contains(&winner.artifact_url));
+            let again = crate::patch::redirect::rewrite_registry_redirect(&result.files, &grants);
+            assert!(again.files.is_empty() && again.edits.is_empty());
+            assert_eq!(again.confirmed_vlt_uuids, result.confirmed_vlt_uuids);
+            assert_eq!(again.refused_vlt_uuids, result.refused_vlt_uuids);
+            assert_eq!(codes(&again), codes(&result));
             assert_eq!(
                 result.confirmed_vlt_uuids,
                 [winner.patch_uuid.clone()].into()
@@ -1136,23 +1314,9 @@ mod tests {
             );
             assert_eq!(result.warnings.len(), usize::from(loser.is_some()));
             if let Some(loser) = loser {
+                assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
                 assert!(result.warnings[0].detail.ends_with(&format!("({loser})")));
             }
-        }
-    }
-
-    #[test]
-    fn a_missing_digest_keeps_a_repeated_uuid_out_of_confirmation() {
-        let lock = lock_with(&[&registry_entry()]);
-        let valid = dep("left-pad", "1.3.0", Some(SHA));
-        let missing = dep("left-pad", "1.3.0", None);
-        for pair in [[valid.clone(), missing.clone()], [missing, valid]] {
-            let result = rewrite(&lock, &pair);
-            assert_eq!(codes(&result), ["redirect_vlt_missing_sha512"]);
-            assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
-            assert!(result.confirmed_vlt_uuids.is_empty());
-            assert_eq!(result.edits.len(), 1);
-            assert!(result.files[VLT_LOCK].contains(URL));
         }
     }
 
@@ -1179,6 +1343,282 @@ mod tests {
         assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.contains("second"));
+    }
+
+    #[test]
+    fn refreshed_grants_report_missing_entries_once_in_last_request_order() {
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let other = dep("ms", "2.1.3", Some(SHA));
+        let mut rotated = first.clone();
+        rotated.artifact_url = first.artifact_url.replace("/t/", "/rotated/");
+        let result = rewrite(&lock_with(&[]), &[first, other, rotated]);
+        assert_eq!(codes(&result), ["redirect_vlt_entry_not_found"; 2]);
+        assert!(result.warnings[0].detail.contains("ms@2.1.3"));
+        assert!(result.warnings[1].detail.contains("left-pad@1.3.0"));
+        assert!(result.edits.is_empty());
+        assert!(result.confirmed_vlt_uuids.is_empty());
+    }
+
+    #[test]
+    fn rotating_a_grant_keeps_the_same_patch_confirmed() {
+        let lock = lock_with(&[&registry_entry()]);
+        let mut first = dep("left-pad", "1.3.0", Some(SHA));
+        first.patch_uuid = "11111111-1111-4111-8111-111111111111".into();
+        first.artifact_url = URL.replace("/u/", &format!("/{}/", first.patch_uuid));
+        let mut rotated = first.clone();
+        rotated.token = "rotated".into();
+        rotated.artifact_url = first.artifact_url.replace("/t/", "/rotated/");
+        let grants = [first, rotated.clone()];
+        let result = rewrite(&lock, &grants);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(result.refused_vlt_uuids.is_empty());
+        assert!(result.confirmed_vlt_uuids.contains(&rotated.patch_uuid));
+        assert_eq!(result.edits.len(), 1);
+        assert_eq!(
+            result.edits[0].original,
+            Some(Value::String(registry_entry()))
+        );
+        assert!(result.files[VLT_LOCK].contains(&rotated.artifact_url));
+        let again = rewrite(&result.files[VLT_LOCK], &grants);
+        assert!(again.files.is_empty() && again.edits.is_empty());
+        assert_eq!(again.confirmed_vlt_uuids, result.confirmed_vlt_uuids);
+        assert!(again.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_refused_vlt_uuid_cannot_also_be_confirmed() {
+        let lock = lock_with(&[&registry_entry()]);
+        let valid = dep("left-pad", "1.3.0", Some(SHA));
+        for digest in [None, Some(""), Some("sha512-CONFLICT")] {
+            let other = dep("left-pad", "1.3.0", digest);
+            for pair in [[valid.clone(), other.clone()], [other, valid.clone()]] {
+                let result = rewrite(&lock, &pair);
+                if digest == Some("sha512-CONFLICT") {
+                    assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+                    assert!(result.warnings[0].detail.contains("conflicting sha512"));
+                } else {
+                    assert_eq!(codes(&result), ["redirect_vlt_missing_sha512"]);
+                }
+                assert!(result.refused_vlt_uuids.contains(&valid.patch_uuid));
+                assert!(result.confirmed_vlt_uuids.is_empty());
+                assert!(result.files.is_empty() && result.edits.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_third_grant_cannot_clear_a_digest_conflict() {
+        let lock = lock_with(&[&registry_entry()]);
+        for digests in [
+            [SHA, "sha512-OTHER", SHA],
+            ["sha512-OTHER", SHA, SHA],
+            [SHA, SHA, "sha512-OTHER"],
+            [SHA, "sha512-OTHER", "sha512-THIRD"],
+        ] {
+            let [first, second, third] = digests.map(|sha| dep("left-pad", "1.3.0", Some(sha)));
+            let result = rewrite(
+                &lock,
+                &[
+                    dep("before", "1", None),
+                    first,
+                    second,
+                    third,
+                    dep("after", "1", Some(SHA)),
+                ],
+            );
+            assert_eq!(
+                codes(&result),
+                [
+                    "redirect_vlt_missing_sha512",
+                    "redirect_vlt_unsupported_lock_key",
+                    "redirect_vlt_entry_not_found",
+                ]
+            );
+            assert!(result.warnings[1].detail.contains("conflicting sha512"));
+            assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+            assert!(result.confirmed_vlt_uuids.is_empty());
+            assert!(result.files.is_empty() && result.edits.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_grants_do_not_displace_an_independent_pin_or_pollute_its_edits() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let mut winner = dep("left-pad", "1.3.0", Some("sha512-WINNER"));
+        winner.patch_uuid = "winner".into();
+        winner.artifact_url = URL.replace("/t/", "/winner/");
+        let independent = dep("ms", "2.1.3", Some(SHA));
+        let expected = rewrite(&lock, &[winner.clone(), independent.clone()]);
+        let invalid = dep("left-pad", "1.3.0", Some(SHA));
+        for digest in [None, Some(""), Some("sha512-CONFLICT")] {
+            let other = dep("left-pad", "1.3.0", digest);
+            for pair in [[invalid.clone(), other.clone()], [other, invalid.clone()]] {
+                let [first, second] = pair;
+                let result = rewrite(
+                    &lock,
+                    &[
+                        first,
+                        winner.clone(),
+                        independent.clone(),
+                        second,
+                        invalid.clone(),
+                    ],
+                );
+                assert_eq!(result.files, expected.files);
+                assert_eq!(result.edits, expected.edits);
+                assert_eq!(result.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+                assert_eq!(
+                    result.refused_vlt_uuids,
+                    [invalid.patch_uuid.clone()].into()
+                );
+                assert_eq!(result.warnings.len(), 1);
+                assert!(!result.warnings[0].detail.contains("superseded"));
+            }
+        }
+    }
+
+    #[test]
+    fn one_uuid_can_cover_distinct_releases_with_their_own_digests() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let mut second = dep("ms", "2.1.3", Some("sha512-MS"));
+        second.patch_uuid.clone_from(&first.patch_uuid);
+        second.artifact_url = URL.replace("left-pad-1.3.0", "ms-2.1.3");
+        let grants = [first, second];
+        let result = rewrite(&lock, &grants);
+        assert!(result.warnings.is_empty() && result.refused_vlt_uuids.is_empty());
+        assert_eq!(
+            result.confirmed_vlt_uuids,
+            ["uuid-left-pad".to_string()].into()
+        );
+        assert_eq!(result.edits.len(), 2);
+        let again = rewrite(&result.files[VLT_LOCK], &grants);
+        assert!(again.files.is_empty() && again.edits.is_empty());
+        assert_eq!(again.confirmed_vlt_uuids, result.confirmed_vlt_uuids);
+    }
+
+    #[test]
+    fn refusal_on_another_release_preserves_an_independent_matching_pin() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let left_pad = dep("left-pad", "1.3.0", Some(SHA));
+        let mut other = left_pad.clone();
+        other.patch_uuid = "shared".into();
+        let mut losing = dep("ms", "2.1.3", Some("sha512-OLD"));
+        losing.patch_uuid = "shared".into();
+        let ms = dep("ms", "2.1.3", Some("sha512-MS"));
+        let expected = rewrite(&lock, &[left_pad.clone(), ms.clone()]);
+        let result = rewrite(&lock, &[left_pad, other, losing, ms]);
+        assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+        assert_eq!(result.refused_vlt_uuids, ["shared".to_string()].into());
+        assert_eq!(result.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+        assert_eq!(result.files, expected.files);
+        assert_eq!(result.edits, expected.edits);
+    }
+
+    #[test]
+    fn a_displaced_patch_cannot_supersede_an_independent_pin_elsewhere() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let independent = dep("ms", "2.1.3", Some("sha512-EARLY"));
+        let mut shared_ms = dep("ms", "2.1.3", Some("sha512-OTHER"));
+        let mut shared_lp = dep("left-pad", "1.3.0", Some("sha512-SHARED"));
+        shared_lp.patch_uuid = "shared".into();
+        shared_ms.patch_uuid = "shared".into();
+        let later = dep("left-pad", "1.3.0", Some(SHA));
+        let expected = rewrite(&lock, &[independent.clone(), later.clone()]);
+        for grants in [
+            [
+                independent.clone(),
+                shared_ms.clone(),
+                shared_lp.clone(),
+                later.clone(),
+            ],
+            [shared_lp, later, independent, shared_ms],
+        ] {
+            let result = rewrite(&lock, &grants);
+            assert_eq!(result.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+            assert_eq!(result.refused_vlt_uuids, ["shared".to_string()].into());
+            assert_eq!(result.files, expected.files);
+            assert_eq!(result.edits.len(), 2);
+            assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+            assert!(result.warnings[0].detail.contains("left-pad@1.3.0"));
+            let again = rewrite(&result.files[VLT_LOCK], &grants);
+            assert!(again.files.is_empty() && again.edits.is_empty());
+            assert_eq!(again.confirmed_vlt_uuids, result.confirmed_vlt_uuids);
+            assert_eq!(again.refused_vlt_uuids, result.refused_vlt_uuids);
+            assert_eq!(again.warnings, result.warnings);
+        }
+    }
+
+    #[test]
+    fn a_matching_grant_does_not_hide_an_intervening_winner_after_a_refusal() {
+        let lock = lock_with(&[
+            &registry_entry(),
+            r#""~npm~ms@2.1.3": [0,"ms"]"#,
+            r#""~npm~third@1.0.0": [0,"third"]"#,
+        ]);
+        let at = |uuid: &str, name, version, digest| {
+            let mut grant = dep(name, version, Some(digest));
+            grant.patch_uuid = uuid.into();
+            grant
+        };
+        let third = at("first", "third", "1.0.0", SHA);
+        let left = at("middle", "left-pad", "1.3.0", "sha512-MIDDLE");
+        let ms = at("last", "ms", "2.1.3", SHA);
+        let expected = rewrite(&lock, &[third.clone(), left.clone(), ms.clone()]);
+        let grants = [
+            third,
+            at("a", "third", "1.0.0", "sha512-A"),
+            at("a", "left-pad", "1.3.0", SHA),
+            left,
+            at("b", "left-pad", "1.3.0", SHA),
+            at("b", "ms", "2.1.3", "sha512-B"),
+            ms,
+        ];
+        let result = rewrite(&lock, &grants);
+        assert_eq!(result.files, expected.files);
+        assert_eq!(result.edits, expected.edits);
+        assert_eq!(result.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+        assert_eq!(result.refused_vlt_uuids, ["a".into(), "b".into()].into());
+        assert_eq!(result.warnings.len(), 2);
+        assert!(result.warnings[0].detail.contains("left-pad@1.3.0"));
+        assert!(result.warnings[1].detail.contains("ms@2.1.3"));
+        let again = rewrite(&result.files[VLT_LOCK], &grants);
+        assert!(again.files.is_empty() && again.edits.is_empty());
+        assert_eq!(again.warnings, result.warnings);
+    }
+
+    #[test]
+    fn conflicting_cross_release_orders_cannot_confirm_partial_pins() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let at = |uuid: &str, name: &str| {
+            let version = if name == "ms" { "2.1.3" } else { "1.3.0" };
+            let mut grant = dep(name, version, Some(&format!("sha512-{uuid}")));
+            grant.patch_uuid = uuid.into();
+            grant
+        };
+        let cycle = [
+            at("a", "ms"),
+            at("b", "left-pad"),
+            at("a", "left-pad"),
+            at("b", "ms"),
+        ];
+        let result = rewrite(&lock, &cycle);
+        assert!(result.files.is_empty() && result.edits.is_empty());
+        assert!(result.confirmed_vlt_uuids.is_empty());
+        assert_eq!(result.refused_vlt_uuids, ["a".into(), "b".into()].into());
+        assert_eq!(result.warnings.len(), 2);
+        assert!(result
+            .warnings
+            .iter()
+            .all(|w| w.detail.contains("incompatible")));
+        let independent = at("c", "ms");
+        let expected = rewrite(&lock, std::slice::from_ref(&independent));
+        let mut batch = vec![independent];
+        batch.extend(cycle);
+        let kept = rewrite(&lock, &batch);
+        assert_eq!(kept.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+        assert_eq!(kept.files, expected.files);
+        assert_eq!(kept.edits, expected.edits);
     }
 
     #[test]
