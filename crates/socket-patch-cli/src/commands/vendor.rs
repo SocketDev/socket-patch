@@ -5248,6 +5248,42 @@ pub(crate) async fn vendor_records_reusing(
                                 sweep_stale_artifact(common, env, &state, stale).await;
                             }
                         }
+                    } else if in_sync && !common.dry_run {
+                        // In sync, and the ledger can still hold a second
+                        // entry of the package: a release whose eject filed
+                        // under the lock's spelling of the purl left it
+                        // beside this one at the next vendored scan (#2822,
+                        // #2828). Nothing wires that entry, so a prune would
+                        // revert it and take the lock entry and, under one
+                        // patch uuid, the directory this entry lives in.
+                        // The entry in force replaces it here as a fresh
+                        // one would: the originals only it holds carry
+                        // forward and its directory is swept.
+                        let current = state
+                            .entries
+                            .get(candidate.as_str())
+                            .filter(|current| {
+                                current.uuid == record.uuid
+                                    && current.ecosystem != "gem"
+                                    && !replaced_entries(&state.entries, candidate, current)
+                                        .is_empty()
+                            })
+                            .cloned();
+                        if let Some(current) = current {
+                            let detached = current.detached;
+                            let (save_failed, stale) = record_vendor_entry(
+                                common, env, &mut state, candidate, current, detached, record,
+                            )
+                            .await;
+                            has_errors |= save_failed;
+                            for stale in stale {
+                                if group.is_some() {
+                                    stale_artifacts.push(stale);
+                                } else {
+                                    sweep_stale_artifact(common, env, &state, stale).await;
+                                }
+                            }
+                        }
                     }
                 }
             }
