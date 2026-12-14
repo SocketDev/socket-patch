@@ -370,6 +370,15 @@ mod tests {
             data
         }
 
+        fn unpack(gem: &[u8], name: &str) -> Vec<u8> {
+            let compressed = member(gem, name);
+            let mut data = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut data)
+                .unwrap();
+            data
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let fixture = other::build_gem(
             &mut gen::Tree::new(tmp.path()).unwrap(),
@@ -408,13 +417,33 @@ mod tests {
                 patch.reference["artifacts"][0]["integrity"]["sha256"],
                 digest
             );
-            let compressed = member(gem, "data.tar.gz");
-            let mut tar = Vec::new();
-            flate2::read::GzDecoder::new(compressed.as_slice())
-                .read_to_end(&mut tar)
-                .unwrap();
-            let file = format!("lib/{}.rb", name.replace('-', "_"));
+            let root = tmp.path().join("project/vendor/bundle/ruby/3.3.0");
+            let installed = root.join(format!("gems/{name}-{version}"));
+            let spec = std::fs::read_to_string(
+                root.join(format!("specifications/{name}-{version}.gemspec")),
+            )
+            .unwrap();
+            let metadata = String::from_utf8(unpack(gem, "metadata.gz")).unwrap();
+            let module = name.replace('-', "_");
+            let file = format!("lib/{module}.rb");
+            let version_file = format!("lib/{module}/version.rb");
+            let paths = [file.as_str(), version_file.as_str(), "README.md"];
+            let archived: Vec<_> = metadata
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .collect();
+            assert_eq!(archived, paths);
+            assert!(spec.contains(&format!("s.files = {paths:?}")), "{spec}");
+
+            let tar = unpack(gem, "data.tar.gz");
+            for path in [version_file.as_str(), "README.md"] {
+                assert_eq!(
+                    member(&tar, path),
+                    std::fs::read(installed.join(path)).unwrap()
+                );
+            }
             let contents = member(&tar, &file);
+            assert_ne!(contents, std::fs::read(installed.join(&file)).unwrap());
             let mut hash = sha2::Sha256::new();
             hash.update(format!("blob {}\0", contents.len()));
             hash.update(&contents);

@@ -88,14 +88,34 @@ fn spec(purl: String, uuid: String, view_file: &str, reference: serde_json::Valu
 
 // ── RubyGems (bundler) ─────────────────────────────────────────────────
 
-/// A pure-Ruby gem containing the one file the synthetic gemspec lists.
-fn gem_archive(g: &Pkg, file: &str, body: &str) -> Vec<u8> {
-    let meta = format!(
+/// The patch replaces only the main source file. Refreshing the entire
+/// gem must preserve the version file and README byte for byte.
+fn gem_files(g: &Pkg, source: String) -> [(String, String); 3] {
+    let module = g.name.replace('-', "_");
+    [
+        (format!("lib/{module}.rb"), source),
+        (
+            format!("lib/{module}/version.rb"),
+            format!("module X\n  VERSION = \"{}\"\nend\n", g.version),
+        ),
+        ("README.md".into(), format!("# {}\n", g.name)),
+    ]
+}
+
+fn gem_archive(g: &Pkg, files: &[(String, String); 3]) -> Vec<u8> {
+    let mut meta = format!(
         "--- !ruby/object:Gem::Specification\nname: {}\nversion: !ruby/object:Gem::Version\n  \
-         version: {}\nplatform: ruby\nextensions: []\nfiles:\n- {file}\n",
+         version: {}\nplatform: ruby\nextensions: []\nfiles:\n",
         g.name, g.version
     );
-    let data = gen::tar(&[(file, body.as_bytes())]);
+    for (path, _) in files {
+        let _ = writeln!(meta, "- {path}");
+    }
+    let data = gen::tar(
+        &files
+            .each_ref()
+            .map(|(path, body)| (path.as_str(), body.as_bytes())),
+    );
     gen::tar(&[
         ("metadata.gz", &gen::gzip(meta.as_bytes())),
         ("data.tar.gz", &gen::gzip(&data)),
@@ -159,19 +179,14 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
     let mut rng = Rng::new("gem-install");
     for g in &gems {
         let dir = format!("{root}/gems/{}-{}", g.name, g.version);
-        let module = g.name.replace('-', "_");
-        t.write(
-            &format!("{dir}/lib/{module}.rb"),
-            gen::js_source(&g.name, &mut rng).replace("//", "#"),
-        )?;
-        t.write(
-            &format!("{dir}/lib/{module}/version.rb"),
-            format!("module X\n  VERSION = \"{}\"\nend\n", g.version),
-        )?;
-        t.write(&format!("{dir}/README.md"), format!("# {}\n", g.name))?;
+        let installed = gem_files(g, gen::js_source(&g.name, &mut rng).replace("//", "#"));
+        for (path, body) in &installed {
+            t.write(&format!("{dir}/{path}"), body)?;
+        }
+        let paths = installed.each_ref().map(|(path, _)| path.as_str());
         t.write(
             &format!("{root}/specifications/{}-{}.gemspec", g.name, g.version),
-            format!("Gem::Specification.new do |s|\n  s.name = \"{}\"\n  s.version = \"{}\"\n  s.files = [\"lib/{module}.rb\"]\nend\n", g.name, g.version),
+            format!("Gem::Specification.new do |s|\n  s.name = \"{}\"\n  s.version = \"{}\"\n  s.files = {paths:?}\nend\n", g.name, g.version),
         )?;
     }
     t.mkdir("home")?;
@@ -187,12 +202,12 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
             let artifact = format!("/patch/gem/{}/{}/{token}/{uuid}/{leaf}", g.name, g.version);
             let url = format!("{PATCH_HOST}{artifact}");
             let index = format!("/patch-registry/gem/{token}/{uuid}/");
-            // Bundler's project-local install is refreshed from the registry.
-            // The lock pins the archive hash and the view checks the installed file.
-            let file = format!("lib/{}.rb", g.name.replace('-', "_"));
-            let body = format!("# patched {}\n", g.name);
-            let gem = gem_archive(g, &file, &body);
+            let patched = gem_files(g, format!("# patched {}\n", g.name));
+            let (file, body) = &patched[0];
+            let gem = gem_archive(g, &patched);
             let sha = hex::encode(sha2::Sha256::digest(&gem));
+            // Refresh tries the registry first. Its checksum matches here,
+            // so the benchmark never requests the artifact URL fallback.
             files.push((artifact, gem.clone(), "application/octet-stream"));
             files.push((format!("{index}gems/{leaf}"), gem, "application/octet-stream"));
             let path = format!("package/{file}");
