@@ -209,13 +209,10 @@ const GEM_PATCHES: &[(&str, &str)] = &[
         "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
         "lib/active_storage/analyzer/image_analyzer.rb",
     ),
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831, published 2026-11-26T01:43Z
-    // (also touches engine.rb + active_storage.rb). A republish: production
-    // withdrew the earlier patch for this advisory (6c4141c5-…) and the
-    // merged patch that contained it (01019627-…) at the same minute, so
-    // both are gone from this set.
+    // GHSA-w749-p3v6-hccq / CVE-2022-21831 (image_processing_transformer.rb,
+    // engine.rb and active_storage.rb). Republished 2026-12-14, replacing 146ef6aa.
     (
-        "146ef6aa-f43e-42aa-9891-0983435220e2",
+        "6646553e-aa76-4140-9a03-3a74897d1bc6",
         "lib/active_storage/transformers/image_processing_transformer.rb",
     ),
 ];

@@ -391,7 +391,8 @@ jobs:
       max-parallel: 8
       matrix:
         include:
-          - {os: macos-latest, vlt: '0.0.0-16'}
+          # Empty values declare the optional fields read by the shared steps.
+          - {os: macos-latest, vlt: '0.0.0-16', cache_root: '', node: ''}
           - {os: macos-latest, vlt: '0.0.0-30'}
           - {os: macos-latest, vlt: '1.0.0-rc.8'}
           - {os: macos-latest, vlt: '1.0.0-rc.13'}

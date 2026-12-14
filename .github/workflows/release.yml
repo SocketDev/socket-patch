@@ -59,6 +59,7 @@ permissions: {}
 
 jobs:
   version:
+    timeout-minutes: 30
     # An npm-only retry skips this job, and with it (via `needs`) everything
     # but npm-publish.
     if: ${{ inputs.npm-retry-version == '' }}
@@ -96,6 +97,7 @@ jobs:
         run: bash scripts/release-lint.sh --stable-only --tag-check
 
   build:
+    timeout-minutes: 120
     needs: version
     strategy:
       matrix:
@@ -268,6 +270,7 @@ jobs:
           path: socket-patch-${{ matrix.target }}.zip
 
   tag:
+    timeout-minutes: 30
     needs: [version, build]
     if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-latest
@@ -295,6 +298,7 @@ jobs:
           git push origin "$TAG"
 
   github-release:
+    timeout-minutes: 30
     needs: [version, build, tag]
     if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-latest
@@ -317,6 +321,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         id: sums
+        shell: bash
         run: |
           cd artifacts
           # Hash every release artifact (tar.gz + zip) so install.sh can verify

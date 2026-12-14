@@ -186,15 +186,9 @@ const GEM_UUIDS: &[&str] = &[
     // engine.rb, NEW image_magick.rb and image_magick/policy.xml), published
     // 2026-11-06T20:56Z. Next in the ranking after the pick below.
     "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831 (image_processing_transformer.rb +
-    // engine.rb + active_storage.rb), published 2026-11-26T01:43Z; the
-    // redirect wires this one now. It is a republish of the second advisory's
-    // patch: production withdrew that patch (6c4141c5-…, superseded) at the
-    // same minute, and with it the merged patch 01019627-… that contained it
-    // (three advisories in one artifact, the pick since 2026-09-04). Neither
-    // can be wired any more, so both are gone from this set; until production
-    // publishes a merged patch again the pick covers one advisory.
-    "146ef6aa-f43e-42aa-9891-0983435220e2",
+    // GHSA-w749-p3v6-hccq / CVE-2022-21831 (image_processing_transformer.rb,
+    // engine.rb and active_storage.rb). Republished 2026-12-14, replacing 146ef6aa.
+    "6646553e-aa76-4140-9a03-3a74897d1bc6",
 ];
 
 /// Header the patch service injects into patched npm / PyPI source files.

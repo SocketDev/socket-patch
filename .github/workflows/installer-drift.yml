@@ -22,6 +22,7 @@ permissions:
 
 jobs:
   drift:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -87,6 +88,7 @@ jobs:
 
       - name: Check the published checksum
         if: steps.fetch.outputs.deployed == 'true'
+        shell: bash
         run: |
           served=$(curl -fsSL --max-time 30 https://install.socket.dev/patch.sha256 | tr -d '[:space:]')
           expected=$(sha256sum scripts/install.sh | awk '{print $1}')

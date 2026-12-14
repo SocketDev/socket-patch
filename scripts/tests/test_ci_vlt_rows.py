@@ -137,11 +137,19 @@ def job_rows(jobs_by_id, job, extended=True):
 
     `extended=False` leaves out the `-extended` sibling, whose rows run only
     with CI_SCOPE=full or nightly, not on every pull request."""
-    rows = matrix_include(jobs_by_id[job])
+    def active_rows(name):
+        rows = matrix_include(jobs_by_id[name])
+        # Shared steps read missing properties as ''. Drop only columns that
+        # declare an unused option for this entire platform, never a real pin.
+        unused = {key for row in rows for key in row if key not in ("os", "suite", "vlt")
+                  and all(other.get(key, "") == "" for other in rows)}
+        return [{k: v for k, v in row.items() if k not in unused} for row in rows]
+
+    rows = active_rows(job)
     for os_name in ("windows", "macos") + (("extended",) if extended else ()):
         sibling = f"{job}-{os_name}"
         if sibling in jobs_by_id:
-            rows += matrix_include(jobs_by_id[sibling])
+            rows += active_rows(sibling)
     return rows
 
 
