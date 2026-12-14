@@ -2415,11 +2415,65 @@ fn declared_clauses(
 
 pub(crate) const UV_REQUIREMENT_CHANGED: &str = "upstream_uv_requirement_changed";
 
+/// A flat conjunction of platform comparisons in uv's marker spelling.
+/// Unsupported expressions provide no evidence of exclusion.
+fn platform_terms(key: &str) -> Option<Vec<[&str; 3]>> {
+    static TERM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(sys_platform|os_name|platform_system|platform_machine)\s*(==|!=)\s*'([A-Za-z0-9_.-]+)'$",
+        )
+        .expect("static platform marker regex")
+    });
+    key.split(" and ")
+        .map(|term| Some(TERM.captures(term)?.extract().1))
+        .collect()
+}
+
+/// uv resolves the union of its configured environments. Each alternative
+/// must contradict the requirement on the same field. Never infer one
+/// platform field from another or from the machine running rollback.
+fn environments_exclude(environments: &Item, key: &str) -> bool {
+    let Some(required) = platform_terms(key) else {
+        return false;
+    };
+    let excluded = |environment: &str| {
+        marker_key(environment).split(" or ").all(|alternative| {
+            let Some(allowed) = platform_terms(alternative) else {
+                return false;
+            };
+            allowed.iter().any(|[field, op, value]| {
+                required.iter().any(|[other, cmp, wanted]| {
+                    field == other
+                        && match (*op, *cmp) {
+                            ("==", "==") => value != wanted,
+                            ("==", "!=") | ("!=", "==") => value == wanted,
+                            _ => false,
+                        }
+                })
+            })
+        })
+    };
+    environments.as_str().is_some_and(excluded)
+        || environments.as_array().is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|item| item.as_str().is_some_and(excluded))
+        })
+}
+
 /// uv records even requirements excluded by the project's supported
-/// Python versions. Their specifiers must survive rollback unchanged.
+/// environments or Python versions. Their specifiers must survive rollback.
 /// Only a proven conflict counts. A different branch accepting the
 /// restored release says nothing about this one.
-fn excluded_python_marker(meta: &Metadata, marker: &str) -> bool {
+fn excluded_marker(meta: &Metadata, marker: &str) -> bool {
+    let key = marker_key(marker);
+    if key.contains('(') || key.split_whitespace().any(|word| word == "or") {
+        return false;
+    }
+    if tool_uv(&meta.doc)
+        .and_then(|uv| uv.get("environments"))
+        .is_some_and(|env| environments_exclude(env, &key))
+    {
+        return true;
+    }
     let Some(required) = meta
         .doc
         .get("project")
@@ -2429,10 +2483,6 @@ fn excluded_python_marker(meta: &Metadata, marker: &str) -> bool {
     else {
         return false;
     };
-    let key = marker_key(marker);
-    if key.contains('(') || key.split_whitespace().any(|word| word == "or") {
-        return false;
-    }
     key.split(" and ").any(|atom| {
         let Some((op, value)) = atom
             .strip_prefix("python_full_version ")
@@ -2477,7 +2527,7 @@ impl<'a> UvRestoreSpec<'a> {
         // packages can use other versions than the installed application.
         if matches!(declared, Declared::Manifest("build-constraints"))
             || crate::utils::pep440::admits_version(clauses, self.version) != Some(false)
-            || marker.is_some_and(|m| excluded_python_marker(meta, m))
+            || marker.is_some_and(|m| excluded_marker(meta, m))
         {
             return true;
         }
@@ -2504,7 +2554,7 @@ impl<'a> UvRestoreSpec<'a> {
                 .filter(|spec| {
                     !spec
                         .split_once(';')
-                        .is_some_and(|(_, m)| excluded_python_marker(meta, m))
+                        .is_some_and(|(_, m)| excluded_marker(meta, m))
                 })
                 .peekable();
             if matching.peek().is_some()
@@ -3471,6 +3521,56 @@ mod declaration_tests {
     }
 
     #[test]
+    fn hosted_undo_respects_the_union_of_uv_environments() {
+        let linux = "sys_platform == 'linux'";
+        let windows = "sys_platform == 'win32'";
+        let hosted = lock(&[six(Some(linux)), six(Some(windows))], &[]);
+        for (environments, excluded) in [
+            (r#"["sys_platform == 'linux'"]"#, true),
+            (r#""sys_platform != 'win32'""#, true),
+            (
+                r#"["sys_platform == 'linux' and platform_machine == 'arm64'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux' or sys_platform == 'darwin'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "sys_platform == 'darwin'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "sys_platform == 'win32'"]"#,
+                false,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "platform_machine == 'arm64'"]"#,
+                false,
+            ),
+            (
+                r#"["sys_platform == 'linux' or sys_platform == 'win32'"]"#,
+                false,
+            ),
+            (r#"["sys_platform != 'darwin'"]"#, false),
+            (r#"["platform_system == 'Linux'"]"#, false),
+            (r#"["sys_platform in 'linux,darwin'"]"#, false),
+            (r#"["sys_platform == 'linux'", 1]"#, false),
+            ("[]", false),
+        ] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six==1.16.0; {linux}\", \"six>=1.17; {windows}\"]\n\n\
+                 [tool.uv]\nenvironments = {environments}\n"
+            );
+            let (out, warning) = unwind_with_warning(&py, &hosted).unwrap();
+            assert_eq!(warning.is_none(), excluded, "{py}\n{out}");
+            assert!(out.contains(&spec("==1.16.0", Some(linux))), "{out}");
+            let expected = if excluded { ">=1.17" } else { "==1.16.0" };
+            assert!(out.contains(&spec(expected, Some(windows))), "{out}");
+        }
+    }
+
+    #[test]
     fn rollback_preserves_excluded_minor_versions_in_uv_metadata() {
         // uv normalizes python_version equality to a wildcard on the full version.
         for (required, declared, marker) in [
@@ -3517,22 +3617,33 @@ mod declaration_tests {
 
     #[test]
     fn inactive_override_does_not_invalidate_a_compatible_active_override() {
-        let active = "python_full_version >= '3.9'";
-        let other = "python_full_version < '3.9'";
-        let py = format!(
-            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
-             override-dependencies = [\"six==1.16.0; {active}\", \"six>=1.18; {other}\"]\n"
-        );
-        let text = format!(
-            "{}\n[manifest]\noverrides = [{}, {}]\n",
-            lock(&[six(None)], &[]),
-            six(Some(active)),
-            six(Some(other))
-        );
-        let (out, warning) = unwind_with_warning(&py, &text).unwrap();
-        assert_eq!(warning, None);
-        assert!(out.contains(&spec(">=1.17", None)), "{out}");
-        assert!(out.contains(&spec(">=1.18", Some(other))), "{out}");
+        for (active, other, environments) in [
+            (
+                "python_full_version >= '3.9'",
+                "python_full_version < '3.9'",
+                "",
+            ),
+            (
+                "sys_platform == 'linux'",
+                "sys_platform != 'linux'",
+                "environments = [\"sys_platform == 'linux'\"]\n",
+            ),
+        ] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n{environments}\
+                 override-dependencies = [\"six==1.16.0; {active}\", \"six>=1.18; {other}\"]\n"
+            );
+            let text = format!(
+                "{}\n[manifest]\noverrides = [{}, {}]\n",
+                lock(&[six(None)], &[]),
+                six(Some(active)),
+                six(Some(other))
+            );
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert_eq!(warning, None);
+            assert!(out.contains(&spec(">=1.17", None)), "{out}");
+            assert!(out.contains(&spec(">=1.18", Some(other))), "{out}");
+        }
     }
 
     #[test]

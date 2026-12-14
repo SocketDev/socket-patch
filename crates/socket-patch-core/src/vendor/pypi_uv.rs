@@ -945,7 +945,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
                     .to_string(),
             )
         });
-    let mut restore = UvRestoreSpec::new(recorded_version.as_deref().unwrap_or(&version));
+    let restore_version = recorded_version.as_deref().unwrap_or(&version);
     let mut relock_warning = None;
     let created_sources_table = entry
         .uv
@@ -1016,6 +1016,9 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
     };
 
     for rec in entry.wiring.iter().rev() {
+        // A removed group may fail partway through respelling. Its
+        // uncommitted warning belongs only to this record.
+        let mut restore = UvRestoreSpec::new(restore_version);
         let new_text = rec.new.as_ref().and_then(serde_json::Value::as_str);
         let recorded = rec.original.as_ref().and_then(serde_json::Value::as_str);
         // A root requirement entry lost its specifier to the path source,
@@ -1048,7 +1051,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
         // Computing the desired spelling can detect a mismatch even
         // when the fragment is gone or already restored. Report only
         // the requirement that this undo actually puts in the lock.
-        let warning = restore.warning.take();
+        let warning = restore.warning;
         let original_text = respelled.as_deref();
         let drifted = |what: &str| {
             VendorWarning::new(
@@ -1246,6 +1249,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
     if !drift_kept {
         // A root element uv wrote through our source after vendoring (a
         // transitive package promoted by `uv add`, #1374) has no record.
+        let mut restore = UvRestoreSpec::new(restore_version);
         match respell_unrecorded_path_entries(
             &lock_text,
             &canon,
@@ -8377,6 +8381,62 @@ six = { path = ".socket/vendor/pypi/9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f/six-1.1
             "{outcome:?}"
         );
         assert_eq!(read_pair(tmp.path()).await.1, DIRECT_REGISTRY_LOCK);
+    }
+
+    #[tokio::test]
+    async fn removed_uv_group_does_not_warn_about_a_different_record() {
+        let py = MIXED_SURFACES_REGISTRY_PYPROJECT.replace(
+            r#"lint = ["six==1.16.0"]"#,
+            r#"lint = ["six==1.16.0; sys_platform == 'linux'", "six==1.16.0; sys_platform == 'win32'"]"#,
+        );
+        let lock = MIXED_SURFACES_REGISTRY_LOCK.replace(
+            r#"lint = [{ name = "six", specifier = "==1.16.0" }]"#,
+            r#"lint = [{ name = "six", marker = "sys_platform == 'linux'", specifier = "==1.16.0" }, { name = "six", marker = "sys_platform == 'win32'", specifier = "==1.16.0" }]"#,
+        );
+        let tmp = write_pair(&py, &lock).await;
+        let root = tmp.path();
+        let project = load_uv_project(root).await.unwrap();
+        let (wiring, meta, _) = wire_uv(
+            &project, root, "six", "1.16.0", REL_WHEEL, WHEEL_NAME, WHEEL_SHA, UUID,
+        )
+        .await
+        .unwrap();
+        let (wired, lock) = read_pair(root).await;
+        // Revert walks this group backwards. The Windows edit excludes
+        // the pin, then the multi-clause Linux edit cannot be respelled.
+        let edited = wired
+            .replace(
+                "six==1.16.0; sys_platform == 'win32'",
+                "six>=1.17; sys_platform == 'win32'",
+            )
+            .replace(
+                "six==1.16.0; sys_platform == 'linux'",
+                "six>=1.15,<2; sys_platform == 'linux'",
+            );
+        tokio::fs::write(root.join("pyproject.toml"), &edited)
+            .await
+            .unwrap();
+        let lint = lock
+            .lines()
+            .find(|line| line.starts_with("lint = [") && line.contains(UUID))
+            .unwrap();
+        tokio::fs::write(root.join("uv.lock"), lock.replace(lint, "lint = []"))
+            .await
+            .unwrap();
+        let entry = entry_for(wiring, meta);
+        for dry in [true, false] {
+            let outcome = revert_uv(&entry, root, dry).await;
+            assert!(outcome.success && !outcome.drift_skipped(), "{outcome:?}");
+            let codes: Vec<_> = outcome.warnings.iter().map(|w| w.code).collect();
+            assert_eq!(
+                codes,
+                [super::super::LOCK_ENTRY_REMOVED_CODE],
+                "{outcome:?}"
+            );
+        }
+        let (_, restored) = read_pair(root).await;
+        assert!(restored.contains(r#"dev = [{ name = "six", specifier = "==1.16.0" }]"#));
+        assert!(restored.contains("lint = []"));
     }
 
     #[tokio::test]
