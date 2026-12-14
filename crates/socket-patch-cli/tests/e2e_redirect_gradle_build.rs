@@ -2059,7 +2059,20 @@ fn fallback_case(dsl: Dsl, kind: Request) {
             format!("{body}\nconfigurations.configureEach{strategy}\n"),
         )
         .unwrap();
-        c.assert_patched(&c.build(&[]), "fallback repository in settings");
+        // Exercise the CI path with only the environment property.
+        std::fs::remove_file(c.home.join("gradle.properties")).unwrap();
+        let key = format!(
+            "ORG_GRADLE_PROJECT_socketPatchRepo_{}",
+            UUID.replace('-', "_")
+        );
+        let url = HOSTED.prod_index_url();
+        let out = c.gradle.run_env(
+            &c.proj,
+            &c.home,
+            &[&c.init[0], &c.init[1], "printRuntimeClasspath"],
+            &[(&key, std::ffi::OsStr::new(&url))],
+        );
+        c.assert_patched(&out, "fallback repository in settings with CI property");
     }
 }
 

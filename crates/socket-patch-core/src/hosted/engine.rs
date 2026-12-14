@@ -13317,8 +13317,15 @@ snapshots:
             GRADLE_UUID,
             false,
         );
+        let property = format!("socketPatchRepo_{}", GRADLE_UUID.replace('-', "_"));
+        let with_url = snippet.replace(
+            &crate::patch::redirect::gradle::grant_url(crate::gradle::dsl::Dsl::Groovy, &property),
+            &format!("url = '{}'", ov.index_url),
+        );
+        assert!(with_url.contains(&ov.index_url) && !with_url.contains("gradleProperty("));
         for snippet in [
             snippet,
+            with_url,
             format!("repositories {{ maven {{ url '{}' }} }}", ov.index_url),
         ] {
             let mut p = MemoryProject::new();

@@ -2685,7 +2685,11 @@ resolve). The snippet reads the granted Maven registry URL from the Gradle prope
 `socketPatchRepo_<patch UUID>`, replacing hyphens in the UUID with underscores.
 Set this property in your user Gradle home's `gradle.properties`. In CI, supply it
 as a masked `ORG_GRADLE_PROJECT_socketPatchRepo_<patch UUID>` environment variable.
-Every developer and build runner needs the property, even for IDE sync.
+Set the property before resolving the patch, including during IDE sync.
+Gradle can retain the old URL in its configuration cache after the property
+changes or disappears. Invalidate the cache when rotating or removing a grant.
+A same-version grant only routes the request to the patch repository. The
+resolved version cannot prove the build used the patched artifact.
 When settings enforce central repositories, put the snippet's `repositories` block
 inside `dependencyResolutionManagement` in `settings.gradle` or `settings.gradle.kts`.
 Keep the `configurations` block, if present, in each consuming project's build script.

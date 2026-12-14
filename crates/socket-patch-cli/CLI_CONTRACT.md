@@ -4835,7 +4835,11 @@ candidate at or below the base rejected; it declares no dependency).
 
 The snippet reads the Maven grant URL from the Gradle property
 `socketPatchRepo_<patch UUID>` with hyphens replaced by underscores.
-Configuration requires this property. The CLI omits the token from its warning.
+Set it before resolving the patch. Invalidate the Gradle configuration cache
+when rotating or removing the grant because it can retain the old URL.
+The CLI omits the token from its warning.
+
+The following codes identify the reason for each refusal.
 
 | Code | Cause |
 |---|---|
