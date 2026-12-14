@@ -92,14 +92,17 @@ impl Restored {
         env: &mut crate::json_envelope::Envelope,
         purl: &str,
     ) {
-        use crate::commands::scan::push_run_warning;
         if common.json {
-            push_run_warning(env, common, RESTORED, self.note(purl, false).detail);
+            env.warn(RESTORED, self.note(purl, false).detail);
         } else if !common.silent {
             println!("{}", self.line(purl, false));
         }
         for warning in self.advisories {
-            push_run_warning(env, common, warning.code, warning.detail);
+            let warning = crate::json_envelope::RunWarning::new(warning.code, warning.detail);
+            if !common.json && !common.silent {
+                eprintln!("Warning: {}", warning.detail);
+            }
+            env.warnings.push(warning);
         }
     }
 
