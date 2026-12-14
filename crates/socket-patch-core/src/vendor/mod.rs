@@ -1014,12 +1014,14 @@ pub async fn service_preflight(
     }
 }
 
-/// The lock-text refusals among `candidates` (purls with the uuid of the
-/// patch to vendor): each purl its backend refuses on the project's lock
-/// and manifest text alone, with the backend's `(code, detail)` — the npm
+/// The refusals among `candidates` (purls with the uuid of the patch to
+/// vendor) that a backend decides from the project's files alone: each
+/// such purl with the backend's `(code, detail)` — the npm
 /// package-lock, pnpm, yarn classic and yarn berry gates
 /// ([`npm_flavor::lock_text_refusals`])
-/// and cargo's locked-version gate ([`cargo::lock_text_refusal`]). None of
+/// and every refusal cargo raises before it asks the patch service
+/// ([`cargo::preflight_refusal`]: the lock gates, and the workspace-root
+/// manifest and `[patch]` checks with them). None of
 /// them reads the patch, so the answer needs no view: a vendored run asks
 /// before it fetches views and pristine sources, and a package that will
 /// be refused costs no network.
@@ -1056,7 +1058,7 @@ pub async fn lock_text_refusals(
     }
     for (purl, uuid) in candidates {
         if ecosystem_dir_for_purl(purl) == Some("cargo") {
-            if let Some(refusal) = cargo::lock_text_refusal(purl, project_root, &record(uuid)).await
+            if let Some(refusal) = cargo::preflight_refusal(purl, project_root, &record(uuid)).await
             {
                 refusals.insert(purl.to_string(), refusal);
             }

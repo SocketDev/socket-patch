@@ -171,6 +171,171 @@ fn omitted_dev_dependency_is_a_calm_skip() {
     assert_eq!(ev["errorCode"], "package_not_installed", "{ev}");
 }
 
+/// The lock npm 10.9.9 writes when the devDependency `host` ships
+/// `left-pad@1.3.0` in its own tarball (`bundledDependencies`), after
+/// `npm ci --omit=dev`: neither `host` nor its copy is installed. `own` is
+/// the version of `left-pad` the project itself depends on and installs.
+fn write_bundled_omit_dev_project(root: &Path, own: Option<&str>) {
+    let own_dependency = own.map(|version| json!({ "left-pad": version }));
+    let mut project = json!({
+        "name": "app", "version": "1.0.0",
+        "devDependencies": { "host": "file:host-1.0.0.tgz" }
+    });
+    if let Some(dependencies) = &own_dependency {
+        project["dependencies"] = dependencies.clone();
+    }
+    std::fs::write(
+        root.join("package.json"),
+        serde_json::to_vec_pretty(&project).unwrap(),
+    )
+    .unwrap();
+    let mut packages = json!({
+        "": project,
+        "node_modules/host": {
+            "version": "1.0.0",
+            "resolved": "file:host-1.0.0.tgz",
+            "integrity": "sha512-q2kd8tM04zuXebB9bH8BF7YDulJA4nZNI9Ri7ydnoLok+oZTh/r/PKznDAC9U2J4kqPiYDzrHY5VeJNbbdTbPg==",
+            "bundleDependencies": ["left-pad"],
+            "dev": true,
+            "dependencies": { "left-pad": "1.3.0" }
+        },
+        "node_modules/host/node_modules/left-pad": {
+            "version": "1.3.0",
+            "dev": true,
+            "inBundle": true,
+            "license": "WTFPL"
+        }
+    });
+    if let Some(version) = own {
+        packages["node_modules/left-pad"] = json!({
+            "version": version,
+            "resolved": format!("https://registry.npmjs.org/left-pad/-/left-pad-{version}.tgz"),
+            "license": "WTFPL"
+        });
+        install_npm_pkg(root, "left-pad", version, Some(MM_BEFORE));
+    }
+    std::fs::write(
+        root.join("package-lock.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+const BUNDLED: &str = "pkg:npm/left-pad@1.3.0";
+
+/// #2610: the patch is for a copy a devDependency bundles. The lock names
+/// that copy (`inBundle: true`), so after `npm ci --omit=dev` the record
+/// is lockfile-only like any other omitted devDependency: a calm skip,
+/// though the project itself installs another version of the package.
+/// It was called stale, with `scan --prune` as the remedy.
+#[test]
+fn a_copy_an_omitted_dev_dependency_bundles_is_a_calm_skip() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundled_omit_dev_project(tmp.path(), Some("1.2.0"));
+    write_patches(tmp.path(), &[BUNDLED]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    let ev = event_for(&v, BUNDLED);
+    assert_eq!(ev["action"], "skipped", "{ev}");
+    assert_eq!(
+        ev["errorCode"], "package_not_installed",
+        "package-lock.json resolves the bundled left-pad@1.3.0; {ev}"
+    );
+
+    for flags in [&["--offline"][..], &["--check"]] {
+        let (code, stdout, stderr) = run_apply(tmp.path(), flags, &[]);
+        assert_eq!(code, 0, "{flags:?}: {stdout}\n{stderr}");
+        assert!(
+            !stdout.contains("stale") && !stderr.contains("stale") && !stderr.contains("--prune"),
+            "{flags:?}: the record is not stale, and nothing names the prune; \
+             {stdout}\n{stderr}"
+        );
+    }
+    let (_, _, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert!(
+        stderr.contains(BUNDLED) && stderr.contains("resolved by the project lockfile"),
+        "the note names the purl and why it was skipped; {stderr}"
+    );
+}
+
+/// #2610: the same record where the project uses no other version of the
+/// package. It failed the production install's `apply` with "matched no
+/// installed package", where a nested copy that is not bundled is calm.
+#[test]
+fn a_bundled_copy_alone_does_not_fail_a_production_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundled_omit_dev_project(tmp.path(), None);
+    write_patches(tmp.path(), &[BUNDLED]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    let ev = event_for(&v, BUNDLED);
+    assert_eq!(ev["action"], "skipped", "{ev}");
+    assert_eq!(ev["errorCode"], "package_not_installed", "{ev}");
+
+    let (code, _stdout, stderr) = run_apply(tmp.path(), &["--offline", "--silent"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.trim().is_empty(), "{stderr}");
+}
+
+/// Control for the two above: once the lock no longer names the bundled
+/// copy (the project dropped `host`), nothing resolves the record, and
+/// another version in use makes it stale again.
+#[test]
+fn a_record_no_bundle_names_is_still_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundled_omit_dev_project(tmp.path(), Some("1.2.0"));
+    let lock = tmp.path().join("package-lock.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock).unwrap()).unwrap();
+    let packages = doc["packages"].as_object_mut().unwrap();
+    packages.remove("node_modules/host");
+    packages.remove("node_modules/host/node_modules/left-pad");
+    std::fs::write(&lock, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    write_patches(tmp.path(), &[BUNDLED]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(event_for(&v, BUNDLED)["errorCode"], "patch_stale", "{v}");
+}
+
+/// The bundled copy is a version the lock resolves like any other: a
+/// record for another version of the package, which nothing installs or
+/// locks, is stale by it, as it is under a lock that lists the bundled
+/// copy as an entry of its own (Bun's).
+#[test]
+fn a_record_for_another_version_than_the_bundles_is_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundled_omit_dev_project(tmp.path(), None);
+    write_patches(tmp.path(), &["pkg:npm/left-pad@1.0.0"]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    let ev = event_for(&v, "pkg:npm/left-pad@1.0.0");
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+    assert!(
+        ev["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the project lockfile resolves 1.3.0"),
+        "{ev}"
+    );
+}
+
 /// Control: a purl the lock does NOT resolve still fails the all-miss run,
 /// and the error lists only that purl (the lock-resolved one is a skip).
 #[test]

@@ -16,8 +16,12 @@
 //!    naming an unreadable ledger as `vendor_state_unreadable`;
 //! 2. the npm package-lock project refusal (a lock that is not v2/v3);
 //! 3. the lock-text refusals a hosted pnpm pin's takeover meets (#853);
-//! 4. the lock-text refusals of every other npm and cargo candidate, the
-//!    ones the backend raises on the lock and manifest text alone;
+//! 4. the refusals of every other npm and cargo candidate that the backend
+//!    decides from the project's files alone, before it reads the patch:
+//!    the npm lock and manifest gates, and for cargo every refusal raised
+//!    before the patch service is asked (the lock, the root manifest and
+//!    the workspace above it, the cargo config chain, an in-tree `vendor/`
+//!    copy);
 //! 5. a gem version the project's `Gemfile.lock` doesn't
 //!    resolve (`vendor_gem_version_not_locked`, which the callers report
 //!    as a skip);
@@ -230,8 +234,18 @@ pub async fn vendor_refusals(
     let lock_text = if gated.is_empty() {
         HashMap::new()
     } else {
-        let refused = super::lock_text_refusals(project_root, &gated).await;
-        reaching_backend(project_root, refused, entries, scope.installed).await
+        // The vendor loop hands every cargo candidate to its backend,
+        // installed or not, so each of its refusals stands. An npm package
+        // that is neither installed nor resolved by the lock never reaches
+        // one: the loop skips it `package_not_installed`.
+        let (cargo, npm): (HashMap<_, _>, HashMap<_, _>) =
+            super::lock_text_refusals(project_root, &gated)
+                .await
+                .into_iter()
+                .partition(|(purl, _)| is_cargo(purl));
+        let mut refused = reaching_backend(project_root, npm, entries, scope.installed).await;
+        refused.extend(cargo);
+        refused
     };
 
     for (purl, (code, detail)) in takeover_refusals.into_iter().chain(lock_text) {
@@ -435,7 +449,7 @@ async fn bun_refusals(
     }
 }
 
-/// Keep only the lock-text refusals of packages the vendor loop would hand
+/// Keep only the npm lock-text refusals of packages the vendor loop would hand
 /// to their backend: one the lockfile (or the ledger's recorded original)
 /// resolves to a verifiable registry source, or one installed on disk. A
 /// package with neither, absent from the lock and not installed, never
@@ -692,12 +706,16 @@ mod tests {
         let module = crate::bazel::nuget::tests::checkout(tmp.path());
         std::fs::remove_file(tmp.path().join(".bazelversion")).unwrap();
         let got = run(tmp.path(), &pairs, Ok(&empty)).await;
-        assert_eq!(got.keys().collect::<Vec<_>>(), [one]);
         assert_eq!(got[one].code, "vendor_nuget_bazel_workspace");
         assert!(!refusal_is_benign(got[one].code));
+        // The crate keeps its own backend's answer for a directory with no
+        // Cargo project, never NuGet's.
+        assert_eq!(got.keys().collect::<Vec<_>>(), [other, one]);
+        assert_eq!(got[other].code, "cargo_manifest_unreadable");
         let elsewhere = module.replace("//:packages", "//api:packages");
         std::fs::write(tmp.path().join("MODULE.bazel"), elsewhere).unwrap();
-        assert!(run(tmp.path(), &pairs, Ok(&empty)).await.is_empty());
+        let got = run(tmp.path(), &pairs, Ok(&empty)).await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [other]);
     }
 
     /// A project whose requirements a hub of its Bazel workspace reads:
@@ -1226,7 +1244,12 @@ mod tests {
                 refusals[IS_NUMBER].code,
                 "vendor_lockfile_version_unsupported"
             );
-            assert!(!refusals.contains_key(CRATE), "{refusals:?}");
+            // The crate is not npm's to refuse: it keeps its own backend's
+            // answer for a directory with no Cargo project.
+            assert_eq!(
+                refusals[CRATE].code, "cargo_manifest_unreadable",
+                "{refusals:?}"
+            );
         }
 
         #[tokio::test]

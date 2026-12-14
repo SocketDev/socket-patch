@@ -811,12 +811,27 @@ pub fn withhold_foreign_host_pins(
     skipped: &mut Vec<SkippedPatch>,
     warnings: &mut Vec<RewriteWarning>,
 ) {
+    use crate::vex::discover::{foreign_hosted_host_in_text, foreign_hosted_pins};
+
+    // A few literal searches are cheaper than examining all the dashes in
+    // a lockfile. For larger batches, search once for all candidates.
+    let pins = (candidates.len() > 4).then(|| {
+        foreign_hosted_pins(
+            files,
+            candidates.iter().map(|c| c.dep.patch_uuid.as_str()),
+            accepted_origins,
+        )
+    });
     candidates.retain(|c| {
         let uuid = c.dep.patch_uuid.as_str();
-        let Some((file, host)) = files.iter().find_map(|(path, text)| {
-            crate::vex::discover::foreign_hosted_host_in_text(text, uuid, accepted_origins)
-                .map(|host| (path.as_str(), host))
-        }) else {
+        let pin = match &pins {
+            Some(pins) => pins.get(uuid).cloned(),
+            None => files.iter().find_map(|(path, text)| {
+                foreign_hosted_host_in_text(text, uuid, accepted_origins)
+                    .map(|host| (path.as_str(), host))
+            }),
+        };
+        let Some((file, host)) = pin else {
             return true;
         };
         let detail = format!(
@@ -1943,9 +1958,10 @@ pub async fn read_candidate_files_in(
             out.files.insert(rel.to_string(), text);
         }
     }
-    // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
-    // PEP 751 lock (#1603) also takes uv's settings from above the root
-    // when the root holds none; only a disk view has an above.
+    // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing
+    // a PEP 751 lock (#1603) or requirements file also takes uv's settings
+    // from above the root when the root holds none. In memory, only files
+    // supplied by the host can provide those settings.
     if (uv_lane || uv_pip_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
@@ -1958,18 +1974,49 @@ pub async fn read_candidate_files_in(
             .disk_root_reading(std::iter::empty::<&std::path::Path>())
             .map(crate::utils::python_script::ancestor_uv_config_files)
             .unwrap_or_default();
-        if let Some(config) = view
-            .disk_root_reading(files.iter().map(|(_, path)| path))
-            .and_then(crate::utils::python_script::find_ancestor_uv_config)
-        {
+        let (config, unknown) = match view {
+            // The root's own `uv.toml` came without its text (a link, a
+            // file marked present): it governs, and as an advisory file
+            // it is left out, so nothing above is asked either.
+            ProjectView::Memory(project)
+                if project.contains(crate::utils::python_script::UV_TOML) =>
+            {
+                (None, None)
+            }
+            // A file above that came without its text may be the one uv
+            // applies, so the wiring is refused as it is under a settings
+            // file above the repository.
+            ProjectView::Memory(project) => match project.ancestor_uv_config() {
+                Ok(config) => (config, None),
+                Err(rel) => (
+                    None,
+                    Some(format!(
+                        "uv may apply the settings in {rel}, whose content this scan was not \
+                         given (a symbolic link, or a file passed without its text)"
+                    )),
+                ),
+            },
+            _ => {
+                let config = view
+                    .disk_root_reading(files.iter().map(|(_, path)| path))
+                    .and_then(crate::utils::python_script::find_ancestor_uv_config);
+                let outside = match config {
+                    Some(_) => None,
+                    None => view
+                        .disk_root_reading(std::iter::empty::<&std::path::Path>())
+                        .and_then(|root| {
+                            crate::utils::python_script::uv_config_above_repo(root, None)
+                        }),
+                };
+                (config, outside)
+            }
+        };
+        if let Some(config) = config {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_CONFIG_KEY.to_string(),
                 format!("{}\n{}", config.rel, config.text),
             );
-        } else if let Some(why) = view
-            .disk_root_reading(std::iter::empty::<&std::path::Path>())
-            .and_then(|root| crate::utils::python_script::uv_config_above_repo(root, None))
-        {
+        } else if let Some(why) = unknown {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_OUTSIDE_KEY.to_string(),
                 why,
@@ -2470,7 +2517,8 @@ async fn read_gradle_file(
 }
 
 /// The Bundler manifest/lock spellings among the candidate files.
-const GEM_MANIFEST_FILES: [&str; 4] = ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
+pub(crate) const GEM_MANIFEST_FILES: [&str; 4] =
+    ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
 
 /// Leave only the gem manifest pair bundler loads in the candidate set
 /// (see [`crate::formats::gem::manifest`]). The gem rewriter picks between
@@ -7249,6 +7297,30 @@ mod tests {
         );
         assert!(kept.is_empty());
         assert_eq!(skipped[0].reason, MIRROR_URL_REFUSED);
+    }
+
+    #[test]
+    fn batched_foreign_pins_report_every_candidate_in_input_order() {
+        let mut candidates: Vec<_> = ["d", "a", "b", "c", "e", "f"]
+            .map(|name| mirror_candidate("npm", name, "1.0.0"))
+            .into();
+        // A grant token in the same URL is not a pin for that uuid.
+        candidates[2].dep.patch_uuid = candidates[0].dep.token.clone();
+        let url = candidates[0]
+            .dep
+            .artifact_url
+            .replace("patch.socket.dev", "other.example");
+        let files = BTreeMap::from([("package-lock.json".to_string(), url)]);
+        let (mut skipped, mut warnings) = (Vec::new(), Vec::new());
+        withhold_foreign_host_pins(&files, &[], &mut candidates, &mut skipped, &mut warnings);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].dep.name, "b");
+        assert_eq!(skipped.len(), 5);
+        assert_eq!(warnings.len(), 5);
+        for (i, name) in ["d", "a", "c", "e", "f"].iter().enumerate() {
+            assert_eq!(skipped[i].purl, format!("pkg:npm/{name}@1.0.0"));
+            assert_eq!(skipped[i].detail.as_ref(), Some(&warnings[i].detail));
+        }
     }
 
     /// A patch the project's files already pin through a host the run was
