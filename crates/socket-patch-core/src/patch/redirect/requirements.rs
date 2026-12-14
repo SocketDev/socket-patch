@@ -251,6 +251,35 @@ pub(crate) fn rewrite(
             continue;
         };
         let target = canonicalize_pypi_name(&dep.name);
+        let mut wheel_warning = if let Some(detail) =
+            super::upstream::requirements_no_binary(&target, &options, &settings)
+        {
+            Some(RewriteWarning {
+                code: "redirect_requirements_no_binary".into(),
+                detail,
+            })
+        } else {
+            files.get(UNREADABLE_INCLUDE).map(|why| RewriteWarning {
+                code: "redirect_requirements_include_unreadable".into(),
+                detail: format!(
+                    "{} ({why})",
+                    crate::vendor::pypi_requirements::unreadable_include_warning(&target)
+                ),
+            })
+        };
+        let blocked = wheel_warning.is_some();
+        // Unhashed file: the url's `#sha256=` fragment, which pip
+        // verifies without turning hash-checking mode on.
+        let location = if hashed {
+            dep.artifact_url.clone()
+        } else {
+            let separator = if dep.artifact_url.contains('#') {
+                '&'
+            } else {
+                '#'
+            };
+            format!("{}{separator}sha256={sha256}", dep.artifact_url)
+        };
         let mut matched = false;
         for requirement in &mut requirements {
             let text = requirement.text.trim();
@@ -325,24 +354,24 @@ pub(crate) fn rewrite(
                 }
             }
             matched = true;
-            if let Some(why) = files.get(UNREADABLE_INCLUDE) {
-                result.warnings.push(RewriteWarning {
-                    code: "redirect_requirements_include_unreadable".into(),
-                    detail: format!(
-                        "Could not check whether requirements.txt permits wheels for {target}. \
-                         Provide the included file and scan again ({why})."
-                    ),
-                });
-                break;
-            }
-            if let Some(detail) =
-                super::upstream::requirements_no_binary(&target, &options, &settings)
-            {
-                result.warnings.push(RewriteWarning {
-                    code: "redirect_requirements_no_binary".into(),
-                    detail,
-                });
-                break;
+            if blocked {
+                if let Some(warning) = wheel_warning.take() {
+                    result.warnings.push(warning);
+                }
+                // Keep an existing pin visible to management commands.
+                // The same package/version can also name an older patch:
+                // require the current URL and integrity, even on a re-scan.
+                if parsed.direct_reference == Some(location.as_str())
+                    && (!hashed
+                        || crate::utils::requirements::hash_options(parsed.options)
+                            .contains(sha256))
+                {
+                    result
+                        .confirmed_requirements_uuids
+                        .insert(dep.patch_uuid.clone());
+                    break;
+                }
+                continue;
             }
             result
                 .confirmed_requirements_uuids
@@ -355,18 +384,6 @@ pub(crate) fn rewrite(
             let (bom, prefix_body) = split_bom(&requirement.original);
             let indent = &prefix_body
                 [..prefix_body.len() - prefix_body.trim_start_matches([' ', '\t']).len()];
-            // Unhashed file: the url's `#sha256=` fragment, which pip
-            // verifies without turning hash-checking mode on.
-            let location = if hashed {
-                dep.artifact_url.clone()
-            } else {
-                let separator = if dep.artifact_url.contains('#') {
-                    '&'
-                } else {
-                    '#'
-                };
-                format!("{}{separator}sha256={sha256}", dep.artifact_url)
-            };
             let mut rewritten = format!("{bom}{indent}{}{extras} @ {location}", dep.name);
             for suffix in [marker.trim(), options.as_str()] {
                 if !suffix.is_empty() {
@@ -609,6 +626,83 @@ mod tests {
         BTreeMap::from([("requirements.txt".into(), text.into())])
     }
 
+    #[tokio::test]
+    async fn requirements_include_policy_uses_only_supplied_files() {
+        use crate::hosted::engine::{read_candidate_files, Candidate};
+        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
+
+        async fn plan(project: &MemoryProject) -> RewriteResult {
+            let candidate = Candidate {
+                purl: "pkg:pypi/requests@2.28.1".into(),
+                dep: patch(),
+            };
+            let read = read_candidate_files(
+                &ProjectView::Memory(project),
+                &BTreeSet::new(),
+                &[candidate],
+            )
+            .await;
+            rewrite_registry_redirect(&read.files, &[patch()])
+        }
+
+        let mut project = MemoryProject::new();
+        project.insert_text("requirements.txt", "-r flags.in\nrequests==2.28.1\n");
+        project.insert_text("flags.in", "-r deps/nested/base.txt\n");
+        project.insert_text("deps/nested/base.txt", "--no-binary requests\n");
+        let result = plan(&project).await;
+        assert!(!result.files.contains_key("requirements.txt"));
+        assert!(result.confirmed_requirements_uuids.is_empty());
+        assert!(result
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_no_binary"
+                && w.detail.contains("deps/nested/base.txt")));
+        project.insert_text("deps/nested/base.txt", "--no-binary idna\n");
+        assert!(plan(&project).await.files.contains_key("requirements.txt"));
+
+        // A supplied include can itself include another file, or form a cycle.
+        project.insert_text("flags.in", "--requirement=\"nested flags.in\"\n");
+        let unknown = plan(&project).await;
+        assert!(unknown.confirmed_requirements_uuids.is_empty());
+        assert!(unknown
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_include_unreadable"));
+        project.insert_text("nested flags.in", "--no-binary requests\n");
+        let blocked = plan(&project).await;
+        assert!(blocked.confirmed_requirements_uuids.is_empty());
+        assert!(blocked
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_no_binary"));
+        project.insert_text("nested flags.in", "-r flags.in\n--no-binary idna\n");
+        assert!(plan(&project).await.files.contains_key("requirements.txt"));
+        project.insert_text("flags.in", "-r ${RULES}\n");
+        project.insert_text("${RULES}", "--no-binary idna\n");
+        assert!(plan(&project).await.confirmed_requirements_uuids.is_empty());
+        project.insert_text(
+            "flags.in",
+            "-r https://example.test/remote.txt?token=secret\n",
+        );
+        let remote = plan(&project).await;
+        assert!(remote.confirmed_requirements_uuids.is_empty());
+        assert!(remote
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_include_unreadable"
+                && w.detail.contains("remote")
+                && !w.detail.contains("secret")));
+        project.insert_text("uv.toml", "no-binary = true\n");
+        let no_pypi =
+            read_candidate_files(&ProjectView::Memory(&project), &BTreeSet::new(), &[]).await;
+        assert!(!no_pypi.files.contains_key(UNREADABLE_INCLUDE));
+        assert!(!no_pypi.files.contains_key("uv.toml"));
+        project.insert_text("uv.toml", "");
+        project.insert_text("flags.in", "-c constraints.txt\n");
+        project.insert_text("constraints.txt", "--no-binary requests\n");
+        assert!(plan(&project).await.files.contains_key("requirements.txt"));
+    }
+
     #[test]
     fn requirements_ignore_uv_marker_outside_the_checkout() {
         let mut files = input("requests==2.28.1\n");
@@ -640,7 +734,10 @@ mod tests {
             let candidates = crate::hosted::engine::read_candidate_files(
                 &ProjectView::Memory(&project),
                 &BTreeSet::new(),
-                &[],
+                &[crate::hosted::engine::Candidate {
+                    purl: "pkg:pypi/requests@2.28.1".into(),
+                    dep: patch(),
+                }],
             )
             .await;
             let result = rewrite_registry_redirect(&candidates.files, &[patch()]);
@@ -666,13 +763,56 @@ mod tests {
     }
 
     #[test]
+    fn requirements_no_binary_keeps_existing_hosted_pins_confirmed() {
+        for pin in [
+            format!("{URL}#sha256={HASH}"),
+            format!("{URL} --hash=sha256:{HASH}"),
+        ] {
+            let source = format!("--no-binary :all:\nrequests @ {pin}\n");
+            let result = rewrite_registry_redirect(&input(&source), &[patch()]);
+            assert!(!result.files.contains_key("requirements.txt"));
+            assert!(result
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_requirements_no_binary"));
+            assert!(result
+                .confirmed_requirements_uuids
+                .contains(&patch().patch_uuid));
+            let mut missing = input(&format!("-r missing.txt\nrequests @ {pin}\n"));
+            missing.insert(UNREADABLE_INCLUDE.into(), String::new());
+            let result = rewrite_registry_redirect(&missing, &[patch()]);
+            assert!(result
+                .confirmed_requirements_uuids
+                .contains(&patch().patch_uuid));
+            assert!(result
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_requirements_include_unreadable"));
+            for stale in [
+                source.replace(HASH, &"0".repeat(64)),
+                source.replace(&patch().patch_uuid, "44444444-4444-4444-4444-444444444444"),
+            ] {
+                let result = rewrite_registry_redirect(&input(&stale), &[patch()]);
+                assert!(!result.files.contains_key("requirements.txt"));
+                assert!(result.confirmed_requirements_uuids.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn requirements_no_binary_blocks_wheels_before_confirmation() {
         for (flags, config, settings) in [
             ("--no-binary :all:\n", "", ""),
+            ("--no-index --no-binary=requests\n", "", ""),
             ("--no-binary=Requests  # from source\n", "", ""),
             ("--no-binary requests\n--no-binary :none:\n", "", ""),
             ("", "uv.toml", "no-binary = true\n"),
             ("", "uv.toml", "[pip]\nno-binary = [\"requests\"]\n"),
+            (
+                "",
+                "pyproject.toml",
+                "[tool.uv.pip]\nno-binary = [\"requests\"]\n",
+            ),
             (
                 "",
                 "pyproject.toml",
@@ -702,10 +842,17 @@ mod tests {
                 result.warnings
             );
         }
-        let files = input("--no-binary idna\n--no-binary :none:\nrequests==2.28.1\n");
-        assert!(rewrite_registry_redirect(&files, &[patch()])
-            .files
-            .contains_key("requirements.txt"));
+        for options in [
+            "--no-binary idna\n--no-binary :none:",
+            // uv consumes these lines without applying a second flag.
+            "--index-url https://example.invalid/simple --no-binary requests",
+            "--pre --no-binary requests",
+        ] {
+            let files = input(&format!("{options}\nrequests==2.28.1\n"));
+            assert!(rewrite_registry_redirect(&files, &[patch()])
+                .files
+                .contains_key("requirements.txt"));
+        }
     }
 
     #[test]

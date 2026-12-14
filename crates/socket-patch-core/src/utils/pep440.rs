@@ -176,18 +176,35 @@ impl Version {
             return matches!(op, "==" | "!=") && (same == (op == "=="));
         }
         let release = self.release_cmp(&bound, self.release.len().max(bound.release.len()));
+        // Rollback can respell only public specifiers. Candidate local
+        // labels have no bearing on a comparison to a public bound.
         let order = release.then_with(|| self.suffix_cmp(&bound));
-        let pre = |v: &Self| v.pre.is_some() || v.dev.is_some();
         match op {
             "==" => order.is_eq(),
             "!=" => !order.is_eq(),
             ">=" => order.is_ge(),
             "<=" => order.is_le(),
-            "<" => order.is_lt() && !(release.is_eq() && pre(self) && !pre(&bound)),
+            "<" => {
+                // For a stable upper bound uv excludes prereleases below
+                // the final release. A dev build of a post-release is later.
+                let before_final =
+                    self.pre.is_some() || (self.dev.is_some() && self.post.is_none());
+                order.is_lt()
+                    && !(release.is_eq()
+                        && before_final
+                        && bound.pre.is_none()
+                        && bound.dev.is_none())
+            }
             ">" => {
+                // Exclude post-releases of the bound itself. A later rc
+                // or final version can have its own post-releases. Local
+                // labels already compare equal to their public version.
                 order.is_gt()
                     && !(release.is_eq()
-                        && (self.post.is_some() && bound.post.is_none() || !self.local.is_empty()))
+                        && self.pre == bound.pre
+                        && self.post.is_some()
+                        && bound.post.is_none()
+                        && bound.dev.is_none())
             }
             "~=" => {
                 bound.release.len() >= 2
@@ -316,6 +333,22 @@ mod tests {
             ("1.16.post1", ">1.16", false),
             ("1.16.post1", ">1.16.post0", true),
             ("1.16.post1.dev1", "<=1.16.post1", true),
+            // Checked with uv 0.11.19 resolving local wheels via
+            // `uv pip install --dry-run --prerelease allow --no-index`.
+            ("1.16.post1", ">1.16rc1", true),
+            ("1.16rc2.post1", ">1.16rc1", true),
+            ("1.16rc1.post1", ">1.16rc1", false),
+            ("1.16rc1.post1", ">1.16rc1.dev1", true),
+            ("1.16+cpu", ">1.16rc1", true),
+            ("1.16+cpu", ">1.16", false),
+            ("1.16+cpu", "!=1.16", false),
+            ("1.16+cpu", "<=1.16", true),
+            ("1.16rc1", ">=1.15", true),
+            ("1.16rc1", "<=1.16", true),
+            ("1.16rc1", ">=1.16", false),
+            ("1.16.post0.dev1", "<1.16.post1", true),
+            ("1.16.post1.dev1", "<1.16.post1", true),
+            ("1.16rc1", "<1.16.post1", false),
             ("1!1.2", "==1.*", false),
             (
                 "1234567891234567890123456789",

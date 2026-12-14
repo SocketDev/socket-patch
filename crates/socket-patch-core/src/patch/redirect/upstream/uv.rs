@@ -97,6 +97,7 @@ use crate::vendor::common::pep508_name;
 
 /// One hosted entry of a lock.
 struct Hit {
+    /// An orphaned override has no package entry (`usize::MAX`).
     index: usize,
     uuid: String,
     /// PEP 503 canonical name.
@@ -847,7 +848,7 @@ pub(crate) fn pylock_no_binary(
     ))
 }
 
-/// In a requirements file uv 0.11.32 combines restrictions line by line.
+/// In a requirements file uv 0.11.19 and 0.11.32 combine restrictions line by line.
 /// A separate `:none:` line doesn't undo an earlier line or an include.
 pub(crate) fn requirements_no_binary(
     name: &str,
@@ -864,7 +865,7 @@ pub(crate) fn requirements_no_binary(
     };
     Some(format!(
         "{file} sets `{option}` for {name}. `uv pip install` and `uv pip sync` would reject \
-         the patched wheel. Allow wheels for {name} before patching requirements.txt."
+         the patched wheel. Allow wheels for {name} before installing with uv."
     ))
 }
 
@@ -2415,6 +2416,8 @@ pub(crate) const UV_REQUIREMENT_CHANGED: &str = "upstream_uv_requirement_changed
 /// registry version satisfies them. Keep the lock visibly stale if it doesn't.
 pub(crate) struct UvRestoreSpec<'a> {
     version: &'a str,
+    /// Index of the hosted override removed after restoring the lock.
+    removing_override: Option<usize>,
     pub(crate) warning: Option<String>,
 }
 
@@ -2422,6 +2425,7 @@ impl<'a> UvRestoreSpec<'a> {
     pub(crate) fn new(version: &'a str) -> Self {
         Self {
             version,
+            removing_override: None,
             warning: None,
         }
     }
@@ -2431,30 +2435,45 @@ impl<'a> UvRestoreSpec<'a> {
         meta: &Metadata,
         declared: Declared<'_>,
         name: &str,
-        marker: Option<&str>,
         clauses: &[String],
     ) -> bool {
-        if crate::utils::pep440::admits_version(clauses, self.version) != Some(false) {
+        // Build constraints apply to isolated build environments, whose
+        // packages can use other versions than the installed application.
+        if matches!(declared, Declared::Manifest("build-constraints"))
+            || crate::utils::pep440::admits_version(clauses, self.version) != Some(false)
+        {
             return true;
         }
-        // uv records the original declaration even when a user's override
-        // replaces it during resolution. The override itself must still fit.
+        // uv keeps the declared range in the lock even when a user's
+        // override replaces it during resolution. Only a matching override
+        // in the live metadata can justify the version. An old lock entry
+        // alone cannot, and constraints still apply to the override.
         if matches!(
             declared,
             Declared::Dist | Declared::Dev(_) | Declared::Manifest("requirements")
-        ) && declarations(meta, Declared::Manifest("overrides"))
-            .iter()
-            .any(|d| {
-                canonicalize_pypi_name(pep508_name(d.spec)) == canonicalize_pypi_name(name)
-                    && d.spec.split_once(';').is_none_or(|(_, condition)| {
-                        marker.is_some_and(|m| marker_key(m) == marker_key(condition))
+        ) {
+            let canon = canonicalize_pypi_name(name);
+            let overrides = tool_uv(&meta.doc).and_then(|uv| uv.get("override-dependencies"));
+            // uv replaces the entire dependency, including its marker.
+            // A split override must admit this release on every branch.
+            let mut matching = overrides
+                .and_then(Item::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != self.removing_override)
+                .filter_map(|(_, value)| value.as_str())
+                .filter(|spec| canonicalize_pypi_name(pep508_name(spec)) == canon)
+                .peekable();
+            if matching.peek().is_some()
+                && matching.all(|spec| {
+                    spec_clauses(spec).is_ok_and(|effective| {
+                        crate::utils::pep440::admits_version(&effective, self.version) == Some(true)
                     })
-                    && spec_clauses(d.spec).is_ok_and(|overrides| {
-                        crate::utils::pep440::admits_version(&overrides, self.version) == Some(true)
-                    })
-            })
-        {
-            return true;
+                })
+            {
+                return true;
+            }
         }
         let rel = &meta.rel;
         let command = if rel.ends_with(".py") {
@@ -2562,9 +2581,7 @@ pub(crate) fn respell_lock_specifier(
         c.sort();
         c
     };
-    if sorted(&clauses) == sorted(&recorded)
-        || !restore.admits(&meta, declared, name, marker, &clauses)
-    {
+    if sorted(&clauses) == sorted(&recorded) || !restore.admits(&meta, declared, name, &clauses) {
         return Ok(None);
     }
     match clauses.as_slice() {
@@ -2610,7 +2627,7 @@ pub(crate) fn declared_lock_specifier(
     };
     match declared_clauses(&meta, declared, name, marker)? {
         None => Err(format!("pyproject.toml no longer declares {name}")),
-        Some(clauses) if !restore.admits(&meta, declared, name, marker, &clauses) => {
+        Some(clauses) if !restore.admits(&meta, declared, name, &clauses) => {
             Ok(Some(format!("=={}", restore.version)))
         }
         Some(clauses) => match clauses.as_slice() {
@@ -2675,8 +2692,8 @@ fn restore_requirement_array(
     ctx: &Ctx<'_>,
     restore: &mut UvRestoreSpec<'_>,
 ) -> Result<(), String> {
-    let rewrite_override = matches!(declared, Declared::Manifest("overrides"))
-        && meta.is_some_and(|m| pushed_override(m, hit).is_some());
+    let rewrite_override =
+        matches!(declared, Declared::Manifest("overrides")) && restore.removing_override.is_some();
     let mut drop: Vec<usize> = Vec::new();
     for (i, value) in array.iter_mut().enumerate() {
         let Some(entry) = value.as_inline_table_mut() else {
@@ -2720,7 +2737,7 @@ fn restore_requirement_array(
             )
         })?;
         let specifier = match clauses.as_slice() {
-            _ if !restore.admits(meta, declared, &hit.name, marker, &clauses) => {
+            _ if !restore.admits(meta, declared, &hit.name, &clauses) => {
                 Some(format!("=={}", hit.version))
             }
             [] => None,
@@ -2755,7 +2772,14 @@ fn restore_requirements(
     styles: &[SpecStyle],
     ctx: &Ctx<'_>,
 ) -> Result<Option<String>, String> {
-    let mut restore = UvRestoreSpec::new(&hit.version);
+    // An orphaned override has no installed version to check. Restore its
+    // remaining declarations without inventing a release or a relock warning.
+    let mut restore = UvRestoreSpec::new(if hit.index == usize::MAX {
+        ""
+    } else {
+        &hit.version
+    });
+    restore.removing_override = meta.and_then(|m| pushed_override(m, hit));
     for package in doc
         .get_mut("package")
         .and_then(Item::as_array_of_tables_mut)
@@ -3325,6 +3349,21 @@ mod declaration_tests {
 
     /// Run the requirement unwind for six over `lock_text` with `pyproject`.
     fn unwind(pyproject: &str, lock_text: &str) -> Result<String, String> {
+        unwind_with_warning(pyproject, lock_text).map(|(lock, _)| lock)
+    }
+
+    fn unwind_with_warning(
+        pyproject: &str,
+        lock_text: &str,
+    ) -> Result<(String, Option<String>), String> {
+        unwind_at(pyproject, lock_text, 0)
+    }
+
+    fn unwind_at(
+        pyproject: &str,
+        lock_text: &str,
+        index: usize,
+    ) -> Result<(String, Option<String>), String> {
         let mut doc: DocumentMut = lock_text.parse().unwrap();
         let meta = Metadata {
             rel: "pyproject.toml".into(),
@@ -3333,7 +3372,7 @@ mod declaration_tests {
             doc: pyproject.parse().unwrap(),
         };
         let hit = Hit {
-            index: 0,
+            index,
             uuid: UUID.into(),
             name: "six".into(),
             version: "1.16.0".into(),
@@ -3344,8 +3383,8 @@ mod declaration_tests {
             origins: &[],
             bun_lockb: false,
         };
-        restore_requirements(&mut doc, &hit, Some(&meta), &[], &ctx)?;
-        Ok(doc.to_string())
+        let warning = restore_requirements(&mut doc, &hit, Some(&meta), &[], &ctx)?;
+        Ok((doc.to_string(), warning))
     }
 
     const HEAD: &str =
@@ -3411,6 +3450,117 @@ mod declaration_tests {
         .unwrap();
         assert_eq!(specifier.as_deref(), Some(">=1.17"));
         assert!(restore.warning.is_none());
+    }
+
+    #[test]
+    fn undo_keeps_build_constraints_independent_of_the_runtime_release() {
+        let py = format!(
+            "{HEAD}dependencies = [\"six==1.16.0\"]\n[tool.uv]\n\
+             build-constraint-dependencies = [\"six>=1.17\"]\n"
+        );
+        let lock = format!(
+            "{}\n[manifest]\nbuild-constraints = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        let (out, warning) = unwind_with_warning(&py, &lock).unwrap();
+        assert_eq!(warning, None);
+        assert!(
+            out.contains(&format!("build-constraints = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn undo_does_not_use_the_override_it_removes_to_justify_a_release() {
+        let py = format!(
+            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+             override-dependencies = [\n    \"idna==3.7\",\n    {}\n    \"six==1.16.0\",\n]\n",
+            crate::utils::python_script::HOSTED_OVERRIDE_MARK
+        );
+        let text = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+        assert!(!out.contains("overrides"), "{out}");
+        assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+
+        // When no release remains in the lock, only the manifest's
+        // constraint needs to be respelled.
+        let py = py.replace("dependencies = [\"six>=1.17\"]", "dependencies = []")
+            + "constraint-dependencies = [\"six>=1.17\"]\n";
+        let text = format!(
+            "[manifest]\noverrides = [{}]\nconstraints = [{}]\n",
+            six(None),
+            six(None)
+        );
+        let (out, warning) = unwind_at(&py, &text, usize::MAX).unwrap();
+        assert_eq!(warning, None);
+        assert!(!out.contains("overrides"), "{out}");
+        assert!(out.contains(&spec(">=1.17", None)), "{out}");
+    }
+
+    #[test]
+    fn undo_preserves_a_range_superseded_by_a_user_override() {
+        // uv records the original declaration in requires-dist even when
+        // a user's override chooses an otherwise excluded release.
+        let lock = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        for pin in ["==1.16.0", "<1.17"] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+                 override-dependencies = [\"Six{pin}\"]\n"
+            );
+            let (out, warning) = unwind_with_warning(&py, &lock).unwrap();
+            assert_eq!(warning, None);
+            assert!(
+                out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("overrides = [{}]", spec(pin, None))),
+                "{out}"
+            );
+
+            // The override replaces the dependency but uv still enforces
+            // a conflicting constraint against the chosen version.
+            let py = format!("{py}constraint-dependencies = [\"six>=1.18\"]\n");
+            let constrained = format!("{lock}constraints = [{}]\n", six(None));
+            let (_, warning) = unwind_with_warning(&py, &constrained).unwrap();
+            assert!(warning.unwrap().contains("six>=1.18"));
+        }
+
+        // uv replaces the dependency's marker with the override's.
+        let marker = "sys_platform == 'linux'";
+        let py = format!(
+            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+             override-dependencies = [\"six==1.16.0 ; {marker}\"]\n"
+        );
+        let marked = lock.replace(
+            &format!("overrides = [{}]", six(None)),
+            &format!("overrides = [{}]", six(Some(marker))),
+        );
+        let (out, warning) = unwind_with_warning(&py, &marked).unwrap();
+        assert!(out.contains(&spec(">=1.17", None)), "{out}");
+        assert_eq!(warning, None);
+        let changed = py.replace("==1.16.0", "==1.17.0");
+        let (_, warning) = unwind_with_warning(&changed, &marked).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+
+        // An old manifest pin cannot stand in for a removed override.
+        let bare = lock.replace(
+            &format!("overrides = [{}]", six(None)),
+            &format!("overrides = [{}]", spec("==1.16.0", None)),
+        );
+        let no_override = format!("{HEAD}dependencies = [\"six>=1.17\"]\n");
+        let (_, warning) = unwind_with_warning(&no_override, &bare).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
     }
 
     /// #411: the lock's `[manifest] overrides` record of a user's own

@@ -269,6 +269,8 @@ pub(super) enum RequirementsTarget {
         /// an unhashed requirements set) pins its path alone: the sha256 is
         /// empty and the guard checks only the path.
         pin: Option<(String, String)>,
+        /// An existing pin stays in sync even when uv would reject its wheel.
+        wheel_warning: Option<VendorWarning>,
     },
     /// The files route the package to socket-patch's own vendored wheel for
     /// an OLDER patch uuid, and the ledger still holds that entry: re-wire
@@ -276,6 +278,7 @@ pub(super) enum RequirementsTarget {
     /// ([`rewire_requirements`]), carrying the pre-vendor originals over.
     Rewire {
         prev: Box<VendorEntry>,
+        wheel_warning: Option<VendorWarning>,
     },
 }
 
@@ -297,13 +300,19 @@ pub(super) async fn preflight_requirements(
     version: &str,
     record_uuid: &str,
 ) -> Result<RequirementsTarget, (&'static str, String)> {
-    let files = collect_requirements_files(root).await?;
-    for file in &files {
+    let tree = collect_requirements_tree(root).await?;
+    for file in &tree.files {
         if let Some(found) = vendored_uuid_for(&file.content, canon_name) {
-            // A direct wheel is already required. Keep pip installs eligible for updates.
+            // A direct wheel is already required. Warn when uv cannot
+            // install it, while keeping pip installs eligible for updates.
+            let wheel_warning = check_wheel_policy(root, &tree, canon_name)
+                .await
+                .err()
+                .map(|(code, detail)| VendorWarning::new(code, detail));
             if found == record_uuid {
                 return Ok(RequirementsTarget::InSync {
                     pin: wired_pin_in(&file.content, canon_name, record_uuid),
+                    wheel_warning,
                 });
             }
             let refused = |why: &str| {
@@ -322,9 +331,10 @@ pub(super) async fn preflight_requirements(
                     " and the vendor ledger records no wiring for it to carry over",
                 ));
             };
-            return match plan_rewire(&files, &prev, canon_name, version, "", "") {
+            return match plan_rewire(&tree.files, &prev, canon_name, version, "", "") {
                 Ok(_) => Ok(RequirementsTarget::Rewire {
                     prev: Box::new(prev),
+                    wheel_warning,
                 }),
                 Err(why) => Err(refused(&format!(" ({why})"))),
             };
@@ -1204,8 +1214,9 @@ async fn plan_requirements(
     rel_wheel: &str,
     wheel_sha256_hex: &str,
 ) -> Result<Vec<PlannedFile>, (&'static str, String)> {
-    let files = collect_requirements_files(root).await?;
-    refuse_no_binary(root, &files, canon_name).await?;
+    let tree = collect_requirements_tree(root).await?;
+    check_wheel_policy(root, &tree, canon_name).await?;
+    let files = tree.files;
     // pip's hash-checking mode spans the whole install: every reachable
     // file (includes too) decides whether the vendor line is hashed.
     let hashed = files.iter().any(|f| requires_hashes(&f.content));
@@ -1506,24 +1517,38 @@ pub(crate) fn no_binary_options(rel: &str, content: &str) -> Vec<(String, String
     logical_lines(content)
         .into_iter()
         .filter_map(|line| {
-            let code = strip_comment(&line.text).trim();
-            let option = code.strip_prefix("--no-binary")?;
-            let value = option
-                .strip_prefix('=')
-                .or_else(|| option.strip_prefix(char::is_whitespace))?;
-            let words = shlex_split(value)?;
-            Some((rel.to_string(), words.first()?.clone()))
+            let words = shlex_split(strip_comment(&line.text))?;
+            // uv accepts a value-less --no-index before --no-binary on
+            // the same line. Do not treat an option's value as a flag.
+            let mut options = words
+                .iter()
+                .map(String::as_str)
+                .skip_while(|s| *s == "--no-index");
+            let value = match options.next()? {
+                "--no-binary" | "--no-binary=" => options.next()?,
+                option => option.strip_prefix("--no-binary=")?,
+            };
+            Some((rel.to_string(), value.to_string()))
         })
         .collect()
 }
 
-async fn refuse_no_binary(
+pub(crate) fn unreadable_include_warning(name: &str) -> String {
+    format!(
+        "requirements.txt: could not check every -r include for --no-binary settings \
+         affecting {name}. Supply readable local files in the repository. Replace remote \
+         includes with local copies or inline their contents."
+    )
+}
+
+async fn check_wheel_policy(
     root: &Path,
-    files: &[ReqFile],
+    tree: &RequirementsTree,
     name: &str,
 ) -> Result<(), (&'static str, String)> {
     let settings = super::pypi_lock::requirements_uv_settings(root).await;
-    let options: Vec<_> = files
+    let options: Vec<_> = tree
+        .files
         .iter()
         .flat_map(|f| no_binary_options(&f.rel, &f.content))
         .collect();
@@ -1532,15 +1557,39 @@ async fn refuse_no_binary(
     {
         return Err(("pypi_uv_no_binary", why));
     }
+    // pip supports remote includes and installs direct wheel paths.
+    // Only a uv project or a uv-generated input makes an unknown uv
+    // restriction grounds to refuse an otherwise usable pip update.
+    if tree.unreadable_include
+        && (!settings.is_empty()
+            || tree.files.iter().any(|file| {
+                file.content
+                    .trim_start_matches('\u{feff}')
+                    .starts_with("# This file was autogenerated by uv ")
+            }))
+    {
+        return Err((
+            "pypi_requirements_include_unreadable",
+            unreadable_include_warning(name),
+        ));
+    }
     Ok(())
 }
 
+/// A host that chooses paths from filenames alone may not have fetched
+/// an arbitrary -r target. Missing input cannot prove wheels are allowed.
 pub(crate) async fn included_no_binary_options(
     view: crate::vendor::lock_inventory::ProjectView<'_>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut options = Vec::new();
     walk_requirements_tree(view, decode_requirements, |rel, read| {
-        let content = read.map_err(|error| format!("{rel}: {error}"))?;
+        let content = read.map_err(|error| {
+            if rel.contains("://") || has_env_reference(rel) {
+                "remote or unresolved include".to_string()
+            } else {
+                format!("{rel}: {error}")
+            }
+        })?;
         if rel != "requirements.txt" {
             options.extend(no_binary_options(rel, &content));
         }
@@ -1550,13 +1599,26 @@ pub(crate) async fn included_no_binary_options(
     Ok(options)
 }
 
+struct RequirementsTree {
+    files: Vec<ReqFile>,
+    unreadable_include: bool,
+}
+
+/// Probes of existing lines can still inspect the files that were read.
+async fn collect_requirements_files(root: &Path) -> Result<Vec<ReqFile>, (&'static str, String)> {
+    Ok(collect_requirements_tree(root).await?.files)
+}
+
 /// Walk the root `requirements.txt` plus its `-r`/`--requirement` includes
 /// (depth-first, resolved against the INCLUDING file's directory, visited-set
 /// cycle guard). `-c` constraints files are never followed — they may not
 /// introduce requirements, so a pin there is pip's problem, not ours, and we
 /// must never edit them. The root file is always element 0.
-async fn collect_requirements_files(root: &Path) -> Result<Vec<ReqFile>, (&'static str, String)> {
+async fn collect_requirements_tree(
+    root: &Path,
+) -> Result<RequirementsTree, (&'static str, String)> {
     let mut out: Vec<ReqFile> = Vec::new();
+    let mut unreadable_include = false;
     // Strict UTF-8: the planner rewrites these files byte-exact, so a file
     // in another encoding is refused below rather than re-encoded.
     let utf8 = |bytes: Vec<u8>| {
@@ -1602,15 +1664,21 @@ async fn collect_requirements_files(root: &Path) -> Result<Vec<ReqFile>, (&'stat
                  use agent mode (`scan --mode agent` + `socket-patch apply`) instead"
             ),
         )),
-        // A broken include is pip's error to report; vendor just can't see
-        // inside it. Skip.
-        Err(_) => Ok(false),
+        // Keep looking for existing pins. Check for uv restrictions
+        // in the complete set of readable files before wiring.
+        Err(_) => {
+            unreadable_include = true;
+            Ok(false)
+        }
     })
     .await?;
     // Depth-first stack order put the root last among pushes; restore "root
     // first" deterministically.
     out.sort_by_key(|f| f.rel != "requirements.txt");
-    Ok(out)
+    Ok(RequirementsTree {
+        files: out,
+        unreadable_include,
+    })
 }
 
 /// The requirements files a fresh wiring of `canon_name==version` would
@@ -1696,7 +1764,10 @@ pub(crate) async fn requirements_outside_root_names_in(
 /// A root-relative requirements path that stays inside the project root
 /// (not `../…`, not absolute) — the only files the planner may edit.
 pub(crate) fn is_in_root_rel(rel: &str) -> bool {
-    !rel.starts_with("../") && !Path::new(rel).is_absolute()
+    !rel.starts_with("../")
+        && !Path::new(rel).is_absolute()
+        && !rel.contains("://")
+        && !has_env_reference(rel)
 }
 
 /// A requirements file's bytes decoded as pip decodes them
@@ -1731,11 +1802,20 @@ async fn walk_requirements_tree<E>(
         if !visited.insert(rel.clone()) {
             continue;
         }
-        let read = view.read_bytes(&rel).await.and_then(&decode);
+        // A URL or unresolved variable is not a local filename. Never
+        // fetch it, nor let a lookalike path in the checkout stand in.
+        let read = if rel.contains("://") || has_env_reference(&rel) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "nonlocal requirements include",
+            ))
+        } else {
+            view.read_bytes(&rel).await.and_then(&decode)
+        };
         // Parse the includes BEFORE handing the content over (the visitor
         // takes it by value); nothing is pushed unless it asks to descend.
         let includes: Vec<String> = match &read {
-            Ok(content) => requirements_includes(&rel, content),
+            Ok(content) => requirements_includes_in(view, &rel, content),
             Err(_) => Vec::new(),
         };
         if visit(&rel, read)? {
@@ -1751,7 +1831,35 @@ async fn walk_requirements_tree<E>(
 /// (`requirements/../x.txt` → `x.txt`; an escape keeps its `../`). The one
 /// include grammar behind the planner's walk and the lock inventory's.
 pub(crate) fn requirements_includes(rel: &str, content: &str) -> Vec<String> {
-    nested_files(rel, content)
+    requirements_includes_with(rel, content, |name| std::env::var(name).ok())
+}
+
+/// An in-memory project cannot use the scanner's environment as the
+/// installer's environment. Disk and snapshot views follow pip locally.
+fn requirements_env(
+    view: crate::vendor::lock_inventory::ProjectView<'_>,
+) -> fn(&str) -> Option<String> {
+    if view.disk_root().is_some() {
+        |name| std::env::var(name).ok()
+    } else {
+        |_| None
+    }
+}
+
+pub(crate) fn requirements_includes_in(
+    view: crate::vendor::lock_inventory::ProjectView<'_>,
+    rel: &str,
+    content: &str,
+) -> Vec<String> {
+    requirements_includes_with(rel, content, requirements_env(view))
+}
+
+fn requirements_includes_with(
+    rel: &str,
+    content: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    nested_files(rel, content, env)
         .into_iter()
         .filter_map(|nested| match nested {
             NestedFile::Requirements(target) => Some(target),
@@ -1762,8 +1870,12 @@ pub(crate) fn requirements_includes(rel: &str, content: &str) -> Vec<String> {
 
 /// The `-c`/`--constraint` targets of the requirements file `rel`,
 /// resolved as [`requirements_includes`] resolves `-r`.
-fn requirements_constraints(rel: &str, content: &str) -> Vec<String> {
-    nested_files(rel, content)
+fn requirements_constraints(
+    view: crate::vendor::lock_inventory::ProjectView<'_>,
+    rel: &str,
+    content: &str,
+) -> Vec<String> {
+    nested_files(rel, content, requirements_env(view))
         .into_iter()
         .filter_map(|nested| match nested {
             NestedFile::Constraints(target) => Some(target),
@@ -1774,12 +1886,15 @@ fn requirements_constraints(rel: &str, content: &str) -> Vec<String> {
 
 /// The nested files of the requirements file `rel` with `content`, in file
 /// order, each resolved against `rel`'s directory and lexically normalized.
-fn nested_files(rel: &str, content: &str) -> Vec<NestedFile> {
+fn nested_files(rel: &str, content: &str, env: impl Fn(&str) -> Option<String>) -> Vec<NestedFile> {
     let dir = match rel.rfind('/') {
         Some(i) => &rel[..i],
         None => "",
     };
     let resolve = |target: String| {
+        if target.contains("://") || has_env_reference(&target) {
+            return target;
+        }
         let joined = if dir.is_empty() {
             target
         } else {
@@ -1789,7 +1904,7 @@ fn nested_files(rel: &str, content: &str) -> Vec<NestedFile> {
     };
     logical_lines(content)
         .iter()
-        .filter_map(|ll| nested_file(&ll.text))
+        .filter_map(|ll| nested_file_with(&ll.text, &env))
         .map(|nested| match nested {
             NestedFile::Requirements(target) => NestedFile::Requirements(resolve(target)),
             NestedFile::Constraints(target) => NestedFile::Constraints(resolve(target)),
@@ -1888,7 +2003,7 @@ pub(crate) async fn constraint_readers_in(
         let Ok(content) = decode_requirements(bytes) else {
             continue;
         };
-        for target in requirements_constraints(&rel, &content) {
+        for target in requirements_constraints(view, &rel, &content) {
             if target != rel && targets.contains(&target) {
                 let reader = ConstraintReader {
                     reader: rel.clone(),
@@ -1917,11 +2032,6 @@ pub(crate) const CONSTRAINT_LINK_REMEDY: &str =
 #[cfg(test)]
 fn include_target(text: &str) -> Option<String> {
     include_target_with(text, |name| std::env::var(name).ok())
-}
-
-/// [`nested_file_with`] over the process environment.
-fn nested_file(text: &str) -> Option<NestedFile> {
-    nested_file_with(text, |name| std::env::var(name).ok())
 }
 
 /// The long options pip's requirements-file parser knows that take a
@@ -2080,6 +2190,59 @@ mod tests {
     use crate::vendor::state::VendorArtifact;
 
     #[tokio::test]
+    async fn requirements_missing_and_remote_includes_block_a_new_wheel_for_uv() {
+        for path in ["missing.txt", "https://example.test/rules.txt"] {
+            let content = format!("-r {path}\nsix==1.16.0\n");
+            let pip = write_root(&content).await;
+            assert!(matches!(
+                preflight_requirements(pip.path(), "six", "1.16.0", UUID).await,
+                Ok(RequirementsTarget::Fresh)
+            ));
+            wire_requirements(pip.path(), "six", "1.16.0", REL_WHEEL, SHA)
+                .await
+                .unwrap();
+
+            let tmp = write_root(&content).await;
+            std::fs::write(tmp.path().join("uv.toml"), "[pip]\n").unwrap();
+            assert!(matches!(
+                preflight_requirements(tmp.path(), "six", "1.16.0", UUID).await,
+                Err(("pypi_requirements_include_unreadable", _))
+            ));
+            let err = wire_requirements(tmp.path(), "six", "1.16.0", REL_WHEEL, SHA)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, "pypi_requirements_include_unreadable");
+            assert!(err.1.contains("remote"));
+            assert_eq!(read_root(tmp.path()).await, content);
+
+            let generated = write_root(&format!(
+                "# This file was autogenerated by uv via the following command:\n{content}"
+            ))
+            .await;
+            assert!(matches!(
+                preflight_requirements(generated.path(), "six", "1.16.0", UUID).await,
+                Err(("pypi_requirements_include_unreadable", _))
+            ));
+        }
+    }
+
+    #[test]
+    fn memory_requirements_paths_are_independent_of_the_scanner_environment() {
+        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
+        let project = MemoryProject::new();
+        let view = ProjectView::Memory(&project);
+        let root = "requirements.txt";
+        assert_eq!(
+            requirements_includes_in(view, root, "-r ${PATH}/dev.in"),
+            ["${PATH}/dev.in"]
+        );
+        assert_eq!(
+            requirements_constraints(view, root, "-c ${PATH}/dev.in"),
+            ["${PATH}/dev.in"]
+        );
+    }
+
+    #[tokio::test]
     async fn requirements_no_binary_preserves_existing_pip_wheel_updates() {
         let tmp = write_root("six==1.16.0\n").await;
         let root = tmp.path();
@@ -2095,7 +2258,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             preflight_requirements(root, "six", "1.16.0", UUID).await,
-            Ok(RequirementsTarget::InSync { .. })
+            Ok(RequirementsTarget::InSync { wheel_warning: Some(w), .. }) if w.code == "pypi_uv_no_binary"
         ));
         let newer = REL_WHEEL.replace(UUID, OTHER_UUID);
         rewire_requirements(root, &entry_for(records), "six", "1.16.0", &newer, SHA)
@@ -3033,7 +3196,7 @@ mod tests {
             // Still read back as our line for this patch, pinning the path.
             assert!(matches!(
                 preflight_requirements(tmp.path(), "six", "1.16.0", UUID).await,
-                Ok(RequirementsTarget::InSync { pin: Some((path, sha)) })
+                Ok(RequirementsTarget::InSync { pin: Some((path, sha)), wheel_warning: None })
                     if path == REL_WHEEL && sha.is_empty()
             ));
             let outcome = revert_requirements(&entry_for(wiring), tmp.path(), false).await;
@@ -3967,7 +4130,7 @@ mod tests {
                 assert!(
                     matches!(
                         preflight_requirements(tmp.path(), "six", "1.16.0", UUID).await,
-                        Ok(RequirementsTarget::InSync { pin: Some((path, _)) })
+                        Ok(RequirementsTarget::InSync { pin: Some((path, _)), wheel_warning: None })
                             if path == REL_WHEEL
                     ),
                     "{original:?} {edit}"

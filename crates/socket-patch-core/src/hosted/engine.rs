@@ -1911,9 +1911,16 @@ pub async fn read_candidate_files_in(
         .any(|path| path == "uv.lock" || crate::utils::python_lock::is_script_lock_name(path));
     // `uv pip` reads options from included files even when the package
     // being patched is pinned directly in the root requirements file.
-    if let Some(text) = out.files.get(PYPI_REQUIREMENTS) {
-        if !crate::vendor::pypi_requirements::requirements_includes(PYPI_REQUIREMENTS, text)
-            .is_empty()
+    let requirements = out.files.contains_key(PYPI_REQUIREMENTS)
+        && candidates.iter().any(|c| c.dep.ecosystem == "pypi");
+    if requirements {
+        let text = &out.files[PYPI_REQUIREMENTS];
+        if !crate::vendor::pypi_requirements::requirements_includes_in(
+            *view,
+            PYPI_REQUIREMENTS,
+            text,
+        )
+        .is_empty()
         {
             use crate::patch::redirect::requirements::{INCLUDED_NO_BINARY, UNREADABLE_INCLUDE};
             match crate::vendor::pypi_requirements::included_no_binary_options(*view).await {
@@ -1930,9 +1937,11 @@ pub async fn read_candidate_files_in(
             }
         }
     }
-    let uv_pip_lane = out.files.keys().any(|path| {
-        path == PYPI_REQUIREMENTS || crate::utils::python_lock::is_pep751_lock_name(path)
-    });
+    let uv_pip_lane = requirements
+        || out
+            .files
+            .keys()
+            .any(|path| crate::utils::python_lock::is_pep751_lock_name(path));
     if uv_lane || uv_pip_lane {
         let rel = crate::utils::python_script::UV_TOML;
         if let Some(text) = read_advisory(view, unreadable, rel).await {

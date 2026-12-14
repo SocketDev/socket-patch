@@ -1237,12 +1237,17 @@ async fn pypi_prelude<'p>(
                     match preflight_requirements(project_root, &canon_name, version, &record.uuid)
                         .await
                     {
-                        Ok(RequirementsTarget::InSync { pin }) => {
+                        Ok(RequirementsTarget::InSync { pin, wheel_warning }) => {
+                            warnings.extend(wheel_warning);
                             wired_pin = pin;
                             WiringPlan::InSync
                         }
                         Ok(RequirementsTarget::Fresh) => WiringPlan::Requirements,
-                        Ok(RequirementsTarget::Rewire { prev }) => {
+                        Ok(RequirementsTarget::Rewire {
+                            prev,
+                            wheel_warning,
+                        }) => {
+                            warnings.extend(wheel_warning);
                             WiringPlan::RequirementsRewire(prev)
                         }
                         Err((code, detail)) => return Err(refused(code, detail)),
@@ -5708,6 +5713,30 @@ wheels = [
             !w2.iter().any(|w| w.code == "vendor_artifact_rebuilt"),
             "intact wheel must not claim a rebuild: {w2:?}"
         );
+
+        // Existing pip installs can use a direct wheel. Warn about uv's
+        // policy without treating a byte-identical re-run as a failed edit.
+        let settings = fx.root.join("uv.toml");
+        tokio::fs::write(&settings, "no-binary = true\n")
+            .await
+            .unwrap();
+        let VendorOutcome::Done {
+            result,
+            entry,
+            warnings,
+        } = vendor_one().await
+        else {
+            panic!("existing vendor line should remain in sync");
+        };
+        assert!(result.success && entry.is_none(), "{:?}", result.error);
+        assert!(warnings.iter().any(|w| w.code == "pypi_uv_no_binary"));
+        assert_eq!(
+            tokio::fs::read_to_string(fx.root.join("requirements.txt"))
+                .await
+                .unwrap(),
+            wired
+        );
+        tokio::fs::remove_file(settings).await.unwrap();
 
         // Deleted wheel: artifact-only rebuild, wiring untouched.
         let uuid_dir = fx.root.join(format!(".socket/vendor/pypi/{UUID}"));

@@ -299,12 +299,27 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   refuses fresh wiring if the project's uv settings or a `--no-binary`
   line in the file or a `-r` include cover the package. Hosted mode reports
   `redirect_requirements_no_binary` and vendored mode reports
-  `pypi_uv_no_binary`. uv 0.11.32 still rejects the wheel if a later line
+  `pypi_uv_no_binary`. uv 0.11.19 and 0.11.32 still reject the wheel if a later line
   says `--no-binary :none:`. pip accepts direct wheel paths here, so
-  existing vendored paths remain eligible for updates. A settings file
-  outside the checkout does not by itself identify a pip project as a uv
-  project. If a `-r` include is unreadable or missing from an in-memory
-  scan, hosted mode skips the pin with `redirect_requirements_include_unreadable`.
+  existing vendored paths remain eligible for updates with a warning.
+  Hosted mode keeps an existing URL confirmed if its integrity and URL
+  match the current patch. A settings file outside the checkout does
+  not by itself identify a pip project as a uv project.
+  With uv 0.11.19, `--no-index --no-binary six` blocks a wheel, while
+  `--pre --no-binary six` and `--index-url https://example.invalid/simple --no-binary six`
+  permit it. Two `--no-binary` flags on one line cause a parse error, as
+  does `--no-binary ${PKG}` even when `PKG` is set. In `[pip]` or `[tool.uv.pip]`,
+  `no-binary` takes a list. Only the top-level uv setting takes a boolean.
+- Hosted mode skips new references when it cannot read a `-r` include
+  (`redirect_requirements_include_unreadable`). For in-memory scans,
+  supply the referenced files, including nested includes. The selector
+  sees filenames only. It cannot infer arbitrary includes, and the scan
+  never resolves `-r` or `-c` paths from the host environment. Vendored
+  mode refuses fresh wiring in this case if the project has uv settings
+  or a uv-generated requirements file (`pypi_requirements_include_unreadable`).
+  A pip project can still use a remote include. The scanner never fetches
+  remote files. To make those settings visible, provide local copies or
+  inline the contents.
 - Native projects and scripts resolving multiple versions of the same package
   are refused when a global uv source would replace another version. Supporting
   those cases requires marker-specific source mappings. Standalone PEP 751
@@ -359,7 +374,10 @@ declaration (`uv add "six>=1.16"`) leaves uv.lock unchanged. Revert then
 restores the `requires-dist`, `requires-dev` and `[manifest] constraints`
 entries with the current specifier if it admits the restored release.
 When a user override determines the resolved release, uv keeps the original
-dependency range alongside the override. Revert preserves both. The same
+dependency range alongside the override. Revert preserves both, including
+when the override replaces a dependency's marker. Runtime constraints
+still apply, while `build-constraint-dependencies` applies in isolated
+build environments and may select another release. The same
 rules apply to the `[manifest]` entries in PEP 723 script locks. If the new
 requirement excludes that release, revert restores the recorded specifier.
 Hosted rollback and newly promoted direct dependencies have no recorded
