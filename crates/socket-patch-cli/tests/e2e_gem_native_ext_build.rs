@@ -3027,7 +3027,9 @@ fn precompiled_copy_under_both_records(
     (tmp, proj, gem_dir, ruby, installed)
 }
 
+#[cfg(unix)]
 const OWN_PATCHED_33: &str = "\x7fELF patched for 3.3";
+#[cfg(unix)]
 const OWN_PATCHED_34: &str = "\x7fELF patched for 3.4";
 
 /// What the ruby gem's record lists beside the C source: the three shapes
@@ -3056,6 +3058,104 @@ fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 4] {
             vec![changed, ruby_file],
         ),
     ]
+}
+
+/// The source patch changed a Ruby file but added no build input. A
+/// binary-only repair must not discard the backup and leave that file behind.
+#[cfg(unix)]
+#[test]
+fn a_platform_only_or_missing_original_rollback_preserves_the_entire_source_build() {
+    let ruby_file = [(
+        "lib/sp_native.rb",
+        Some(LIB_RB),
+        "require \"sp_native/sp_native\"\n# patched\n",
+    )];
+    let (_tmp, proj, _gem_dir, ruby, _) =
+        precompiled_copy_under_both_records(&ruby_file, "no added input");
+    let built = walk_files(&proj.join("vendor"));
+    let platform = format!("{PURL}?platform=x86_64-linux");
+    let (code, stdout, stderr) =
+        ruby.run(&proj, &["rollback", &platform, "--json", "--offline"], &[]);
+    assert_ne!(code, 0, "platform only: {stdout} {stderr}");
+    assert_tree(
+        &proj.join("vendor"),
+        &built,
+        "a platform-only rollback leaves the source build alone",
+    );
+    let original = proj
+        .join(".socket/blobs")
+        .join(git_sha256(LIB_RB.as_bytes()));
+    std::fs::remove_file(&original).unwrap();
+    for command in ["apply", "rollback"] {
+        for preview in [true, false] {
+            let mut args = vec![command, "--json", "--offline"];
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_ne!(code, 0, "{args:?}: {stdout} {stderr}");
+            assert_tree(&proj.join("vendor"), &built, "the complete build is kept");
+        }
+    }
+    std::fs::write(original, LIB_RB).unwrap();
+    let (code, stdout, stderr) = ruby.run(&proj, &["apply", "--json", "--offline"], &[]);
+    assert_eq!(code, 0, "restored original: {stdout} {stderr}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_needs() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for command in ["apply", "rollback"] {
+        let mock = MockServer::start().await;
+        let hash = git_sha256(LIB_RB.as_bytes());
+        Mock::given(method("GET"))
+            .and(path(format!("/patch/blob/{hash}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(LIB_RB.as_bytes()))
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let source_only = [(
+            "lib/sp_native.rb",
+            Some(LIB_RB),
+            "require \"sp_native/sp_native\"\n# patched\n",
+        )];
+        let (_tmp, proj, gem_dir, ruby, _) =
+            precompiled_copy_under_both_records(&source_only, command);
+        let original = proj.join(".socket/blobs").join(&hash);
+        std::fs::remove_file(&original).unwrap();
+        let built = walk_files(&proj.join("vendor"));
+        let uri = mock.uri();
+        for preview in [true, false] {
+            let mut args = vec![command, "--json", "--proxy-url", uri.as_str()];
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+            if preview {
+                assert_tree(
+                    &proj.join("vendor"),
+                    &built,
+                    "preview leaves the source build alone",
+                );
+            }
+            if preview || command == "apply" {
+                assert!(!original.exists(), "the download is staged");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(gem_dir.join("lib/sp_native.rb")).unwrap(),
+            LIB_RB
+        );
+        let requests = mock.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")));
+    }
 }
 
 /// A precompiled copy patched through the ruby gem's record holds a build

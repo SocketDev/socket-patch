@@ -1475,11 +1475,17 @@ from a verified before blob. The manifest retains the source record for other co
 Rolling back both records also undoes the source build. Rolling back only the platform
 record leaves the other record's build alone.
 
-The source marker must identify the source record and match the installed binaries. A
-backup used to identify a platform does not authorize replacing a locally edited binary.
-Each original binary the platform record lists must match a hash the record accepts.
-Rollback requires the original hash. The remaining files must pass a dry run and all
-blobs needed for the operation must be present and intact.
+The build marker identifies the source record by the patched hashes of its native inputs,
+even when both an unqualified gem and an explicit `?platform=ruby` record exist. The marker
+must match the installed binaries before either command can put them back. A missing or
+unreadable marker leaves unknown binary contents alone, even with a verified backup.
+Each backed-up binary the platform record lists must match a hash the record accepts.
+Rollback requires the original hash. Other libraries return to their shipped contents.
+
+The remaining files must pass a dry run. Both commands fetch any missing original blobs
+needed to undo the source patch when online. Apply keeps its downloads in a temporary
+directory. If an original is unavailable or damaged, the source build and its backup stay
+in place. Neither command falls back to restoring just the binaries.
 
 A dry run previews these writes. An interrupted restore reports
 `native_extension_restore_failed`. If the build cannot be restored, save local changes

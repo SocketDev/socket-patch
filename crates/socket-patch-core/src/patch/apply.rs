@@ -839,8 +839,12 @@ async fn variant_installed_at(
                 && variants.len() > 1
                 && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
             {
-                if let Some(ruby) =
-                    crate::patch::gem_ext::RubyRecord::beside(key, variants.iter().copied())
+                if let Some(ruby) = crate::patch::gem_ext::RubyRecord::for_graft(
+                    pkg_path,
+                    key,
+                    variants.iter().copied(),
+                )
+                .await
                 {
                     if ruby.matches_graft(pkg_path, key, files, &verify).await {
                         return true;
