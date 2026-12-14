@@ -4895,7 +4895,7 @@ fn respell_earlier_route(
     options: &RewriteOptions<'_>,
 ) -> Respelled {
     use crate::formats::pnpm::named_registries::{is_current_alias, Address, Owned};
-    use crate::formats::pnpm::registry_alias::{AliasPin, OverrideLock, Pinned};
+    use crate::formats::pnpm::registry_alias::{may_key_route, AliasPin, OverrideLock, Pinned};
     use crate::formats::pnpm::PnpmLock;
 
     let mut out = Respelled::default();
@@ -4910,18 +4910,14 @@ fn respell_earlier_route(
     let owned = Owned::of(Some(&workspace), &|origin| {
         is_patch_server(origin, overrides, options)
     });
-    let governing: Vec<String> = governing_pnpm_locks(files, member_lock_keys, rush_lock_keys)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    for key in governing {
-        let Some(text) = files.get(&key).cloned() else {
+    for key in governing_pnpm_locks(files, member_lock_keys, rush_lock_keys) {
+        let Some(text) = files.get(key) else {
             continue;
         };
-        if pnpm_lock_version_major(&text) != Some(9) {
+        if !may_key_route(text) || pnpm_lock_version_major(text) != Some(9) {
             continue;
         }
-        let Ok(mut lock) = OverrideLock::parse(&text, &owned) else {
+        let Ok(mut lock) = OverrideLock::parse(text, &owned) else {
             continue;
         };
         let earlier: Vec<_> = lock
@@ -4932,7 +4928,7 @@ fn respell_earlier_route(
         if earlier.is_empty() {
             continue;
         }
-        let parsed = PnpmLock::parse(&text);
+        let parsed = PnpmLock::parse(text);
         let respell = |lock: &mut OverrideLock| -> Option<Vec<FileEdit>> {
             let mut edits = Vec::new();
             for pin in &earlier {
@@ -4948,7 +4944,7 @@ fn respell_earlier_route(
                 // directory is named after.
                 let patch = Address::parse(&tarball[..=tarball.rfind('/')?])?;
                 let alias = owned.name_for(&patch.uuid, &BTreeSet::new())?;
-                let pinned = lock.pin(&AliasPin {
+                let pinned = lock.pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias: &alias,
@@ -4957,7 +4953,7 @@ fn respell_earlier_route(
                 });
                 if let Pinned::Rewritten { from } = pinned.ok()? {
                     edits.push(FileEdit {
-                        path: key.clone(),
+                        path: key.to_string(),
                         kind: REDIRECT_PNPM_REGISTRY_ALIAS_EDIT_KIND.into(),
                         action: "rewritten".into(),
                         key: Some(pin.key()),
@@ -4976,8 +4972,8 @@ fn respell_earlier_route(
             continue;
         };
         if let Some(respelled) = lock.render() {
-            files.insert(key.clone(), respelled);
-            out.keys.push(key);
+            files.insert(key.to_string(), respelled);
+            out.keys.push(key.to_string());
             out.edits.extend(edits);
         }
     }
@@ -5279,11 +5275,11 @@ fn pnpm_route(
     let governing = governing_pnpm_locks(files, member_lock_keys, rush_lock_keys);
     let is_v9 = |text: &String| pnpm_lock_version_major(text).is_some_and(|major| major >= 9);
     // Every governing lock as the rewriters left it.
-    let texts: Vec<(&str, String)> = governing
+    let texts: Vec<(&str, &str)> = governing
         .iter()
         .filter_map(|key| {
             let text = rewrite.files.get(*key).or_else(|| files.get(*key))?;
-            Some((*key, text.clone()))
+            Some((*key, text.as_str()))
         })
         .collect();
     if texts.is_empty() {
@@ -5454,7 +5450,7 @@ fn hold_routed_releases(
     governing: &[&str],
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Vec<String> {
-    use crate::formats::pnpm::registry_alias::{AliasPin, OverrideLock, Pinned};
+    use crate::formats::pnpm::registry_alias::{may_key_route, AliasPin, OverrideLock, Pinned};
     use crate::formats::pnpm::PnpmLock;
 
     let mut held: BTreeSet<String> = BTreeSet::new();
@@ -5462,6 +5458,9 @@ fn hold_routed_releases(
         let (Some(before), Some(after)) = (files.get(*key), rewrite.files.get(*key)) else {
             continue;
         };
+        if !may_key_route(after) {
+            continue;
+        }
         let Ok(mut lock) = OverrideLock::parse(after, owned) else {
             continue;
         };
@@ -5576,7 +5575,7 @@ struct Routed {
 #[allow(clippy::too_many_arguments)]
 fn pnpm_registry_route(
     view: &ProjectView<'_>,
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     workspace: &std::io::Result<Option<String>>,
     symlinked: bool,
     owned: &crate::formats::pnpm::named_registries::Owned,
@@ -5773,7 +5772,7 @@ fn pnpm_registry_route(
             };
             let release = route.key();
             let pinned = lock
-                .pin(&AliasPin {
+                .pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias,
@@ -5941,7 +5940,7 @@ fn routed_build_approvals<'a>(
 /// the dependent locked on such a release may move to the patched one when
 /// pnpm next resolves.
 fn also_locked_in_range(
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     routed: &[crate::formats::pnpm::named_registries::HostedOverride],
 ) -> Vec<(String, String, Vec<String>)> {
     use crate::formats::pnpm::{pnpm_registry_key, range_admits, PnpmDocument, PnpmLock};
@@ -6143,22 +6142,19 @@ fn workspace_without_route(
 /// file as they are, since half of the route would not install.
 fn pnpm_unroute(
     view: &ProjectView<'_>,
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     existing: Option<&str>,
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Option<Result<Cleaned, String>> {
     use crate::formats::pnpm::named_registries;
-    use crate::formats::pnpm::registry_alias::{manifest_specifier, names_a_route, OverrideLock};
+    use crate::formats::pnpm::registry_alias::{manifest_specifier, OverrideLock};
 
-    let mut locks: Vec<(&str, OverrideLock)> = Vec::new();
+    let mut locks = Vec::new();
     for (key, text) in texts {
-        match OverrideLock::parse(text, owned) {
-            Ok(lock) => locks.push((*key, lock)),
-            // A lock these edits cannot read may still key a release by a
-            // registry of ours: with the route gone from the workspace
-            // file beside it, it would not install.
-            Err(why) if names_a_route(text) => return Some(Err(format!("{key} {why}"))),
-            Err(_) => {}
+        match OverrideLock::for_cleanup(text, owned) {
+            Ok(Some(lock)) => locks.push((*key, lock)),
+            Ok(None) => {}
+            Err(why) => return Some(Err(format!("{key} {why}"))),
         }
     }
     let routed = locks.iter().any(|(_, lock)| lock.holds_route());
@@ -6220,46 +6216,36 @@ fn pnpm_unroute(
 /// is gone (`existing` is `None`). A release a lock still routes keeps its
 /// override and its registry as they are.
 pub(crate) fn pnpm_prune(
-    texts: &[(&str, String)],
+    texts: &[(&str, impl AsRef<str>)],
     existing: Option<&str>,
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Option<Cleaned> {
     use crate::formats::pnpm::named_registries::HostedOverride;
-    use crate::formats::pnpm::registry_alias::{names_a_route, OverrideLock};
+    use crate::formats::pnpm::registry_alias::OverrideLock;
 
-    // A lock these edits cannot read may still key a release by a registry
-    // of ours, or record an override of ours: everything stays.
-    let unread = |text: &String| OverrideLock::parse(text, owned).is_err() && names_a_route(text);
-    if texts.iter().any(|(_, text)| unread(text)) {
-        return None;
+    let mut locks = Vec::new();
+    for (key, text) in texts {
+        if let Some(lock) = OverrideLock::for_cleanup(text.as_ref(), owned).ok()? {
+            locks.push((*key, lock));
+        }
     }
-    let mut locks: Vec<(&str, OverrideLock)> = texts
-        .iter()
-        .filter_map(|(key, text)| Some((*key, OverrideLock::parse(text, owned).ok()?)))
-        .collect();
     let routed: BTreeSet<HostedOverride> =
         locks.iter().flat_map(|(_, lock)| lock.aliased()).collect();
     let routed: Vec<HostedOverride> = routed.into_iter().collect();
-    let stale = |pin: &HostedOverride| !routed.iter().any(|kept| kept.key() == pin.key());
+    let keep = routed.iter().map(HostedOverride::key).collect();
     let workspace = existing.and_then(|text| workspace_without_route(text, owned, &routed));
-    let orphaned = workspace.is_some()
-        || locks
-            .iter()
-            .any(|(_, lock)| lock.routed_overrides().iter().any(stale));
-    if !orphaned {
-        return None;
-    }
+    let mut changed = Vec::new();
     let mut lock_edits = Vec::new();
-    for (key, lock) in &mut locks {
+    for (key, mut lock) in locks {
         let before = lock.overrides();
-        lock.prune_overrides(&|pin| !stale(pin));
-        lock_edits.extend(lock_override_edits(key, &before, &lock.overrides()));
+        lock.prune_overrides(&keep);
+        if let Some(text) = lock.render() {
+            changed.push((key.to_string(), text));
+            lock_edits.extend(lock_override_edits(key, &before, &lock.overrides()));
+        }
     }
-    Some(Cleaned {
-        locks: locks
-            .into_iter()
-            .filter_map(|(key, lock)| Some((key.to_string(), lock.render()?)))
-            .collect(),
+    (workspace.is_some() || !changed.is_empty()).then_some(Cleaned {
+        locks: changed,
         lock_edits,
         workspace,
     })
@@ -12167,6 +12153,30 @@ snapshots:
         .await;
     }
 
+    #[tokio::test]
+    async fn a_late_importer_refusal_discards_every_legacy_alias_rename() {
+        let legacy = |text: String| {
+            text.replace(IS_NUMBER_ALIAS, &format!("socket-patch-{IS_NUMBER_UUID}"))
+                .replace(LEFT_PAD_ALIAS, &format!("socket-patch-{FIXTURE_UUID}"))
+        };
+        let lock = legacy(two_package_routed_lock());
+        let mut project = pnpm12_project(&lock);
+        project.insert_text(PNPM_WORKSPACE_REL, legacy(two_package_routed_workspace()));
+        let grants = [is_number_candidate(true), left_pad_registry_candidate()];
+        let converted = registry_rewrite(&project, &grants).await;
+        assert_eq!(
+            lock_of(&converted),
+            Some(two_package_routed_lock().as_str())
+        );
+
+        // is-number moves first. Only the second rename lacks a specifier.
+        let missing = format!("        specifier: socket-patch-{FIXTURE_UUID}:1.3.0\n");
+        project.insert_text("pnpm-lock.yaml", lock.replace(&missing, ""));
+        let refused = registry_rewrite(&project, &grants).await;
+        assert_eq!(lock_of(&refused), None);
+        assert!(edits_of(&refused, "pnpm-lock.yaml").is_empty());
+    }
+
     /// A registry per patch named by the whole UUID, with the override
     /// value `<alias>:<version>` and the lock keyed by that registry.
     #[tokio::test]
@@ -12536,6 +12546,23 @@ snapshots:
                 "{why}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_registry_refusal_discards_the_whole_lock_edit() {
+        let lock = TWO_PACKAGE_V9_LOCK.replace("specifier: 1.3.0", "specifier: latest");
+        let root = pnpm12_project(&lock);
+        let plain =
+            registry_rewrite(&root, &[is_number_candidate(false), left_pad_candidate()]).await;
+        let routed = registry_rewrite(
+            &root,
+            &[is_number_candidate(true), left_pad_registry_candidate()],
+        )
+        .await;
+        assert!(!routed.pnpm_named_registries);
+        assert!(pnpm_trust_detail(&routed).contains("`latest`"));
+        assert_eq!(routed.rewrite.files, plain.rewrite.files);
+        assert_eq!(routed.rewrite.edits, plain.rewrite.edits);
     }
 
     /// Patched packages are routed through the registry only for a project

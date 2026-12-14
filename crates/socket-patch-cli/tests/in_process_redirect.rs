@@ -6408,6 +6408,52 @@ async fn pnpm_rollback_keeps_tarball_under_workspace_include_tarball_url() {
     assert_eq!(pnpm_pin_and_rollback(tmp.path(), &server), pristine);
 }
 
+/// Peer variants separated by another package are restored in lock order.
+#[tokio::test]
+#[serial]
+async fn pnpm_rollback_restores_separated_peer_resolutions_in_lock_order() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+    mock_view(&server).await;
+    mock_npm_registry(&server, "sha512-UPSTREAMupstream==", None).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_pnpm_project(tmp.path());
+    let path = tmp.path().join("pnpm-lock.yaml");
+    let pristine = format!(
+        "lockfileVersion: '6.0'
+
+dependencies:
+  {NAME}:
+    specifier: {VERSION}
+    version: {VERSION}(react@18.2.0)
+
+packages:
+  /{NAME}@{VERSION}(react@18.2.0):
+    resolution:
+      integrity: sha512-UPSTREAMupstream==
+    dev: false
+
+  /react@18.2.0:
+    resolution: {{integrity: sha512-UNTOUCHED==}}
+
+  /{NAME}@{VERSION}(react@17.0.2):
+    resolution: {{integrity: sha512-UPSTREAMupstream==}}
+    dev: true
+"
+    )
+    .replace('\n', "\r\n");
+    std::fs::write(&path, &pristine).unwrap();
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    let pinned = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(pinned.matches("patch.test").count(), 2, "{pinned}");
+    let (code, env) = rollback_json(tmp.path(), &server);
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), pristine);
+}
+
 /// pnpm 11+ records a config dependency bare in the env lockfile document
 /// even under `lockfileIncludeTarballUrl`, so a rollback of a pin in both
 /// documents gives the project entry its `tarball:` back and leaves the env
