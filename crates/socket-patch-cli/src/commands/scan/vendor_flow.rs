@@ -708,6 +708,16 @@ fn ledger_key_for(state: &VendorState, purl: &str) -> Option<String> {
     socket_patch_core::vendor::state::lookup_entry_kv(&state.entries, purl).map(|(k, _)| k.clone())
 }
 
+/// A failed restore needs a retry. Keep the JSON warning and ensure a
+/// silent human run still explains its nonzero exit status.
+fn handoff_failure(common: &GlobalArgs, env: &mut Envelope, detail: String) {
+    env.mark_partial_failure();
+    if common.silent && !common.json {
+        eprintln!("Error: {detail}");
+    }
+    push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, detail);
+}
+
 /// Migrate a project vendored by an older, manifest-mode CLI. For the purls
 /// THIS run vendored (`records`, in-sync `already_vendored` skips included):
 /// (1) a legacy entry in sync at a record's uuid is upgraded in place
@@ -822,11 +832,9 @@ async fn migrate_legacy_manifest_records(
                 .await;
                 match restored {
                     Err(why) => {
-                        env.mark_partial_failure();
-                        push_run_warning(
-                            env,
+                        handoff_failure(
                             common,
-                            VENDOR_MANIFEST_MIGRATION_FAILED,
+                            env,
                             format!(
                                 "Kept the earlier manifest record for {k} after vendoring: {why}"
                             ),
@@ -835,20 +843,7 @@ async fn migrate_legacy_manifest_records(
                     }
                     Ok(Some(restored)) => {
                         restored_copy = true;
-                        if common.json {
-                            let note = restored.note(&entry.base_purl, false);
-                            push_run_warning(
-                                env,
-                                common,
-                                crate::commands::cargo_cache_restore::RESTORED,
-                                note.detail,
-                            );
-                        } else if !common.silent {
-                            println!("{}", restored.line(&entry.base_purl, false));
-                        }
-                        for warning in restored.advisories {
-                            push_run_warning(env, common, warning.code, warning.detail);
-                        }
+                        restored.report_handoff(common, env, &entry.base_purl);
                     }
                     Ok(None) => {}
                 }
@@ -874,19 +869,16 @@ async fn migrate_legacy_manifest_records(
             ),
         ),
         Err(e) => {
+            let detail = format!(
+                "could not rewrite {} after moving {} to the vendor ledger: {e}",
+                manifest_path.display(),
+                dropped.join(", ")
+            );
             if restored_copy {
-                env.mark_partial_failure();
+                handoff_failure(common, env, detail);
+            } else {
+                push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, detail);
             }
-            push_run_warning(
-                env,
-                common,
-                VENDOR_MANIFEST_MIGRATION_FAILED,
-                format!(
-                    "could not rewrite {} after moving {} to the vendor ledger: {e}",
-                    manifest_path.display(),
-                    dropped.join(", ")
-                ),
-            )
         }
     }
 }
@@ -1463,6 +1455,33 @@ mod migration_tests {
         env.warnings.iter().map(|w| w.code.as_str()).collect()
     }
 
+    /// Do not change the parent process's environment or inspect the user's cache.
+    fn isolated_cargo_home(test: &str, error: Option<&str>) -> Option<std::path::PathBuf> {
+        const CHILD: &str = "SOCKET_PATCH_CARGO_MIGRATION_TEST";
+        if let Some(home) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("CARGO_HOME").as_ref(), Some(&home));
+            return Some(home.into());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let name = format!("commands::scan::vendor_flow::migration_tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, home.path())
+            .env("CARGO_HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        if let Some(detail) = error {
+            assert!(stderr.contains(detail), "{stdout}{stderr}");
+        }
+        None
+    }
+
     /// Cargo can still build from the registry copy patched by the old
     /// manifest. Keep that record until the before-blob can be restored.
     #[tokio::test]
@@ -1471,40 +1490,22 @@ mod migration_tests {
         use socket_patch_core::manifest::schema::PatchFileInfo;
         use std::fs;
 
-        // Isolate CARGO_HOME from other tests and the user's cache.
-        const CHILD: &str = "SOCKET_PATCH_CARGO_MIGRATION_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let name = concat!(
-                "commands::scan::vendor_flow::migration_tests::",
-                "restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy"
-            );
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
-                .env(CHILD, home.path())
-                .env("CARGO_HOME", home.path())
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let Some(home) = isolated_cargo_home(
+            "restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy",
+            None,
+        ) else {
             return;
-        }
-        let home = std::env::var_os(CHILD).unwrap();
-        assert_eq!(std::env::var_os("CARGO_HOME").as_ref(), Some(&home));
-        let cached =
-            Path::new(&home).join("registry/src/index.crates.io-1949cf8c6b5b557f/fixture-1.0.0");
+        };
+        let cached = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/fixture-1.0.0");
         fs::create_dir_all(&cached).unwrap();
         let package = "[package]\nname='fixture'\nversion='1.0.0'\n";
         fs::write(cached.join("Cargo.toml"), package).unwrap();
         let file = cached.join("lib.rs");
         fs::write(&file, b"patched").unwrap();
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(&home).unwrap();
         let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut args = common(root);
         args.offline = true;
@@ -1522,7 +1523,7 @@ mod migration_tests {
         // No project marker is needed for an existing patch. A hosted
         // registry is not a copy of the original, even when its bytes match.
         fs::remove_file(root.join("Cargo.toml")).unwrap();
-        let hosted = Path::new(&home).join("registry/src/other-registry/fixture-1.0.0");
+        let hosted = home.join("registry/src/other-registry/fixture-1.0.0");
         fs::create_dir_all(hosted.parent().unwrap()).unwrap();
         fs::rename(&cached, &hosted).unwrap();
         let client = crate::args::RunApiClient::new();
@@ -1547,28 +1548,82 @@ mod migration_tests {
             .files
             .insert("missing.rs".into(), mixed.files["lib.rs"].clone());
         for dry in [true, false] {
-            assert!(restore(&args, CRATE, &mixed, dry, &client).await.is_err());
+            let why = restore(&args, CRATE, &mixed, dry, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains("missing.rs") && why.contains("move the affected cache copy aside"),
+                "{why}"
+            );
             assert_eq!(fs::read(&file).unwrap(), b"patched");
         }
+        let unknown = cached.join("missing.rs");
+        fs::write(&unknown, b"local edit").unwrap();
+        assert!(restore(&args, CRATE, &mixed, false, &client).await.is_err());
+        assert_eq!(fs::read(&unknown).unwrap(), b"local edit");
+        assert_eq!(fs::read(&file).unwrap(), b"patched");
         fs::rename(cached.join("Cargo.toml"), cached.join("saved")).unwrap();
-        assert!(restore(&args, CRATE, &previous, true, &client)
+        let why = restore(&args, CRATE, &previous, true, &client)
             .await
-            .is_err());
+            .err()
+            .unwrap();
+        assert!(why.contains("Cargo.toml") && why.contains("retry"), "{why}");
         fs::rename(cached.join("saved"), cached.join("Cargo.toml")).unwrap();
+
+        #[cfg(unix)]
+        for path in [cached.as_path(), cached.parent().unwrap()] {
+            let saved = path.with_file_name("saved");
+            fs::rename(path, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, path).unwrap();
+            let why = restore(&args, CRATE, &previous, false, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains(&path.display().to_string()) && why.contains("retry"),
+                "{why}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), b"patched");
+            fs::remove_file(path).unwrap();
+            fs::rename(saved, path).unwrap();
+        }
+
+        // Config above the checkout cannot identify a directory source.
+        // It must not hide a patched copy in the independent registry cache.
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::write(
+            home.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='outside'\n",
+        )
+        .unwrap();
+        assert!(socket_patch_core::vendor::cargo_config::config_above_repo(root).is_some());
+        let outside = home.join("outside/fixture");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Cargo.toml"), package).unwrap();
+        fs::write(outside.join("lib.rs"), b"patched").unwrap();
 
         assert!(restore(&args, CRATE, &previous, false, &client)
             .await
             .unwrap()
             .is_some());
         assert_eq!(fs::read(file).unwrap(), b"original");
+        assert_eq!(fs::read(outside.join("lib.rs")).unwrap(), b"patched");
     }
 
     #[tokio::test]
     async fn cargo_handoff_keeps_qualified_record_until_restore_succeeds() {
         use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
         use socket_patch_core::manifest::schema::PatchFileInfo;
-        let tmp = tempfile::tempdir().unwrap();
+        let Some(home) = isolated_cargo_home(
+            "cargo_handoff_keeps_qualified_record_until_restore_succeeds",
+            Some("Error: Kept the earlier manifest record for pkg:cargo/qa-handoff@1.0.0"),
+        ) else {
+            return;
+        };
+        let tmp = tempfile::tempdir_in(&home).unwrap();
         let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
         let base = "pkg:cargo/qa-handoff@1.0.0";
         let qualified = format!("{base}?artifact_id=x");
         let mut e = entry(UUID, true, Some(record(UUID)));
@@ -1615,7 +1670,7 @@ mod migration_tests {
         let records = [(base.to_string(), record(UUID))].into();
         let mut args = common(root);
         args.offline = true;
-        args.json = true;
+        args.json = false;
         let client = crate::args::RunApiClient::new();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
         migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
@@ -1634,6 +1689,12 @@ mod migration_tests {
                 .uuid,
             OTHER_UUID
         );
+        assert!(env
+            .warnings
+            .iter()
+            .any(|w| w.detail.contains("Cargo directory source")
+                && !w.detail.contains("move the affected cache copy")));
+        args.json = true;
         std::fs::create_dir_all(root.join(".socket/blobs")).unwrap();
         std::fs::write(
             root.join(".socket/blobs").join(hash(b"original")),
@@ -1647,6 +1708,17 @@ mod migration_tests {
             "{:?}",
             env.warnings
         );
+        let restored = env
+            .warnings
+            .iter()
+            .find(|w| w.code == "cargo_cache_copy_restored")
+            .unwrap();
+        assert!(
+            restored.detail.contains("Cargo directory source"),
+            "{}",
+            restored.detail
+        );
+        assert!(!restored.detail.contains("registry cache"));
         assert_eq!(std::fs::read(file).unwrap(), b"original");
         assert!(read_manifest(&manifest_path)
             .await

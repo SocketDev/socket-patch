@@ -53,7 +53,7 @@ impl CargoCrawler {
         let reject_link = |path: &Path| {
             Error::new(
                 ErrorKind::InvalidInput,
-                format!("cannot restore through linked crate {}", path.display()),
+                format!("cannot restore through linked crate {}. Replace the link with the crate directory and retry", path.display()),
             )
         };
         if let Some(pkg) = found {
@@ -67,12 +67,28 @@ impl CargoCrawler {
         for path in [root.join(format!("{name}-{version}")), root.join(name)] {
             match tokio::fs::symlink_metadata(&path).await {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(Error::new(
+                        e.kind(),
+                        format!("{}: {e}. Restore access and retry", path.display()),
+                    ))
+                }
                 Ok(meta) if meta.is_symlink() => return Err(reject_link(&path)),
                 Ok(meta) if !meta.is_dir() => continue,
                 Ok(_) => {}
             }
-            crate::utils::fs::read_regular_to_string(&path.join("Cargo.toml")).await?;
+            let manifest = path.join("Cargo.toml");
+            crate::utils::fs::read_regular_to_string(&manifest)
+                .await
+                .map_err(|e| {
+                    Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot read {}: {e}. Restore the crate manifest and retry",
+                            manifest.display()
+                        ),
+                    )
+                })?;
         }
         Ok(None)
     }

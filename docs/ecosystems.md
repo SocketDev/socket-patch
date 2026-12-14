@@ -4103,12 +4103,17 @@ attesting the patch.
 Nothing deletes a crate from the cache when the project stops using it, so the
 patch record stays the only way to restore that copy. `scan --mode vendored` moves the
 record to the vendor ledger when the patch is unchanged. When vendoring a different
-patch for the same crate, it restores the old cache copy before dropping the older
-manifest record (`cargo_cache_copy_restored`). If that fails, the old record stays
-alongside the new vendored patch so you can retry. A hosted registry's unpacked
-copy is left alone. `rollback`, `remove`
-and `vendor --revert` restore that copy before they undo the vendored patch
-(`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
+patch for the same crate, `scan` and `get` restore the matching copy before dropping
+the old record (`cargo_cache_copy_restored`). If the old record lives only in the
+vendor ledger, a failed restore blocks the upgrade. If the manifest still owns
+the patch, a failed restore keeps that record alongside the new vendored patch
+for a retry.
+
+The restore checks crates.io caches and the project's configured `cargo vendor`
+directory. A config above the checkout prevents directory lookup. Copies in
+other registries stay untouched. `rollback`, `remove` and `vendor --revert` restore
+matching copies before undoing the vendored patch, unless the manifest still
+records that same patch. They download the original files when `.socket/blobs`
 no longer holds them. When the files can't be had (`--offline`, or the patch API is
 unreachable) the undo fails and leaves the vendored patch in place: run it again
 online. `scan --prune` / `--sync` keep the record of a crate the lock no longer

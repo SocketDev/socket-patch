@@ -2,21 +2,21 @@
 //! original files before the crate's vendored state is undone (#2658).
 //!
 //! Agent mode patches a crate in cargo's shared registry cache
-//! (`$CARGO_HOME/registry/src`). Vendoring the crate afterwards moves the
-//! patch record from the manifest to the vendor ledger entry and never
-//! touches that copy, and cargo never unpacks the crate again. Once the
+//! (`$CARGO_HOME/registry/src`). Vendoring the same patch moves its record
+//! from the manifest to the ledger and leaves that copy in place. Once the
 //! entry is gone nothing records the patch, while every project on the
 //! machine that builds the crate from the registry still compiles it. So
-//! the entry's record restores the copy first.
+//! the record restores the copy before replacement or undo.
 //!
-//! The rules are those of `rollback`'s in-place restore of a Cargo record:
-//! check the crates.io indexes and a configured directory source. Only a copy that
+//! Check crates.io indexes and a configured directory source. A ledger
+//! record cannot identify a mirror by its cache directory, so never fall
+//! back to a different registry just because it is the only one. Only a copy that
 //! holds the record's patched bytes is written, and a before-blob that is
 //! not in `.socket/blobs` is downloaded. The bytes are the whole test: a
 //! copy another project's agent run patched with the same patch is restored
 //! too, as that project's own `rollback` would restore it for this one.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use socket_patch_core::api::blob_fetcher::fetch_blobs_by_hash;
@@ -37,13 +37,44 @@ pub(crate) const RESTORED: &str = "cargo_cache_copy_restored";
 /// The same on a dry run: the copy a wet unwind would restore.
 pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 
+#[derive(Clone, Copy)]
+enum Source {
+    Registry,
+    Directory,
+    Prefix,
+}
+
+struct CargoCopy {
+    path: PathBuf,
+    source: Source,
+}
+
+impl CargoCopy {
+    fn location(&self) -> String {
+        let source = match self.source {
+            Source::Registry => "cargo's registry cache",
+            Source::Directory => "the Cargo directory source",
+            Source::Prefix => "the supplied Cargo source",
+        };
+        format!("{source} ({})", self.path.display())
+    }
+}
+
+fn remedy(copies: &[CargoCopy]) -> &'static str {
+    if copies.iter().all(|c| matches!(c.source, Source::Registry)) {
+        "Fix the problem and retry, or save any local changes and move the affected cache copy aside. Cargo unpacks it again on the next build."
+    } else {
+        "Save any local changes, restore the affected files from the original source and retry."
+    }
+}
+
 /// What [`restore`] restored, or on a dry run would restore.
 #[derive(Default)]
 pub(crate) struct Restored {
     /// Files put back on their original bytes, over every copy.
     files: usize,
     /// The copies written.
-    copies: Vec<PathBuf>,
+    copies: Vec<CargoCopy>,
     /// Warnings from file restoration and compiled crate invalidation.
     pub(crate) advisories: Vec<VendorWarning>,
     /// Integrity files resynced by the rollback engine.
@@ -51,12 +82,26 @@ pub(crate) struct Restored {
 }
 
 impl Restored {
-    fn copies(&self) -> String {
-        let shown: Vec<String> = self
-            .copies
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
+    /// Scan and get carry both kinds of Cargo handoff on the same channel.
+    pub(crate) fn report_handoff(
+        self,
+        common: &GlobalArgs,
+        env: &mut crate::json_envelope::Envelope,
+        purl: &str,
+    ) {
+        use crate::commands::scan::push_run_warning;
+        if common.json {
+            push_run_warning(env, common, RESTORED, self.note(purl, false).detail);
+        } else if !common.silent {
+            println!("{}", self.line(purl, false));
+        }
+        for warning in self.advisories {
+            push_run_warning(env, common, warning.code, warning.detail);
+        }
+    }
+
+    pub(crate) fn copies(&self) -> String {
+        let shown: Vec<String> = self.copies.iter().map(CargoCopy::location).collect();
         let mut summary = shown.join(", ");
         if !self.sidecars.is_empty() {
             summary.push_str(&format!("; resynced {}", self.sidecars.join(", ")));
@@ -75,8 +120,7 @@ impl Restored {
     /// What a human run prints after its own line for the entry.
     pub(crate) fn line(&self, purl: &str, dry_run: bool) -> String {
         format!(
-            "{} the original {} of {purl} in cargo's registry cache ({}): that copy {} the \
-             patched {}",
+            "{} the original {} of {purl} in {}: that copy {} the patched {}",
             if dry_run { "Would restore" } else { "Restored" },
             self.files(),
             self.copies(),
@@ -95,8 +139,7 @@ impl Restored {
         VendorWarning::new(
             code,
             format!(
-                "{purl}: {verb} the original {} of the copy in cargo's registry cache ({}), \
-                 which {} the patched {}",
+                "{purl}: {verb} the original {} in {}, which {} the patched {}",
                 self.files(),
                 self.copies(),
                 if dry_run { "holds" } else { "held" },
@@ -109,62 +152,65 @@ impl Restored {
 /// An undo can outlive Cargo.toml or Cargo.lock. Always check the registry,
 /// including when a configured directory source now shadows the cache.
 /// Do not treat a failed listing as proof that no copy exists.
-async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec<PathBuf>> {
+async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec<CargoCopy>> {
     use socket_patch_core::crawlers::CargoCrawler;
     use socket_patch_core::utils::cargo_home::cargo_home;
     use std::io::{Error, ErrorKind};
     let crawler = CargoCrawler::new();
-    let mut roots = Vec::new();
+    let mut roots = BTreeMap::new();
     if let Some(prefix) = &common.global_prefix {
-        roots.push(prefix.clone());
+        roots.insert(prefix.clone(), Source::Prefix);
     } else {
-        if !common.global {
-            if let Some(reason) =
-                socket_patch_core::vendor::cargo_config::config_above_repo(&common.cwd)
-            {
-                return Err(Error::other(reason));
-            }
+        // An outside config makes the directory-source chain uncertain.
+        // The crates.io cache is independent of that chain.
+        if !common.global
+            && socket_patch_core::vendor::cargo_config::config_above_repo(&common.cwd).is_none()
+        {
             if let Some(source) = crawler.directory_source(&common.cwd).await {
-                roots.push(source);
+                roots.insert(source, Source::Directory);
             }
         }
-        let home = cargo_home().ok_or_else(|| Error::other("cannot locate Cargo home"))?;
+        let home = cargo_home().ok_or_else(|| {
+            Error::other(
+                "cannot locate Cargo home. Set CARGO_HOME to the Cargo home directory and retry",
+            )
+        })?;
         let src = home.join("registry/src");
+        let unreadable = |e: std::io::Error| {
+            Error::other(format!(
+                "cannot list {}: {e}. Restore access to this registry directory and retry",
+                src.display()
+            ))
+        };
         match tokio::fs::read_dir(&src).await {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(unreadable(e)),
             Ok(mut indexes) => {
-                while let Some(index) = indexes.next_entry().await? {
+                while let Some(index) = indexes.next_entry().await.map_err(unreadable)? {
                     let path = index.path();
                     if is_crates_io_index(&path) {
-                        if !index.file_type().await?.is_dir() {
+                        if !index.file_type().await.map_err(unreadable)?.is_dir() {
                             return Err(Error::other(format!(
-                                "expected a registry directory at {}",
+                                "expected a registry directory at {}. Replace the link or file with the registry directory and retry",
                                 path.display()
                             )));
                         }
-                        roots.push(path);
+                        roots.entry(path).or_insert(Source::Registry);
                     }
                 }
             }
         }
     }
-    roots.sort();
-    roots.dedup();
     let mut copies = Vec::new();
-    for root in roots {
-        if let Some(copy) = crawler
-            .recorded_copy(&root, purl)
-            .await
-            .map_err(|e| Error::other(format!("{}: {e}", root.display())))?
-        {
-            copies.push(copy);
+    for (root, source) in roots {
+        if let Some(path) = crawler.recorded_copy(&root, purl).await? {
+            copies.push(CargoCopy { path, source });
         }
     }
     Ok(copies)
 }
 
-/// Restore every registry cache copy of the crate `purl` that holds the
+/// Restore every identified copy of the crate `purl` that holds the
 /// patched bytes of `record`.
 ///
 /// `Ok(None)` when no copy holds them: the crate is not unpacked, or its
@@ -199,7 +245,7 @@ pub(crate) async fn restore(
         let mut patched = 0;
         let mut blocked = None;
         for (file, info) in &record.files {
-            let verified = verify_file_rollback(&copy, file, info, &blobs).await;
+            let verified = verify_file_rollback(&copy.path, file, info, &blobs).await;
             match verified.status {
                 VerifyRollbackStatus::Ready => patched += 1,
                 // Reported before the file is compared with the patched
@@ -224,7 +270,7 @@ pub(crate) async fn restore(
                 VerifyRollbackStatus::NotFound if !verified.is_absent() => {
                     return Err(format!(
                         "cannot check {file} in {} for {purl}: {}",
-                        copy.display(),
+                        copy.location(),
                         verified.message.unwrap_or_default()
                     ));
                 }
@@ -236,7 +282,11 @@ pub(crate) async fn restore(
         }
         if patched > 0 {
             if let Some(file) = blocked {
-                return Err(format!("the copy of {purl} in {} still carries the patch but cannot be restored because {file} is missing or holds different bytes", copy.display()));
+                return Err(format!(
+                    "the copy of {purl} in {} still carries the patch's bytes in some files but cannot be restored because {file} is missing or holds different bytes. {}",
+                    copy.location(),
+                    remedy(std::slice::from_ref(&copy)),
+                ));
             }
             restored.files += patched;
             restored.copies.push(copy);
@@ -246,12 +296,11 @@ pub(crate) async fn restore(
         return Ok(None);
     }
 
+    let advice = remedy(&restored.copies);
     let unrestored_copies = |copies: &str, why: &str| {
         format!(
-            "the copy of {purl} in cargo's registry cache ({copies}) still carries the patch \
-             and could not be restored: {why}. Fix \
-             that and run this again, or delete the copy: cargo unpacks the crate again on \
-             the next build"
+            "the copy of {purl} in {copies} still carries the patch \
+             and could not be restored: {why}. {advice}"
         )
     };
     let all_copies = restored.copies();
@@ -309,7 +358,7 @@ pub(crate) async fn restore(
             let result = rollback_package_patch(
                 common.read_scope(),
                 purl,
-                copy,
+                &copy.path,
                 &record.files,
                 &blobs,
                 false,
@@ -322,10 +371,10 @@ pub(crate) async fn restore(
                 }
                 let earlier: Vec<String> = restored.copies[..done]
                     .iter()
-                    .map(|p| p.display().to_string())
+                    .map(CargoCopy::location)
                     .collect();
                 return Err(unrestored_copies(
-                    &copy.display().to_string(),
+                    &copy.location(),
                     &format!(
                         "{why}; the copies already restored to their original files: {}",
                         earlier.join(", ")
@@ -335,7 +384,7 @@ pub(crate) async fn restore(
             let mut advise = |message: String| {
                 restored.advisories.push(VendorWarning::new(
                     "cargo_cache_restore_advisory",
-                    format!("{purl} ({}): {message}", copy.display()),
+                    format!("{purl} in {}: {message}", copy.location()),
                 ));
             };
             if let Some(message) = result.error {

@@ -449,7 +449,7 @@ impl<'a> VendoredBackend<'a> {
     /// copy is restored, and one that is patched is an `Err`). `Err` when
     /// a patched copy could not be restored: nothing of the entry may be
     /// undone then. A dry run writes nothing.
-    async fn restore_cargo_cache_copy(
+    pub(super) async fn restore_cargo_cache_copy(
         &self,
         entry: &socket_patch_core::vendor::VendorEntry,
         opts: RevertOpts,
@@ -491,10 +491,11 @@ impl<'a> VendoredBackend<'a> {
             // that is patched.
             None => match restore(&self.common, purl, record, true, api_client).await? {
                 None => Ok(None),
-                Some(_) => Err(format!(
-                    "the copy of {purl} in cargo's registry cache still carries the patch, \
+                Some(patched) => Err(format!(
+                    "the copy of {purl} in {} still carries the patch, \
                      and {} cannot be read to tell whether agent mode still records it; the \
                      vendored state was left untouched",
+                    patched.copies(),
                     self.common.resolved_manifest_path().display()
                 )),
             },

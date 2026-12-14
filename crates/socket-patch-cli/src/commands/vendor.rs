@@ -4539,6 +4539,7 @@ pub(crate) async fn vendor_records_reusing(
             .then(|| GroupCommit::begin(&common.cwd))
     });
     let mut stale_artifacts: Vec<StaleArtifact> = Vec::new();
+    let mut cargo_records = None;
     // The source of a superseded install (see [`probe_miss`]).
     let uninstalled = common.cwd.join(UNINSTALLED_REL);
     for package in candidate_groups(&all_packages, &variant_groups) {
@@ -4976,6 +4977,51 @@ pub(crate) async fn vendor_records_reusing(
                             if let Some(undo) = takeover_undo.take() {
                                 undo.abandon(group.as_ref());
                             }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // A same-UUID takeover left the old agent patch on disk and
+            // moved its only record into the detached ledger. Restore it
+            // before dispatch can replace the wiring and that exact key.
+            // A record still owned by the manifest migrates after success.
+            if detached
+                && eject.is_none()
+                && !common.dry_run
+                && takeover_undo.is_none()
+                && Ecosystem::from_purl(candidate) == Some(Ecosystem::Cargo)
+            {
+                if let Some(previous) = state
+                    .entries
+                    .get(candidate)
+                    .filter(|entry| entry.detached && entry.uuid != record.uuid)
+                {
+                    let restored = crate::ecosystem_dispatch::boxed(|| async {
+                        let client = crate::args::RunApiClient::new_with(
+                            service.and_then(|config| config.client.clone()),
+                        );
+                        VendoredBackend::new(common, service)
+                            .restore_cargo_cache_copy(
+                                previous,
+                                RevertOpts::new(false),
+                                &mut cargo_records,
+                                &client,
+                            )
+                            .await
+                    })
+                    .await;
+                    match restored {
+                        Ok(Some(copy)) => copy.report_handoff(common, env, &previous.base_purl),
+                        Ok(None) => {}
+                        Err(detail) => {
+                            has_errors = true;
+                            env.record(
+                                PatchEvent::new(PatchAction::Failed, candidate.clone())
+                                    .with_error("cargo_cache_restore_failed", detail.clone()),
+                            );
+                            report_vendor_failure(common, candidate, &detail);
                             continue;
                         }
                     }

@@ -288,7 +288,9 @@ async fn mount_patch_mocks(
     prebuilt_common::mount_download(
         server,
         purl,
-        UUID_V,
+        // Hosted-mode scenarios also offer UUID_V for the return to
+        // vendored mode. A vendored-only run can select a newer UUID.
+        if uuid == UUID_H { UUID_V } else { uuid },
         &format!("{DEP}-{version}.crate"),
         crate_bytes,
     )
@@ -1691,6 +1693,76 @@ async fn agent_then_vendored_takeover_undo_restores_the_cache_copy() {
             "{tag}: a sibling project must not link the patch's marker: {stderr}"
         );
     }
+}
+
+/// A same-UUID takeover moves the only record into the ledger. A later
+/// scan must restore that record's bytes before replacing its UUID.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_upgrade_restores_the_agent_copy_from_the_detached_ledger() {
+    const NEXT: &str = "923a6925-ec1d-4a1b-8c2d-0123456789ab";
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((proj, home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+        return;
+    };
+    let purl = format!("pkg:cargo/{DEP}@{version}");
+    let server = MockServer::start().await;
+    let (orig, patched) =
+        agent_then_vendored_takeover(&tmp, &proj, &home, &version, &crate_dir, &server).await;
+    let lib = crate_dir.join("src/lib.rs");
+    let before = proj.join(".socket/blobs").join(git_sha256(&orig));
+    std::fs::remove_file(&before).unwrap();
+    let next: Vec<u8> = [orig.as_slice(), b"\n// newer patch\n"].concat();
+    let bytes = build_patched_crate(&tmp.path().join("next"), &crate_dir, &version, &next);
+    let replacement = MockServer::start().await;
+    mount_patch_mocks(&replacement, NEXT, &purl, &version, &bytes, &orig, &next).await;
+    let uri = replacement.uri();
+    let scan = |flag| {
+        run_socket(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "vendored",
+                "--yes",
+                flag,
+                "--api-url",
+                &uri,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &uri,
+            ],
+            &home,
+        )
+    };
+    let ledger = ".socket/vendor/state.json";
+    let saved = read(&proj, ledger);
+    let lock = read(&proj, "Cargo.lock");
+    let manifest = read(&proj, "Cargo.toml");
+    let (code, stdout, stderr) = scan("--silent");
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("still carries the patch"),
+        "{stdout}{stderr}"
+    );
+    let (code, stdout, stderr) = scan("--json");
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("cargo_cache_restore_failed"), "{stdout}");
+    assert_eq!(read(&proj, ledger), saved);
+    assert_eq!(read(&proj, "Cargo.lock"), lock);
+    assert_eq!(read(&proj, "Cargo.toml"), manifest);
+    assert_eq!(std::fs::read(&lib).unwrap(), patched);
+
+    std::fs::write(before, &orig).unwrap();
+    let (code, stdout, stderr) = scan("--json");
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("cargo_cache_copy_restored"), "{stdout}");
+    let state: serde_json::Value = serde_json::from_str(&read(&proj, ledger)).unwrap();
+    assert_eq!(state["entries"][&purl]["uuid"], NEXT);
+    assert_eq!(std::fs::read(&lib).unwrap(), orig);
+    assert!(!read(&proj, ".socket/manifest.json").contains(&purl));
 }
 
 /// The undo of a vendored crate judges the cache copy by its bytes: one
