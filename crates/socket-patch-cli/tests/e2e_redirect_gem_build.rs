@@ -3275,7 +3275,11 @@ async fn unwind_after_superseding_rescan(command: &str) {
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
 async fn gem_hosted_unwind_removes_an_added_line_a_linter_fix_edited() {
     for command in ["rollback", "remove"] {
-        for edit in [AddedLineEdit::DisableDirective, AddedLineEdit::Wrapped] {
+        for edit in [
+            AddedLineEdit::DisableDirective,
+            AddedLineEdit::Wrapped,
+            AddedLineEdit::EarlyMarker,
+        ] {
             unwind_edited_added_line(command, edit).await;
         }
     }
@@ -3288,6 +3292,8 @@ enum AddedLineEdit {
     /// The call requoted and wrapped after an argument, as `rubocop -a`
     /// leaves it.
     Wrapped,
+    /// Wrapped by hand, with the marker on the first line.
+    EarlyMarker,
 }
 
 async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
@@ -3372,8 +3378,12 @@ async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
         AddedLineEdit::Wrapped => format!(
             "gem '{TRANSITIVE}', '1.0.0',\n    source: '{url}',\n    require: false {marker}\n"
         ),
+        AddedLineEdit::EarlyMarker => {
+            format!("gem '{TRANSITIVE}', '1.0.0', {marker}\n    source: '{url}', require: false\n")
+        }
     };
-    std::fs::write(&gemfile_path, scanned.replace(&added, &edited_line)).unwrap();
+    let edited = scanned.replace(&added, &edited_line);
+    std::fs::write(&gemfile_path, &edited).unwrap();
 
     // Bundler takes the edited pair as it is committed.
     let hosted_lock = std::fs::read_to_string(&lock_path).unwrap();
@@ -3392,7 +3402,7 @@ async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
 
     let upstream = format!("{api}/upstream");
     let cwd = fx.proj.to_str().expect("utf8 tmp path");
-    let unwind = |purl: &str| {
+    let request = |purl: &str| {
         let mut argv = vec![command, purl, "--json", "--cwd", cwd];
         if command == "remove" {
             argv.push("--yes");
@@ -3407,14 +3417,48 @@ async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
             "--patch-server-url",
             &api,
         ]);
-        let (code, stdout, stderr) =
-            run_socket_env(&fx.proj, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+        run_socket_env(&fx.proj, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)])
+    };
+
+    // A displaced marker could belong to a direct declaration. A label
+    // with the value on the next line would leave that value behind.
+    // A second statement after the call belongs to the user. In every
+    // case, the manifest and lock must both stay put.
+    let ambiguous = match edit {
+        AddedLineEdit::DisableDirective => added.replace(
+            marker,
+            &format!("# rubocop:disable Layout/LineLength {marker}"),
+        ),
+        AddedLineEdit::Wrapped => format!(
+            "gem '{TRANSITIVE}', '1.0.0',\n    source: '{url}', require: {marker}\n    false\n"
+        ),
+        AddedLineEdit::EarlyMarker => {
+            edited_line.replace("require: false", "require: false; puts 'keep'")
+        }
+    };
+    let ambiguous = scanned.replace(&added, &ambiguous);
+    std::fs::write(&gemfile_path, &ambiguous).unwrap();
+    let tiny = format!("pkg:gem/{TRANSITIVE}@1.0.0");
+    let (code, stdout, stderr) = request(&tiny);
+    let refusal = if command == "remove" {
+        "hosted_revert_failed"
+    } else {
+        "hosted_restore_refused"
+    };
+    assert_eq!(code, 1, "{what}: {stdout}\n{stderr}");
+    assert!(stdout.contains(refusal), "{what}: {stdout}\n{stderr}");
+    assert_eq!(std::fs::read_to_string(&gemfile_path).unwrap(), ambiguous);
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), hosted_lock);
+
+    std::fs::write(&gemfile_path, &edited).unwrap();
+    let unwind = |purl: &str| {
+        let (code, stdout, stderr) = request(purl);
         assert_eq!(code, 0, "{what}: {purl}: {stdout}\nstderr:\n{stderr}");
     };
 
     // The transitive gem alone: its line and its DEPENDENCIES entry go, and
     // the direct gem's pin stays.
-    unwind(&format!("pkg:gem/{TRANSITIVE}@1.0.0"));
+    unwind(&tiny);
     let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
     let lock = std::fs::read_to_string(&lock_path).unwrap();
     assert!(

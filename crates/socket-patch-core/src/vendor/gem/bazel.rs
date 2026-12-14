@@ -758,10 +758,10 @@ pub(super) async fn revert(
             };
             let gemfile = match gemfile.contains(&source) {
                 true => unwire_gemfile(gemfile, &name, &source),
-                false => Some(gemfile.clone()),
+                false => Ok(gemfile.clone()),
             };
             match (lock, gemfile) {
-                (Some(lock), Some(gemfile)) => {
+                (Some(lock), Ok(gemfile)) => {
                     for (file, text) in [(GEMFILE_LOCK, lock), (GEMFILE, gemfile)] {
                         if let Ok(Some(file)) = files.text(file).await {
                             file.set(text);
@@ -772,6 +772,10 @@ pub(super) async fn revert(
                     let left = run_blocking(move || entry_left(&dir, &key, &sum)).await;
                     outcome.warnings.extend(left);
                 }
+                (_, Err(why)) => outcome.warnings.push(VendorWarning::new(
+                    "vendor_lock_entry_drifted",
+                    format!("{GEMFILE} and {GEMFILE_LOCK} left unchanged for {name}. {why}"),
+                )),
                 _ => outcome.warnings.push(VendorWarning::new(
                     "vendor_lock_entry_drifted",
                     format!(
@@ -828,19 +832,19 @@ fn entry_left(project: &Path, key: &str, sha256: &str) -> Option<VendorWarning> 
 
 /// `gemfile` without the source `source` of the gem `name`: the option
 /// goes from the one declaration that carries it, or the whole line where
-/// the pair added it. `None` unless exactly one declaration carries it.
-fn unwire_gemfile(gemfile: &str, name: &str, source: &str) -> Option<String> {
+/// the pair added it. Exactly one declaration must carry it.
+fn unwire_gemfile(gemfile: &str, name: &str, source: &str) -> Result<String, &'static str> {
     let decls = declarations::declarations(gemfile);
-    let ours = |decl: &&declarations::Declaration| {
-        decl.source().is_some_and(|(_, url)| url == Some(source))
+    let mut ours = decls.of(name).filter_map(|decl| {
+        let (arg, url) = decl.source()?;
+        (url == Some(source)).then_some((decl, arg))
+    });
+    let (Some((decl, arg)), None) = (ours.next(), ours.next()) else {
+        return Err("Expected exactly one declaration using the vendored source");
     };
-    let mut ours = decls.of(name).filter(ours);
-    let (decl, None) = (ours.next()?, ours.next()) else {
-        return None;
-    };
-    Some(match declarations::is_added_line(gemfile, decl) {
+    Ok(match declarations::is_added_line(gemfile, decl)? {
         true => declarations::without_added_line(gemfile, decl),
-        false => declarations::without_arg(gemfile, decl.source()?.0),
+        false => declarations::without_arg(gemfile, arg),
     })
 }
 
@@ -1343,6 +1347,38 @@ ruby.bundle_fetch(name = "bundle", gemfile = "//:Gemfile", gemfile_lock = "//:Ge
                 !root.join(".socket/vendor").exists(),
                 "{name}: the gem is left"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_added_line_keeps_the_bazel_pair_and_archive_intact() {
+        let (_tmp, root) = checkout(MODULE, &[]);
+        let entry = wire(&root, "zeitwerk", "2.6.0", UUID);
+        let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        let (gemfile, wired) = (read(GEMFILE), read(GEMFILE_LOCK));
+        let marker = declarations::ADDED_LINE_MARKER;
+        for edited in [
+            gemfile.replace(
+                marker,
+                &format!("# rubocop:disable Layout/LineLength {marker}"),
+            ),
+            gemfile
+                .replace("require: false", "require:")
+                .replace(marker, &format!("{marker}\n  false")),
+        ] {
+            assert_ne!(edited, gemfile);
+            fs::write(root.join(GEMFILE), &edited).unwrap();
+            let outcome = reverted(&entry, &root).await;
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "vendor_lock_entry_drifted" && w.detail.contains("retry")),
+                "{outcome:?}"
+            );
+            assert_eq!(read(GEMFILE), edited);
+            assert_eq!(read(GEMFILE_LOCK), wired);
+            assert!(root.join(".socket/vendor/gem").join(UUID).exists());
         }
     }
 

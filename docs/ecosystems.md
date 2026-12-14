@@ -5395,6 +5395,9 @@ gem "nokogiri", "1.13.6", source: "https://patch.socket.dev/patch-registry/gem/<
 before the line was there; the gems that depend on it load it as they always did. The line is in
 the default group, so `bundle install` installs the gem in every environment, including one that
 leaves out the group of the only gem that depends on it.
+If the new line would fall after `__END__` or inside an unfinished comment or literal, the
+scan skips that gem and leaves both files alone. Move the data to a separate file or close
+the comment or literal before trying again.
 
 **The lock.** The lock is edited to what Bundler itself writes for that Gemfile, so the pair
 installs under frozen and deployment mode (`BUNDLE_FROZEN=true`, `bundle install --deployment`,
@@ -5538,8 +5541,12 @@ restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF l
 An added line is recognized by its `# added by socket-patch (transitive dependency)` comment, so
 it is still removed whole after a formatter has wrapped the call over several lines or a linter
 directive follows the comment (`… (transitive dependency) # rubocop:disable Layout/LineLength`).
-Keep that comment on a line of the call: without it the line reads as a declaration of your own,
-and the undo takes only its `source:` option off.
+Keep the marker at the start of a comment on one of the call's lines. If the marker is
+damaged, moves later in a comment or sits on a line of its own immediately above or below
+the call, the undo refuses that gem. It also refuses a marked call that shares a line with
+other code or whose end it cannot find. Restore the original call and marker, then retry.
+Without a marker, the undo removes only the `source:` option. Separate linter comments above
+and below the call stay in the file along with any blank line before them.
 
 **Projects pinned by socket-patch 5.0 or 5.1.** Those releases replaced the declaration with a
 `source "<url>" do … end` block that declares the exact version. Such a pin keeps working: a

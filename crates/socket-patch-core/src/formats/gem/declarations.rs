@@ -87,6 +87,7 @@ pub(crate) struct Declaration {
     /// Why the call cannot be edited in place; `None` when an argument can
     /// be appended at [`Self::args_end`].
     pub(crate) problem: Option<String>,
+    marker: Marker,
 }
 
 impl Declaration {
@@ -182,6 +183,8 @@ impl Declaration {
 /// Every `gem` call of a manifest.
 #[derive(Debug, Default)]
 pub(crate) struct Declarations {
+    /// Whether an added line at EOF would be outside Ruby code.
+    pub(crate) non_code_tail: bool,
     /// The calls naming their gem with a plain string literal, in file
     /// order.
     pub(crate) literal: Vec<Declaration>,
@@ -211,8 +214,11 @@ const BREAKERS: [&str; 17] = [
 
 /// Read every `gem` call of `text` (see the module docs).
 pub(crate) fn declarations(text: &str) -> Declarations {
-    let masked = masked_source(text);
-    let mut out = Declarations::default();
+    let (masked, non_code_tail) = super::ruby::masked_source_with_tail(text);
+    let mut out = Declarations {
+        non_code_tail,
+        ..Default::default()
+    };
     // A `gem` word inside a call already read (`gem "x", require: gem`) is
     // part of that call.
     let mut resume = 0;
@@ -466,6 +472,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         args_end,
         args,
         problem,
+        marker: marker_on_call(text, masked, start, call_end.max(args_end)),
     }))
 }
 
@@ -667,71 +674,95 @@ fn line_span(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Whether `decl` is a line the hosted rewriter added: a call with no
-/// code before it on its first line, and a comment that opens with
-/// [`ADDED_LINE_MARKER`] at the end of one of its lines.
-///
-/// The call may span several lines and the comment may go on after the
-/// marker: a formatter wraps the line and a linter directive is appended
-/// to it (`# rubocop:disable Layout/LineLength`), and the line is still
-/// the rewriter's (#2781).
-pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> bool {
-    let (start, _) = line_span(text, decl.start);
-    let (_, end) = line_span(text, decl.end);
-    let call = &text[decl.start..end];
-    // A call the reader could not follow to its end is never removed: its
-    // range may stop short of the statement, or run past it.
-    if decl.problem.is_some()
-        || !text[start..decl.start].trim().is_empty()
-        || !call.contains(ADDED_LINE_MARKER)
-    {
-        return false;
+/// A marker anywhere on a call keeps a run of added lines together. Only
+/// one that opens a comment on a line of the call establishes ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Marker {
+    Absent,
+    Placed,
+    Ambiguous,
+}
+
+fn marker_on_call(text: &str, masked: &str, start: usize, end: usize) -> Marker {
+    let (first, _) = line_span(text, start);
+    let (_, mut last) = line_span(text, end);
+    // If the reader stopped at a label or operator, the value on the
+    // next code line can carry the marker. Do not lose it and report a
+    // successful undo of just the source option.
+    if leaves_expression_open(&masked[start..end]) {
+        let value = masked.len() - masked[last..].trim_start().len();
+        last = line_span(text, value).1;
     }
-    let masked = masked_source(text);
-    // The call is alone on its lines: a statement after it (`; gem …`)
-    // would go with the line, and a marker there is that statement's.
-    masked[decl.end..end].trim().is_empty()
-        && call
-            .match_indices(ADDED_LINE_MARKER)
-            .any(|(at, _)| opens_marker_comment(text, &masked, decl.start + at))
+    let mut marker = Marker::Absent;
+    for (offset, _) in text[first..last].match_indices(ADDED_LINE_MARKER) {
+        let at = first + offset;
+        // Strings are `x` in the mask. A comment is spaces from its `#`
+        // on, so no earlier text of the comment may precede the marker.
+        if masked.as_bytes()[at] != b' ' {
+            continue;
+        }
+        let (line, _) = line_span(text, at);
+        let lead = text[line..at].trim_end();
+        let opens = lead.is_empty() || masked.as_bytes()[line + lead.len() - 1] != b' ';
+        let rest = &text[at + ADDED_LINE_MARKER.len()..last];
+        // A method chain can continue after a newline, even past a
+        // comment. Dropping the receiver would leave a dangling dot.
+        let next = masked[last..].trim_start();
+        if opens
+            && (rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
+            && text[first..start].trim().is_empty()
+            && masked[end..last].trim().is_empty()
+            && !next.starts_with('.')
+            && !next.starts_with("&.")
+        {
+            return Marker::Placed;
+        }
+        marker = Marker::Ambiguous;
+    }
+    marker
 }
 
-/// Whether the marker text at byte `at` opens a comment: it is not code
-/// (not inside a literal), nothing of the comment comes before it on its
-/// line, and it is the marker alone or the marker and more text after a
-/// space (not the start of a longer word).
-fn opens_marker_comment(text: &str, masked: &str, at: usize) -> bool {
-    let (start, end) = line_span(text, at);
-    let lead = text[start..at].trim_end();
-    // A comment is spaces in the masked text, so the byte before this one
-    // is code or the line's indentation.
-    let opens = masked.as_bytes()[at] == b' '
-        && (lead.is_empty() || masked.as_bytes()[start + lead.len() - 1] != b' ');
-    let more = &text[at + ADDED_LINE_MARKER.len()..end];
-    opens && (more.trim().is_empty() || more.starts_with([' ', '\t']))
-}
-
-/// Whether an added line ([`is_added_line`]) of `text` satisfies `at`,
-/// which is given the byte range of the lines it spans.
-fn added_line_where(text: &str, at: impl Fn(usize, usize) -> bool) -> bool {
-    declarations(text).literal.iter().any(|decl| {
-        at(line_span(text, decl.start).0, line_span(text, decl.end).1) && is_added_line(text, decl)
-    })
+/// A formatter may wrap a call and a linter directive may follow the
+/// marker (#2781). Refuse a marked call we cannot remove whole. Removing
+/// only its `source:` would leave a transitive gem pinned. The user's own
+/// declaration only needs its source option read, even when the reader
+/// cannot follow the rest of the call.
+pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> Result<bool, &'static str> {
+    if decl.marker == Marker::Absent {
+        let (start, _) = line_span(text, decl.start);
+        let (_, end) = line_span(text, decl.end);
+        let detached = |line: &str| line.trim_start().starts_with(ADDED_LINE_MARKER);
+        if !text[..start].lines().next_back().is_some_and(detached)
+            && !text[end..].lines().next().is_some_and(detached)
+        {
+            return Ok(false);
+        }
+    } else if decl.problem.is_some() {
+        return Err("cannot safely read the whole `gem` call. Restore the original call and retry");
+    } else if decl.marker == Marker::Placed {
+        return Ok(true);
+    }
+    Err(
+        "the added-line marker is ambiguous. Restore the original call on its own line with the \
+         marker immediately after it and retry",
+    )
 }
 
 /// `text` with `line` added as its last line. The file keeps its line
 /// ending and whether it ends on one, and one blank line separates the
 /// added lines from what the user wrote (always written, so that removing
 /// the last added line can take it back out).
-pub(crate) fn append_line(text: &str, line: &str) -> String {
+pub(crate) fn append_line(text: &str, line: &str, decls: &Declarations) -> String {
     let eol = line_endings::terminator(text);
     if text.is_empty() {
         return format!("{line}{eol}");
     }
     let terminated = text.ends_with('\n');
-    // An added line that ends the file takes the next right below it.
-    let ends_on_added_line = added_line_where(text, |_, end| end == text.len());
-    let separator = if ends_on_added_line { "" } else { eol };
+    // A marked call at the end takes the next right below it.
+    let in_run = decls.literal.last().is_some_and(|last| {
+        line_span(text, last.end).1 == text.len() && last.marker != Marker::Absent
+    });
+    let separator = if in_run { "" } else { eol };
     if terminated {
         format!("{text}{separator}{line}{eol}")
     } else {
@@ -760,7 +791,10 @@ pub(crate) fn without_added_line(text: &str, decl: &Declaration) -> String {
     let last = line_of(decl.end).unwrap_or(lines.len() - 1);
     // The run goes on when another added line starts right below.
     let below: usize = lines[..=last].iter().map(String::len).sum();
-    let run_goes_on = added_line_where(text, |start, _| start == below);
+    let run_goes_on = declarations(text)
+        .literal
+        .iter()
+        .any(|next| line_span(text, next.start).0 == below && next.marker != Marker::Absent);
     for k in (first..=last).rev() {
         remove_line(&mut lines, k);
     }
@@ -1326,6 +1360,10 @@ mod tests {
         }
     }
 
+    fn append(text: &str, line: &str) -> String {
+        append_line(text, line, &declarations(text))
+    }
+
     /// The added line is recognized by its marker, and removing it restores
     /// the file, whatever its line ending and final-newline state.
     #[test]
@@ -1345,8 +1383,8 @@ mod tests {
             } else {
                 "\n"
             };
-            let one_added = append_line(original, &line("rack"));
-            let two_added = append_line(&one_added, &line("tiny-dep"));
+            let one_added = append(original, &line("rack"));
+            let two_added = append(&one_added, &line("tiny-dep"));
             if original.is_empty() {
                 assert_eq!(one_added, format!("{}\n", line("rack")));
             } else if original.ends_with('\n') {
@@ -1373,7 +1411,7 @@ mod tests {
             let find = |text: &str, name: &str| {
                 let decls = declarations(text);
                 let decl = decls.of(name).next().unwrap().clone();
-                assert!(is_added_line(text, &decl), "{text:?}");
+                assert_eq!(is_added_line(text, &decl), Ok(true), "{text:?}");
                 decl
             };
             // Either order of removal ends on the original bytes.
@@ -1394,7 +1432,7 @@ mod tests {
         }
         // The user's own declaration with the option appended is no added line.
         let text = format!("gem \"rack\", \"1.0.0\"{}\n", source_option(URL));
-        assert!(!is_added_line(&text, &one(&text)));
+        assert_eq!(is_added_line(&text, &one(&text)), Ok(false));
     }
 
     /// #2781: an added line stays the rewriter's own after the edits that
@@ -1449,7 +1487,7 @@ mod tests {
                     let mut written = original.to_string();
                     for name in &names {
                         let line = if *name == "parser" { &plain } else { &other };
-                        written = append_line(&written, line);
+                        written = append(&written, line);
                     }
                     let edited = written.replace(&plain, &edit);
                     assert_ne!(edited, written);
@@ -1457,8 +1495,8 @@ mod tests {
                     // without the edit: right below an added line that
                     // ends the file.
                     assert_eq!(
-                        append_line(&edited, &later),
-                        append_line(&written, &later).replace(&plain, &edit),
+                        append(&edited, &later),
+                        append(&written, &later).replace(&plain, &edit),
                         "after {edited:?}"
                     );
                     for order in [names.clone(), names.iter().rev().copied().collect()] {
@@ -1466,7 +1504,7 @@ mod tests {
                         for name in order {
                             let decls = declarations(&text);
                             let decl = decls.of(name).next().unwrap().clone();
-                            assert!(is_added_line(&text, &decl), "{name} in {text:?}");
+                            assert_eq!(is_added_line(&text, &decl), Ok(true), "{name} in {text:?}");
                             text = without_added_line(&text, &decl);
                         }
                         assert_eq!(text, original, "from {edited:?}");
@@ -1476,24 +1514,87 @@ mod tests {
         }
     }
 
-    /// Only a comment that opens with the marker on a line of the call
-    /// makes an added line: the marker's text later in a comment, as the
-    /// start of a longer word, inside a literal or on a line after the call
-    /// does not, and neither does a call that shares its first line with
-    /// code.
+    #[test]
+    fn an_incomplete_added_line_is_never_removed_in_part() {
+        let start = format!("gem 'rack', '1.0.0',\n    source: '{URL}', require:");
+        for text in [
+            format!("{start} {ADDED_LINE_MARKER}\n    false\n"),
+            format!("{start}\n    false {ADDED_LINE_MARKER}\n"),
+            format!("{start} <<~NAME {ADDED_LINE_MARKER}\n  rack\nNAME\n"),
+        ] {
+            let decl = one(&text);
+            assert!(decl.problem.is_some(), "{text:?}");
+            assert!(is_added_line(&text, &decl).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn separate_linter_comments_around_an_added_line_are_preserved() {
+        let before = "gem 'sinatra'\n\n# rubocop:disable Layout/LineLength\n";
+        let after = "# rubocop:enable Layout/LineLength\n";
+        let line = added_line("rack", "1.0.0", URL);
+        let text = format!("{before}{line}\n{after}");
+        let decls = declarations(&text);
+        let decl = decls.of("rack").next().unwrap();
+        assert_eq!(is_added_line(&text, decl), Ok(true));
+        assert_eq!(without_added_line(&text, decl), format!("{before}{after}"));
+    }
+
+    #[test]
+    fn an_edited_marker_keeps_the_separator_between_the_user_and_the_added_lines() {
+        let original = "gem 'sinatra'\n";
+        let first = added_line("rack", "1.0.0", URL);
+        for second in [
+            added_line("tiny-dep", "1.0.0", URL).replace(
+                ADDED_LINE_MARKER,
+                &format!("# rubocop:disable Layout/LineLength {ADDED_LINE_MARKER}"),
+            ),
+            format!(
+                "gem 'tiny-dep', '1.0.0', {ADDED_LINE_MARKER}\n  source: '{URL}', require: false"
+            ),
+        ] {
+            let both = append(&append(original, &first), &second);
+            let decls = declarations(&both);
+            let one_left = without_added_line(&both, decls.of("rack").next().unwrap());
+            assert_eq!(one_left, format!("{original}\n{second}\n"));
+            assert_eq!(append(&one_left, &first), format!("{one_left}{first}\n"));
+        }
+    }
+
     #[test]
     fn a_call_without_a_marker_comment_on_its_lines_is_not_an_added_line() {
         let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
         for text in [
             format!("{call}\n"),
-            format!("{call} # see {ADDED_LINE_MARKER}\n"),
-            format!("{call} {ADDED_LINE_MARKER}s\n"),
-            format!("{call}\n{ADDED_LINE_MARKER}\n"),
             format!("{call}, require: \"{ADDED_LINE_MARKER}\"\n"),
             format!("{call}, \\\n  require: \"{ADDED_LINE_MARKER}\"\n"),
-            format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
+            format!("{call}, require: '{ADDED_LINE_MARKER} in a string'\n"),
+            format!("# {ADDED_LINE_MARKER}\n{call}\n"),
+            format!("{call}\n\n{ADDED_LINE_MARKER}\n"),
         ] {
-            assert!(!is_added_line(&text, &one(&text)), "{text:?}");
+            assert_eq!(is_added_line(&text, &one(&text)), Ok(false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn refuse_displaced_and_damaged_markers_or_code_sharing_the_calls_lines() {
+        let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
+        for text in [
+            format!("{call} # see {ADDED_LINE_MARKER}\n"),
+            format!("{call} {ADDED_LINE_MARKER}s\n"),
+            format!("{call} {ADDED_LINE_MARKER}# rubocop:disable Layout/LineLength\n"),
+            format!("{call} {ADDED_LINE_MARKER}, see docs\n"),
+            format!("{call}\n{ADDED_LINE_MARKER}\n"),
+            format!("  {ADDED_LINE_MARKER}\r\n{call}\r\n"),
+            format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
+            format!("{call}; puts 'keep' {ADDED_LINE_MARKER}\n"),
+            format!("gem('rack', '1.0.0', source: '{URL}') {ADDED_LINE_MARKER}\n  .to_s\n"),
+            format!(
+                "gem('rack', '1.0.0', source: '{URL}') {ADDED_LINE_MARKER}\n  # link\n  &.to_s\n"
+            ),
+            format!("gem 'rack', '1.0.0', {ADDED_LINE_MARKER}\n  source: '{URL}'; puts 'keep'\n"),
+        ] {
+            assert!(is_added_line(&text, &one(&text)).is_err(), "{text:?}");
         }
         // The marker of another statement on the line is not this call's:
         // removing the line would take that statement with it.
@@ -1502,7 +1603,7 @@ mod tests {
         let decls = declarations(&text);
         for name in ["rack", "tiny-dep"] {
             let decl = decls.of(name).next().unwrap();
-            assert!(!is_added_line(&text, decl), "{name} in {text:?}");
+            assert!(is_added_line(&text, decl).is_err(), "{name} in {text:?}");
         }
         // A call the reader cannot follow to its end has no lines to
         // remove: one that stops in the middle of an expression, and one
@@ -1518,7 +1619,7 @@ mod tests {
             let decls = declarations(&text);
             let decl = decls.of("rack").next().unwrap();
             assert!(decl.problem.is_some(), "{text:?}");
-            assert!(!is_added_line(&text, decl), "{text:?}");
+            assert!(is_added_line(&text, decl).is_err(), "{text:?}");
         }
     }
 

@@ -579,7 +579,12 @@ impl Wired {
 /// Every wiring of `gem` to a hosted patch the manifest holds, with the
 /// patch uuid its URL names: a `source:` option on a declaration of the
 /// gem's name, and a 5.0 / 5.1 block for its name and version.
-fn socket_wirings(text: &str, gem: &Gem<'_>, ctx: &Ctx<'_>) -> Vec<(Wired, String)> {
+fn socket_wirings(
+    text: &str,
+    gem: &Gem<'_>,
+    rel: &str,
+    ctx: &Ctx<'_>,
+) -> Result<Vec<(Wired, String)>, String> {
     let mut out: Vec<(Wired, String)> = socket_blocks(text, gem, ctx)
         .into_iter()
         .map(|(block, uuid)| (Wired::Block(block), uuid))
@@ -595,14 +600,16 @@ fn socket_wirings(text: &str, gem: &Gem<'_>, ctx: &Ctx<'_>) -> Vec<(Wired, Strin
         else {
             continue;
         };
-        let wired = if declarations::is_added_line(text, &decl) {
+        let added =
+            declarations::is_added_line(text, &decl).map_err(|why| format!("{rel}: {why}"))?;
+        let wired = if added {
             Wired::AddedLine(decl)
         } else {
             Wired::Option(decl)
         };
         out.push((wired, uuid));
     }
-    out
+    Ok(out)
 }
 
 fn find_wiring(
@@ -611,7 +618,7 @@ fn find_wiring(
     rel: &str,
     ctx: &Ctx<'_>,
 ) -> Result<Option<Wired>, String> {
-    let mut hits: Vec<Wired> = socket_wirings(text, gem, ctx)
+    let mut hits: Vec<Wired> = socket_wirings(text, gem, rel, ctx)?
         .into_iter()
         .filter(|(_, uuid)| uuid == gem.uuid)
         .map(|(wired, _)| wired)
@@ -668,7 +675,7 @@ fn superseded_wiring(
     rel: &str,
     ctx: &Ctx<'_>,
 ) -> Result<Option<(Wired, String)>, String> {
-    let mut hits: Vec<(Wired, String)> = socket_wirings(text, gem, ctx)
+    let mut hits: Vec<(Wired, String)> = socket_wirings(text, gem, rel, ctx)?
         .into_iter()
         .filter(|(_, uuid)| uuid != gem.uuid)
         .collect();
@@ -2213,6 +2220,7 @@ mod tests {
                 format!(
                     "gem 'rails', '7.0.0',{eol}    source: '{IDX}',{eol}    require: false {marker}"
                 ),
+                format!("gem 'rails', '7.0.0', {marker}{eol}    source: '{IDX}', require: false"),
             ] {
                 let gemfile = written.replace(&line, &edit);
                 let wired = find_wiring(&gemfile, &gem(), "Gemfile", &ctx)
@@ -2228,6 +2236,48 @@ mod tests {
                     "from {gemfile:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_direct_declaration_keeps_even_the_part_the_reader_cannot_follow() {
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let option = format!(", source: '{IDX}'");
+        for edited in [
+            format!("group(:test) {{ gem 'rails', '~> 7'{option} }}\n"),
+            format!("gem 'rails', '~> 7'{option}, require:\n  false\n"),
+        ] {
+            let wired = find_wiring(&edited, &gem(), "Gemfile", &ctx)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(wired, Wired::Option(_)));
+            assert_eq!(
+                unwire_manifest(&edited, &wired, &gem(), &Decl::Transitive),
+                edited.replace(&option, "")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_an_ambiguous_added_line_instead_of_leaving_a_pin_or_dangling_code() {
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let marker = declarations::ADDED_LINE_MARKER;
+        let start = format!("gem 'rails', '7.0.0', source: '{IDX}', require:");
+        for edited in [
+            format!("{start} {marker}\n    false\n"),
+            format!("{start} <<~NAME {marker}\n  rails\nNAME\n"),
+            format!("{start} false # rubocop:disable Layout/LineLength {marker}\n"),
+            format!("gem 'rails', '7.0.0', {marker}\n    source: '{IDX}', require: false; puts 'keep'\n"),
+            format!("{marker}\n{start} false\n"),
+            format!("{start} false\n{marker}\n"),
+            format!("{start} false {marker}# rubocop:disable Layout/LineLength\n"),
+        ] {
+            let result = restore_one(&gem(), None, Some(&edited), "Gemfile", &[], &ctx).await;
+            let why = result.err().expect("unsafe unwind must be refused");
+            assert!(why.contains("Gemfile") && why.contains("retry"), "{why}");
+            assert!(!why.contains(IDX), "do not print the source URL");
         }
     }
 
