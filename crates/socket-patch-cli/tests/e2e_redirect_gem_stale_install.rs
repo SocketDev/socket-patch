@@ -2340,6 +2340,104 @@ async fn gem_hosted_standalone_vex_ignores_unused_system_home_copy() {
     }
 }
 
+/// #2531: `BUNDLE_PATH` is exported on the machine (a Docker image's
+/// `ENV BUNDLE_PATH=/gems`) and the project's app config sets a `path` of
+/// its own, as after the remedy the stale-install warning prints
+/// (`bundle config set --local path vendor/bundle`). Bundler reads the app
+/// config first and never loads the environment's gem home for this
+/// project, so the upstream copy there is not stale for it: no warning,
+/// the same run's `--vex` attests the purl, and so does a standalone
+/// `vex`.
+///
+/// The control, the same machine without the app config, still warns about
+/// that home and attests nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_app_config_path_ignores_the_shadowed_env_bundle_path_home() {
+    use vex_e2e_common::{
+        assert_attested, assert_not_attested, run_vex, strip_ledgers, strip_manifest, Marker,
+        VexRun,
+    };
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let bin = vex_e2e_common::binary();
+    let vulns: &[(&str, &[&str])] = &[(GHSA, &["CVE-2026-4444"])];
+
+    for shadowed in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        if shadowed {
+            std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+            std::fs::write(
+                proj.join(".bundle").join("config"),
+                "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
+            )
+            .unwrap();
+        }
+        // The environment's gem home holds the upstream gem. No `gem` is on
+        // `PATH`, so no `gem env` home is in play.
+        let env_home = tmp.path().join("env-gems");
+        let env_copy = stage_system_home_copy(&env_home, &tmp.path().join("unused-bin"));
+        let bin_dir = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bundle_path = env_home.to_str().unwrap();
+
+        let (code, env, stderr, vex_path) = hosted_vex_scan_with_gem_on_path(
+            &proj,
+            &server.uri(),
+            &bin_dir,
+            &[("BUNDLE_PATH", bundle_path)],
+        );
+        let warnings = stale_warnings(&env);
+        if shadowed {
+            assert!(
+                warnings.is_empty(),
+                "bundler never loads {} under the app config's path: {env}",
+                env_copy.display()
+            );
+            assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+            let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
+            assert!(doc.contains(PURL), "purl not attested:\n{doc}");
+        } else {
+            assert_eq!(warnings.len(), 1, "control: {env}");
+            assert!(
+                warnings[0].contains(&env_copy.display().to_string()),
+                "control: {warnings:?}"
+            );
+            assert_ne!(code, 0, "control: envelope: {env}\nstderr:\n{stderr}");
+            assert!(!vex_path.exists(), "control: no VEX document");
+        }
+
+        // Standalone `vex` over the committed state, after the install that
+        // converges the lock.
+        strip_manifest(&proj);
+        strip_ledgers(&proj);
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&server.uri())).unwrap();
+        let run = VexRun {
+            api_url: Some(server.uri()),
+            api_token: Some("fake".into()),
+            org: Some(ORG.into()),
+            patch_server_url: Some(server.uri()),
+            product: Some("pkg:gem/app@1.0.0".into()),
+            envs: vec![
+                ("PATH".into(), bin_dir.clone().into_os_string()),
+                ("BUNDLE_PATH".into(), env_home.clone().into_os_string()),
+            ],
+            ..VexRun::default()
+        };
+        let out = run_vex(&bin, &proj, &run);
+        if shadowed {
+            assert_eq!(out.code, Some(0), "{out}");
+            assert_attested(out.doc(), PURL, UUID, Marker::Redirected, vulns);
+        } else {
+            assert_eq!(out.code, Some(1), "control: {out}");
+            assert_not_attested(&out.envelope, PURL, "not_applied");
+        }
+    }
+}
+
 // ── refresh ───────────────────────────────────────────────────────────
 
 /// A real `.gem` of the fixture gem whose `lib/stale_probe_gem.rb` is
@@ -2353,6 +2451,12 @@ fn real_gem(lib: &str) -> Vec<u8> {
 /// [`real_gem`] built for `platform`: `ruby`, or the platform of a
 /// precompiled gem (`<name>-<version>-<platform>.gem`).
 fn real_gem_for(lib: &str, platform: &str) -> Vec<u8> {
+    real_gem_with(lib, platform, &[])
+}
+
+/// [`real_gem_for`] whose package tree also holds the files `added`, as
+/// `(path, text)`: what a patch that adds a file puts in the patched gem.
+fn real_gem_with(lib: &str, platform: &str, added: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write as _;
     fn gz(bytes: &[u8]) -> Vec<u8> {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2376,12 +2480,11 @@ fn real_gem_for(lib: &str, platform: &str) -> Vec<u8> {
          e2e\nbindir: bin\ndependencies: []\nexecutables: []\nextensions: []\nfiles:\n- \
          lib/stale_probe_gem.rb\nrequire_paths:\n- lib\nrubygems_version: 3.6.9\n"
     );
+    let mut data = vec![("lib/stale_probe_gem.rb", lib.as_bytes())];
+    data.extend(added.iter().map(|(path, text)| (*path, text.as_bytes())));
     tar_of(&[
         ("metadata.gz", &gz(metadata.as_bytes())),
-        (
-            "data.tar.gz",
-            &gz(&tar_of(&[("lib/stale_probe_gem.rb", lib.as_bytes())])),
-        ),
+        ("data.tar.gz", &gz(&tar_of(&data))),
     ])
 }
 
@@ -6917,6 +7020,40 @@ async fn agent_then_vendored_from(
     proj: &Path,
     remote: &str,
 ) -> (PathBuf, PathBuf) {
+    agent_patch_then_vendored(server, proj, remote, UUID, PATCHED_LIB).await
+}
+
+/// The uuid and the patched lib of an earlier patch of the fixture gem's
+/// release: the one agent mode applied before the patch service replaced
+/// it with the patch the vendored scan takes ([`UUID`], [`PATCHED_LIB`]).
+const EARLIER_UUID: &str = "0e1d2c3b-4a59-4687-9a6b-5c4d3e2f1a0b";
+const EARLIER_LIB: &str =
+    "module StaleProbeGem\n  def self.status\n    \"PATCHED-EARLIER\"\n  end\nend\n";
+
+/// [`agent_then_vendored`] over an earlier patch: agent mode applied
+/// [`EARLIER_UUID`] in place, and the vendored scan vendors the patch that
+/// replaced it. The takeover drops the earlier patch's manifest record,
+/// and the installed copy keeps that patch's files.
+async fn earlier_agent_patch_then_vendored(server: &MockServer, proj: &Path) -> (PathBuf, PathBuf) {
+    agent_patch_then_vendored(
+        server,
+        proj,
+        "https://rubygems.org",
+        EARLIER_UUID,
+        EARLIER_LIB,
+    )
+    .await
+}
+
+/// [`agent_then_vendored_from`], with `agent_uuid` and `agent_lib` as the
+/// patch agent mode applied in place before the vendored scan.
+async fn agent_patch_then_vendored(
+    server: &MockServer,
+    proj: &Path,
+    remote: &str,
+    agent_uuid: &str,
+    agent_lib: &str,
+) -> (PathBuf, PathBuf) {
     let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
     mount_api_for(server, None, &sha256_of(&patched)).await;
     serve_upstream_gem(server, &upstream).await;
@@ -6933,7 +7070,7 @@ async fn agent_then_vendored_from(
         .unwrap();
     }
     let home = project_home(proj);
-    let gem_dir = agent_patched_install(proj, &home);
+    let gem_dir = agent_patched_install_of(proj, &home, agent_uuid, agent_lib);
     let archive = home.join("cache").join(format!("{DEP}-{DEP_VERSION}.gem"));
 
     let uri = server.uri();
@@ -6953,7 +7090,7 @@ async fn agent_then_vendored_from(
         stdout.contains("vendor_manifest_record_migrated") && !manifest.contains(PURL),
         "premise: the takeover owns the record now:\n{stdout}\n{manifest}"
     );
-    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "premise");
+    assert_eq!(installed_lib(&gem_dir), agent_lib, "premise");
     assert_eq!(std::fs::read(&archive).unwrap(), upstream, "premise");
     (gem_dir, archive)
 }
@@ -7023,6 +7160,104 @@ async fn vendored_unwind_restores_an_install_agent_mode_patched() {
             text.contains("upstream_gem_install_refreshed")
                 && !text.contains("upstream_gem_stale_install"),
             "{unwind:?}: {env}"
+        );
+    }
+}
+
+/// #2587: the patch agent mode applied in place was replaced by a newer
+/// patch of the release before the vendored scan, so the takeover vendored
+/// the newer patch and dropped the record of the one in the installed
+/// files. Once the vendored gem is unwound Bundler loads that copy again,
+/// and it holds neither the upstream files nor the vendored patch's. The
+/// unwind puts the upstream gem back all the same, from the upstream
+/// archive RubyGems kept in the gem home.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_restores_an_install_holding_an_earlier_agent_patch() {
+    for unwind in VENDORED_UNWINDS {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = earlier_agent_patch_then_vendored(&server, &proj).await;
+        let asked_before = server.received_requests().await.unwrap().len();
+
+        let mut args = unwind.to_vec();
+        args.push("--json");
+        let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{unwind:?}: {env}\nstderr:\n{stderr}");
+        let pair = format!(
+            "{}{}",
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap()
+        );
+        assert!(
+            !pair.contains(".socket/vendor/"),
+            "{unwind:?}: the gem is back on its upstream entry:\n{pair}"
+        );
+        assert_eq!(
+            installed_lib(&gem_dir),
+            UPSTREAM_LIB,
+            "{unwind:?}: the installed copy is the upstream build again: {env}"
+        );
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            real_gem(UPSTREAM_LIB),
+            "{unwind:?}: the upstream archive is untouched: {env}"
+        );
+        let fetched = gem_downloads_since(&server, asked_before).await;
+        assert!(fetched.is_empty(), "{unwind:?}: downloaded {fetched:?}");
+        let text = env.to_string();
+        assert!(
+            text.contains("upstream_gem_install_refreshed")
+                && !text.contains("upstream_gem_stale_install"),
+            "{unwind:?}: {env}"
+        );
+    }
+}
+
+/// #2587: such a copy that the unwind may not replace
+/// (`--no-gem-install-refresh`) or cannot (`--offline` with the archive
+/// pruned) is left exactly as it was and named with the files to remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_names_an_install_holding_an_earlier_agent_patch() {
+    for (unwind, opt_out) in VENDORED_UNWINDS
+        .into_iter()
+        .flat_map(|unwind| [(unwind, true), (unwind, false)])
+    {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = earlier_agent_patch_then_vendored(&server, &proj).await;
+        let home = project_home(&proj);
+        if !opt_out {
+            std::fs::remove_dir_all(archive.parent().unwrap()).unwrap();
+        }
+        let held_before = snapshot(&home);
+
+        let mut args = unwind.to_vec();
+        args.push("--json");
+        args.push(if opt_out {
+            "--no-gem-install-refresh"
+        } else {
+            "--offline"
+        });
+        let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+        let env = common::parse_json_envelope(&stdout);
+        let case = format!("{unwind:?} opt_out={opt_out}");
+        assert_eq!(code, 0, "{case}: {env}\nstderr:\n{stderr}");
+        assert!(
+            snapshot(&home) == held_before,
+            "{case}: the gem home changed: {env}"
+        );
+        let text = env.to_string();
+        for needle in ["upstream_gem_stale_install", gem_dir.to_str().unwrap()] {
+            // The envelope JSON-escapes a Windows path's backslashes.
+            let needle = needle.replace('\\', "\\\\");
+            assert!(text.contains(&needle), "{case}: no {needle:?} in {env}");
+        }
+        assert!(
+            !text.contains("upstream_gem_install_refreshed"),
+            "{case}: {env}"
         );
     }
 }
@@ -7283,15 +7518,21 @@ async fn vendored_unwind_reports_the_agent_patched_refresh_in_a_human_run() {
 /// still in the home's `cache/`, and the manifest record (with both blobs)
 /// that proves the patch. Returns the gem dir.
 fn agent_patched_install(proj: &Path, home: &Path) -> PathBuf {
+    agent_patched_install_of(proj, home, UUID, PATCHED_LIB)
+}
+
+/// [`agent_patched_install`], with the patch `uuid` whose patched lib is
+/// `lib` as the one agent mode applied.
+fn agent_patched_install_of(proj: &Path, home: &Path, uuid: &str, lib: &str) -> PathBuf {
     let gem_dir = install_real_gem(home, UPSTREAM_LIB);
-    std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), PATCHED_LIB).unwrap();
+    std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), lib).unwrap();
     common::write_in_place_patch_record(
         &proj.join(".socket"),
         PURL,
-        UUID,
+        uuid,
         "lib/stale_probe_gem.rb",
         UPSTREAM_LIB.as_bytes(),
-        PATCHED_LIB.as_bytes(),
+        lib.as_bytes(),
     );
     // A file of agent mode's own inside the gem dir (a native gem keeps its
     // original build there).
@@ -8295,6 +8536,185 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
         assert!(
             !proj.join(".socket").join("vendor").exists(),
             "{case}: nothing is vendored"
+        );
+    }
+}
+
+// ── bootsnap's load path cache (#2605) ────────────────────────────────
+
+/// The file the patched gem of the bootsnap tests adds.
+const ADDED_FILE: &str = "lib/stale_probe_gem/guard.rb";
+
+/// The fixture project with a stale upstream install, its lock also
+/// holding `bootsnap` (when given), and a bootsnap load path cache from
+/// before the scan. Returns the gem dir and the cache file.
+fn bootsnap_project(proj: &Path, bootsnap: Option<&str>) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(proj).unwrap();
+    write_manifest_pair(proj);
+    if let Some(version) = bootsnap {
+        std::fs::write(
+            proj.join("Gemfile"),
+            format!(
+                "source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n\
+                 gem \"bootsnap\", \"{version}\", require: false\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    bootsnap ({version})\n      \
+                 msgpack (~> 1.2)\n    msgpack (1.7.2)\n    {DEP} ({DEP_VERSION})\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  bootsnap (= {version})\n  \
+                 {DEP} (= {DEP_VERSION})\n\nBUNDLED WITH\n   2.5.22\n"
+            ),
+        )
+        .unwrap();
+    }
+    let gem_dir = install_real_gem(&project_home(proj), UPSTREAM_LIB);
+    let cache_dir = proj.join("tmp").join("cache").join("bootsnap");
+    // The compiled-code cache beside it goes by each file's mtime and size.
+    std::fs::create_dir_all(cache_dir.join("compile-cache-iseq")).unwrap();
+    let cache = cache_dir.join("load-path-cache");
+    std::fs::write(&cache, b"listed before the scan").unwrap();
+    (gem_dir, cache)
+}
+
+/// A patched gem of the fixture that adds [`ADDED_FILE`], served by the
+/// mock patch API and registry.
+async fn serve_gem_that_adds_a_file(server: &MockServer) {
+    let patched = real_gem_with(
+        PATCHED_LIB,
+        "ruby",
+        &[(ADDED_FILE, "# added by the patch\n")],
+    );
+    mount_api_for(server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(server, patched).await;
+}
+
+/// #2605: the hosted refresh replaces the installed gem in the directory
+/// bootsnap listed before the scan. When the patched gem adds a file, a
+/// project on bootsnap 1.17.0 or older does not boot over that list, so
+/// the scan removes it and says so, as an agent-mode `apply` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_that_adds_a_file_removes_the_stale_bootsnap_cache() {
+    let server = MockServer::start().await;
+    serve_gem_that_adds_a_file(&server).await;
+    let uri = server.uri();
+    for bootsnap in ["1.16.0", "1.17.0"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, cache) = bootsnap_project(&proj, Some(bootsnap));
+
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{env}");
+        assert!(
+            gem_dir.join(ADDED_FILE).is_file(),
+            "the patch's file: {env}"
+        );
+        assert!(
+            !cache.exists(),
+            "bootsnap {bootsnap}: the list from before the scan is removed: {env}"
+        );
+        assert!(
+            cache.parent().unwrap().join("compile-cache-iseq").is_dir(),
+            "the compiled-code cache stays"
+        );
+        let warned = warnings_with_code(&env, "gem_bootsnap_cache_stale");
+        assert_eq!(warned.len(), 1, "{env}");
+        assert!(
+            warned[0].contains(&format!("the project's bootsnap {bootsnap}"))
+                && warned[0].contains(&format!("Removed {}", cache.display()))
+                && warned[0].contains("1.17.1 or later"),
+            "{warned:?}"
+        );
+        assert_eq!(env["status"], "success", "a warning, not a failure: {env}");
+
+        // A re-scan replaces nothing, so a cache bootsnap wrote since stays.
+        std::fs::write(&cache, b"listed after the scan").unwrap();
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert!(cache.exists(), "{env}");
+        assert!(
+            warnings_with_code(&env, "gem_bootsnap_cache_stale").is_empty(),
+            "{env}"
+        );
+    }
+}
+
+/// The human run prints the same warning once, on stderr.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_that_adds_a_file_names_the_bootsnap_cache_in_human_output() {
+    let server = MockServer::start().await;
+    serve_gem_that_adds_a_file(&server).await;
+    let uri = server.uri();
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let (_, cache) = bootsnap_project(&proj, Some("1.17.0"));
+
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!cache.exists(), "{stderr}");
+    // A terminal-less run keeps one line per warning.
+    assert_eq!(
+        stderr.matches("the project's bootsnap 1.17.0").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Removed {}", cache.display())),
+        "{stderr}"
+    );
+}
+
+/// The cache is left alone when nothing needs it gone: a bootsnap that
+/// falls back to Ruby's own lookup (1.17.1 and later), a lock without
+/// bootsnap, a patched gem that only changes a file, and a dry run.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_keeps_a_bootsnap_cache_that_is_not_at_risk() {
+    let adds = MockServer::start().await;
+    serve_gem_that_adds_a_file(&adds).await;
+    let changes = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&changes, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&changes, patched).await;
+
+    // `(case, server, bootsnap in the lock, extra flags, refreshed)`.
+    let cases: [(&str, &MockServer, Option<&str>, &[&str], bool); 4] = [
+        ("bootsnap 1.17.1", &adds, Some("1.17.1"), &[], true),
+        ("no bootsnap", &adds, None, &[], true),
+        ("a changed file only", &changes, Some("1.17.0"), &[], true),
+        ("a dry run", &adds, Some("1.17.0"), &["--dry-run"], false),
+    ];
+    for (case, server, bootsnap, extra, refreshed) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, cache) = bootsnap_project(&proj, bootsnap);
+        let uri = server.uri();
+        let mut flags = vec!["--json"];
+        flags.extend_from_slice(extra);
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &flags), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{case}: {env}\nstderr:\n{stderr}");
+        assert_eq!(
+            installed_lib(&gem_dir) == PATCHED_LIB,
+            refreshed,
+            "{case}: {env}"
+        );
+        assert_eq!(
+            std::fs::read(&cache).ok().as_deref(),
+            Some(&b"listed before the scan"[..]),
+            "{case}: the cache is as it was: {env}"
+        );
+        assert!(
+            warnings_with_code(&env, "gem_bootsnap_cache_stale").is_empty(),
+            "{case}: {env}"
         );
     }
 }

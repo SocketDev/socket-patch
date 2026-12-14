@@ -1006,6 +1006,16 @@ impl VendorTally {
             restored: restored_packages(env),
         }
     }
+
+    /// The tally of a run whose command failed or refused a patch of
+    /// `packages` packages before the vendor step (`scan --mode
+    /// vendored`'s download phase: a lock refusal, a patch that did not
+    /// download). The step's envelope holds no event for them, and the run
+    /// did fail them (#2589).
+    fn with_failed_before(mut self, packages: u32) -> Self {
+        self.failed += packages;
+        self
+    }
 }
 
 /// `Vendored 2 packages.` / `Would vendor 1 package; 1 already vendored;
@@ -2966,7 +2976,14 @@ async fn run_eject(
         // The vendored summary and its "Next steps:", deferred until the
         // eject is known to stand: a failed one is rolled back (or needs
         // the manual restore its error names), so neither applies.
-        print_vendor_closing(common, &env, 0, &capture.wired_flavors, true, None);
+        print_vendor_closing(
+            common,
+            &env,
+            0,
+            &capture.wired_flavors,
+            true,
+            super::vendored_backend::Closing::default(),
+        );
     }
     note_classic_migration_risk(&mut env, &common.cwd, common);
     // After the rollback, so that the file names no copy the eject made
@@ -4145,7 +4162,17 @@ pub(crate) async fn vendor_records(
     ledger: std::io::Result<VendorState>,
 ) -> bool {
     vendor_records_reusing(
-        common, records, sources, detached, force, env, service, ledger, None, None, None,
+        common,
+        records,
+        sources,
+        detached,
+        force,
+        env,
+        service,
+        ledger,
+        None,
+        None,
+        super::vendored_backend::Closing::default(),
     )
     .await
 }
@@ -4168,9 +4195,9 @@ pub(crate) async fn vendor_records_reusing(
     ledger: std::io::Result<VendorState>,
     prior: Option<&NpmCrawlSnapshot>,
     mut eject: Option<&mut EjectCapture>,
-    // Lines for the human close to print under its summary line (see
-    // `VendoredBackend::with_closing_lines`).
-    closing_lines: Option<&super::vendored_backend::ClosingLines<'_>>,
+    // What the human close takes from the driving command (see
+    // `VendoredBackend::with_closing`).
+    closing: super::vendored_backend::Closing<'_>,
 ) -> bool {
     let mut has_errors = false;
     // This run's events start here (`scan --mode vendored` hands over an
@@ -5508,32 +5535,34 @@ pub(crate) async fn vendor_records_reusing(
             dry_in_sync,
             &wired_flavors,
             !commit_failed,
-            closing_lines,
+            closing,
         ),
     }
 
     has_errors
 }
 
-/// The human close of a vendor run: the summary line, the caller's
-/// `closing_lines` for the packages the run vendored or found already
-/// vendored, then — when something was vendored and `next_steps` (the run's
-/// commit landed) — the commit and reinstall "Next steps:" for the lockfile
-/// flavors the run wired.
+/// The human close of a vendor run: the summary line (the packages the
+/// driving command failed before the vendor step counted in,
+/// `closing.failed_before`), the caller's `closing.lines` for the packages
+/// the run vendored or found already vendored, then — when something was
+/// vendored and `next_steps` (the run's commit landed) — the commit and
+/// reinstall "Next steps:" for the lockfile flavors the run wired.
 fn print_vendor_closing(
     common: &GlobalArgs,
     env: &Envelope,
     dry_in_sync: u32,
     wired_flavors: &HashSet<String>,
     next_steps: bool,
-    closing_lines: Option<&super::vendored_backend::ClosingLines<'_>>,
+    closing: super::vendored_backend::Closing<'_>,
 ) {
     if common.json || common.silent {
         return;
     }
-    let tally = VendorTally::from_envelope(env, common.dry_run, dry_in_sync);
+    let tally = VendorTally::from_envelope(env, common.dry_run, dry_in_sync)
+        .with_failed_before(closing.failed_before);
     println!("{}", format_vendor_summary(common.dry_run, &tally));
-    if let Some(lines) = closing_lines {
+    if let Some(lines) = closing.lines {
         let vendored: Vec<&str> = env
             .events
             .iter()
@@ -9915,6 +9944,38 @@ mod ui_format_tests {
         let line = format_advisory(vendor::GIT_METADATA_WRITTEN, &detail, false).unwrap();
         assert!(line.starts_with("Note: restored .socket/vendor/gem/u/.gitignore and "));
         assert!(line.ends_with("Commit them with the rest of .socket/vendor/"));
+    }
+
+    /// The packages the driving command failed before the vendor step
+    /// (#2589) count as failed in the summary line, whatever the step
+    /// itself reports: beside a vendored package, beside the step's own
+    /// failure, and over a run that otherwise found everything in place.
+    #[test]
+    fn tally_counts_the_packages_failed_before_the_vendor_step() {
+        let line = |env: &Envelope, failed_before: u32| {
+            let tally = VendorTally::from_envelope(env, false, 0).with_failed_before(failed_before);
+            format_vendor_summary(false, &tally)
+        };
+        let mut env = Envelope::new(Command::Vendor);
+        env.record(PatchEvent::new(PatchAction::Applied, "pkg:gem/a@1"));
+        assert_eq!(line(&env, 0), "Vendored 1 package.");
+        assert_eq!(line(&env, 1), "Vendored 1 package; 1 failed.");
+        env.record(PatchEvent::new(PatchAction::Failed, "pkg:gem/b@1").with_error("x", "y"));
+        assert_eq!(line(&env, 1), "Vendored 1 package; 2 failed.");
+
+        let mut in_sync = Envelope::new(Command::Vendor);
+        in_sync.record(
+            PatchEvent::new(PatchAction::Skipped, "pkg:gem/a@1")
+                .with_reason("already_vendored", "in sync"),
+        );
+        assert_eq!(
+            line(&in_sync, 0),
+            "1 package is already vendored; nothing to do."
+        );
+        assert_eq!(
+            line(&in_sync, 1),
+            "Vendored 0 packages; 1 already vendored; 1 failed."
+        );
     }
 
     #[test]

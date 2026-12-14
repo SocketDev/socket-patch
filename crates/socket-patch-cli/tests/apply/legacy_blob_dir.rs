@@ -11,10 +11,10 @@
 use std::path::Path;
 
 use crate::apply_fixture::{
-    index_js_patches, install_npm_pkg, one_file, patch_record, run_apply, write_manifest,
-    write_root_package_json, MM_AFTER, MM_BEFORE,
+    index_js_patches, install_npm_pkg, one_file, patch_record, run_apply, stage_blob,
+    write_manifest, write_root_package_json, MM_AFTER, MM_BEFORE, MM_LOCAL,
 };
-use crate::common::envelope::{parse_json_envelope, warning_codes};
+use crate::common::envelope::{events, parse_json_envelope, warning_codes};
 use crate::common::{git_sha256, run_with_env};
 
 const PURL: &str = "pkg:npm/widget@1.0.0";
@@ -321,4 +321,224 @@ fn repair_copies_legacy_blobs_into_the_cache() {
     assert_eq!(code, 0, "{stderr}");
     assert!(!stderr.contains(".socket/blob/"), "{stderr}");
     assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
+}
+
+/// The second patch for [`PURL`]: what a newer patch writes over the
+/// first one's output.
+const NEWER: &[u8] = b"patched content, second patch\n";
+
+/// Replace the record of [`PURL`] with the newer patch's, as a `scan`
+/// that found it (or a pulled commit) leaves the manifest.
+fn record_newer_patch(root: &Path) {
+    write_manifest(
+        root,
+        index_js_patches(&[PURL], "bbbbbbbb", MM_BEFORE, NEWER),
+    );
+}
+
+/// A newer patch applies over the file an earlier patch wrote, whichever
+/// folder that earlier patch's file was read from (#2585). The earlier
+/// patch's output matches neither hash of the newer record; it is
+/// overwritten because Socket holds those bytes, and the legacy folder
+/// `apply` read them from holds them as much as `.socket/blobs/` does.
+#[test]
+fn a_newer_patch_applies_over_one_written_from_either_folder() {
+    let mut exits = Vec::new();
+    for layout in ["blobs", "blob"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = project(tmp.path());
+        let dir = tmp.path().join(".socket").join(layout);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(git_sha256(MM_AFTER)), MM_AFTER).unwrap();
+        let (code, _, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+        assert_eq!(
+            code, 0,
+            "the earlier patch applies from {layout}/: {stderr}"
+        );
+        assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
+
+        record_newer_patch(tmp.path());
+        stage_blob(tmp.path(), &git_sha256(NEWER), NEWER);
+        let (code, stdout, _) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+        let overwrites = events(&parse_json_envelope(&stdout))
+            .iter()
+            .filter(|event| event["errorCode"] == "content_mismatch_overwritten")
+            .count();
+        exits.push((
+            layout,
+            code,
+            std::fs::read(&index).unwrap() == NEWER,
+            overwrites,
+        ));
+    }
+    assert_eq!(
+        exits,
+        [("blobs", 0, true, 1), ("blob", 0, true, 1)],
+        "(folder of the earlier patch's file, exit code, newer patch applied, overwrite events)"
+    );
+}
+
+/// The same when the newer patch's file has to be downloaded: the run
+/// then reads from a staged overlay, not from `.socket/blobs/`, and the
+/// earlier patch's output is still known from the legacy folder. Nothing
+/// is left under `.socket/` and the legacy folder is not written.
+#[tokio::test]
+async fn a_downloaded_newer_patch_applies_over_one_written_from_the_legacy_folder() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let index = project(tmp.path());
+    let legacy = write_legacy_blob(tmp.path(), &git_sha256(MM_AFTER), MM_AFTER);
+    let (code, _, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
+
+    // The newer record's file is in neither folder.
+    record_newer_patch(tmp.path());
+    let socket_before = entries(&tmp.path().join(".socket"));
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(NEWER.to_vec()))
+        .mount(&mock)
+        .await;
+    let uri = mock.uri();
+    let root = tmp.path().to_path_buf();
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        run_apply(
+            &root,
+            &[],
+            &[
+                ("SOCKET_API_URL", uri.as_str()),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("Downloaded 1 blob"), "{stderr}");
+    assert_eq!(std::fs::read(&index).unwrap(), NEWER);
+    assert_eq!(entries(&tmp.path().join(".socket")), socket_before);
+    assert!(entries(&tmp.path().join(".socket").join("blobs")).is_empty());
+    assert_eq!(std::fs::read(&legacy).unwrap(), MM_AFTER);
+    assert_eq!(
+        entries(&tmp.path().join(".socket").join("blob")),
+        [git_sha256(MM_AFTER)]
+    );
+}
+
+/// What stands in `.socket/blob/` for the bytes of an installed file.
+#[derive(Clone, Copy)]
+enum Legacy {
+    Intact,
+    Absent,
+    Corrupt,
+    #[cfg(unix)]
+    LinkedEntry,
+    #[cfg(unix)]
+    LinkedFolder,
+}
+
+/// `apply` of the newer patch over a locally edited file, with `legacy`
+/// standing in the legacy folder for the edit's bytes: the exit code, the
+/// file afterwards and stderr. With `api`, the newer patch's file is not
+/// stored and is downloaded from there, so the run reads from a staged
+/// overlay; without, it is in `.socket/blobs/` and the run is offline.
+fn apply_over_a_local_edit(legacy: Legacy, api: Option<&str>) -> (i32, Vec<u8>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    // Where a link leads: outside the project.
+    #[cfg(unix)]
+    let outside = tempfile::tempdir().unwrap();
+    let index = project(tmp.path());
+    std::fs::write(&index, MM_LOCAL).unwrap();
+    record_newer_patch(tmp.path());
+    let hash = git_sha256(MM_LOCAL);
+    let dir = tmp.path().join(".socket").join("blob");
+    match legacy {
+        Legacy::Intact => drop(write_legacy_blob(tmp.path(), &hash, MM_LOCAL)),
+        Legacy::Absent => std::fs::create_dir_all(&dir).unwrap(),
+        Legacy::Corrupt => drop(write_legacy_blob(tmp.path(), &hash, b"other bytes\n")),
+        #[cfg(unix)]
+        Legacy::LinkedEntry => {
+            std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(outside.path().join(&hash), dir.join(&hash)).unwrap();
+        }
+        #[cfg(unix)]
+        Legacy::LinkedFolder => {
+            std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        }
+    }
+    let (code, _, stderr) = match api {
+        Some(uri) => run_apply(
+            tmp.path(),
+            &[],
+            &[
+                ("SOCKET_API_URL", uri),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        ),
+        None => {
+            stage_blob(tmp.path(), &git_sha256(NEWER), NEWER);
+            run_apply(tmp.path(), &["--offline"], &[])
+        }
+    };
+    (code, std::fs::read(&index).unwrap(), stderr)
+}
+
+/// Only an intact entry of the legacy folder vouches for a file. A local
+/// edit is refused as before when the folder has no entry named for it,
+/// when the entry's bytes are not the ones its name says, and when the
+/// entry or the folder is a link. The same holds for a run that downloads
+/// the newer patch's file and so reads the folder through its staged
+/// mirror.
+#[tokio::test]
+async fn a_file_the_legacy_folder_does_not_vouch_for_stays_a_local_edit() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(NEWER.to_vec()))
+        .mount(&mock)
+        .await;
+    let rows: &[(Legacy, &str)] = &[
+        (Legacy::Absent, "no entry"),
+        (Legacy::Corrupt, "an entry holding other bytes"),
+        #[cfg(unix)]
+        (Legacy::LinkedEntry, "a linked entry"),
+        #[cfg(unix)]
+        (Legacy::LinkedFolder, "a linked folder"),
+    ];
+    for staged in [false, true] {
+        let run = |legacy: Legacy| {
+            let api = staged.then(|| mock.uri());
+            tokio::task::spawn_blocking(move || apply_over_a_local_edit(legacy, api.as_deref()))
+        };
+        // The control: bytes the folder does hold are overwritten.
+        let (code, content, stderr) = run(Legacy::Intact).await.unwrap();
+        assert_eq!(
+            (code, content.as_slice()),
+            (0, NEWER),
+            "staged: {staged}: {stderr}"
+        );
+        assert_eq!(stderr.contains("Downloaded 1 blob"), staged, "{stderr}");
+
+        for (legacy, what) in rows {
+            let (code, content, stderr) = run(*legacy).await.unwrap();
+            assert_eq!(code, 1, "{what}, staged: {staged}: {stderr}");
+            assert_eq!(
+                content, MM_LOCAL,
+                "{what}, staged: {staged}: the edit is kept"
+            );
+            assert!(
+                stderr.contains("File hash does not match expected value"),
+                "{what}, staged: {staged}: {stderr}"
+            );
+        }
+    }
 }

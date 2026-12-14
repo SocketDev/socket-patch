@@ -1072,8 +1072,8 @@ async fn plan(
                 format!(
                     "{name}@{version} is also a pnpm config dependency (the first document of \
                      {lock_rel}); vendoring wires the projects' copy only, and the copy pnpm \
-                     installs under node_modules/.pnpm-config stays unpatched — use `--mode \
-                     hosted` to patch both"
+                     installs under node_modules/.pnpm-config stays unpatched (hosted mode \
+                     leaves it too: pnpm checks a config dependency against the registry)"
                 ),
             ));
         }

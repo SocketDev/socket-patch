@@ -3,10 +3,18 @@
 //! A PyPI release is several artifacts: wheels, one for every platform or
 //! one per platform, and a source distribution. A patch is made from one
 //! artifact, and the purl of its record names that artifact in the
-//! `artifact_id` qualifier: the end of the artifact's file name after the
-//! version, with dots as dashes (`py3-none-any-whl`,
-//! `cp313-cp313-manylinux_2_28_x86_64-whl`, `tar-gz`). A release with
-//! several patched artifacts has one record for each.
+//! `artifact_id` qualifier. A release with several patched artifacts has
+//! one record for each. A wheel's id is spelled in one of these ways, and
+//! every reader of it goes through one parser so they agree:
+//!
+//! - the end of the file name after the version, with dots as dashes
+//!   (`py3-none-any-whl`, `cp313-cp313-manylinux_2_28_x86_64-whl`);
+//! - the same with the underscores of a tag as dashes too
+//!   (`cp313-cp313-manylinux-2-28-x86-64-whl`);
+//! - the whole file name (`pillow-12.3.0-cp313-cp313-manylinux_2_28_x86_64.whl`),
+//!   or the whole file name with its dots and underscores as dashes.
+//!
+//! An sdist's id is `tar-gz` or its file name.
 //!
 //! A record is matched to an installed copy by one file it replaces
 //! ([`select_installed_variants`](crate::patch::apply::select_installed_variants)).
@@ -70,13 +78,14 @@ use crate::utils::purl::{parse_pypi_purl, purl_qualifier, strip_purl_qualifiers}
 /// it: the parts of the wheel's file name after the version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InstalledWheel {
-    /// The python, ABI and platform tags of the file name, sorted. A
-    /// file name compresses its tags (`py2.py3-none-any`), and `WHEEL`
-    /// lists every combination on a `Tag:` line of its own.
+    /// The words ([`tag_words`]) of the python, ABI and platform tags of
+    /// the file name, sorted. A file name compresses its tags
+    /// (`py2.py3-none-any`), and `WHEEL` lists every combination on a
+    /// `Tag:` line of its own.
     tags: Vec<String>,
-    /// The build number (`Build:`), which a file name carries before its
-    /// tags. Most wheels have none.
-    build: Option<String>,
+    /// The words of the build number (`Build:`), which a file name
+    /// carries before its tags. Most wheels have none.
+    build: Vec<String>,
 }
 
 impl InstalledWheel {
@@ -84,14 +93,14 @@ impl InstalledWheel {
     /// line, or one that is not `<python>-<abi>-<platform>`.
     fn of(wheel: &str) -> Option<Self> {
         let mut parts: [std::collections::BTreeSet<String>; 3] = Default::default();
-        let mut build = None;
+        let mut build = Vec::new();
         for line in wheel.lines() {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
             let (name, value) = (name.trim(), value.trim().to_ascii_lowercase());
             if name.eq_ignore_ascii_case("Build") && !value.is_empty() {
-                build = Some(value);
+                build = tag_words(&value).collect();
             } else if name.eq_ignore_ascii_case("Tag") {
                 let tag: Vec<&str> = value.split('-').collect();
                 if tag.len() != 3 || tag.iter().any(|part| part.is_empty()) {
@@ -102,7 +111,11 @@ impl InstalledWheel {
                 }
             }
         }
-        let mut tags: Vec<String> = parts.into_iter().flatten().collect();
+        let mut tags: Vec<String> = parts
+            .iter()
+            .flatten()
+            .flat_map(|tag| tag_words(tag))
+            .collect();
         if tags.is_empty() {
             return None;
         }
@@ -115,24 +128,75 @@ impl InstalledWheel {
     /// has one. An artifact id spells the dots of a file name as dashes,
     /// so the tags are compared as a set of words, in no order.
     fn is_named_by(&self, key: &str) -> bool {
-        let Some(id) = purl_qualifier(key, "artifact_id").and_then(|id| id.strip_suffix("-whl"))
-        else {
+        let Some(mut named) = NamedWheel::of(key) else {
             return false;
         };
-        let mut named: Vec<String> = id.split('-').map(str::to_ascii_lowercase).collect();
-        named.sort();
-        let mut own = self.tags.clone();
-        own.extend(self.build.clone());
-        own.sort();
-        named == own
+        named.tags.sort();
+        named.build == self.build && named.tags == self.tags
     }
+}
+
+/// The words of a wheel's build number or tags. An artifact id may keep
+/// the `_` and `.` of a file name (`manylinux_2_17_x86_64`) or spell both
+/// as dashes (`manylinux-2-17-x86-64`), so they are compared word by word.
+fn tag_words(part: &str) -> impl Iterator<Item = String> + '_ {
+    part.split(['-', '_', '.'])
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// The wheel a record's `artifact_id` names, in any spelling of it (see
+/// the module documentation).
+struct NamedWheel {
+    /// The words of the build number: the fields before the python tag,
+    /// which start with a digit as no tag does. Most wheels have none.
+    build: Vec<String>,
+    /// The words of the python, ABI and platform tags, in file name order.
+    tags: Vec<String>,
+}
+
+impl NamedWheel {
+    /// `None` for a record of no wheel (an sdist's, a bare purl's) and an
+    /// id that does not hold the three tags of a wheel.
+    fn of(key: &str) -> Option<Self> {
+        let id = purl_qualifier(key, "artifact_id")?.to_ascii_lowercase();
+        let stem = id
+            .strip_suffix("-whl")
+            .or_else(|| id.strip_suffix(".whl"))?;
+        let mut words: Vec<String> = tag_words(stem).collect();
+        // A whole file name starts with the release's own name and
+        // version. Another version's (`0.32.0.post1` under `0.32.0`) keeps
+        // its extra words, and so names no wheel of this release.
+        if let Some((name, version)) = parse_pypi_purl(strip_purl_qualifiers(key)) {
+            let release: Vec<String> = tag_words(&name).chain(tag_words(&version)).collect();
+            if words.len() > release.len() && words.starts_with(&release) {
+                words.drain(..release.len());
+            }
+        }
+        let build_len = words
+            .iter()
+            .take_while(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+            .count();
+        let tags = words.split_off(build_len);
+        (tags.len() >= 3).then_some(Self { build: words, tags })
+    }
+
+    /// Whether the wheel holds no compiled code: ABI `none`, platform `any`.
+    fn is_pure(&self) -> bool {
+        matches!(self.tags.as_slice(), [.., abi, platform] if abi == "none" && platform == "any")
+    }
+}
+
+/// Whether the record `key` (a purl) names a wheel, and if so whether
+/// that wheel is pure Python (ABI `none` on platform `any`).
+pub(crate) fn named_wheel_is_pure(key: &str) -> Option<bool> {
+    NamedWheel::of(key).map(|wheel| wheel.is_pure())
 }
 
 /// Whether the record `key` (a purl) was made from a platform wheel: one
 /// that holds compiled code, so not ABI `none` on platform `any`.
 fn names_platform_wheel(key: &str) -> bool {
-    purl_qualifier(key, "artifact_id")
-        .is_some_and(|id| id.ends_with("-whl") && !id.ends_with("-none-any-whl"))
+    named_wheel_is_pure(key) == Some(false)
 }
 
 /// The wheel the copy of `purl` in `site_packages` came from. `None` for
@@ -291,6 +355,65 @@ mod tests {
         assert!(!manylinux.is_named_by(
             "pkg:pypi/cryptography@42.0.0?artifact_id=cp39-abi3-manylinux_2_17_x86_64-whl"
         ));
+
+        // The same wheel, with the `_` and `.` of its tags spelled as
+        // dashes, and named by its whole file name.
+        assert!(manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cp39-abi3-manylinux-2-17-x86-64-manylinux2014-x86-64-whl"
+        ));
+        assert!(manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        ));
+        assert!(!manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0-cp39-abi3-musllinux_1_2_x86_64.whl"
+        ));
+        assert!(!manylinux
+            .is_named_by("pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0.tar.gz"));
+        assert!(
+            pure.is_named_by("pkg:pypi/urllib3@2.2.2?artifact_id=urllib3-2.2.2-py3-none-any.whl")
+        );
+
+        assert!(names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        ));
+        assert!(names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=cp312-cp312-manylinux-2-17-x86-64-manylinux2014-x86-64-whl"
+        ));
+        assert!(!names_platform_wheel(
+            "pkg:pypi/urllib3@2.2.2?artifact_id=urllib3-2.2.2-py3-none-any.whl"
+        ));
+        assert!(!names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=orjson-3.13.0.tar.gz"
+        ));
+
+        // A whole file name spelled with dashes, of a name that holds one.
+        assert!(manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42-0-0-cp39-abi3-manylinux-2-17-x86-64-manylinux2014-x86-64-whl"
+        ));
+        let core = InstalledWheel::of("Tag: cp312-cp312-manylinux_2_17_x86_64\n").unwrap();
+        assert!(core.is_named_by(
+            "pkg:pypi/pydantic-core@2.0.0?artifact_id=pydantic_core-2.0.0-cp312-cp312-manylinux_2_17_x86_64.whl"
+        ));
+        // The tags after the version, ending `.whl`.
+        assert!(pure.is_named_by("pkg:pypi/urllib3@2.2.2?artifact_id=py3-none-any.whl"));
+        assert!(core.is_named_by(
+            "pkg:pypi/pydantic-core@2.0.0?artifact_id=cp312-cp312-manylinux_2_17_x86_64.whl"
+        ));
+        assert!(!names_platform_wheel(
+            "pkg:pypi/urllib3@2.2.2?artifact_id=py3-none-any.whl"
+        ));
+        // Another version's file name names no wheel of this release.
+        assert!(!pure.is_named_by(
+            "pkg:pypi/starlette@0.32.0?artifact_id=starlette-0.32.0.post1-py3-none-any.whl"
+        ));
+        // A digit does not move between a build number and a platform tag.
+        let musl = InstalledWheel::of("Build: 1\nTag: cp312-cp312-musllinux_1_2_x86_64\n").unwrap();
+        assert!(
+            musl.is_named_by("pkg:pypi/a@1.0?artifact_id=1-cp312-cp312-musllinux_1_2_x86_64-whl")
+        );
+        assert!(
+            !musl.is_named_by("pkg:pypi/a@1.0?artifact_id=2-cp312-cp312-musllinux_1_1_x86_64-whl")
+        );
 
         // A build number comes before the tags in a file name.
         let built = InstalledWheel::of("Build: 1\nTag: py3-none-any\n").unwrap();

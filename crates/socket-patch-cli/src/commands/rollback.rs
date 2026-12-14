@@ -26,6 +26,7 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
 use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::superseded_record::superseded_by_hosted;
 use crate::commands::vendored_backend::{
     KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
 };
@@ -3821,7 +3822,19 @@ pub(crate) async fn rollback_patches_inner(
             .tempdir_in(socket_dir)
             .map_err(|e| e.to_string())?;
         let staged_path = stage.path().to_path_buf();
-        for patch in gate_manifest.patches.values() {
+        // With the records the run attempts, the other records of an
+        // attempted gem version: a precompiled copy patched through the
+        // ruby gem's record has that record undone first, which can read
+        // one of its before blobs (#2512).
+        let beside = filtered_manifest.patches.iter().filter(|(key, _)| {
+            Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+                && attempted_purls.iter().any(|attempted| {
+                    attempted != &key.as_str()
+                        && strip_purl_qualifiers(attempted) == strip_purl_qualifiers(key)
+                })
+        });
+        let beside = beside.map(|(_, patch)| patch);
+        for patch in gate_manifest.patches.values().chain(beside) {
             for info in patch.files.values() {
                 if info.before_hash.is_empty() {
                     continue; // created-by-patch marker: no blob to read
@@ -4103,6 +4116,20 @@ pub(crate) async fn rollback_patches_inner(
                     // over a binary the record itself brings, and removes a
                     // build input `apply` added rather than restoring it.
                     let mut result = if is_gem {
+                        // The ruby gem's record of the same version, when
+                        // this run rolls it back too: the build it left on
+                        // a precompiled copy is undone first (#2512). A
+                        // rollback of the platform record alone leaves the
+                        // other record's patch on the copy.
+                        let base = strip_purl_qualifiers(purl);
+                        let ruby_record = gem_ext::RubyRecord::beside(
+                            purl,
+                            filtered_manifest
+                                .patches
+                                .iter()
+                                .filter(|(key, _)| strip_purl_qualifiers(key) == base)
+                                .map(|(key, record)| (key.as_str(), &record.files)),
+                        );
                         gem_ext::rollback_gem_patch(
                             common.read_scope(),
                             purl,
@@ -4110,6 +4137,7 @@ pub(crate) async fn rollback_patches_inner(
                             &patch.files,
                             &blobs_path,
                             common.dry_run,
+                            ruby_record,
                         )
                         .await
                     } else {
@@ -4395,33 +4423,6 @@ fn unconsumed_m2_skip(target: &CopyTarget, result: &RollbackResult) -> Option<(S
             ),
         )
     })
-}
-
-/// Manifest records a live hosted pin has superseded (#933): purl -> the
-/// hosted uuid the lockfiles wire for the same package release, when no
-/// hosted pin for that release carries the record's own uuid. An agent →
-/// hosted migration whose patch was replaced meanwhile leaves exactly this:
-/// record A in the manifest, the lock pinning B. `vex` reports the same
-/// state as `vex_record_superseded`.
-pub(crate) fn superseded_by_hosted(
-    manifest: &PatchManifest,
-    pins: &[HostedPin],
-) -> HashMap<String, String> {
-    manifest
-        .patches
-        .iter()
-        .filter_map(|(purl, record)| {
-            let pkg = PurlKey::new(purl);
-            let same: Vec<&HostedPin> = pins
-                .iter()
-                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-                .collect();
-            if same.iter().any(|pin| pin.uuid == record.uuid) {
-                return None;
-            }
-            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
-        })
-        .collect()
 }
 
 /// The run warning that replaces a failed in-place restore of a manifest

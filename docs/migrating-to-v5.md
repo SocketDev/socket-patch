@@ -168,8 +168,8 @@ v5 distributes standalone binaries, Cargo crates, and npm packages. The RubyGems
 CLI distribution and the `socket-patch-hook` / `socket-patch-bundler` helpers are
 no longer published. Python and Ruby projects remain supported.
 
-The PyPI distribution of the CLI stopped at 4.0.0 and returns with the release
-after 5.2.0: 5.0.0, 5.1.0 and 5.2.0 have no wheels. From that release,
+The PyPI distribution of the CLI stopped at 4.0.0 and returns with 5.2.1:
+5.0.0, 5.1.0 and 5.2.0 have no wheels. From 5.2.1,
 `pip install --upgrade socket-patch` (or `pipx upgrade socket-patch`,
 `uv tool upgrade socket-patch`) moves a 4.x install to v5, so read this guide
 before a job that installs `socket-patch` from PyPI without a version pin picks
