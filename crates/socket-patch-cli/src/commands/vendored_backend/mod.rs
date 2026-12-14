@@ -529,9 +529,11 @@ pub(crate) enum KeepCause {
 impl KeepCause {
     /// Why `outcome`, a revert that kept its artifact, kept it.
     pub(crate) fn of(purl: &str, outcome: &RevertOutcome) -> Self {
+        use socket_patch_core::crawlers::Ecosystem;
+
         if !outcome.kept_for_residual_reference() {
             KeepCause::Drift
-        } else if purl.starts_with("pkg:gem/") {
+        } else if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
             KeepCause::GemReference
         } else {
             KeepCause::Reference
