@@ -1211,7 +1211,7 @@ setting for the Rush locks. The `redirect_pnpm_trust_lockfile` warning gives the
    `common/config/rush/experiments.json`, so `rush install` stops passing
    `--no-prefer-frozen-lockfile`.
 2. Run `rush purge` so a warm store or old `node_modules` can't serve upstream files.
-3. On pnpm 11 and 12, install with `pnpm_config_trust_lockfile=true rush install` (set the
+3. On pnpm 11 and later, install with `pnpm_config_trust_lockfile=true rush install` (set the
    variable in CI too). On pnpm 10 and earlier, use `rush install`.
 4. Verify the installed files with `socket-patch vex`.
 

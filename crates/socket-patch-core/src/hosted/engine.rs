@@ -4597,7 +4597,7 @@ fn pnpm_trust(
         format!("{detail}.")
     } else {
         let rush_note = if spliced_rush > 0 && !all_locks_legacy {
-            format!(" {PNPM_TRUST_RUSH_MIXED_NOTE}.")
+            format!(" For the Rush lockfiles repointed in the same run, follow these steps. {PNPM_TRUST_RUSH_MIXED_NOTE}.")
         } else {
             String::new()
         };
@@ -4607,8 +4607,8 @@ fn pnpm_trust(
              node_modules tree and an empty store with \
              `pnpm install --frozen-lockfile --store-dir <new-empty-directory>`\
              {store_note}. Do not rely on `--force`: some versions re-resolve the \
-             upstream artifact. Run `socket-patch vex` after installation to verify \
-             the patched files.{rush_note}",
+             upstream artifact.{rush_note} Run `socket-patch vex` after installation to verify \
+             the patched files.",
             detail.trim_end_matches('.')
         )
     };

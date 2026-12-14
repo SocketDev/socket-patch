@@ -129,13 +129,30 @@ const OPTIONAL_KEPT: &str = "socket-patch does not remove them because `vlt inst
      project that declares only optional dependencies, so there both commands remove the \
      installed copy: upgrade vlt to 1.0.5 or later first.";
 
+/// Changing from a hosted tarball to a file link changes the node ID.
+const OPTIONAL_TAKEOVER: &str =
+    "On vlt 1.4.0 and later, run `vlt install` to relink them to the vendored \
+     directories. On vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links. \
+     Run `vlt ci` or delete node_modules and run `vlt install`. If every dependency is \
+     optional, upgrade vlt to 1.0.5 or later first.";
+
 /// `detail` followed by the optional copies the heal kept (`held` names
 /// them), when there are any besides what `detail` reports.
-fn with_optional_kept(mut detail: String, optional_left: usize, held: &str) -> String {
+fn with_optional_kept(detail: String, optional_left: usize, held: &str) -> String {
+    with_optional_note(detail, optional_left, held, ";", OPTIONAL_KEPT)
+}
+
+fn with_optional_note(
+    mut detail: String,
+    optional_left: usize,
+    held: &str,
+    separator: &str,
+    note: &str,
+) -> String {
     if optional_left > 0 {
         detail.push_str(if detail.ends_with('.') { " " } else { ". " });
         detail.push_str(&format!(
-            "node_modules also still holds {optional_left} {held}; {OPTIONAL_KEPT}"
+            "node_modules also still holds {optional_left} {held}{separator} {note}"
         ));
     }
     detail
@@ -232,15 +249,6 @@ fn rollback_detail(tally: &HealTally, restored: usize) -> Option<String> {
 }
 
 fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
-    // A takeover changes the optional dependency's node ID to a file link.
-    // A hosted rewrite or rollback keeps the ID, so a warm install skips it.
-    let finish = |mut detail: String| {
-        if tally.optional_left > 0 {
-            detail
-                .push_str(" On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.");
-        }
-        Some(detail)
-    };
     let held = "installed copies of the vendored optional dependencies";
     let detail = if tally.stale_left > 0 {
         format!(
@@ -267,15 +275,21 @@ fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
              so node_modules is incomplete until you run `vlt install`"
         )
     } else if tally.optional_left > 0 {
-        return finish(format!(
-            "vendored {vendored} hosted-pinned packages, but node_modules still holds {} {held}; \
-             {OPTIONAL_KEPT}",
+        return Some(format!(
+            "The project now vendors these packages. Its node_modules tree still contains \
+             the old optional dependencies ({}). {OPTIONAL_TAKEOVER}",
             tally.optional_left
         ));
     } else {
         return None;
     };
-    finish(with_optional_kept(detail, tally.optional_left, held))
+    Some(with_optional_note(
+        detail,
+        tally.optional_left,
+        held,
+        ".",
+        OPTIONAL_TAKEOVER,
+    ))
 }
 
 /// The arm for copies the heal could not judge and so kept. `did` is what
@@ -539,7 +553,7 @@ mod tests {
         assert!(
             takeover.contains(
                 "be sure the vendored packages are installed. node_modules also still holds 3 \
-                 installed copies of the vendored optional dependencies; "
+                 installed copies of the vendored optional dependencies. On vlt 1.4.0 and later, "
             ),
             "{takeover}"
         );
@@ -557,10 +571,8 @@ mod tests {
         let also = |held: &str| format!("node_modules also still holds 2 {held}; {OPTIONAL_KEPT}");
         let unpatched = also("unpatched copies of optional dependencies");
         let patched = also("patched copies of optional dependencies");
-        let relink = "On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.";
         let hosted = format!(
-            "{} {relink}",
-            also("installed copies of the vendored optional dependencies")
+            "node_modules also still holds 2 installed copies of the vendored optional dependencies. {OPTIONAL_TAKEOVER}"
         );
 
         assert_eq!(
@@ -624,8 +636,8 @@ mod tests {
         assert_eq!(
             takeover_detail(&optional(0, 0, 0), 1).unwrap(),
             format!(
-                "vendored 1 hosted-pinned packages, but node_modules still holds 2 installed \
-                 copies of the vendored optional dependencies; {OPTIONAL_KEPT} {relink}"
+                "The project now vendors these packages. Its node_modules tree still contains \
+                 the old optional dependencies (2). {OPTIONAL_TAKEOVER}"
             )
         );
         assert_eq!(

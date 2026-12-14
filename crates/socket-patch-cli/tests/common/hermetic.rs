@@ -156,9 +156,15 @@ pub fn neutral_maven_settings() -> std::path::PathBuf {
             staged
                 .write_all(NEUTRAL_MAVEN_SETTINGS.as_bytes())
                 .expect("write the neutral Maven settings");
-            staged
-                .persist(&file)
-                .expect("place the neutral Maven settings");
+            if let Err(error) = staged.persist(&file) {
+                // Another writer can have published and opened the same
+                // file before our rename, especially on Windows.
+                assert_eq!(
+                    std::fs::read_to_string(&file).ok().as_deref(),
+                    Some(NEUTRAL_MAVEN_SETTINGS),
+                    "place the neutral Maven settings: {error}"
+                );
+            }
         }
         file
     });

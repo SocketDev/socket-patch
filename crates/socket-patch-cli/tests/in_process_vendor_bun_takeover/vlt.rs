@@ -618,11 +618,11 @@ async fn vlt_hosted_then_vendored_takeover_keeps_an_optional_hosted_copy() {
     let relink = "On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.";
     assert_eq!(
         detail_of(&env, "redirect_vlt_reinstall_required"),
-        format!(
-            "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed copies \
-             of the vendored optional dependencies; {} {relink}",
-            hosted::OPTIONAL_KEPT
-        )
+        "The project now vendors these packages. Its node_modules tree still contains \
+             the old optional dependencies (1). On vlt 1.4.0 and later, run `vlt install` to relink them to the vendored \
+     directories. On vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links. \
+     Run `vlt ci` or delete node_modules and run `vlt install`. If every dependency is \
+     optional, upgrade vlt to 1.0.5 or later first."
     );
     let vendor = detail_of(&env, "vendor_vlt_reinstall_required");
     assert!(

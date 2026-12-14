@@ -251,7 +251,7 @@ pub fn pnpm_trust_manual_guidance(server: &str) -> String {
 pub fn pnpm_trust_rush_detail(server: &str) -> String {
     format!(
         "The Rush pnpm lockfile was repointed at {server}. No repo-root trust setting \
-         was written. {PNPM_TRUST_RUSH_MIXED_NOTE}. The environment variable prevents \
+         was written. {PNPM_TRUST_RUSH_MIXED_NOTE}. Verify the patched files with `socket-patch vex`. The environment variable prevents \
          ERR_PNPM_TARBALL_URL_MISMATCH and ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION \
          on pnpm >=11. Trusting the lockfile makes pnpm skip \
          lockfile re-verification (minimumReleaseAge / trustPolicy re-checks) for ALL \
@@ -270,7 +270,7 @@ pub const PNPM_TRUST_RUSH_MIXED_NOTE: &str =
      Otherwise Rush can pass `--no-prefer-frozen-lockfile` and silently install the \
      unpatched upstream package. Run `rush purge` for a clean reinstall. On pnpm >=11, \
      run `pnpm_config_trust_lockfile=true rush install` (set the variable in CI too). \
-     On pnpm <=10, run `rush install`. Verify the patched files with `socket-patch vex`";
+     On pnpm <=10, run `rush install`";
 
 /// The LEGACY-lock variant (lockfileVersion 5.x/6.0 — pnpm 7/8): those
 /// majors have neither the pnpm >=11 lockfile trust policy nor any trust

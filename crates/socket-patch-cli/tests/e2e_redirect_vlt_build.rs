@@ -1548,11 +1548,11 @@ async fn vlt_pinned_matrix_hosted_then_vendored_optional_takeover() {
         let detail = event_reason(&doc, ADVISORY);
         assert_eq!(
             detail,
-            format!(
-                "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed \
-                 copies of the vendored optional dependencies; {OPTIONAL_KEPT} \
-                 On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency."
-            ),
+            "The project now vendors these packages. Its node_modules tree still contains \
+             the old optional dependencies (1). On vlt 1.4.0 and later, run `vlt install` to relink them to the vendored \
+     directories. On vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links. \
+     Run `vlt ci` or delete node_modules and run `vlt install`. If every dependency is \
+     optional, upgrade vlt to 1.0.5 or later first.",
             "{kind}"
         );
         assert!(
