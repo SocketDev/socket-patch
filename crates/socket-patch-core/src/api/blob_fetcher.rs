@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::api::client::{ApiClient, ApiError, BinaryBody};
@@ -6,6 +6,7 @@ use crate::hash::git_sha256::{compute_git_sha256_from_bytes, compute_git_sha256_
 use crate::manifest::operations::{get_after_hash_blobs, get_before_hash_blobs};
 use crate::manifest::schema::PatchManifest;
 use crate::patch::apply::is_valid_blob_hash;
+use crate::utils::fs::run_blocking;
 
 /// Result of fetching a single blob.
 #[derive(Debug, Clone)]
@@ -68,10 +69,7 @@ async fn filter_hashes(
         return hashes;
     }
     let dir = blobs_path.to_path_buf();
-    crate::utils::fs::run_blocking(move || {
-        hashes.into_iter().filter(|hash| keep(&dir, hash)).collect()
-    })
-    .await
+    run_blocking(move || hashes.into_iter().filter(|hash| keep(&dir, hash)).collect()).await
 }
 
 /// The cached blobs `manifest` references (`afterHash` and `beforeHash`)
@@ -132,6 +130,12 @@ pub const LEGACY_BLOBS_DIR: &str = "blob";
 /// stores verified content. Anything else is `None`, and the caller falls
 /// back to what it did before this folder was read (a download).
 pub async fn read_legacy_blob(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> {
+    let dir = legacy_dir.to_path_buf();
+    let hash = hash.to_owned();
+    run_blocking(move || read_legacy_blob_sync(&dir, &hash)).await
+}
+
+fn read_legacy_blob_sync(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> {
     if !is_valid_blob_hash(hash) {
         return None;
     }
@@ -144,8 +148,33 @@ pub async fn read_legacy_blob(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> 
     ) {
         return None;
     }
-    let bytes = crate::patch::apply::read_blob_entry(&entry).await.ok()?;
+    let bytes = crate::patch::apply::read_blob_entry_sync(&entry).ok()?;
     blob_hash_matches(hash, &compute_git_sha256_from_bytes(&bytes)).then_some(bytes)
+}
+
+/// Split missing cache entries into those still needed and the verified
+/// bytes available to `apply` in the legacy folder. Keep the checked bytes
+/// so the offline gate and the writer agree, even if the folder changes.
+pub async fn resolve_legacy_blobs(
+    mut missing: HashSet<String>,
+    legacy_dir: &Path,
+) -> (HashSet<String>, HashMap<String, Vec<u8>>) {
+    if missing.is_empty() || !legacy_dir_exists(legacy_dir).await {
+        return (missing, HashMap::new());
+    }
+    let dir = legacy_dir.to_path_buf();
+    run_blocking(move || {
+        let mut found = HashMap::new();
+        missing.retain(|hash| {
+            let Some(bytes) = read_legacy_blob_sync(&dir, hash) else {
+                return true;
+            };
+            found.insert(hash.clone(), bytes);
+            false
+        });
+        (missing, found)
+    })
+    .await
 }
 
 /// Copy each blob of `hashes` that the legacy folder holds
@@ -182,16 +211,16 @@ pub async fn restore_from_legacy_dir(
 /// ([`read_legacy_blob`]), in the order given: what
 /// [`restore_from_legacy_dir`] would copy, without writing anything.
 pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec<String> {
-    if !legacy_dir_exists(legacy_dir).await {
+    if hashes.is_empty() || !legacy_dir_exists(legacy_dir).await {
         return Vec::new();
     }
-    let mut available = Vec::new();
-    for hash in hashes {
-        if read_legacy_blob(legacy_dir, hash).await.is_some() {
-            available.push(hash.clone());
-        }
-    }
-    available
+    let dir = legacy_dir.to_path_buf();
+    let mut available = hashes.to_vec();
+    run_blocking(move || {
+        available.retain(|hash| read_legacy_blob_sync(&dir, hash).is_some());
+        available
+    })
+    .await
 }
 
 /// Whether `legacy_dir` is a real directory (lstat: a link is not).
@@ -674,7 +703,6 @@ async fn download_entries(
 mod tests {
     use super::*;
     use crate::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-    use std::collections::HashMap;
 
     /// The sweep hashes files in a directory the user owns. A pipe where a
     /// blob was a moment ago must read as "not this blob" at once: a plain
@@ -1297,6 +1325,38 @@ mod tests {
         assert_eq!(read_legacy_blob(&legacy, "").await, None);
     }
 
+    #[tokio::test]
+    async fn legacy_preview_preserves_order_and_staging_keeps_the_verified_bytes() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let empty = write_named_blob(&legacy, b"").await;
+        let binary = write_named_blob(&legacy, b"\0\xff").await;
+        let torn = write_named_blob(&legacy, b"original").await;
+        std::fs::write(legacy.join(&torn), b"changed").unwrap();
+        let absent = "e".repeat(64);
+        let invalid = "../manifest.json".to_string();
+        let wanted = [
+            binary.clone(),
+            absent.clone(),
+            empty.clone(),
+            torn.clone(),
+            invalid.clone(),
+            binary.clone(),
+        ];
+
+        assert_eq!(
+            legacy_blobs_available(&wanted, &legacy).await,
+            [binary.clone(), empty.clone(), binary.clone()]
+        );
+        let (missing, found) = resolve_legacy_blobs(wanted.into_iter().collect(), &legacy).await;
+        std::fs::write(legacy.join(&binary), b"changed").unwrap();
+        assert_eq!(missing, HashSet::from([absent, torn, invalid]));
+        assert_eq!(
+            found,
+            HashMap::from([(empty, Vec::new()), (binary, b"\0\xff".to_vec())])
+        );
+    }
+
     /// Neither a linked entry nor a linked folder is followed: the read
     /// must not leave `.socket/`.
     #[cfg(unix)]
@@ -1310,6 +1370,10 @@ mod tests {
         tokio::fs::create_dir_all(&legacy).await.unwrap();
         std::os::unix::fs::symlink(outside.path().join(&hash), legacy.join(&hash)).unwrap();
         assert_eq!(read_legacy_blob(&legacy, &hash).await, None);
+        let wanted = HashSet::from([hash.clone()]);
+        let (missing, found) = resolve_legacy_blobs(wanted.clone(), &legacy).await;
+        assert_eq!(missing, wanted);
+        assert!(found.is_empty());
 
         let socket = tempfile::tempdir().unwrap();
         let legacy = socket.path().join(LEGACY_BLOBS_DIR);
