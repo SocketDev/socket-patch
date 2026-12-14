@@ -1215,7 +1215,7 @@ pub(crate) fn report(
 async fn installed_builds(
     common: &GlobalArgs,
     named: &[(String, String)],
-    loaded: &BTreeMap<String, BTreeSet<PathBuf>>,
+    loaded: &LoadedBuilds,
 ) -> Vec<InstalledCopy> {
     use socket_patch_core::crawlers::types::CrawlerOptions;
     use socket_patch_core::crawlers::RubyCrawler;
@@ -1240,9 +1240,13 @@ async fn installed_builds(
             };
             // A registered build in one home does not make an
             // unregistered leftover of the same name active in another.
-            if loaded.get(purl).is_some_and(|dirs| !dirs.contains(&dir)) {
-                continue;
-            }
+            let leaf = match loaded.get(purl) {
+                Some(dirs) => match dirs.get(&dir) {
+                    Some(archive) => &archive.leaf,
+                    None => continue,
+                },
+                None => leaf,
+            };
             let Some(archive) = home_cache_archive(&dir) else {
                 continue;
             };
@@ -1271,9 +1275,12 @@ pub(crate) struct HeldBuilds {
     /// A computed or conditional setting leaves the choice unresolved.
     pub(crate) uncertain:
         Option<socket_patch_core::crawlers::ruby_crawler::BundlerPlatformUncertainty>,
-    /// Active directories by home, including a retained ruby copy.
-    loaded: BTreeSet<PathBuf>,
+    /// Active directory to archive build, including a retained ruby copy.
+    /// Two homes can install different Linux archives under the same name.
+    pub(crate) loaded: BTreeMap<PathBuf, GemBuild>,
 }
+
+type LoadedBuilds = BTreeMap<String, BTreeMap<PathBuf, GemBuild>>;
 
 /// The precompiled platform builds Bundler loads of each gem of `purls`
 /// from the gem homes `homes` (the ones Bundler installs the project's
@@ -1331,14 +1338,16 @@ pub(crate) async fn held_platform_builds(
     if indices.is_empty() {
         return held;
     }
-    let purls: Vec<_> = indices.iter().map(|&i| purls[i].clone()).collect();
+    let selected: Vec<_> = indices.iter().map(|&i| purls[i].clone()).collect();
     let crawler = RubyCrawler::new();
-    let ruby_leaves: Vec<String> = purls
+    let ruby_leaves: Vec<String> = selected
         .iter()
         .map(|purl| GemBuild::ruby(purl).map(|b| b.leaf).unwrap_or_default())
         .collect();
     for home in homes {
-        let platform = crawler.find_platform_builds(&home.gems_dir, &purls).await;
+        let platform = crawler
+            .find_platform_builds(&home.gems_dir, &selected)
+            .await;
         let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
         for ((&index, builds), ruby) in indices.iter().zip(platform).zip(ruby) {
             let held = &mut held[index];
@@ -1347,11 +1356,22 @@ pub(crate) async fn held_platform_builds(
                 .map(|build| home.gems_dir.join(&build.leaf))
                 .chain(ruby)
                 .collect();
-            held.loaded.extend(loaded_copies(copies).await);
+            for dir in loaded_copies(copies).await {
+                let Some(leaf) = dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let alias =
+                    socket_patch_core::patch::gem_refresh::installed_linux_alias(&dir).await;
+                if let Some(archive) =
+                    GemBuild::of_leaf(&purls[index], alias.as_deref().unwrap_or(leaf))
+                {
+                    held.loaded.insert(dir, archive);
+                }
+            }
             held.builds.extend(
                 builds
                     .into_iter()
-                    .filter(|build| held.loaded.contains(&home.gems_dir.join(&build.leaf))),
+                    .filter(|build| held.loaded.contains_key(&home.gems_dir.join(&build.leaf))),
             );
         }
     }
@@ -1375,7 +1395,7 @@ pub(crate) async fn loaded_copies(copies: Vec<PathBuf>) -> Vec<PathBuf> {
 struct ProjectBuilds {
     by_purl: BTreeMap<String, Vec<GemBuild>>,
     unnamed: BTreeSet<String>,
-    loaded: BTreeMap<String, BTreeSet<PathBuf>>,
+    loaded: LoadedBuilds,
     uncertain: BTreeSet<String>,
 }
 
@@ -1731,7 +1751,7 @@ impl PinJudge<'_> {
     async fn probe(
         &mut self,
         builds: &[(String, String)],
-        loaded: &BTreeMap<String, BTreeSet<PathBuf>>,
+        loaded: &LoadedBuilds,
         by_archive: &BTreeSet<String>,
     ) -> (Vec<StaleGem>, Vec<(StaleGem, String)>) {
         use socket_patch_core::vendor::file_sha256_hex;
@@ -1978,7 +1998,7 @@ async fn project_builds(
     };
     let homes = RubyCrawler::new().bundler_install_homes(&options).await;
     let held = held_platform_builds(&common.cwd, &homes, &alone).await;
-    for (purl, held) in alone.iter().zip(held) {
+    for (purl, mut held) in alone.iter().zip(held) {
         if held.builds.is_empty() {
             continue;
         }
@@ -1987,6 +2007,13 @@ async fn project_builds(
             continue;
         }
         if let Some(builds) = named.by_purl.get_mut(purl) {
+            // Discover copies by their installed names. Query upstream by
+            // their archives' names, including a GNU suffix RubyGems lost.
+            for archive in held.loaded.values() {
+                if archive.platform.is_some() && !held.builds.contains(archive) {
+                    held.builds.push(archive.clone());
+                }
+            }
             named.loaded.insert(purl.clone(), held.loaded);
             named
                 .unnamed
@@ -2171,6 +2198,17 @@ async fn refresh_restored(
         if let (Some(build), Some((listed, _))) = (shas.get(leaf), downloads.get(leaf)) {
             cache_checks.insert(leaf.as_str(), build);
             cache_checks.insert(listed.as_str(), build);
+        }
+    }
+    // Bundler can cache an inferred build under its installed name.
+    for (dir, archive) in named.loaded.values().flatten() {
+        if let (Some(leaf), Some(build)) = (
+            dir.file_name().and_then(|s| s.to_str()),
+            shas.get(&archive.leaf),
+        ) {
+            if leaf != archive.leaf {
+                cache_checks.entry(leaf).or_insert(build);
+            }
         }
     }
     if !report_uncertain

@@ -3378,27 +3378,39 @@ async fn serve_platform_gem_for_a_ruby_lock(
     prebuilt: &[u8],
     upstream: &[u8],
 ) {
-    let leaf = format!("{DEP}-{DEP_VERSION}-{platform}");
-    for (route, body) in [
-        (
-            format!("/patch-registry/gem/{TOKEN}/{UUID}/gems/{leaf}.gem"),
-            prebuilt.to_vec(),
-        ),
-        (format!("/upstream/gems/{leaf}.gem"), upstream.to_vec()),
-    ] {
-        Mock::given(method("GET"))
-            .and(path(route))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/octet-stream"))
-            .mount(server)
-            .await;
+    serve_platform_builds(server, &[(platform, prebuilt, upstream)]).await;
+}
+
+async fn serve_platform_builds(server: &MockServer, builds: &[(&str, &[u8], &[u8])]) {
+    let mut index = format!(
+        "---\n{DEP_VERSION} |checksum:{}\n",
+        sha256_of(&real_gem(UPSTREAM_LIB))
+    );
+    for &(platform, prebuilt, upstream) in builds {
+        let leaf = format!("{DEP}-{DEP_VERSION}-{platform}");
+        for (route, body) in [
+            (
+                format!("/patch-registry/gem/{TOKEN}/{UUID}/gems/{leaf}.gem"),
+                prebuilt.to_vec(),
+            ),
+            (format!("/upstream/gems/{leaf}.gem"), upstream.to_vec()),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(body, "application/octet-stream"),
+                )
+                .mount(server)
+                .await;
+        }
+        index.push_str(&format!(
+            "{DEP_VERSION}-{platform} |checksum:{}\n",
+            sha256_of(upstream)
+        ));
     }
     Mock::given(method("GET"))
         .and(path(format!("/upstream/info/{DEP}")))
-        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-            "---\n{DEP_VERSION} |checksum:{}\n{DEP_VERSION}-{platform} |checksum:{}\n",
-            sha256_of(&real_gem(UPSTREAM_LIB)),
-            sha256_of(upstream),
-        )))
+        .respond_with(ResponseTemplate::new(200).set_body_string(index))
         .mount(server)
         .await;
 }
@@ -3430,18 +3442,49 @@ async fn implicit_linux_prebuild_uses_the_registry_spelling_for_both_downloads()
     check_unlisted_prebuild("x86_64-linux", "x86_64-linux-gnu", false).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn both_linux_spellings_use_the_installed_archives_build() {
+    check_platform_archives(
+        "x86_64-linux-gnu",
+        "x86_64-linux",
+        false,
+        Some("x86_64-linux"),
+    )
+    .await;
+}
+
 async fn check_unlisted_prebuild(registry: &str, installed: &str, cache_patched: bool) {
+    check_platform_archives(registry, installed, cache_patched, None).await;
+}
+
+async fn check_platform_archives(
+    registry: &str,
+    installed: &str,
+    cache_patched: bool,
+    other: Option<&str>,
+) {
     let server = MockServer::start().await;
     let prebuilt = real_gem_for(PATCHED_LIB, registry);
     let upstream = real_gem_for(UPSTREAM_LIB, registry);
-    mount_api_with(
-        &server,
-        None,
-        &sha256_of(&real_gem(PATCHED_LIB)),
-        &[(registry, sha256_of(&prebuilt))],
-    )
-    .await;
-    serve_platform_gem_for_a_ruby_lock(&server, registry, &prebuilt, &upstream).await;
+    let mut builds = vec![(registry, prebuilt.as_slice(), upstream.as_slice())];
+    let extra = other.map(|platform| {
+        (
+            platform,
+            real_gem_for(PATCHED_LIB, platform),
+            real_gem_for(UPSTREAM_LIB, platform),
+        )
+    });
+    if let Some((platform, patch, original)) = &extra {
+        assert_ne!(sha256_of(patch), sha256_of(&prebuilt));
+        assert_ne!(sha256_of(original), sha256_of(&upstream));
+        builds.push((*platform, patch, original));
+    }
+    let grants: Vec<_> = builds
+        .iter()
+        .map(|(platform, patch, _)| (*platform, sha256_of(patch)))
+        .collect();
+    mount_api_with(&server, None, &sha256_of(&real_gem(PATCHED_LIB)), &grants).await;
+    serve_platform_builds(&server, &builds).await;
 
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");
@@ -3514,6 +3557,21 @@ async fn check_unlisted_prebuild(registry: &str, installed: &str, cache_patched:
     );
     assert_eq!(std::fs::read(&archive).unwrap(), prebuilt);
 
+    if other.is_some() {
+        // A different platform cannot prove a Linux GNU alias. The
+        // installed gemspec check must still refuse the replacement.
+        let tampered = real_gem_for(PATCHED_LIB, "x86_64-linux-musl");
+        std::fs::write(&archive, &tampered).unwrap();
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &uri);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\n{stderr}");
+        assert!(!stale_warnings(&env).is_empty(), "{env}");
+        assert!(warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty());
+        assert_eq!(std::fs::read(&archive).unwrap(), tampered);
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB);
+        std::fs::write(&archive, &prebuilt).unwrap();
+    }
+
     if cache_patched {
         // A subsequent `bundle cache` can copy the patched archive here.
         std::fs::write(&committed, &prebuilt).unwrap();
@@ -3569,6 +3627,22 @@ async fn check_unlisted_prebuild(registry: &str, installed: &str, cache_patched:
         warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
         "nothing is left on the patched build: {env}"
     );
+
+    if let Some((platform, patch, original)) = extra {
+        // A second active home uses the same directory spelling for the
+        // other build. Each refresh must still fetch its own archive.
+        let second = home.with_file_name("3.4.0");
+        let dir = install_real_gem_for(&second, UPSTREAM_LIB, platform);
+        let cached = second.join("cache").join(format!("{leaf}.gem"));
+        assert_eq!(std::fs::read(&cached).unwrap(), original);
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &uri);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\n{stderr}");
+        assert!(stale_warnings(&env).is_empty(), "{env}");
+        assert_eq!(installed_lib(&dir), PATCHED_LIB);
+        assert_eq!(std::fs::read(&cached).unwrap(), patch);
+        assert_eq!(std::fs::read(&archive).unwrap(), prebuilt);
+    }
 }
 
 /// A setting becomes dynamic after the scan. Unwinding the pin must

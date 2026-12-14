@@ -925,6 +925,7 @@ async fn gem_stale_install_warnings(
     let held = gem_refresh::held_platform_builds(cwd, &homes, &bases).await;
     let mut named = named;
     let mut warned = std::collections::BTreeSet::new();
+    let mut archive_aliases = std::collections::BTreeMap::new();
     for ((&index, base), held) in alone.iter().zip(&bases).zip(held) {
         if let Some(cause) = held.uncertain.filter(|_| !held.builds.is_empty()) {
             use socket_patch_core::crawlers::ruby_crawler::BundlerPlatformUncertainty;
@@ -947,12 +948,26 @@ async fn gem_stale_install_warnings(
             }
             continue;
         }
-        for build in held.builds {
+        for (dir, build) in held.loaded {
+            if build.platform.is_none() {
+                continue;
+            }
             if !out.gem_listed_shas.contains_key(&build.leaf) {
                 let listed = views.listed_gem_sha(base, &build.leaf).await;
                 out.gem_listed_shas.insert(build.leaf.clone(), listed);
             }
-            named[index].push(build);
+            if dir.file_name().and_then(|s| s.to_str()) != Some(&build.leaf) {
+                archive_aliases.insert(dir, build.leaf);
+            }
+        }
+        named[index].extend(held.builds);
+    }
+    // The project cache can use the installed spelling. Prefer that
+    // build's own listing if a second home actually installed it.
+    for (dir, archive) in &archive_aliases {
+        if let Some(leaf) = dir.file_name().and_then(|s| s.to_str()) {
+            let listed = out.gem_listed_shas[archive].clone();
+            out.gem_listed_shas.entry(leaf.to_owned()).or_insert(listed);
         }
     }
     // The sha256 of every patched archive of the build `leaf` of the gem
@@ -1055,6 +1070,9 @@ async fn gem_stale_install_warnings(
             let Some(leaf) = dir.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // Judge and refresh each copy against its own archive, even
+            // if two homes installed distinct builds under the same name.
+            let leaf = archive_aliases.get(dir).map(String::as_str).unwrap_or(leaf);
             let entry = dir_state.entry(dir.clone()).or_insert_with(|| DirJudgment {
                 purl: (*purl).to_string(),
                 leaf: leaf.to_string(),

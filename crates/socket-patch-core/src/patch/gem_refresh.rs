@@ -196,7 +196,7 @@ async fn read_archive(path: &Path) -> Option<Vec<u8>> {
 /// needs of its gemspec.
 fn inspect(bytes: Vec<u8>, wanted: &Wanted) -> Result<Archive, String> {
     let kind = wanted.kind;
-    let metadata = gem_metadata(&bytes)
+    let metadata = gem_metadata(bytes.as_slice())
         .ok_or_else(|| format!("the {kind} gem carries no readable gemspec"))?;
     let facts = parse_metadata(&String::from_utf8_lossy(&metadata))
         .ok_or_else(|| format!("the {kind} gem's gemspec names no gem and version"))?;
@@ -214,9 +214,9 @@ fn inspect(bytes: Vec<u8>, wanted: &Wanted) -> Result<Archive, String> {
 }
 
 /// A `.gem`'s `metadata.gz` member, gunzipped: the gemspec as YAML.
-fn gem_metadata(gem_bytes: &[u8]) -> Option<Vec<u8>> {
+fn gem_metadata(reader: impl std::io::Read) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    let mut archive = tar::Archive::new(gem_bytes);
+    let mut archive = tar::Archive::new(reader);
     for entry in archive.entries().ok()? {
         let entry = entry.ok()?;
         if !entry.path().is_ok_and(|p| p.as_os_str() == "metadata.gz") {
@@ -361,6 +361,30 @@ fn is_real_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
+/// The other Linux spelling, only when the archive RubyGems installed
+/// names that build. This selects a registry entry for an implicit build.
+/// Its checksum and the full gemspec still have to verify independently.
+pub async fn installed_linux_alias(gem_dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let alias = crate::formats::gem::linux_gnu_alias(gem_dir.file_name()?.to_str()?)?;
+    let path = Install::of(gem_dir)?.cache_archive();
+    crate::utils::fs::run_blocking(move || {
+        if !is_real_file(&path) {
+            return None;
+        }
+        let (file, meta) = crate::utils::fs::open_regular_file_sync(&path).ok()?;
+        if meta.len() > crate::vendor::registry_fetch::MAX_DOWNLOAD_BYTES {
+            return None;
+        }
+        // Read just the metadata member, without buffering the gem's payload.
+        let yaml = gem_metadata(file.take(meta.len()))?;
+        let spec = parse_metadata(std::str::from_utf8(&yaml).ok()?)?;
+        (spec.full_name == alias).then_some(alias)
+    })
+    .await
+}
+
 /// Replace the installed copy at `gem_dir` with the archive's gem.
 async fn refresh_installed(
     gem_dir: &Path,
@@ -409,7 +433,7 @@ async fn refresh_installed(
             let installed_from =
                 crate::utils::fs::read_regular_to_bytes_sync(&install.cache_archive())
                     .ok()
-                    .and_then(|bytes| gem_metadata(&bytes));
+                    .and_then(|bytes| gem_metadata(bytes.as_slice()));
             match installed_from {
                 Some(metadata) if metadata != archive.metadata => Err(format!(
                     "the {kind} gem's gemspec differs from the installed one"
@@ -618,7 +642,7 @@ async fn replace_cache_archive(
         }
         let installed_from = read_archive(path)
             .await
-            .and_then(|bytes| gem_metadata(&bytes));
+            .and_then(|bytes| gem_metadata(bytes.as_slice()));
         if installed_from.as_ref() != Some(&archive.metadata) {
             return Err(
                 "the installed archive cannot confirm the Linux GNU platform spelling".into(),
@@ -1009,15 +1033,18 @@ mod tests {
         // A copy patched in place refreshes only its home archive.
         // Both paths must require the same proof for a Linux alias.
         let changed = gem_with(&metadata.replace("3.6.9", "3.6.8"), &[]);
-        for bytes in [
-            None,
-            Some(b"unreadable".to_vec()),
-            Some(upstream()),
-            Some(changed),
+        for (bytes, alias) in [
+            (None, None),
+            (Some(b"unreadable".to_vec()), None),
+            (Some(upstream()), None),
+            // A build name selects an index entry, never permission to
+            // replace a copy whose gemspec differs in any other field.
+            (Some(changed), Some(want.leaf.as_str())),
         ] {
             if let Some(bytes) = &bytes {
                 std::fs::write(&cached, bytes).unwrap();
             }
+            assert_eq!(installed_linux_alias(&dir).await.as_deref(), alias);
             let out = refresh(
                 &want,
                 &[
@@ -1034,6 +1061,7 @@ mod tests {
         }
         let original = gem_with(&metadata, &[("lib/rack.rb", UPSTREAM_LIB, 0o644)]);
         std::fs::write(&cached, original).unwrap();
+        assert_eq!(installed_linux_alias(&dir).await.as_ref(), Some(&want.leaf));
         let out = refresh(
             &want,
             &[Target::CacheArchive(cached.clone())],
