@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-13 (run 66), main `c93ae85` (unchanged since run 65), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261212.1, prints 1.5.0; text + lockb bytes identical to 1.4.5).
+Last run: 2026-12-14 (run 67), main `c93ae85` (unchanged since run 65), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261213.1, prints 1.5.0; text + lockb bytes identical to 1.4.5).
 
 ## Method (Linux sandbox)
 
@@ -15,7 +15,7 @@ Last run: 2026-12-13 (run 66), main `c93ae85` (unchanged since run 65), latest r
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261212.1 (prints 1.5.0) 102/102 (`c93ae85`, 2026-12-13); 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 (2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261213.1 (prints 1.5.0) 102/102 (`c93ae85`, 2026-12-14); canary 20261212.1 (2026-12-13); 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 (2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → unwind → install) | pass canary 20261212.1 text + lockb ws, hoisted + isolated, npm alias: `apply --offline`, frozen reinstall, `vex`, rollback (2026-12-13); 1.4.5 v2 (`19f77cf`, 2026-12-11); 1.2.23 / 1.3.9 / 1.3.10 v1 (2026-12-05); 1.1.39 v0 (2026-12-03); canary 20261205.1, space + `ü` path (2026-12-06) | pass 1.4.5 (`19f77cf`, 2026-12-11); others same | pass 1.4.5 (`b0a1c72`, 2026-12-08); others same; credentialed bunfig registry + unreachable-registry fallback (2026-12-03) |
 | `.npmrc` vs `bunfig.toml` registry conflict (Bun ≤ 1.3 takes `.npmrc`, ≥ 1.4 bunfig: verified 1.2.23 / 1.3.9 / 1.4.5 / canary) | n/a | v1: vendored takeover refuses the restore (documented), see #2540 comment (2026-12-12) | v2 1.4.5: scan, frozen clone, rollback byte-exact pass; v1 1.3.9: scan pins silently, then rollback / `remove` / takeover all refuse with a no-op remedy on a committed pin: #2540 (main + v5.2.0, 2026-12-12) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 ws (2026-12-08); 1.2.23 / 1.3.9 / 1.3.10 (2026-12-05); canary, space + `ü` path (2026-12-06) | pass 1.4.5 (`19f77cf`, 2026-12-11) | pass 1.4.5 frozen clone + `vex` (2026-12-08); rollback remedy no-op on a committed pin: fail #2540 |
@@ -48,7 +48,7 @@ Last run: 2026-12-13 (run 66), main `c93ae85` (unchanged since run 65), latest r
 | Vendored record with no `.socket/blobs` (#2595), text + lockb | n/a | pass 1.4.5: frozen clone patched, `apply --offline` exit 0, `vex`, `--revert` byte-exact (`19f77cf`, 2026-12-11) | n/a |
 | Agent record A superseded by hosted B (#2588), text + lockb | pass 1.4.5: frozen clone holds B, `apply` exit 0 `patch_superseded`, `vex` attests B (`331865b`, 2026-12-10) | n/a | lockb rollback refusal = #2540 |
 | Paid record, rescan without paid access (#2600), text + lockb | pass 1.4.5: record + lock untouched, still patched (2026-12-10) | pass same | pass same |
-| Patched pkg is a devDependency, `bun install --production --frozen-lockfile` | pass canary 20261212.1: `apply` skips `package_not_installed` exit 0, `vex` omits it (2026-12-13) | untested | untested |
+| Patched pkg is a devDependency, `bun install --production` (frozen and not) | pass canary 20261212.1: `apply` skips `package_not_installed` exit 0, `vex` omits it (2026-12-13) | pass 1.4.5 text + lockb single, text ws; 1.1.39 lockb, 1.3.9 text: prod install omits it, lock unchanged, full frozen install patched, `vex` attests from the wiring (2026-12-14) | pass 1.4.5 text + lockb single + ws; 1.1.39 lockb, 1.3.9 text ws: same (2026-12-14) |
 | macOS / Windows | untested on main: probe workflows are off, Linux only | | |
 
 ## Backlog
@@ -59,7 +59,7 @@ Last run: 2026-12-13 (run 66), main `c93ae85` (unchanged since run 65), latest r
 4. #2335: re-test when fixed (alias trusted by real name, hosted + vendored, text 1.4.4+ / lockb 1.4.0+; also trusted by alias name only).
 5. Each new main SHA: common path + workspaces, and the repo real-Bun e2e suites when main touches npm/bun code. Patch mirror outside the repo suites not re-run since v5.2.0.
 6. #2647: re-test when fixed (text v1 + v2, custom registry and `bunfig.toml` naming npmjs; `bun update`, `bun add pkg@newer`; same-version fork tarball must stay drift). Also try it in a ws member and on `.npmrc` registry.
-7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites (canary 20261212.1 done; it prints 1.5.0, so recheck version-gated docs when 1.5.0 ships).
+7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites (canary 20261213.1 done; it prints 1.5.0, so recheck version-gated docs when 1.5.0 ships).
 8. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
 
 ## Known non-bugs
