@@ -669,7 +669,7 @@ fn line_span(text: &str, at: usize) -> (usize, usize) {
 
 /// Whether `decl` is a line the hosted rewriter added: a call with no
 /// code before it on its first line, and a comment that opens with
-/// [`ADDED_LINE_MARKER`] after its end.
+/// [`ADDED_LINE_MARKER`] at the end of one of its lines.
 ///
 /// The call may span several lines and the comment may go on after the
 /// marker: a formatter wraps the line and a linter directive is appended
@@ -678,24 +678,36 @@ fn line_span(text: &str, at: usize) -> (usize, usize) {
 pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> bool {
     let (start, _) = line_span(text, decl.start);
     let (_, end) = line_span(text, decl.end);
-    text[start..decl.start].trim().is_empty() && opens_with_marker(&text[decl.end..end])
+    let call = &text[decl.start..end];
+    if !text[start..decl.start].trim().is_empty() || !call.contains(ADDED_LINE_MARKER) {
+        return false;
+    }
+    let masked = masked_source(text);
+    call.match_indices(ADDED_LINE_MARKER)
+        .any(|(at, _)| opens_marker_comment(text, &masked, decl.start + at))
 }
 
-/// Whether `rest`, what follows a call on its last line, is a comment that
-/// opens with the marker: the marker alone, or the marker and more text
-/// after a space.
-fn opens_with_marker(rest: &str) -> bool {
-    rest.trim()
-        .strip_prefix(ADDED_LINE_MARKER)
-        .is_some_and(|more| more.is_empty() || more.starts_with([' ', '\t']))
+/// Whether the marker text at byte `at` opens a comment: it is not code
+/// (not inside a literal), nothing of the comment comes before it on its
+/// line, and it is the marker alone or the marker and more text after a
+/// space (not the start of a longer word).
+fn opens_marker_comment(text: &str, masked: &str, at: usize) -> bool {
+    let (start, end) = line_span(text, at);
+    let lead = text[start..at].trim_end();
+    // A comment is spaces in the masked text, so the byte before this one
+    // is code or the line's indentation.
+    let opens = masked.as_bytes()[at] == b' '
+        && (lead.is_empty() || masked.as_bytes()[start + lead.len() - 1] != b' ');
+    let more = &text[at + ADDED_LINE_MARKER.len()..end];
+    opens && (more.trim().is_empty() || more.starts_with([' ', '\t']))
 }
 
-/// Whether the line `content` (no line ending) carries the marker, as the
-/// rewriter wrote it or with more comment text after it.
-fn is_marked(content: &str) -> bool {
-    content
-        .find(ADDED_LINE_MARKER)
-        .is_some_and(|at| opens_with_marker(&content[at..]))
+/// Whether an added line ([`is_added_line`]) of `text` satisfies `at`,
+/// which is given the byte range of the lines it spans.
+fn added_line_where(text: &str, at: impl Fn(usize, usize) -> bool) -> bool {
+    declarations(text).literal.iter().any(|decl| {
+        is_added_line(text, decl) && at(line_span(text, decl.start).0, line_span(text, decl.end).1)
+    })
 }
 
 /// `text` with `line` added as its last line. The file keeps its line
@@ -708,11 +720,9 @@ pub(crate) fn append_line(text: &str, line: &str) -> String {
         return format!("{line}{eol}");
     }
     let terminated = text.ends_with('\n');
-    // The file's last line: an added one takes the next right below it.
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    let last = body.rsplit('\n').next().unwrap_or_default();
-    let separator = if is_marked(last) { "" } else { eol };
+    // An added line that ends the file takes the next right below it.
+    let ends_on_added_line = added_line_where(text, |_, end| end == text.len());
+    let separator = if ends_on_added_line { "" } else { eol };
     if terminated {
         format!("{text}{separator}{line}{eol}")
     } else {
@@ -741,10 +751,7 @@ pub(crate) fn without_added_line(text: &str, decl: &Declaration) -> String {
     let last = line_of(decl.end).unwrap_or(lines.len() - 1);
     // The run goes on when another added line starts right below.
     let below: usize = lines[..=last].iter().map(String::len).sum();
-    let run_goes_on = declarations(text)
-        .literal
-        .iter()
-        .any(|next| line_span(text, next.start).0 == below && is_added_line(text, next));
+    let run_goes_on = added_line_where(text, |start, _| start == below);
     for k in (first..=last).rev() {
         remove_line(&mut lines, k);
     }
@@ -1390,6 +1397,7 @@ mod tests {
     fn an_added_line_a_linter_fix_edited_round_trips() {
         let plain = added_line("parser", "3.3.14.0", URL);
         let other = added_line("rainbow", "3.1.1", URL);
+        let later = added_line("prism", "2.3.0", URL);
         let wrapped = format!(
             "gem 'parser', '3.3.14.0',\n    source: '{URL}',\n    require: false {ADDED_LINE_MARKER}"
         );
@@ -1403,6 +1411,10 @@ mod tests {
             ),
             format!(
                 "gem 'parser', '3.3.14.0', \\\n  source: '{URL}', require: false {ADDED_LINE_MARKER}"
+            ),
+            // Wrapped by hand, the comment left on the first line.
+            format!(
+                "gem 'parser', '3.3.14.0', {ADDED_LINE_MARKER}\n    source: '{URL}',\n    require: false"
             ),
         ];
         for original in [
@@ -1432,6 +1444,14 @@ mod tests {
                     }
                     let edited = written.replace(&plain, &edit);
                     assert_ne!(edited, written);
+                    // A later scan adds its line where it would have
+                    // without the edit: right below an added line that
+                    // ends the file.
+                    assert_eq!(
+                        append_line(&edited, &later),
+                        append_line(&written, &later).replace(&plain, &edit),
+                        "after {edited:?}"
+                    );
                     for order in [names.clone(), names.iter().rev().copied().collect()] {
                         let mut text = edited.clone();
                         for name in order {
@@ -1447,19 +1467,21 @@ mod tests {
         }
     }
 
-    /// Only a marker comment right after the call's end makes an added
-    /// line: the marker's text later in a comment, as the start of a longer
-    /// word, on a line of its own or in the middle of a wrapped call does
-    /// not, and neither does a call that shares its first line with code.
+    /// Only a comment that opens with the marker on a line of the call
+    /// makes an added line: the marker's text later in a comment, as the
+    /// start of a longer word, inside a literal or on a line after the call
+    /// does not, and neither does a call that shares its first line with
+    /// code.
     #[test]
-    fn a_line_without_the_marker_after_its_call_is_not_an_added_line() {
+    fn a_call_without_a_marker_comment_on_its_lines_is_not_an_added_line() {
         let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
         for text in [
             format!("{call}\n"),
             format!("{call} # see {ADDED_LINE_MARKER}\n"),
             format!("{call} {ADDED_LINE_MARKER}s\n"),
             format!("{call}\n{ADDED_LINE_MARKER}\n"),
-            format!("gem \"rack\", \"1.0.0\", {ADDED_LINE_MARKER}\n  source: \"{URL}\"\n"),
+            format!("{call}, require: \"{ADDED_LINE_MARKER}\"\n"),
+            format!("{call}, \\\n  require: \"{ADDED_LINE_MARKER}\"\n"),
             format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
         ] {
             assert!(!is_added_line(&text, &one(&text)), "{text:?}");

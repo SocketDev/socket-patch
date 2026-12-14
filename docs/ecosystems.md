@@ -5538,7 +5538,7 @@ restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF l
 An added line is recognized by its `# added by socket-patch (transitive dependency)` comment, so
 it is still removed whole after a formatter has wrapped the call over several lines or a linter
 directive follows the comment (`… (transitive dependency) # rubocop:disable Layout/LineLength`).
-Keep that comment right after the call: without it the line reads as a declaration of your own,
+Keep that comment on a line of the call: without it the line reads as a declaration of your own,
 and the undo takes only its `source:` option off.
 
 **Projects pinned by socket-patch 5.0 or 5.1.** Those releases replaced the declaration with a
