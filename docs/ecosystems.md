@@ -5643,8 +5643,9 @@ gem for that platform, checked against the sha256 the patch registry lists for i
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
 rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
 warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
-config, in `BUNDLE_FORCE_RUBY_PLATFORM`, or as a gem option in the `Gemfile`) loads the ruby
-gem, and platform copies are then left alone. A `vendor/cache` archive of a platform gem the
+config or `BUNDLE_FORCE_RUBY_PLATFORM`, or as `force_ruby_platform: true` on the gem's own
+unconditional `Gemfile` declaration) loads the ruby gem, and its platform copies are then left
+alone. Where the option is conditional or cannot be read, both copies are checked. A `vendor/cache` archive of a platform gem the
 lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
