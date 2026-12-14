@@ -661,6 +661,12 @@ async fn unwired_check_failure(
     if let Some(diag) = discovery.pnpm_tarball_dropped(&entry.uuid) {
         return format!("wiring incomplete: {}", diag.detail);
     }
+    // A pnpm lock still names the artifact in an entry whose resolution
+    // map the lock grammar refuses: unread is not removed, so the prune
+    // is not the remedy (#2551).
+    if let Some(diag) = discovery.pnpm_resolution_unread(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
+    }
     // Only the npm-family and Python extractors record every lock entry
     // (`resolved_elsewhere`), so only there does "no lock resolves it"
     // prove the dependency is gone rather than unreadable.
