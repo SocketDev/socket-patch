@@ -16,7 +16,7 @@
 //! `JSON.stringify(v, null, 2) + '\n'`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::{NoExpand, Regex};
@@ -1864,8 +1864,9 @@ fn rewrite_one_npm_lock(
     // Match the shared npm lock inventory's object-valued-map precedence.
     let legacy_is_install_tree = lock.get("packages").and_then(Value::as_object).is_none();
     let mut changed = false;
-    // Legacy `dependencies` alias nodes rewired this run (#432).
-    let mut aliased: Vec<String> = Vec::new();
+    // Name each legacy alias once in the warning, in first edit order (#432).
+    let mut seen_aliases = HashSet::new();
+    let mut aliased = Vec::new();
     for (fname, dep) in &requests {
         let Some(sha512) = dep.integrity.sha512.as_deref() else {
             result.warnings.push(RewriteWarning {
@@ -1997,8 +1998,8 @@ fn rewrite_one_npm_lock(
             if let Some(edit) = rewrite_npm_entry(entry, dep, sha512, lockfile, kind, edit_key) {
                 result.edits.push(edit);
                 changed = true;
-                if target.alias {
-                    aliased.push(target.key.clone());
+                if target.alias && seen_aliases.insert(key) {
+                    aliased.push(key);
                 }
             }
         }
@@ -31339,6 +31340,47 @@ mod tests {
             );
             assert_eq!(edit.new.as_ref().unwrap()["resolved"], last.artifact_url);
         }
+    }
+
+    #[test]
+    fn npm_legacy_alias_warning_lists_each_name_once_in_first_edit_order() {
+        let lock = json!({
+            "lockfileVersion": 2,
+            "packages": {
+                "node_modules/alpha": { "name": "p", "version": "1.0.0" },
+                "node_modules/zulu": { "name": "p", "version": "2.0.0" }
+            },
+            "dependencies": {
+                "alpha": { "version": "npm:p@1.0.0" },
+                "zulu": { "version": "npm:p@2.0.0" }
+            }
+        });
+        let files = BTreeMap::from([("package-lock.json".into(), lock.to_string())]);
+        let overrides = [
+            npm_override("p", "2.0.0", "https://example.test/first", "sha512-1"),
+            npm_override("p", "1.0.0", "https://example.test/second", "sha512-2"),
+            npm_override("p", "2.0.0", "https://example.test/last", "sha512-3"),
+        ];
+        let result = rewrite_registry_redirect(&files, &overrides);
+        let edits: Vec<_> = result
+            .edits
+            .iter()
+            .filter(|edit| edit.kind == "redirect_npm_lock_dep")
+            .map(|edit| edit.key.as_deref().unwrap())
+            .collect();
+        assert_eq!(edits, ["zulu", "alpha", "zulu"]);
+        let warning = result
+            .warnings
+            .iter()
+            .find(|w| w.code == "redirect_npm_legacy_alias_client")
+            .unwrap();
+        assert!(
+            warning
+                .detail
+                .contains("installs `zulu`, `alpha` through an npm alias"),
+            "{}",
+            warning.detail
+        );
     }
 
     /// pnpm lockfileVersion 9 single-quotes `packages:` keys that begin with

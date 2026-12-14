@@ -67,9 +67,10 @@ impl NpmLockAddress<'_> {
 }
 
 /// One entry of a parsed `package-lock.json` / `npm-shrinkwrap.json`, with
-/// its address in the document. [`npm_lock_entries`] yields every entry,
-/// unfiltered; each reader and rewriter applies its own skip policy over
-/// the flags and edits the entry through `Value::pointer_mut(pointer)`.
+/// its address in the document. [`npm_lock_entries`] yields every entry
+/// unfiltered. Each caller applies its own skip policy to the flags.
+/// Writers call `entry.address.into_pointer()` to get the JSON pointer
+/// for `Value::pointer_mut`.
 pub(crate) struct NpmLockEntry<'a> {
     pub(crate) address: NpmLockAddress<'a>,
     /// The map key: the `packages` key, or the legacy dependency name
