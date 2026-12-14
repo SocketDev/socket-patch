@@ -2430,10 +2430,10 @@ async fn run_eject(
     //
     // A record is filed under the purl its patch names, as a vendored scan
     // files it: the lock can spell the release another way (a Composer
-    // version unpadded, a PyPI release with no artifact, a NuGet id or a
-    // crate name folded), and a ledger entry under the lock's spelling is
-    // one the next vendored scan would not replace. `anchors` maps each
-    // pin to the purl its record is filed under.
+    // version unpadded, a PyPI release with no artifact, a crate name
+    // folded, a scoped npm name not percent-encoded), and the next vendored
+    // scan would file the package again under the patch's. `anchors` maps
+    // each pin to the purl its record is filed under.
     let mut anchors: HashMap<&str, String> = HashMap::new();
     let mut records: HashMap<String, PatchRecord> = HashMap::new();
     let mut fetch_failures: Vec<(String, String)> = Vec::new();
@@ -2466,7 +2466,9 @@ async fn run_eject(
                     }
                     anchors.insert(pin.purl.as_str(), purl.clone());
                     records.insert(purl, record);
-                } else if names_the_pinned_release(&purl, &pin.purl) {
+                } else if refiles_under_the_patch_purl(&pin.purl)
+                    && names_the_pinned_release(&purl, &pin.purl)
+                {
                     anchors.insert(pin.purl.as_str(), purl.clone());
                     records.insert(purl, record);
                 } else {
@@ -3366,6 +3368,11 @@ async fn run_vendor(
 /// being replaced, per-package save (crash-consistent with what is already
 /// wired), and the stale-uuid-dir sweep on re-vendors. Returns `true` when
 /// the save failed (has_errors).
+///
+/// The entry is persisted as the caller holds it (`repair` re-saves what
+/// the ledger had), which says nothing about whether the lock installs it:
+/// an entry of the package under another spelling of its purl is left
+/// alone here (see [`record_vendor_entry`]'s `wired`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_vendor_entry(
     common: &GlobalArgs,
@@ -3377,8 +3384,17 @@ pub(crate) async fn persist_vendor_entry(
     record: &PatchRecord,
 ) -> bool {
     let mut shared = std::sync::Arc::new(std::mem::take(state));
-    let (has_errors, stale) =
-        record_vendor_entry(common, env, &mut shared, candidate, entry, detached, record).await;
+    let (has_errors, stale) = record_vendor_entry(
+        common,
+        env,
+        &mut shared,
+        candidate,
+        entry,
+        detached,
+        record,
+        false,
+    )
+    .await;
     // A group commit keeps its own reference to the ledger it captured, so
     // this may copy once per save.
     *state = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|held| (*held).clone());
@@ -3401,6 +3417,11 @@ pub(crate) struct StaleArtifact {
 /// can hold it until its commit (deleting it earlier would leave the
 /// committed, pre-run wiring pointing at a dir that is gone if the run
 /// never commits).
+///
+/// `wired` says the lock installs `entry`: the vendored loop just wired
+/// it. Only then is an entry of the package under another spelling of the
+/// purl known to be the one nothing wires, and replaced with it
+/// ([`replaced_entries`]).
 #[allow(clippy::too_many_arguments)]
 async fn record_vendor_entry(
     common: &GlobalArgs,
@@ -3410,6 +3431,7 @@ async fn record_vendor_entry(
     mut entry: VendorEntry,
     detached: bool,
     record: &PatchRecord,
+    wired: bool,
 ) -> (bool, Vec<StaleArtifact>) {
     entry.detached = detached;
     // EVERY entry embeds its patch record, not only detached ones, so a
@@ -3436,12 +3458,68 @@ async fn record_vendor_entry(
     // leaves the ledger, and the directory of its patch uuid is swept
     // unless an entry still names that uuid.
     let key = candidate.to_owned();
-    let replaced = replaced_entries(&state.entries, candidate, &entry);
+    let replaced = replaced_entries(&state.entries, candidate, &entry, wired);
     for old_key in std::iter::once(&key).chain(&replaced) {
         if let Some(prev) = state.entries.get(old_key) {
             vendor::carry_forward_wiring(prev, &mut entry);
         }
     }
+    commit_vendor_entry(common, env, state, candidate, entry, replaced).await
+}
+
+/// An in-sync package's ledger entry takes the place of an entry of the
+/// package filed under another spelling of its purl, if the ledger holds
+/// one: a release whose eject filed under the lock's spelling left such a
+/// pair at its next vendored scan (#2822, #2828). Nothing wires the older
+/// entry, so a prune would revert it, and with it the lock entry and,
+/// under one patch uuid, the directory the entry in force lives in. The
+/// entry in force replaces it as a fresh one would: the originals only the
+/// older entry holds carry forward, it leaves the ledger, and its patch
+/// uuid's directory is handed back for the sweep.
+///
+/// Only the older entries are carried from: the entry in force already
+/// holds its own records, and carrying an entry forward into itself
+/// repeats a record whose predecessor is another surface (a `bun.lockb`
+/// record of a re-vendor).
+async fn fold_respelled_entries(
+    common: &GlobalArgs,
+    env: &mut Envelope,
+    state: &mut std::sync::Arc<VendorState>,
+    candidate: &str,
+    uuid: &str,
+) -> (bool, Vec<StaleArtifact>) {
+    let Some(current) = state
+        .entries
+        .get(candidate)
+        .filter(|current| current.uuid == uuid)
+    else {
+        return (false, Vec::new());
+    };
+    let replaced = replaced_entries(&state.entries, candidate, current, true);
+    if replaced.is_empty() {
+        return (false, Vec::new());
+    }
+    let mut entry = current.clone();
+    for old_key in &replaced {
+        if let Some(prev) = state.entries.get(old_key) {
+            vendor::carry_forward_wiring(prev, &mut entry);
+        }
+    }
+    commit_vendor_entry(common, env, state, candidate, entry, replaced).await
+}
+
+/// Save `entry` under `candidate` and drop the `replaced` keys, in one
+/// ledger write. Hands back the displaced entries of another patch uuid,
+/// one per uuid, for the sweep of their directories.
+async fn commit_vendor_entry(
+    common: &GlobalArgs,
+    env: &mut Envelope,
+    state: &mut std::sync::Arc<VendorState>,
+    candidate: &str,
+    entry: VendorEntry,
+    replaced: Vec<String>,
+) -> (bool, Vec<StaleArtifact>) {
+    let key = candidate.to_owned();
     let new_uuid = entry.uuid.clone();
     // Persist per-package so a crash mid-run leaves a ledger that matches
     // what's already wired (under a group commit this lands in the run's
@@ -3479,9 +3557,9 @@ async fn record_vendor_entry(
 /// release, so each is an entry of that copy under another purl:
 ///
 /// - an entry filed under another spelling of `candidate`
-///   ([`PurlKey::qualified`]): `pkg:nuget/newtonsoft.json@13.0.3` for
-///   `pkg:nuget/Newtonsoft.Json@13.0.3`, `pkg:composer/psr/log@3.0.2` for
-///   `…@3.0.2.0`, `pkg:cargo/lazy-static@1.4.0` for `…/lazy_static@1.4.0`;
+///   ([`PurlKey::qualified`]): `pkg:composer/psr/log@3.0.2` for
+///   `…@3.0.2.0`, `pkg:cargo/lazy-static@1.4.0` for `…/lazy_static@1.4.0`,
+///   `pkg:npm/@scope/x@1.0.0` for `pkg:npm/%40scope/x@1.0.0`;
 /// - for PyPI, an entry filed under the release with no artifact named
 ///   (`pkg:pypi/six@1.16.0`, or `…@1.16` as a lock can spell it), where a
 ///   patch record names one (`?artifact_id=`);
@@ -3490,12 +3568,21 @@ async fn record_vendor_entry(
 ///
 /// The first two are what the hosted → vendored eject filed before it
 /// took the purl of the patch record: the purl as the lock spells it.
+/// They apply only to an entry the lock is known to install (`wired`: the
+/// run wired it or found it in sync). Of two spellings, the other is then
+/// the one nothing wires; without that, replacing it could drop the entry
+/// in force. NuGet is left out ([`refiles_under_the_patch_purl`]).
 fn replaced_entries(
     ledger: &HashMap<String, VendorEntry>,
     candidate: &str,
     entry: &VendorEntry,
+    wired: bool,
 ) -> Vec<String> {
     let gem = entry.ecosystem == "gem";
+    let respelled = wired && refiles_under_the_patch_purl(candidate);
+    if !gem && !respelled {
+        return Vec::new();
+    }
     let pypi = Ecosystem::from_purl(candidate) == Some(Ecosystem::Pypi);
     let variant = PurlKey::qualified(candidate);
     let mut keys: Vec<String> = ledger
@@ -3525,6 +3612,36 @@ fn replaced_entries(
 fn names_the_pinned_release(patch_purl: &str, lock_purl: &str) -> bool {
     PurlKey::same(patch_purl, lock_purl)
         || socket_patch_core::utils::purl_key::pypi_same_release(patch_purl, lock_purl)
+}
+
+/// Whether two entries of `ledger` name one package, whatever release or
+/// artifact: the one pass that tells the vendored loop whether any in-sync
+/// package can have an entry to fold ([`fold_respelled_entries`]), so a
+/// ledger with none is not searched once per package. Gems have their own
+/// rule and are not counted.
+fn holds_one_package_twice(ledger: &HashMap<String, VendorEntry>) -> bool {
+    let mut packages: HashSet<String> = HashSet::with_capacity(ledger.len());
+    ledger
+        .iter()
+        .filter(|(_, entry)| entry.ecosystem != "gem")
+        .any(|(key, _)| {
+            let release = PurlKey::new(key);
+            let package = release
+                .package_and_version()
+                .map_or(release.as_str(), |(package, _)| package);
+            !packages.insert(package.to_string())
+        })
+}
+
+/// Whether a ledger entry of `purl`'s ecosystem moves to the purl its
+/// patch names: the eject files it there, and a wired entry replaces one
+/// filed under the lock's spelling. Every ecosystem but NuGet. A NuGet
+/// patch update records the replaced patch's lock hash as the package's
+/// original (#2538), so the entry the eject filed is the only holder of
+/// the registry hash and `rollback` restores the lock through it; until
+/// that is fixed a NuGet entry stays where it was filed.
+fn refiles_under_the_patch_purl(purl: &str) -> bool {
+    Ecosystem::from_purl(purl) != Some(Ecosystem::Nuget)
 }
 
 /// Re-vendor under a newer patch uuid: the old uuid's dir is an orphan now —
@@ -4597,6 +4714,9 @@ pub(crate) async fn vendor_records_reusing(
             .then(|| GroupCommit::begin(&common.cwd))
     });
     let mut stale_artifacts: Vec<StaleArtifact> = Vec::new();
+    // Whether the ledger holds one package twice, asked once, at the first
+    // in-sync package (see [`fold_respelled_entries`]).
+    let mut respelled: Option<bool> = None;
     // The source of a superseded install (see [`probe_miss`]).
     let uninstalled = common.cwd.join(UNINSTALLED_REL);
     for package in candidate_groups(&all_packages, &variant_groups) {
@@ -5236,7 +5356,7 @@ pub(crate) async fn vendor_records_reusing(
                             wired_flavors.insert(HUB_BESIDE.to_string());
                         }
                         let (save_failed, stale) = record_vendor_entry(
-                            common, env, &mut state, candidate, entry, detached, record,
+                            common, env, &mut state, candidate, entry, detached, record, true,
                         )
                         .await;
                         has_errors |= save_failed;
@@ -5248,40 +5368,26 @@ pub(crate) async fn vendor_records_reusing(
                                 sweep_stale_artifact(common, env, &state, stale).await;
                             }
                         }
-                    } else if in_sync && !common.dry_run {
-                        // In sync, and the ledger can still hold a second
-                        // entry of the package: a release whose eject filed
-                        // under the lock's spelling of the purl left it
-                        // beside this one at the next vendored scan (#2822,
-                        // #2828). Nothing wires that entry, so a prune would
-                        // revert it and take the lock entry and, under one
-                        // patch uuid, the directory this entry lives in.
-                        // The entry in force replaces it here as a fresh
-                        // one would: the originals only it holds carry
-                        // forward and its directory is swept.
-                        let current = state
-                            .entries
-                            .get(candidate.as_str())
-                            .filter(|current| {
-                                current.uuid == record.uuid
-                                    && current.ecosystem != "gem"
-                                    && !replaced_entries(&state.entries, candidate, current)
-                                        .is_empty()
-                            })
-                            .cloned();
-                        if let Some(current) = current {
-                            let detached = current.detached;
-                            let (save_failed, stale) = record_vendor_entry(
-                                common, env, &mut state, candidate, current, detached, record,
-                            )
-                            .await;
-                            has_errors |= save_failed;
-                            for stale in stale {
-                                if group.is_some() {
-                                    stale_artifacts.push(stale);
-                                } else {
-                                    sweep_stale_artifact(common, env, &state, stale).await;
-                                }
+                    } else if in_sync
+                        && !common.dry_run
+                        && *respelled.get_or_insert_with(|| holds_one_package_twice(&state.entries))
+                    {
+                        // In sync, in a ledger that holds a package twice:
+                        // see [`fold_respelled_entries`].
+                        let (save_failed, stale) = fold_respelled_entries(
+                            common,
+                            env,
+                            &mut state,
+                            candidate,
+                            &record.uuid,
+                        )
+                        .await;
+                        has_errors |= save_failed;
+                        for stale in stale {
+                            if group.is_some() {
+                                stale_artifacts.push(stale);
+                            } else {
+                                sweep_stale_artifact(common, env, &state, stale).await;
                             }
                         }
                     }
@@ -9544,7 +9650,7 @@ mod revert_dispatch_tests {
         .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
         .collect();
         let replaced =
-            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
+            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl), true);
         assert_eq!(
             replaced("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
             [gnu, musl]
@@ -9559,6 +9665,15 @@ mod revert_dispatch_tests {
             replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"),
             ["pkg:pypi/ffi@1.17.4"]
         );
+        // A gem's entries are one copy whoever persists the entry (`repair`
+        // too); the PyPI entry is replaced only by an entry the run wired.
+        let persisted =
+            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl), false);
+        assert_eq!(
+            persisted("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
+            [gnu, musl]
+        );
+        assert_eq!(persisted("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"), none);
     }
 
     /// #2822, #2828: an entry filed under another spelling of the purl is
@@ -9581,13 +9696,8 @@ mod revert_dispatch_tests {
         .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
         .collect();
         let replaced =
-            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
+            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl), true);
         for (eco, candidate, filed) in [
-            (
-                "nuget",
-                "pkg:nuget/Newtonsoft.Json@13.0.3",
-                "pkg:nuget/newtonsoft.json@13.0.3",
-            ),
             (
                 "composer",
                 "pkg:composer/psr/log@3.0.2.0",
@@ -9618,11 +9728,21 @@ mod revert_dispatch_tests {
             ),
         ] {
             assert_eq!(replaced(eco, candidate), [filed], "{candidate}");
+            // An entry persisted as the ledger held it (`repair`) may be
+            // the one nothing wires: it replaces no other spelling.
+            assert!(
+                replaced_entries(&ledger, candidate, &entry_for(eco, candidate), false).is_empty(),
+                "{candidate}, not wired by the run"
+            );
         }
         let none: [&str; 0] = [];
         for (eco, candidate) in [
             // Its own key.
             ("nuget", "pkg:nuget/newtonsoft.json@13.0.3"),
+            // NuGet keeps the entry its eject filed until a patch update
+            // stops recording the replaced patch's hash as the original
+            // (#2538).
+            ("nuget", "pkg:nuget/Newtonsoft.Json@13.0.3"),
             // Another artifact of the release, and the release with no
             // artifact named, beside an entry that names one.
             ("pypi", "pkg:pypi/idna@3.7?artifact_id=tar-gz"),
@@ -9640,6 +9760,56 @@ mod revert_dispatch_tests {
         // The entry of a re-vendored package under its own key is found
         // by that key, not here.
         assert_eq!(replaced("pypi", wheel), none);
+    }
+
+    /// The one pass that decides whether an in-sync package can have an
+    /// entry to fold: true for a package under two keys, whatever the
+    /// release or artifact, and never for gems, which have their own rule.
+    #[test]
+    fn a_ledger_that_holds_one_package_twice_is_told_apart() {
+        let ledger = |purls: &[(&str, &str)]| -> HashMap<String, VendorEntry> {
+            purls
+                .iter()
+                .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
+                .collect()
+        };
+        for twice in [
+            [
+                ("composer", "pkg:composer/psr/log@3.0.2"),
+                ("composer", "pkg:composer/psr/log@3.0.2.0"),
+            ],
+            [
+                ("npm", "pkg:npm/@scope/x@1.0.0"),
+                ("npm", "pkg:npm/%40scope/x@1.0.0"),
+            ],
+            [
+                ("pypi", "pkg:pypi/six@1.16"),
+                (
+                    "pypi",
+                    "pkg:pypi/Six@1.16.0?artifact_id=py2-py3-none-any-whl",
+                ),
+            ],
+            [
+                ("cargo", "pkg:cargo/lazy-static@1.4.0"),
+                ("cargo", "pkg:cargo/lazy_static@1.4.0"),
+            ],
+        ] {
+            assert!(holds_one_package_twice(&ledger(&twice)), "{twice:?}");
+        }
+        for once in [
+            vec![],
+            vec![
+                ("npm", "pkg:npm/@scope/x@1.0.0"),
+                ("npm", "pkg:npm/@scope/y@1.0.0"),
+                ("composer", "pkg:composer/psr/log@3.0.2"),
+            ],
+            vec![
+                ("gem", "pkg:gem/ffi@1.17.4?platform=x86_64-linux-gnu"),
+                ("gem", "pkg:gem/ffi@1.17.4?platform=x86_64-linux-musl"),
+            ],
+        ] {
+            assert!(!holds_one_package_twice(&ledger(&once)), "{once:?}");
+        }
     }
 
     /// The purl a patch record names is its hosted pin's release under
@@ -9668,6 +9838,12 @@ mod revert_dispatch_tests {
         ] {
             assert!(!names_the_pinned_release(patch, pin), "{patch} / {pin}");
         }
+        // Every ecosystem's entry moves to the purl its patch names, but
+        // NuGet's (#2538).
+        assert!(refiles_under_the_patch_purl("pkg:composer/psr/log@3.0.2"));
+        assert!(!refiles_under_the_patch_purl(
+            "pkg:nuget/newtonsoft.json@13.0.3"
+        ));
     }
 
     /// [`Discovery::vendor_entry_in_use`]'s fail-safe arm: with no file of
