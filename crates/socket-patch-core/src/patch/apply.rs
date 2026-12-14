@@ -714,33 +714,43 @@ impl VariantSelector {
         pkg_path: &Path,
         variants: &[(&str, &HashMap<String, PatchFileInfo>)],
     ) -> Vec<usize> {
-        let mut matched = Vec::new();
-        for (idx, (key, files)) in variants.iter().enumerate() {
-            let release = variants.iter().map(|(key, _)| *key);
-            if crate::patch::pypi_wheel::anothers_record_in(
-                Some(&mut self.listings),
-                pkg_path,
-                key,
-                release,
-                files,
-            )
-            .await
-            .is_some()
-            {
-                continue;
-            }
-            if crate::patch::gem_ext::another_builds_record(pkg_path, key, files)
-                .await
-                .is_some()
-            {
-                continue;
-            }
-            if variant_installed_at(pkg_path, key, files).await {
-                matched.push(idx);
-            }
-        }
+        let matched = matching_variants(&mut self.listings, pkg_path, variants).await;
         own_platform_alone(pkg_path, variants, matched).await
     }
+}
+
+/// Match the files in one copy before choosing its preferred platform.
+async fn matching_variants(
+    listings: &mut crate::patch::conda_copy::MetadataListings,
+    pkg_path: &Path,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for (idx, (key, files)) in variants.iter().enumerate() {
+        let release = variants.iter().map(|(key, _)| *key);
+        if crate::patch::pypi_wheel::anothers_record_in(
+            Some(listings),
+            pkg_path,
+            key,
+            release,
+            files,
+        )
+        .await
+        .is_some()
+        {
+            continue;
+        }
+        if crate::patch::gem_ext::another_builds_record(pkg_path, key, files)
+            .await
+            .is_some()
+        {
+            continue;
+        }
+        if variant_installed_at(pkg_path, key, files).await {
+            matched.push(idx);
+        }
+    }
+    matched
 }
 
 /// Of the variants `matched` to the gem copy at `pkg_path`, the one written
@@ -813,17 +823,25 @@ impl VariantSelector {
             }
             return matched.into_iter().collect();
         }
-        let mut matched = Vec::new();
-        for (idx, (key, files)) in variants.iter().enumerate() {
-            for pkg_path in pkg_paths {
-                if variant_installed_at(pkg_path, key, files).await {
-                    matched.push(idx);
-                    break;
-                }
+        matching_variants_any_copy(pkg_paths, variants).await
+    }
+}
+
+/// For variants without per-copy selection rules, the first matching copy is enough.
+async fn matching_variants_any_copy(
+    pkg_paths: &[PathBuf],
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for (idx, (key, files)) in variants.iter().enumerate() {
+        for pkg_path in pkg_paths {
+            if variant_installed_at(pkg_path, key, files).await {
+                matched.push(idx);
+                break;
             }
         }
-        matched
     }
+    matched
 }
 
 /// Whether the variant `key` (its qualified purl) with `files` describes a
