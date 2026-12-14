@@ -4101,11 +4101,19 @@ impl NpmCrawler {
                     result.insert(purl, first);
                     continue;
                 };
-                for copy in first {
-                    if !copies.iter().any(|c| c.path == copy.path)
+                // The retry skips already matched store entries. Put an
+                // omitted copy back before its next known neighbor, so a
+                // store copy stays ahead of a deeper importer. Matching
+                // from the end consumes unchanged runs in linear time.
+                let mut before = copies.len();
+                for copy in first.into_iter().rev() {
+                    if let Some(index) = copies[..before].iter().rposition(|c| c.path == copy.path)
+                    {
+                        before = index;
+                    } else if !copies[before..].iter().any(|c| c.path == copy.path)
                         && !resolves_to_any_sync(&copy.path, copies)
                     {
-                        copies.push(copy);
+                        copies.insert(before, copy);
                     }
                 }
             }
@@ -6223,7 +6231,7 @@ mod tests {
     /// `between` runs. Observe both passes without racing a filesystem edit.
     fn retry_with_truncated_alias(
         nm: &Path,
-        first_copy: &Path,
+        first_copies: &[&Path],
         targets: Vec<Target>,
         between: impl FnOnce(&Path),
     ) -> HashMap<String, Vec<CrawledPackage>> {
@@ -6242,7 +6250,7 @@ mod tests {
             true,
         );
         assert_eq!(result.len(), 1);
-        assert_eq!(copy_paths(&result, &purl), [first_copy.to_path_buf()]);
+        assert_eq!(copy_paths(&result, &purl), first_copies);
         assert_eq!(pending.len(), count, "the alias may be another copy");
         between(&alias);
         let pending = NpmCrawler::resolve_pending_targets(
@@ -6265,7 +6273,7 @@ mod tests {
             write_pkg(&direct, "widget", "1.0.0");
             let target = target_of("widget", "1.0.0");
             let purl = target.purl.clone();
-            let found = retry_with_truncated_alias(&nm, &direct, vec![target], |alias| {
+            let found = retry_with_truncated_alias(&nm, &[&direct], vec![target], |alias| {
                 write_pkg(alias, "widget", "1.0.0");
             });
             let alias = nm.join("renamed");
@@ -6287,7 +6295,7 @@ mod tests {
             write_pkg(&store, "widget", "1.0.0");
             let target = target_of("widget", "1.0.0");
             let purl = target.purl.clone();
-            let found = retry_with_truncated_alias(&nm, &store, vec![target], |alias| {
+            let found = retry_with_truncated_alias(&nm, &[&store], vec![target], |alias| {
                 std::fs::remove_dir_all(alias).unwrap();
                 link_dir(&store, alias);
                 if direct {
@@ -6296,6 +6304,30 @@ mod tests {
             });
             let expected = if direct { nm.join("widget") } else { store };
             assert_eq!(copy_paths(&found, &purl), [expected]);
+        }
+    }
+
+    #[test]
+    fn retry_preserves_the_order_of_store_and_nested_copies() {
+        for recover in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let nm = tmp.path().join("node_modules");
+            let store = nm.join(".pnpm/widget@1.0.0/node_modules/widget");
+            let deep = nm.join("a/node_modules/b/node_modules/widget");
+            write_pkg(&store, "widget", "1.0.0");
+            write_pkg(&deep, "widget", "1.0.0");
+            let target = target_of("widget", "1.0.0");
+            let purl = target.purl.clone();
+            let found = retry_with_truncated_alias(&nm, &[&store, &deep], vec![target], |alias| {
+                if recover {
+                    write_pkg(alias, "widget", "1.0.0");
+                }
+            });
+            let mut expected = vec![store, deep];
+            if recover {
+                expected.insert(0, nm.join("renamed"));
+            }
+            assert_eq!(copy_paths(&found, &purl), expected);
         }
     }
 
@@ -6321,7 +6353,7 @@ mod tests {
         // Leave the alias unreadable on the second pass.
         let other = target_of("other", "1.0.0");
         let purl = other.purl.clone();
-        let found = retry_with_truncated_alias(&nm, &direct, vec![target(), other], |_| {});
+        let found = retry_with_truncated_alias(&nm, &[&direct], vec![target(), other], |_| {});
         assert_eq!(copy_paths(&found, &target().purl), [direct]);
         assert_eq!(copy_paths(&found, &purl), [store.join("other")]);
     }
