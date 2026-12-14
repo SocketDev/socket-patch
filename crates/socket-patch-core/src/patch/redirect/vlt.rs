@@ -356,10 +356,10 @@ fn instance_line(
 /// Every default-registry instance must carry both patched slots in the
 /// parsed lock. Checking the spliced line alone would miss shadowed keys.
 struct PinCheck<'a> {
-    uuid: &'a str,
+    dep: &'a DepOverride,
     ids: Vec<&'a str>,
     sha512: &'a str,
-    url: &'a str,
+    warning_at: usize,
 }
 
 impl PinCheck<'_> {
@@ -367,9 +367,31 @@ impl PinCheck<'_> {
         self.ids.iter().all(|id| {
             nodes.get(*id).and_then(Value::as_array).is_some_and(|t| {
                 t.get(2).and_then(Value::as_str) == Some(self.sha512)
-                    && t.get(3).and_then(Value::as_str) == Some(self.url)
+                    && t.get(3).and_then(Value::as_str) == Some(self.dep.artifact_url.as_str())
             })
         })
+    }
+
+    fn superseded(&self, winner: &Self) -> RewriteWarning {
+        // Grant URLs carry credentials. Only show canonical patch IDs.
+        let label = |uuid: &str| {
+            if crate::patch::path_safety::is_canonical_uuid(uuid) {
+                format!(" ({uuid})")
+            } else {
+                String::new()
+            }
+        };
+        RewriteWarning {
+            code: "redirect_vlt_unsupported_lock_key".into(),
+            detail: format!(
+                "vlt-lock.json can hold only one pin for {}@{}. The later patch{} superseded \
+                 the earlier patch{}",
+                full_name(self.dep),
+                self.dep.version,
+                label(&winner.dep.patch_uuid),
+                label(&self.dep.patch_uuid),
+            ),
+        }
     }
 }
 
@@ -532,10 +554,10 @@ fn rewrite_dep<'a>(
     }
 
     let check = PinCheck {
-        uuid: &dep.patch_uuid,
+        dep,
         ids: defaults,
         sha512,
-        url: &dep.artifact_url,
+        warning_at: result.warnings.len(),
     };
     if !batch {
         let mut candidate: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
@@ -606,13 +628,28 @@ pub(super) fn rewrite_vlt_lock(
             // that passed its own check. Only the final slots can confirm it.
             let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
             let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
-            for check in checks {
+            // Insert late refusals in reverse so each warning stays with
+            // its override without shifting earlier insertion points.
+            for check in checks.iter().rev() {
                 if nodes.as_ref().is_some_and(|nodes| check.matches(nodes)) {
-                    attempt.confirmed_vlt_uuids.insert(check.uuid.to_owned());
+                    attempt
+                        .confirmed_vlt_uuids
+                        .insert(check.dep.patch_uuid.clone());
                 } else if batch {
                     continue 'attempt;
                 } else {
-                    attempt.refused_vlt_uuids.insert(check.uuid.to_owned());
+                    // Every accepted pin passed its own check on the retry.
+                    // The last accepted grant for the same nodes won.
+                    let winner = checks
+                        .iter()
+                        .rfind(|pin| pin.ids == check.ids)
+                        .expect("the checks include this pin");
+                    attempt
+                        .warnings
+                        .insert(check.warning_at, check.superseded(winner));
+                    attempt
+                        .refused_vlt_uuids
+                        .insert(check.dep.patch_uuid.clone());
                 }
             }
         }
@@ -1015,22 +1052,40 @@ mod tests {
 
     #[test]
     fn competing_pins_keep_edit_order_but_confirm_only_the_final_slots() {
+        const FIRST: &str = "11111111-1111-4111-8111-111111111111";
+        const SECOND: &str = "22222222-2222-4222-8222-222222222222";
         let lock = lock_with(&[
             &registry_entry(),
             &format!(r#""~npm~ms@2.1.3": [0,"ms","{SHA}","{URL}"]"#),
         ]);
-        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let mut first = dep("left-pad", "1.3.0", Some(SHA));
+        first.patch_uuid = FIRST.into();
         let unchanged = dep("ms", "2.1.3", Some(SHA));
         let mut second = dep("left-pad", "1.3.0", Some("sha512-NEXT"));
-        second.patch_uuid = "second".into();
-        let result = rewrite(&lock, &[first, unchanged, second]);
-        assert!(result.warnings.is_empty());
+        second.patch_uuid = SECOND.into();
+        let result = rewrite(
+            &lock,
+            &[first, unchanged, dep("missing", "1", None), second],
+        );
+        assert_eq!(
+            codes(&result),
+            [
+                "redirect_vlt_unsupported_lock_key",
+                "redirect_vlt_missing_sha512"
+            ]
+        );
+        assert_eq!(
+            result.warnings[0].detail,
+            "vlt-lock.json can hold only one pin for left-pad@1.3.0. The later patch \
+             (22222222-2222-4222-8222-222222222222) superseded the earlier patch \
+             (11111111-1111-4111-8111-111111111111)"
+        );
         assert_eq!(result.edits.len(), 2);
         assert_eq!(result.edits[0].new, result.edits[1].original);
         assert!(result.files[VLT_LOCK].contains("sha512-NEXT"));
-        assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
-        assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
-        assert!(result.confirmed_vlt_uuids.contains("second"));
+        assert!(!result.confirmed_vlt_uuids.contains(FIRST));
+        assert!(result.refused_vlt_uuids.contains(FIRST));
+        assert!(result.confirmed_vlt_uuids.contains(SECOND));
         assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
     }
 
@@ -1040,12 +1095,18 @@ mod tests {
         let first = dep("left-pad", "1.3.0", Some(SHA));
         let mut second = first.clone();
         second.patch_uuid = "second".into();
-        second.artifact_url = URL.replace("/u/", "/second/");
+        second.artifact_url = URL.replace("/u/", "/secret-grant/second/");
         let result = crate::patch::redirect::rewrite_registry_redirect(
             &files(&[(VLT_LOCK, &lock)]),
             &[first, second],
         );
         assert!(result.vlt_drives);
+        assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+        assert_eq!(
+            result.warnings[0].detail,
+            "vlt-lock.json can hold only one pin for left-pad@1.3.0. The later patch \
+             superseded the earlier patch"
+        );
         assert_eq!(result.edits.len(), 1);
         assert!(result.files[VLT_LOCK].contains("/second/"));
         assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));

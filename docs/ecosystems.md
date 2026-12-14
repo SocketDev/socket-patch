@@ -1259,7 +1259,9 @@ itself never downloads them.
 **Hosted: which lock confirms.** vlt drives a project when its install state
 (`node_modules/.vlt-lock.json` or `node_modules/.vlt/`) is present or no other npm-family
 lock is. Then only `vlt-lock.json` can confirm a redirect, and a dependency vlt refuses is
-refused for every lock. With a sibling `package-lock.json` (or another npm-family lock)
+refused for every lock. If two patches target the same release with different URLs or
+integrity hashes, the last accepted pin wins. `redirect_vlt_unsupported_lock_key` tells you
+which patch it superseded. With a sibling `package-lock.json` (or another npm-family lock)
 and no vlt install state, both are rewritten and `redirect_vlt_sibling_lockfiles` asks you
 to delete the lock your installs do not use.
 

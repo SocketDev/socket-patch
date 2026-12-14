@@ -21,6 +21,8 @@
     "redirect_vlt_unsupported_lock_key": [
       "an_unsupported_instance_refuses_every_instance_of_the_dep_only",
       "residual_gate_refuses_when_the_parsed_node_is_not_the_spliced_line",
+      "competing_pins_keep_edit_order_but_confirm_only_the_final_slots",
+      "a_later_url_supersedes_even_an_unchanged_pin",
       "scan_redirect_vlt_sibling_package_lock_vlt_installed_does_not_confirm_refused",
       "vlt_decides_before_binary_bun_and_a_refused_uuid_is_never_confirmed"
     ],
