@@ -359,6 +359,47 @@ mod tests {
         assert_eq!(wired("AAAA").as_deref(), Some("zzzz"));
     }
 
+    #[tokio::test]
+    async fn a_copy_is_skipped_only_when_every_variant_is_superseded() {
+        use socket_patch_core::manifest::schema::PatchRecord;
+
+        let common = GlobalArgs::default();
+        let mut superseded = Superseded::new(&common);
+        let release = "pkg:gem/rack@3.1.0";
+        let ruby = "pkg:gem/rack@3.1.0?platform=ruby";
+        let java = "pkg:gem/rack@3.1.0?platform=java";
+        let keys = [ruby, java];
+        let mut manifest = PatchManifest::new();
+        for (key, uuid) in [(ruby, "old"), (java, "current")] {
+            manifest.patches.insert(
+                key.into(),
+                PatchRecord {
+                    uuid: uuid.into(),
+                    exported_at: String::new(),
+                    files: HashMap::new(),
+                    vulnerabilities: HashMap::new(),
+                    description: String::new(),
+                    license: String::new(),
+                    tier: String::new(),
+                },
+            );
+        }
+        let path = Path::new("gems/rack-3.1.0");
+        superseded.pins = Some(by_release([(release, "current".to_string())]));
+        assert!(superseded
+            .records_of(&manifest, &keys, path)
+            .await
+            .is_empty());
+
+        superseded.pins = Some(by_release([(release, "new".to_string())]));
+        let skipped = superseded.records_of(&manifest, &keys, path).await;
+        assert_eq!(
+            skipped.iter().map(|r| r.purl.as_str()).collect::<Vec<_>>(),
+            [java, ruby]
+        );
+        assert!(skipped.iter().all(|r| r.wired == "new"));
+    }
+
     #[test]
     fn the_remedy_ends_an_error_and_names_the_wired_patch() {
         let remedy = without_files_remedy("bbbb");
