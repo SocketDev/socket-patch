@@ -20,12 +20,12 @@
 //! * `direct_and_transitive` — the crate is also a dependency of another
 //!   crates.io crate: hosted mode refuses it loudly and rewrites nothing.
 //! * `lockless_other_dependencies` — the same project with no committed
-//!   `Cargo.lock`: with no resolved graph to read, a crate declared beside
-//!   any other dependency is refused just as loudly.
-//! * `user_patch_same_crate` / `config_patch_same_crate` — the user
-//!   overrides the patched crate with a `[patch]` path entry (root manifest
-//!   or `.cargo/config.toml`): hosted mode refuses it rather than dropping
-//!   the override and breaking `--locked` (#480).
+//!   `Cargo.lock`: nothing says which crate versions it builds, so the scan
+//!   leaves its crates alone and asks for a lock (#2577).
+//! * `user_patch_same_crate` / `config_patch_same_crate` — a lockless
+//!   project whose user overrides the patched crate with a `[patch]` path
+//!   entry (root manifest or `.cargo/config.toml`): left alone in the same
+//!   way, the override intact (#480).
 //!
 //! Every shape runs the same chain against the real cargo: a baseline build
 //! with a private CARGO_HOME (network to crates.io for fixture setup only),
@@ -112,7 +112,9 @@ struct Shape {
     /// shape a Rust library that gitignores its lock presents.
     lockless: bool,
     /// A shape hosted mode must REFUSE: the rewriter warning code every
-    /// patch is skipped with. The scan must leave every file untouched.
+    /// patch is skipped with, or for a lockless shape the one warning the
+    /// scan leaves the project's crates out with. The scan must leave every
+    /// file untouched.
     refused: Option<&'static str>,
     /// Extra crates.io dependencies fetched into the CARGO_HOME by a helper
     /// project before the scan: a patched crate the project itself resolves
@@ -570,9 +572,15 @@ async fn run_shape(shape: Shape) -> Option<()> {
             .filter_map(|w| w["code"].as_str())
             .filter(|c| *c != "user_patch_override")
             .collect();
+        // A lockless project is left out as a whole, with one warning.
+        let expected = if shape.lockless {
+            1
+        } else {
+            shape.patches.len()
+        };
         assert_eq!(
             codes,
-            vec![code; shape.patches.len()],
+            vec![code; expected],
             "{}: every patch refused loudly: {env}",
             shape.tag
         );
@@ -1357,13 +1365,13 @@ async fn cargo_hosted_refuses_a_crate_another_crate_depends_on() {
 }
 
 /// The SAME project with its `Cargo.lock` gitignored (the common shape for
-/// a Rust library): with no resolved graph the dependents check above has
-/// nothing to read, so the manifests answer instead — cfg-if is declared
-/// beside crc32fast, which may well pull it in, and the redirect is refused
-/// rather than reported as one while the build links an unpatched copy
-/// through crc32fast.
+/// a Rust library): nothing says which crate versions it builds, and the
+/// crawl would walk cargo's whole registry cache, other projects' crates
+/// included. The scan leaves the project's crates out, says so once
+/// (`cargo_no_lockfile`, naming `cargo generate-lockfile`) and writes
+/// nothing (#2577).
 #[tokio::test(flavor = "multi_thread")]
-async fn cargo_hosted_refuses_a_lockless_project_with_other_dependencies() {
+async fn cargo_hosted_leaves_a_lockless_project_alone() {
     let shape = Shape {
         tag: "lockless-other-dependencies",
         files: vec![
@@ -1377,7 +1385,7 @@ async fn cargo_hosted_refuses_a_lockless_project_with_other_dependencies() {
         oracle: Vec::new(),
         crlf: false,
         lockless: true,
-        refused: Some("redirect_cargo_lockless_dependents"),
+        refused: Some("cargo_no_lockfile"),
         prefetch: "",
         contest: None,
         restored: vec![],
@@ -1425,14 +1433,16 @@ fn local_crate(name: &str, version: &str) -> String {
 /// `[patch.crates-io]` path entry. Pinning the declaration to the Socket
 /// registry would silently drop the override (cargo: "patch … was not used
 /// in the crate graph") and, with a lock, break `cargo fetch --locked`, so
-/// hosted mode refuses it and rewrites nothing. The project has no
-/// committed `Cargo.lock` (a library): the crawl then walks the whole
-/// registry cache, finds the crates.io copy another project fetched, and
-/// hands the crate to the rewriter — which must read the override table.
-/// (With a lock the rewriter refuses from the sourceless lock block; the
-/// unit tests cover that, as the lock-scoped crawl never discovers it.)
+/// hosted mode must rewrite nothing. The project has no committed
+/// `Cargo.lock` (a library), and the registry cache holds the crates.io
+/// copy another project fetched: before #2577 the crawl handed that copy
+/// to the rewriter, which read the override table and refused. The scan
+/// now leaves a lockless project's crates out before the rewriter runs, so
+/// the override stays where it is with `cargo_no_lockfile`. (The rewriter's
+/// own refusal, with and without a lock, is covered by its unit tests: the
+/// lock-scoped crawl never discovers an overridden crate.)
 #[tokio::test(flavor = "multi_thread")]
-async fn cargo_hosted_refuses_a_crate_the_root_manifest_patch_overrides() {
+async fn cargo_hosted_leaves_a_lockless_root_manifest_patch_override_alone() {
     let shape = Shape {
         tag: "user-patch-same-crate",
         files: vec![
@@ -1454,7 +1464,7 @@ async fn cargo_hosted_refuses_a_crate_the_root_manifest_patch_overrides() {
         oracle: Vec::new(),
         crlf: false,
         lockless: true,
-        refused: Some("redirect_cargo_dep_overridden"),
+        refused: Some("cargo_no_lockfile"),
         prefetch: "cfg-if = \"=1.0.4\"\n",
         contest: None,
         restored: vec![],
@@ -1464,9 +1474,9 @@ async fn cargo_hosted_refuses_a_crate_the_root_manifest_patch_overrides() {
 
 /// #480: the same override in the project `.cargo/config.toml` under the
 /// index-URL spelling (cargo merges `[patch]` from the config chain): the
-/// manifest says nothing, and the redirect is still refused.
+/// manifest says nothing, and the lockless project is still left alone.
 #[tokio::test(flavor = "multi_thread")]
-async fn cargo_hosted_refuses_a_crate_a_config_patch_overrides() {
+async fn cargo_hosted_leaves_a_lockless_config_patch_override_alone() {
     let shape = Shape {
         tag: "config-patch-same-crate",
         files: vec![
@@ -1488,7 +1498,7 @@ async fn cargo_hosted_refuses_a_crate_a_config_patch_overrides() {
         oracle: Vec::new(),
         crlf: false,
         lockless: true,
-        refused: Some("redirect_cargo_dep_overridden"),
+        refused: Some("cargo_no_lockfile"),
         prefetch: "cfg-if = \"=1.0.4\"\n",
         contest: None,
         restored: vec![],

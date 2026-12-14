@@ -455,6 +455,28 @@ pub(super) const PRUNE_SKIPPED_EMPTY: &str = "Warning: --prune skipped: no insta
      were found, and pruning every manifest entry is too destructive to do implicitly; run \
      `socket-patch repair` to clean up .socket/ explicitly.";
 
+/// Warning code: a hosted or vendored scan of a Cargo project with no
+/// `Cargo.lock` left every crate of cargo's registry cache out (#2577).
+pub(super) const CARGO_NO_LOCKFILE: &str = "cargo_no_lockfile";
+
+/// The [`CARGO_NO_LOCKFILE`] detail. `left_out` counts the cached crates
+/// the scan dropped: none on a machine that never built the project.
+pub(super) fn cargo_no_lockfile_detail(left_out: usize) -> String {
+    let cache = match left_out {
+        0 => String::new(),
+        n => format!(
+            " The registry cache holds {}, which may be other projects' and {} left out.",
+            crate::ui::plural(n, "crate", "crates"),
+            if n == 1 { "was" } else { "were" },
+        ),
+    };
+    format!(
+        "this Cargo project has no Cargo.lock that can be read, so nothing says which crate \
+         versions it builds, and its crates were not checked for patches.{cache} Run `cargo \
+         generate-lockfile` and scan again"
+    )
+}
+
 /// The `vendor_ledger_entry_unwired` warning: vendored entries whose
 /// dependency left the lockfile (upgraded or removed), so the scan no
 /// longer discovers them, and `--prune` reverts them. A prune that

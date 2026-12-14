@@ -528,6 +528,32 @@ async fn cargo_prelude(
     // `[patch]` key a second vendored version overwrote. Its lock entry is
     // already detached — exactly the shape this run produces.
     let prior_socket_copy = socket_copy_present(project_root, name, version).await;
+    // (e) No `Cargo.lock`: nothing says which version of the crate this
+    // project builds. The copy the caller found may be one another project
+    // left in cargo's shared registry cache, and cargo prefers a `[patch]`
+    // entry that satisfies the requirement over a newer registry release,
+    // so wiring it would move the build to this version, or wire a crate
+    // the project never builds (#2577). A crate this project already
+    // vendors at this version was decided earlier and stays vendorable: a
+    // library that keeps its lock out of version control has none on a
+    // fresh clone.
+    let wired_before =
+        prior_manifest_path.is_some() || !legacy_paths.is_empty() || prior_socket_copy;
+    if !wired_before
+        && matches!(
+            cargo_lock::probe_lock_entry(project_root, name, version).await,
+            cargo_lock::LockEntryProbe::NoLockfile
+        )
+    {
+        return Err(refused(
+            NO_LOCKFILE,
+            format!(
+                "this project has no Cargo.lock, so nothing says which version of {name} it \
+                 builds ({name} {version} may be another project's copy in cargo's shared \
+                 registry cache); run `cargo generate-lockfile`, then run this again"
+            ),
+        ));
+    }
 
     // Wiring (manifest or legacy config) already points at THIS copy.
     let points_here = prior_manifest_path.as_deref() == Some(copy_rel.as_str())
@@ -1456,6 +1482,10 @@ async fn unwind_manifest(
         }
     }
 }
+
+/// Refusal code: a crate this project does not vendor yet, in a project
+/// with no `Cargo.lock` to say which version of it the project builds.
+pub const NO_LOCKFILE: &str = "cargo_no_lockfile";
 
 /// The refusal code for a project directory whose Cargo.toml is not the
 /// workspace root (cargo ignores `[patch]` in member manifests).
@@ -2713,16 +2743,87 @@ mod tests {
         assert!(!root.join(".cargo").exists(), "refused before any write");
     }
 
+    /// The project state and ledger entry a release before #2577 left
+    /// when it vendored with no `Cargo.lock`: the manifest wiring and the
+    /// copy, no lock, no lock originals. (That run is refused today.)
+    async fn vendored_without_a_lock(
+        root: &Path,
+        blobs: &Path,
+        pristine: &Path,
+        record: &PatchRecord,
+    ) -> VendorEntry {
+        let (result, entry, _) =
+            expect_done(run_vendor(PURL, root, blobs, pristine, record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        tokio::fs::remove_file(root.join("Cargo.lock"))
+            .await
+            .unwrap();
+        let mut entry = entry.unwrap();
+        entry.lock = None;
+        entry.wiring.retain(|w| w.kind != "cargo_lock_entry");
+        assert_eq!(entry.wiring.len(), 1, "only the manifest wire is recorded");
+        entry
+    }
+
+    /// #2577: with no `Cargo.lock` nothing says which version of the crate
+    /// the project builds, so a crate it does not vendor yet is refused,
+    /// wet and dry, before anything is written.
     #[tokio::test]
-    async fn test_no_lockfile_proceeds_with_warning() {
+    async fn test_no_lockfile_refuses_a_crate_not_vendored_yet() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
         tokio::fs::remove_file(root.join("Cargo.lock"))
             .await
             .unwrap();
+        let manifest = tokio::fs::read(root.join("Cargo.toml")).await.unwrap();
 
+        for dry_run in [true, false] {
+            let detail = expect_refused(
+                run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
+                NO_LOCKFILE,
+            );
+            assert!(
+                detail.contains("cargo generate-lockfile") && detail.contains("cfg-if 1.0.4"),
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            preflight_refusal(PURL, root, &record)
+                .await
+                .map(|(code, _)| code),
+            Some(NO_LOCKFILE)
+        );
+        assert_eq!(
+            tokio::fs::read(root.join("Cargo.toml")).await.unwrap(),
+            manifest
+        );
+        assert!(!root.join(".socket/vendor").exists());
+        assert!(!root.join("Cargo.lock").exists());
+    }
+
+    /// A crate the project already vendors stays vendorable once its lock
+    /// is gone (a library that keeps `Cargo.lock` out of version control,
+    /// on a fresh clone): a re-run is in sync, and a patch update re-wires
+    /// it with the `no_lockfile` note and no lock originals.
+    #[tokio::test]
+    async fn test_no_lockfile_keeps_a_vendored_crate_vendorable() {
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        vendored_without_a_lock(root, &blobs, &pristine, &record).await;
+
+        for dry_run in [true, false] {
+            let (result, entry, warnings) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
+            assert!(result.success, "dry={dry_run}: {:?}", result.error);
+            assert!(entry.is_none(), "in sync, dry={dry_run}");
+            assert!(warnings.is_empty(), "dry={dry_run}: {warnings:?}");
+        }
+        assert_eq!(preflight_refusal(PURL, root, &record).await, None);
+
+        let mut update = record.clone();
+        update.uuid = UUID2.into();
         let (result, entry, warnings) =
-            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &update, false).await);
         assert!(result.success, "{:?}", result.error);
         assert!(
             warnings.iter().any(|w| w.code == "no_lockfile"),
@@ -2730,10 +2831,10 @@ mod tests {
         );
         let entry = entry.unwrap();
         assert_eq!(entry.lock, None, "nothing was detached");
-        assert_eq!(entry.wiring.len(), 1, "only the config wire is recorded");
-        // The copy + manifest [patch] entry still landed.
-        assert!(root.join(copy_rel()).join("src/lib.rs").exists());
-        assert!(manifest_path(root).await.is_some());
+        assert_eq!(entry.wiring.len(), 1, "only the manifest wire is recorded");
+        let new_rel = format!(".socket/vendor/cargo/{UUID2}/cfg-if-1.0.4");
+        assert_eq!(manifest_path(root).await.as_deref(), Some(new_rel.as_str()));
+        assert!(root.join(&new_rel).join("src/lib.rs").exists());
     }
 
     /// A failed FRESH vendor unwinds the whole `<uuid>/` dir with
@@ -3246,7 +3347,9 @@ mod tests {
     /// Without a `Cargo.lock`, a folded purl takes the spelling of the
     /// root manifest's dependency on the crate (a plain key or a renamed
     /// one's `package = "…"`): a `[patch]` entry naming `lazy-static` for
-    /// a copy declaring `lazy_static` is one cargo rejects.
+    /// a copy declaring `lazy_static` is one cargo rejects. A crate is
+    /// vendored without a lock only when the project already vendors it
+    /// (#2577), so this is a patch update in a project whose lock is gone.
     #[tokio::test]
     async fn a_folded_purl_without_a_lock_takes_the_manifests_spelling() {
         for dependency in [
@@ -3255,30 +3358,33 @@ mod tests {
         ] {
             let (dir, blobs, pristine, record) = fixture().await;
             let root = dir.path();
-            tokio::fs::remove_file(root.join("Cargo.lock"))
-                .await
-                .unwrap();
             tokio::fs::write(
                 root.join("Cargo.toml"),
                 format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
             )
             .await
             .unwrap();
-            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
-                .await
-                .unwrap();
-            tokio::fs::write(
-                pristine.join("Cargo.toml"),
-                text.replace("cfg-if", "lazy_static"),
-            )
-            .await
-            .unwrap();
+            for file in [root.join("Cargo.lock"), pristine.join("Cargo.toml")] {
+                let text = tokio::fs::read_to_string(&file).await.unwrap();
+                tokio::fs::write(&file, text.replace("cfg-if", "lazy_static"))
+                    .await
+                    .unwrap();
+            }
 
             let purl = "pkg:cargo/lazy-static@1.0.4";
-            let (result, entry, _warnings) =
+            let (result, _, _) =
                 expect_done(run_vendor(purl, root, &blobs, &pristine, &record, false).await);
             assert!(result.success, "{dependency}: {:?}", result.error);
-            let copy_rel = format!(".socket/vendor/cargo/{UUID}/lazy_static-1.0.4");
+            tokio::fs::remove_file(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+
+            let mut update = record.clone();
+            update.uuid = UUID2.into();
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(purl, root, &blobs, &pristine, &update, false).await);
+            assert!(result.success, "{dependency}: {:?}", result.error);
+            let copy_rel = format!(".socket/vendor/cargo/{UUID2}/lazy_static-1.0.4");
             assert_eq!(entry.unwrap().artifact.path, copy_rel);
             let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
                 .await
@@ -5919,12 +6025,16 @@ mod tests {
         tokio::fs::rename(outer.join("Cargo.toml"), member.join("Cargo.toml"))
             .await
             .unwrap();
+        let lock = tokio::fs::read_to_string(outer.join("Cargo.lock"))
+            .await
+            .unwrap();
         tokio::fs::remove_file(outer.join("Cargo.lock"))
             .await
             .unwrap();
         let member_manifest = tokio::fs::read_to_string(member.join("Cargo.toml"))
             .await
             .unwrap();
+        // The member has no lock of its own: the member refusal comes first.
         for ws in [
             "[workspace]\nmembers = [\"m\"]\n",
             "[workspace]\nmembers = [\"*\"]\n",
@@ -5945,13 +6055,17 @@ mod tests {
                 member_manifest
             );
         }
-        // An explicitly excluded directory is its own root.
+        // An explicitly excluded directory is its own root, with its own
+        // lock.
         tokio::fs::write(
             outer.join("Cargo.toml"),
             "[workspace]\nmembers = []\nexclude = [\"m\"]\n",
         )
         .await
         .unwrap();
+        tokio::fs::write(member.join("Cargo.lock"), lock)
+            .await
+            .unwrap();
         let (result, _, _) =
             expect_done(run_vendor(PURL, &member, &blobs, &pristine, &record, false).await);
         assert!(result.success, "{:?}", result.error);
@@ -6716,8 +6830,8 @@ mod tests {
         assert_eq!(lock_text(root).await, lock);
     }
 
-    /// Vendored before any Cargo.lock existed (no originals recorded), then
-    /// the first build locked the tagged copy: the revert drops the tag,
+    /// Vendored before any Cargo.lock existed, by a release before #2577
+    /// (no originals recorded), then the first build locked the tagged copy: the revert drops the tag,
     /// back to the untagged sourceless entry such a vendor always left (an
     /// unlocked build re-resolves it; a hosted takeover finds it). A dry run
     /// writes nothing.
@@ -6725,15 +6839,7 @@ mod tests {
     async fn revert_without_originals_drops_the_first_builds_tag() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        tokio::fs::remove_file(root.join("Cargo.lock"))
-            .await
-            .unwrap();
-        let (result, entry, warnings) =
-            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
-        assert!(result.success, "{:?}", result.error);
-        assert!(warnings.iter().any(|w| w.code == "no_lockfile"));
-        let entry = entry.unwrap();
-        assert_eq!(entry.lock, None);
+        let entry = vendored_without_a_lock(root, &blobs, &pristine, &record).await;
         let first_build = format!(
             "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
              dependencies = [\n \"cfg-if\",\n]\n\n[[package]]\nname = \"cfg-if\"\nversion = \"{}\"\n",
@@ -6762,11 +6868,7 @@ mod tests {
     async fn revert_without_originals_leaves_another_uuids_tag() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        tokio::fs::remove_file(root.join("Cargo.lock"))
-            .await
-            .unwrap();
-        let (_, entry, _) =
-            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        let entry = vendored_without_a_lock(root, &blobs, &pristine, &record).await;
         let other = format!(
             "version = 4\n\n[[package]]\nname = \"cfg-if\"\nversion = \"{}\"\n",
             tagged(UUID2)
@@ -6774,7 +6876,7 @@ mod tests {
         tokio::fs::write(root.join("Cargo.lock"), &other)
             .await
             .unwrap();
-        let out = revert_cargo_vendor(&entry.unwrap(), root, false).await;
+        let out = revert_cargo_vendor(&entry, root, false).await;
         assert!(out.success, "{out:?}");
         assert_eq!(lock_text(root).await, other);
     }

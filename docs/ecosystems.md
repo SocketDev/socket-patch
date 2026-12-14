@@ -4137,6 +4137,16 @@ patch that copy, and `vex` doesn't attest it (#506). A user-authored `[patch]` o
 lets apply try it. That case, a git dependency and a `path` dependency are reported as
 `package_not_installed`. A run where no targeted patch matched exits 1.
 
+Hosted and vendored mode need a `Cargo.lock`. Without one nothing says which crate
+versions the project builds, and the cache holds what every project on the machine
+built: a patch for a crate another project left there would move this project to that
+release, or wire in a crate it never builds. So `scan --mode hosted` and
+`scan --mode vendored` leave the cached crates out and warn once (`cargo_no_lockfile`),
+and `get` refuses the crate (`redirect_cargo_no_lockfile`, `cargo_no_lockfile`). Run
+`cargo generate-lockfile` and run the command again. A crate the project already
+vendors stays in sync without a lock, so a library that keeps `Cargo.lock` out of
+version control needs the lock only when it takes a new patch.
+
 ## Cargo: vendored wiring in Cargo.toml
 
 Vendored mode (v5+) wires a patched crate with a `[patch.crates-io]` path

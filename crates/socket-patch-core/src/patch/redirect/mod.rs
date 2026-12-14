@@ -2532,39 +2532,15 @@ fn rewrite_cargo_with(
                 });
                 continue;
             }
-        } else {
-            // NO Cargo.lock: the resolved graph the check above reads does
-            // not exist, so nothing here can say whether some other
-            // dependency's own graph also pulls in the crate. Any other
-            // declared dependency might, and the pin reaches only the
-            // declarations it sits on — that consumer would compile the
-            // unpatched crates.io copy while the scan reports the crate
-            // redirected and VEX attests it. Fail closed, exactly as the
-            // locked path does for a dependent it CAN see; a project whose
-            // only dependency is the patched crate has nothing that could
-            // pull it in, and still redirects.
-            let others = cargo_lockless_other_dependencies(&manifests, &dep.name);
-            if !others.is_empty() {
-                result.warnings.push(RewriteWarning {
-                    code: "redirect_cargo_lockless_dependents".into(),
-                    detail: cargo_lockless_dependents_detail(&dep.name, &dep.version, &others),
-                });
-                continue;
-            }
         }
 
         // 2. Plan the Cargo.lock repoint. A lock that exists but has no
         // [[package]] for the dep means the project does not actually resolve
         // it — rewriting the manifest anyway would desync manifest and lock.
-        // Skip the dep entirely (discarding the manifest plan). A project
-        // with NO lockfile reaches here only when the patched crate is its
-        // one declared dependency (the dependents gate above): the manifest
-        // pin alone then forces the next resolution through the managed
-        // registry, which serves the patched checksum.
+        // Skip the dep entirely (discarding the manifest plan).
         enum LockCommit<'a> {
             Write(PlannedRepoint<'a>),
             InPlace,
-            Absent,
         }
         let lock_commit = if let Some(lock) = cargo_lock.as_mut() {
             // A lock that does not parse never reaches here: the dependents
@@ -2607,8 +2583,35 @@ fn rewrite_cargo_with(
                     continue;
                 }
             }
+        } else if toml_plans.iter().all(|(_, plan)| !plan.changed) {
+            // NO Cargo.lock, and every declaration carries this patch's
+            // registry already: a pin an earlier run (or an earlier release)
+            // wrote. The Socket registry serves the patched version alone,
+            // so the pin itself says what the project builds; it stays, and
+            // a `[registries]` block gone missing is put back below.
+            LockCommit::InPlace
         } else {
-            LockCommit::Absent
+            // NO Cargo.lock: nothing on disk says which version of the crate
+            // the project builds. The copy this dependency was found as may
+            // be one another project left in cargo's shared registry cache:
+            // a pin to it would move the project to that release, with the
+            // scan reporting it redirected (#2577). And with no resolved
+            // graph, nothing says whether another dependency also pulls the
+            // crate in from crates.io, past a pin that reaches only the
+            // declarations it sits on. Hosted mode re-points the version a
+            // lock resolves, so ask for one, as the gem lane does.
+            result.warnings.push(RewriteWarning {
+                code: "redirect_cargo_no_lockfile".into(),
+                detail: format!(
+                    "this project has no Cargo.lock, so nothing says which version of {name} \
+                     it builds ({name} {version} may be another project's copy in cargo's \
+                     shared registry cache); redirect skipped (nothing rewritten). Run `cargo \
+                     generate-lockfile`, then run this again",
+                    name = dep.name,
+                    version = dep.version
+                ),
+            });
+            continue;
         };
 
         // 3. Plan the managed `[registries.…]` block (never fails; `None`
@@ -2651,7 +2654,7 @@ fn rewrite_cargo_with(
                 result.edits.extend(planned.commit());
                 lock_changed = true;
             }
-            LockCommit::InPlace | LockCommit::Absent => {}
+            LockCommit::InPlace => {}
         }
         result.confirmed_cargo_uuids.insert(dep.patch_uuid.clone());
     }
@@ -3021,145 +3024,6 @@ fn cargo_unpinnable_dependents(
         }
     }
     out
-}
-
-/// Dependencies OTHER than `crate_name` declared across the manifests this
-/// rewriter can pin, as `<name> (in <manifest>)`. This is the question a
-/// Cargo.lock answers outright; without one, every such dependency is a
-/// possible second consumer of the patched crate. A path dependency on a
-/// manifest in this same list is NOT one of them — that package's own
-/// declarations are listed here too — and a `workspace = true` inheritor
-/// resolves to the root's `[workspace.dependencies]` entry, which is.
-/// A manifest that does not parse is itself blocking (fail closed).
-fn cargo_lockless_other_dependencies(
-    manifests: &[(String, String)],
-    crate_name: &str,
-) -> Vec<String> {
-    fn field<'a>(entry: &'a toml_edit::Item, key: &str) -> Option<&'a str> {
-        match entry {
-            toml_edit::Item::Table(t) => t.get(key).and_then(toml_edit::Item::as_str),
-            toml_edit::Item::Value(v) => v
-                .as_inline_table()
-                .and_then(|t| t.get(key))
-                .and_then(toml_edit::Value::as_str),
-            _ => None,
-        }
-    }
-    fn flag(entry: &toml_edit::Item, key: &str) -> bool {
-        match entry {
-            toml_edit::Item::Table(t) => t.get(key).and_then(toml_edit::Item::as_bool),
-            toml_edit::Item::Value(v) => v
-                .as_inline_table()
-                .and_then(|t| t.get(key))
-                .and_then(toml_edit::Value::as_bool),
-            _ => None,
-        }
-        .unwrap_or(false)
-    }
-    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-    let known: std::collections::BTreeSet<&str> =
-        manifests.iter().map(|(k, _)| k.as_str()).collect();
-    let mut out: Vec<String> = Vec::new();
-    for (path, text) in manifests {
-        let dir = path.strip_suffix("/Cargo.toml").unwrap_or("");
-        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-            out.push(format!("{path} (it does not parse as TOML)"));
-            continue;
-        };
-        let scan = |item: Option<&toml_edit::Item>, out: &mut Vec<String>| {
-            let Some(table) = item.and_then(toml_edit::Item::as_table_like) else {
-                return;
-            };
-            for (key, entry) in table.iter() {
-                let name = field(entry, "package").unwrap_or(key);
-                if name == crate_name || flag(entry, "workspace") {
-                    continue;
-                }
-                if let Some(rel) = field(entry, "path") {
-                    let inside = crate::utils::cargo_workspace::normalize_rel(dir, rel)
-                        .is_some_and(|d| {
-                            d.is_empty() || known.contains(format!("{d}/Cargo.toml").as_str())
-                        });
-                    if inside {
-                        continue;
-                    }
-                }
-                let named = if path == "Cargo.toml" {
-                    name.to_string()
-                } else {
-                    format!("{name} (in {path})")
-                };
-                if !out.contains(&named) {
-                    out.push(named);
-                }
-            }
-        };
-        for kind in KINDS {
-            scan(doc.get(kind), &mut out);
-        }
-        if let Some(targets) = doc.get("target").and_then(toml_edit::Item::as_table) {
-            for (_, target) in targets.iter() {
-                let Some(target) = target.as_table() else {
-                    continue;
-                };
-                for kind in KINDS {
-                    scan(target.get(kind), &mut out);
-                }
-            }
-        }
-        if let Some(ws) = doc.get("workspace").and_then(toml_edit::Item::as_table) {
-            scan(ws.get("dependencies"), &mut out);
-            // A member manifest this run did not read is a second consumer
-            // nothing can rule out: it may declare the crate itself (a pin
-            // never reaches it) or a dependency that pulls it in. Member
-            // discovery drops what it must not follow — a symbolic link, a
-            // path outside the project — and a glob's expansion is not
-            // visible here at all, so only a literal member whose manifest
-            // IS in this run's set is accounted for.
-            let members = ws
-                .get("members")
-                .and_then(toml_edit::Item::as_array)
-                .into_iter()
-                .flat_map(|a| a.iter().filter_map(toml_edit::Value::as_str));
-            for member in members {
-                let named = if crate::utils::cargo_workspace::is_member_pattern(member) {
-                    format!("the workspace members pattern `{member}`")
-                } else if crate::utils::cargo_workspace::normalize_rel(dir, member)
-                    .is_some_and(|d| known.contains(format!("{d}/Cargo.toml").as_str()))
-                {
-                    continue;
-                } else {
-                    format!("the workspace member `{member}`")
-                };
-                if !out.contains(&named) {
-                    out.push(named);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The refusal for a lockless project that declares other dependencies.
-fn cargo_lockless_dependents_detail(crate_name: &str, version: &str, others: &[String]) -> String {
-    const SHOWN: usize = 5;
-    let mut names = others
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if others.len() > SHOWN {
-        names.push_str(&format!(" and {} more", others.len() - SHOWN));
-    }
-    format!(
-        "this project has no Cargo.lock, so nothing says whether {names} also pull in \
-         {crate_name}@{version}; a `registry = …` pin reaches only the declarations it sits \
-         on, so such a consumer would compile the unpatched crates.io copy while \
-         {crate_name} is reported redirected — commit a lockfile (`cargo generate-lockfile`) \
-         and re-run, or patch it with `socket-patch scan --mode vendored`, whose \
-         `[patch.crates-io]` covers the whole graph (nothing rewritten)"
-    )
 }
 
 /// The refusal for a crate other lock packages also depend on.
@@ -22723,15 +22587,11 @@ mod tests {
     /// The served purl may name the crate by its folded name (`lazy-static`,
     /// `inflector`): the redirect pins the dependency the project declares
     /// and locks as `lazy_static` (`Inflector`), writing only that spelling,
-    /// and a re-run over its output is a no-op.
+    /// and a re-run over its output is a no-op, with the lock and (the pin
+    /// in place, read by the manifest's dependency key) without it.
     #[test]
     fn cargo_folded_override_name_pins_the_projects_spelling() {
-        for (spelled, folded, locked) in [
-            ("lazy_static", "lazy-static", true),
-            ("Inflector", "inflector", true),
-            // No lock: the manifest's dependency key spells it.
-            ("lazy_static", "lazy-static", false),
-        ] {
+        for (spelled, folded) in [("lazy_static", "lazy-static"), ("Inflector", "inflector")] {
             let mut files = BTreeMap::new();
             files.insert(
                 "Cargo.toml".to_string(),
@@ -22739,14 +22599,12 @@ mod tests {
                     "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{spelled} = \"1.0.190\"\n"
                 ),
             );
-            if locked {
-                files.insert(
-                    "Cargo.lock".to_string(),
-                    format!(
-                        "version = 3\n\n[[package]]\nname = \"{spelled}\"\nversion = \"1.0.190\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"91f70896d6720bc714a4a57d22fc91f1db634680e65c8efe13323f1fa38d53f5\"\n"
-                    ),
-                );
-            }
+            files.insert(
+                "Cargo.lock".to_string(),
+                format!(
+                    "version = 3\n\n[[package]]\nname = \"{spelled}\"\nversion = \"1.0.190\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"91f70896d6720bc714a4a57d22fc91f1db634680e65c8efe13323f1fa38d53f5\"\n"
+                ),
+            );
             let mut dep = cargo_sparse_override();
             dep.name = folded.into();
             if let Some(ov) = dep.registry_override.as_mut() {
@@ -22766,12 +22624,10 @@ mod tests {
                 "{toml}"
             );
             assert!(!toml.contains(folded), "{toml}");
-            if locked {
-                let lock = &first.files["Cargo.lock"];
-                assert!(lock.contains(&format!("name = \"{spelled}\"")), "{lock}");
-                assert!(lock.contains(&cargo_index_url()), "{lock}");
-                assert!(!lock.contains(folded), "{lock}");
-            }
+            let lock = &first.files["Cargo.lock"];
+            assert!(lock.contains(&format!("name = \"{spelled}\"")), "{lock}");
+            assert!(lock.contains(&cargo_index_url()), "{lock}");
+            assert!(!lock.contains(folded), "{lock}");
 
             let mut again = files.clone();
             for (name, content) in &first.files {
@@ -22782,6 +22638,19 @@ mod tests {
                 second.files.is_empty() && second.warnings.is_empty(),
                 "{spelled}: re-run must be a no-op: {:?}",
                 second.warnings
+            );
+            // The lock gone (a library's fresh clone): the pin is still
+            // found under the manifest's spelling, and stays.
+            again.remove("Cargo.lock");
+            let lockless = rewrite_registry_redirect(&again, &overrides);
+            assert!(
+                lockless.files.is_empty() && lockless.warnings.is_empty(),
+                "{spelled}: the pin stays without the lock: {:?}",
+                lockless.warnings
+            );
+            assert!(
+                lockless.confirmed_cargo_uuids.contains(CARGO_UUID),
+                "{spelled}"
             );
         }
     }
@@ -22883,16 +22752,10 @@ mod tests {
     }
 
     /// The default (no legacy file) shape is unchanged: `.cargo/config.toml`.
-    /// With no Cargo.lock at all the manifest pin alone forces the next
-    /// resolution through the managed registry, so the dep still counts as
-    /// fully landed.
     #[test]
     fn cargo_config_toml_is_the_default_target() {
-        let mut files = BTreeMap::new();
-        files.insert(
-            "Cargo.toml".to_string(),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.190\"\n"
-                .to_string(),
+        let files = cargo_files(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.190\"\n",
         );
         let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
         assert!(r.files.contains_key(".cargo/config.toml"));
@@ -23120,28 +22983,25 @@ mod tests {
         assert_eq!(cargo_socket_registry_pin(&renamed_other, "serde"), None);
     }
 
-    /// NO Cargo.lock: the transitive-dependents refusal reads the resolved
-    /// graph, and without one nothing says whether another dependency also
-    /// pulls in the patched crate — a pin reaches only the declarations it
-    /// sits on, so that consumer would compile the unpatched crates.io copy
-    /// while the scan reported the crate redirected and VEX attested it.
-    /// Every OTHER declared dependency is therefore blocking; a path
-    /// dependency on a manifest this run pins is not (its own declarations
-    /// are pinned too), and neither is a `workspace = true` inheritor of the
-    /// root table this run scans.
+    /// #2577: with NO Cargo.lock nothing says which version of the crate
+    /// the project builds, and the copy the scan found may be one another
+    /// project left in cargo's shared registry cache. No new pin is
+    /// written, whatever the manifests declare: the patched crate alone,
+    /// beside other dependencies, or in a workspace whose members all pin
+    /// it. A pin that is in place already stays.
     #[test]
-    fn cargo_lockless_other_dependencies_are_refused() {
+    fn cargo_without_a_lock_is_never_pinned() {
         let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
         let refused = |files: BTreeMap<String, String>| {
             let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
             assert!(r.files.is_empty(), "nothing rewritten: {:?}", r.files);
             assert!(r.edits.is_empty(), "{:?}", r.edits);
             assert!(r.confirmed_cargo_uuids.is_empty(), "never confirmed");
-            assert_eq!(
-                warning_codes(&r),
-                vec!["redirect_cargo_lockless_dependents"]
-            );
-            r.warnings[0].detail.clone()
+            assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
+            let detail = r.warnings[0].detail.clone();
+            assert!(detail.contains("serde 1.0.190"), "{detail}");
+            assert!(detail.contains("cargo generate-lockfile"), "{detail}");
+            assert!(!detail.contains("--mode vendored"), "{detail}");
         };
         let one = |toml: &str| {
             let mut files = BTreeMap::new();
@@ -23149,98 +23009,53 @@ mod tests {
             files
         };
 
+        // The project's only dependency: a release before #2577 pinned it.
+        refused(one(&format!("{head}[dependencies]\nserde = \"1.0.190\"\n")));
         // A registry dependency beside the patched crate.
-        let detail = refused(one(&format!(
+        refused(one(&format!(
             "{head}[dependencies]\nserde = \"1.0.190\"\ntokio = \"1\"\n"
         )));
-        assert!(detail.contains("tokio"), "{detail}");
-        assert!(detail.contains("cargo generate-lockfile"), "{detail}");
-        assert!(detail.contains("--mode vendored"), "{detail}");
-        // A dev-dependency counts (it is linked into the test build too).
-        refused(one(&format!(
-            "{head}[dependencies]\nserde = \"1.0.190\"\n\n\
-             [dev-dependencies]\ntokio = \"1\"\n"
-        )));
-        // A path dependency this run cannot pin (outside the project).
-        let detail = refused(one(&format!(
-            "{head}[dependencies]\nserde = \"1.0.190\"\n\
-             shared = {{ path = \"../shared\" }}\n"
-        )));
-        assert!(detail.contains("shared"), "{detail}");
-        // A member's own other dependency blocks as well.
-        let mut files = one(&format!(
-            "[workspace]\nmembers = [\"b\"]\n\n{head}\
-             [dependencies]\nserde = \"1.0.190\"\n"
-        ));
-        files.insert(
-            "b/Cargo.toml".to_string(),
-            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nrand = \"0.8\"\n"
-                .to_string(),
-        );
-        let detail = refused(files);
-        assert!(detail.contains("rand (in b/Cargo.toml)"), "{detail}");
-
-        // A member manifest this run did NOT read — dropped by member
-        // discovery (a symbolic link, a path outside the project) or hidden
-        // behind a glob it cannot expand — may declare the crate itself or
-        // pull it in, and nothing here can tell.
-        let detail = refused(one(
-            "[workspace]\nmembers = [\"b\"]\n\n[package]\nname = \"app\"\n\
-             version = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.190\"\n",
-        ));
-        assert!(detail.contains("the workspace member `b`"), "{detail}");
-        let detail = refused(one(
-            "[workspace]\nmembers = [\"crates/*\"]\n\n[package]\nname = \"app\"\n\
-             version = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.190\"\n",
-        ));
-        assert!(
-            detail.contains("the workspace members pattern `crates/*`"),
-            "{detail}"
-        );
-        // A `[..]` class is a pattern too (#1833), not a literal member.
-        let detail = refused(one(
-            "[workspace]\nmembers = [\"crates/[ab]\"]\n\n[package]\nname = \"app\"\n\
-             version = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.190\"\n",
-        ));
-        assert!(
-            detail.contains("the workspace members pattern `crates/[ab]`"),
-            "{detail}"
-        );
-    }
-
-    /// The lockless shapes that stay redirectable: the patched crate alone,
-    /// the same crate declared again by a member this run pins, and a path
-    /// dependency on that member (whose own declarations are pinned too).
-    #[test]
-    fn cargo_lockless_self_contained_workspace_still_redirects() {
-        let mut files = BTreeMap::new();
-        files.insert(
-            "Cargo.toml".to_string(),
-            "[workspace]\nmembers = [\"b\"]\n\n\
+        // A workspace whose every declaration this run could pin.
+        let mut files = one("[workspace]\nmembers = [\"b\"]\n\n\
              [package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
-             [dependencies]\nserde = \"1.0.190\"\nb = { path = \"b\" }\n"
-                .to_string(),
-        );
+             [dependencies]\nserde = \"1.0.190\"\nb = { path = \"b\" }\n");
         files.insert(
             "b/Cargo.toml".to_string(),
             "[package]\nname = \"b\"\nversion = \"0.1.0\"\n\n\
              [dependencies]\nserde = \"1.0.190\"\n"
                 .to_string(),
         );
-        let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        refused(files);
+
+        // A pin to an EARLIER patch of the crate is not moved to this one.
+        refused(one(&format!(
+            "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \
+             \"socket-patch-00000000-0000-4000-8000-000000000000\" }}\n"
+        )));
+
+        // A pin to THIS patch, which an earlier run or release wrote, stays:
+        // the manifest is left as it is, the pin is confirmed, and only the
+        // `[registries]` block it needs is put back.
+        let pinned = format!(
+            "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \"{}\" }}\n",
+            cargo_reg()
+        );
+        let r = rewrite_registry_redirect(&one(&pinned), &[cargo_sparse_override()]);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
-        for key in ["Cargo.toml", "b/Cargo.toml"] {
-            assert!(
-                r.files
-                    .get(key)
-                    .is_some_and(|t| t.contains(&format!("registry = \"{}\"", cargo_reg()))),
-                "{key} must be pinned: {:?}",
-                r.files.get(key)
-            );
-        }
-        assert!(!r.files.contains_key("Cargo.lock"));
+        assert_eq!(
+            r.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![".cargo/config.toml"],
+            "the manifest stays, no lock is written"
+        );
+
+        // The lock is what changes the answer.
+        let r = rewrite_registry_redirect(
+            &cargo_files(&format!("{head}[dependencies]\nserde = \"1.0.190\"\n")),
+            &[cargo_sparse_override()],
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
     }
 
     fn cargo_lock_with(name: &str, version: &str) -> String {
@@ -23477,18 +23292,28 @@ mod tests {
             "serde@1.0.190: the hub at MODULE.bazel:4 is in the way"
         );
 
-        // Each file the rewriter would write is enough to withhold: a
-        // project without a lock (config and manifest), a pin whose
-        // registry the config no longer defines (config), and a config
-        // that defines it already (manifest and lock). Without the key
-        // each is written.
+        // Each file the rewriter would write is enough to withhold: a pin
+        // whose registry the config no longer defines (config), and a
+        // config that defines it already (manifest and lock). Without the
+        // key each is written.
         let config = ".cargo/config.toml";
-        let (mut lockless, mut undefined, mut defined) = (hub.clone(), hub.clone(), hub.clone());
-        lockless.remove("Cargo.lock");
+        let (mut undefined, mut defined) = (hub.clone(), hub.clone());
         undefined.extend(pinned.files.clone());
         undefined.remove(config);
         defined.insert(config.to_string(), pinned.files[config].clone());
-        for mut files in [lockless, undefined, defined] {
+        // A project without a lock is the rewriter's own refusal, with the
+        // key or without it (#2577).
+        let mut lockless = hub.clone();
+        lockless.remove("Cargo.lock");
+        for with_key in [true, false] {
+            if !with_key {
+                lockless.remove(KEY);
+            }
+            let r = rewrite_registry_redirect(&lockless, &[cargo_sparse_override()]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+            assert_eq!(codes(&r), ["redirect_cargo_no_lockfile"]);
+        }
+        for mut files in [undefined, defined] {
             let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
             assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
             assert!(r.confirmed_cargo_uuids.is_empty());

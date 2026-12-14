@@ -90,6 +90,31 @@ impl CargoCrawler {
         ))
     }
 
+    /// Whether `options` names a local Cargo project that builds from the
+    /// shared registry cache and has no `Cargo.lock` to say which of the
+    /// cache's crates it builds: the lock is missing, unreadable or not
+    /// TOML. [`Self::crawl_all`] then reports every cached crate, most of
+    /// them left there by other projects (#2577). A workspace member is not
+    /// one: its lock is the workspace root's, and hosted and vendored mode
+    /// send that run to the root. Neither is a directory whose `Cargo.toml`
+    /// does not parse.
+    pub async fn lockless_project(&self, options: &CrawlerOptions) -> bool {
+        if !source_roots(options).await.1 || lock_scope(&options.cwd).await.is_some() {
+            return false;
+        }
+        let Ok(text) =
+            crate::utils::fs::read_regular_to_string(&options.cwd.join("Cargo.toml")).await
+        else {
+            return false;
+        };
+        let Ok(doc) = crate::vendor::cargo_manifest::parse_manifest(&text) else {
+            return false;
+        };
+        crate::vendor::cargo::workspace_root_refusal(&options.cwd, &doc, "")
+            .await
+            .is_none()
+    }
+
     /// Crawl all discovered crate source directories and return every
     /// package found.
     ///
@@ -1431,6 +1456,68 @@ version = "fake"
                 .unwrap();
             roots.sort();
             assert_eq!(roots, vec![other, crates_io]);
+        }
+
+        /// #2577: a Cargo project that builds from the registry cache and
+        /// has no lock to scope the crawl is named as such. A lock, a
+        /// workspace member (its lock is the root's), a `cargo vendor`
+        /// directory source, a global run and a directory that is no Cargo
+        /// project are not.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn lockless_project_is_a_root_with_no_readable_lock() {
+            let home = tempfile::tempdir().unwrap();
+            cache(home.path());
+            let _g = CargoHome::set(home.path());
+            let crawler = CargoCrawler::new();
+            let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path();
+            write(&root.join("Cargo.toml"), manifest);
+            assert!(crawler.lockless_project(&local(root)).await);
+            // The crawl such a project gets: every cached crate.
+            assert_eq!(crawler.crawl_all(&local(root)).await.len(), 5);
+            let global = CrawlerOptions {
+                global: true,
+                ..local(root)
+            };
+            assert!(!crawler.lockless_project(&global).await);
+
+            // A lock that is not TOML scopes nothing either.
+            write(&root.join("Cargo.lock"), "not = [toml");
+            assert!(crawler.lockless_project(&local(root)).await);
+            write(
+                &root.join("Cargo.lock"),
+                &lock(&[("serde", "1.0.200", Some(CRATES_IO))]),
+            );
+            assert!(!crawler.lockless_project(&local(root)).await);
+            std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+
+            // A `cargo vendor` project builds from its directory source.
+            write(
+                &root.join(".cargo/config.toml"),
+                "[source.crates-io]\nreplace-with = \"vendored\"\n\
+                 [source.vendored]\ndirectory = \"vendor\"\n",
+            );
+            assert!(!crawler.lockless_project(&local(root)).await);
+            std::fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+            assert!(crawler.lockless_project(&local(root)).await);
+
+            // A workspace member has no lock of its own by design.
+            let workspace = tempfile::tempdir().unwrap();
+            write(
+                &workspace.path().join("Cargo.toml"),
+                "[workspace]\nmembers = [\"member\"]\n",
+            );
+            let member = workspace.path().join("member");
+            write(&member.join("Cargo.toml"), manifest);
+            assert!(!crawler.lockless_project(&local(&member)).await);
+            assert!(crawler.lockless_project(&local(workspace.path())).await);
+
+            // No Cargo project at all.
+            let empty = tempfile::tempdir().unwrap();
+            assert!(!crawler.lockless_project(&local(empty.path())).await);
         }
 
         /// #506: a `[replace]`d entry keeps its registry `source` in the

@@ -2644,6 +2644,32 @@ async fn scan_project(
         HashSet::new()
     };
 
+    // A Cargo project with no `Cargo.lock`: the crawl reported every crate
+    // in cargo's shared registry cache, and nothing says which of them the
+    // project builds. Hosted and vendored mode wire a version into the
+    // project, so a crate another project left there would move this
+    // project's build to that release, or wire a crate it never builds
+    // (#2577). They leave the crawl here, as if the cache were empty, and
+    // one warning says so. The purls stay in the prune universe: the copies
+    // are on disk, and an agent record for one must outlive this run.
+    let lockless_cargo: Option<Vec<String>> = if (hosted || vendor)
+        && args.common.ecosystem_selected(Ecosystem::Cargo)
+        && socket_patch_core::crawlers::CargoCrawler::new()
+            .lockless_project(&crawler_options)
+            .await
+    {
+        let is_cargo = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Cargo);
+        let left_out: Vec<String> = all_crawled
+            .iter()
+            .filter(|pkg| is_cargo(&pkg.purl))
+            .map(|pkg| pkg.purl.clone())
+            .collect();
+        all_crawled.retain(|pkg| !is_cargo(&pkg.purl));
+        Some(left_out)
+    } else {
+        None
+    };
+
     // Lockfile supplement: dependencies the project's lockfile resolves
     // that have NO installed copy (fresh clone, partial install). They join
     // discovery and are flagged "not yet installed". Scoped to the crawled
@@ -2667,6 +2693,15 @@ async fn scan_project(
             status.println(format!("Warning: {detail}"));
         }
         layout_refusals.push((render::PROJECTS_NOT_SCANNED.to_string(), detail));
+    }
+    // Whether the Cargo crates were left out for a missing lock: an empty
+    // crawl then points at that warning, not at an install.
+    let cargo_left_out = lockless_cargo.is_some();
+    if let Some(left_out) = &lockless_cargo {
+        layout_refusals.push((
+            render::CARGO_NO_LOCKFILE.to_string(),
+            render::cargo_no_lockfile_detail(left_out.len()),
+        ));
     }
     // Where the warnings of the search for project directories below go
     // once it is in (before the package count is judged, below): the
@@ -2744,11 +2779,13 @@ async fn scan_project(
     // the full installed set, or `scan --ecosystems npm --prune` would
     // delete every other ecosystem's entries. Lockfile-only purls are
     // included so a wiped node_modules does not prune them, and so are the
-    // gems an agent run left out of the crawl above.
+    // gems an agent run and the cached crates a lockless Cargo project left
+    // out of the crawl above.
     let scanned_purls: HashSet<String> = all_crawled
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
+        .chain(lockless_cargo.into_iter().flatten())
         .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
@@ -3331,15 +3368,17 @@ async fn scan_project(
                 ) {
                     println!("{line}");
                 }
-            } else if !lockfile_only.unsupported.is_empty() || projects_left {
-                // A lockfile or layout that could not be read, or project
-                // directories below that this run left, is why nothing
-                // was found (its warning is on stderr): an install is not
-                // the fix.
+            } else if !lockfile_only.unsupported.is_empty() || projects_left || cargo_left_out {
+                // A lockfile or layout that could not be read, project
+                // directories below that this run left, or a Cargo project
+                // with no lock, is why nothing was found (its warning is on
+                // stderr): an install is not the fix.
                 println!(
                     "{}",
                     render::no_packages_unreadable(
-                        lockfile_only.unsupported.len() + usize::from(projects_left)
+                        lockfile_only.unsupported.len()
+                            + usize::from(projects_left)
+                            + usize::from(cargo_left_out)
                     )
                 );
             } else if !policy.root_excluded() {
