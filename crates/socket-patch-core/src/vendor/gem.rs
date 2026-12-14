@@ -15092,6 +15092,7 @@ mod tests {
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(["-c", &format!("core.autocrlf={autocrlf}")])
+                .args(["-c", "core.eol=lf"])
                 .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .output()
