@@ -70,7 +70,7 @@ use std::path::Path;
 use crate::crawlers::Ecosystem;
 use crate::manifest::schema::PatchFileInfo;
 use crate::patch::apply::{mark_new_file_collision, verify_file_patch, VerifyStatus};
-use crate::patch::conda_copy::metadata_dir;
+use crate::patch::conda_copy::{metadata_dir_in, MetadataListings};
 use crate::utils::fs::read_regular_to_string;
 use crate::utils::purl::{parse_pypi_purl, purl_qualifier, strip_purl_qualifiers};
 
@@ -203,12 +203,16 @@ fn names_platform_wheel(key: &str) -> bool {
 /// The wheel the copy of `purl` in `site_packages` came from. `None` for
 /// a purl of another ecosystem, a copy whose metadata is not found, and
 /// one with no readable `WHEEL` tags.
-async fn installed_wheel(purl: &str, site_packages: &Path) -> Option<InstalledWheel> {
+async fn installed_wheel(
+    listings: Option<&mut MetadataListings>,
+    purl: &str,
+    site_packages: &Path,
+) -> Option<InstalledWheel> {
     if Ecosystem::from_purl(purl) != Some(Ecosystem::Pypi) {
         return None;
     }
     let (name, version) = parse_pypi_purl(strip_purl_qualifiers(purl))?;
-    let metadata = metadata_dir(site_packages, &name, &version).await?;
+    let metadata = metadata_dir_in(listings, site_packages, &name, &version).await?;
     let wheel = read_regular_to_string(&metadata.join("WHEEL")).await.ok()?;
     InstalledWheel::of(&wheel)
 }
@@ -227,7 +231,7 @@ pub async fn own_wheel_record<'k>(
         .filter_map(|key| Some((key, NamedWheel::of(key)?)))
         .peekable();
     candidates.peek()?;
-    let wheel = installed_wheel(first, site_packages).await?;
+    let wheel = installed_wheel(None, first, site_packages).await?;
     candidates.find_map(|(key, named)| wheel.matches(named).then_some(key))
 }
 
@@ -252,6 +256,16 @@ pub async fn anothers_record<'f>(
     release: impl IntoIterator<Item = &str>,
     files: &'f HashMap<String, PatchFileInfo>,
 ) -> Option<(&'f str, VerifyStatus)> {
+    anothers_record_in(None, site_packages, key, release, files).await
+}
+
+pub(crate) async fn anothers_record_in<'f>(
+    listings: Option<&mut MetadataListings>,
+    site_packages: &Path,
+    key: &str,
+    release: impl IntoIterator<Item = &str>,
+    files: &'f HashMap<String, PatchFileInfo>,
+) -> Option<(&'f str, VerifyStatus)> {
     if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) {
         return None;
     }
@@ -266,7 +280,7 @@ pub async fn anothers_record<'f>(
     if !platform_wheel && others.peek().is_none() {
         return None;
     }
-    let wheel = installed_wheel(key, site_packages).await;
+    let wheel = installed_wheel(listings, key, site_packages).await;
     if wheel.as_ref().is_some_and(|wheel| wheel.is_named_by(key)) {
         return None;
     }

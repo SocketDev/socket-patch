@@ -819,7 +819,7 @@ async fn verify_installed_tree(
     Vec<SupersededRecord>,
 ) {
     use socket_patch_core::crawlers::gradle_cache::expands;
-    use socket_patch_core::patch::apply::select_installed_variants;
+    use socket_patch_core::patch::apply::VariantSelector;
     use socket_patch_core::vex::FailedPatch;
     let purls: Vec<String> = tree.patches.keys().cloned().collect();
     let found =
@@ -874,6 +874,7 @@ async fn verify_installed_tree(
     // place of their records, judged by `apply`'s own rule.
     let mut superseded = Superseded::new(common);
     let mut left: Vec<SupersededRecord> = Vec::new();
+    let mut selector = VariantSelector::default();
     for (base, mut keys) in groups {
         if keys.len() == 1 && keys[0] == base {
             // An unqualified singleton names no distribution: `apply`
@@ -902,7 +903,7 @@ async fn verify_installed_tree(
                 }
                 continue;
             }
-            let matched = select_installed_variants(&path, &variants).await;
+            let matched = selector.select(&path, &variants).await;
             if matched.is_empty() {
                 if !expands(&path) {
                     stray.push(path);
