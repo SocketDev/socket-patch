@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use super::{join_rel, ListFn};
-use crate::formats::text::{split_bom, strip_bom};
+use crate::formats::text::{split_bom, strip_bom, BOM};
 
 /// Per-project lock file names.
 pub const LOCKFILE_NAMES: &[&str] = &[
@@ -255,8 +255,19 @@ impl LockEdits {
             .iter()
             .flat_map(|(from, to)| [(from.as_str(), false), (to.as_str(), false)])
             .collect();
-        for coord in strip_bom(text).split_inclusive('\n').map(coordinates) {
-            if let Some(found) = present.get_mut(coord) {
+        for (i, line) in strip_bom(text).split_inclusive('\n').enumerate() {
+            // A merge can expose a later line's marker as the file BOM.
+            // Replay in order so the next edit sees the new first line.
+            if i > 0 && line.starts_with(BOM) {
+                let mut edited = None;
+                for (from, to) in &self.changes {
+                    if let Some(next) = rewrite_one(edited.as_deref().unwrap_or(text), from, to) {
+                        edited = Some(next);
+                    }
+                }
+                return edited;
+            }
+            if let Some(found) = present.get_mut(coordinates(line)) {
                 *found = true;
             }
         }
@@ -468,9 +479,9 @@ empty=annotationProcessor,testAnnotationProcessor
 
     #[test]
     fn rewrites_treat_only_one_leading_bom_as_encoding() {
-        let text = "\u{feff}  g:a:1=runtime\r\ng:b:1\n\u{feff}g:a:1=compile";
+        let text = "\u{feff}  g:a:1=runtime\r\ng:b:1";
         assert_eq!(parse(text).entries_of("g", "a").count(), 1);
-        let single = "\u{feff}  g:a:2=runtime\r\ng:b:1\n\u{feff}g:a:1=compile";
+        let single = "\u{feff}  g:a:2=runtime\r\ng:b:1";
         assert_eq!(
             rewrite_entry(text, "g", "a", "1", "2").as_deref(),
             Some(single)
@@ -480,6 +491,12 @@ empty=annotationProcessor,testAnnotationProcessor
         batch.add("g", "b", "1", "2");
         assert_eq!(batch.apply(text), Some(single.replace("g:b:1", "g:b:2")));
         assert_eq!(batch.apply("\u{feff}\u{feff}g:a:1"), None);
+        assert_eq!(batch.apply("# lock\n\u{feff}g:a:1"), None);
+        // Merging away the first line makes the second line's BOM leading.
+        assert_eq!(
+            batch.apply("g:a:1\n\u{feff}g:b:1\ng:a:2").as_deref(),
+            Some("\u{feff}g:b:2\ng:a:2")
+        );
     }
 
     #[test]
