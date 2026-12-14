@@ -40,6 +40,7 @@
 
 #[path = "common/mod.rs"]
 mod common;
+use common::envelope::warning_codes;
 use common::{binary, git_sha256, sha256_hex};
 
 #[path = "prebuilt_common/mod.rs"]
@@ -1557,15 +1558,6 @@ async fn batch_requests_naming(server: &MockServer, needle: &str) -> Vec<String>
         .filter(|r| r.url.path().ends_with("/patches/batch"))
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
         .filter(|body| body.contains(needle))
-        .collect()
-}
-
-fn warning_codes(env: &serde_json::Value) -> Vec<String> {
-    env["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|w| w["code"].as_str().map(str::to_string))
         .collect()
 }
 
