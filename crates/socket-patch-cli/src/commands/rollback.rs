@@ -3919,7 +3919,7 @@ pub(crate) async fn rollback_patches_inner(
                 format!("Invalid beforeHash {hash:?} (expected 64 hex characters). Restore the patch manifest before retrying rollback.")
             },
         );
-        results.retain(|result| blob_gated_purls.contains(&result.package_key));
+        results.retain(|result| blob_gated_purls.contains(result.package_key.as_str()));
         return Ok(RollbackOutcome {
             success: false,
             results,
