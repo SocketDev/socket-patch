@@ -2,21 +2,22 @@
 //! original files before the crate's vendored state is undone (#2658).
 //!
 //! Agent mode patches a crate in cargo's shared registry cache
-//! (`$CARGO_HOME/registry/src`). Vendoring the crate afterwards moves the
-//! patch record from the manifest to the vendor ledger entry and never
-//! touches that copy, and cargo never unpacks the crate again. Once the
+//! (`$CARGO_HOME/registry/src`). Vendoring the same patch moves its record
+//! from the manifest to the ledger and leaves that copy in place. Once the
 //! entry is gone nothing records the patch, while every project on the
 //! machine that builds the crate from the registry still compiles it. So
-//! the entry's record restores the copy first.
+//! the record restores the copy before replacement or undo.
 //!
-//! The rules are those of `rollback`'s in-place restore of a Cargo record:
-//! the copies are the ones [`find_cargo_copies`] locates, only a copy that
+//! Check crates.io indexes and a configured directory source. A ledger
+//! record cannot identify a mirror by its cache directory. When no
+//! crates.io copy exists, check other registries for matching bytes but
+//! never write to them. Only an identified copy that
 //! holds the record's patched bytes is written, and a before-blob that is
 //! not in `.socket/blobs` is downloaded. The bytes are the whole test: a
 //! copy another project's agent run patched with the same patch is restored
 //! too, as that project's own `rollback` would restore it for this one.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use socket_patch_core::api::blob_fetcher::fetch_blobs_by_hash;
@@ -29,7 +30,7 @@ use socket_patch_core::utils::cargo_build_cache;
 use socket_patch_core::vendor::VendorWarning;
 
 use crate::args::{GlobalArgs, RunApiClient};
-use crate::ecosystem_dispatch::find_cargo_copies;
+use crate::ecosystem_dispatch::is_crates_io_index;
 
 /// The `--json` note of a registry cache copy a vendored unwind restored;
 /// a human run prints a progress line instead.
@@ -37,26 +38,81 @@ pub(crate) const RESTORED: &str = "cargo_cache_copy_restored";
 /// The same on a dry run: the copy a wet unwind would restore.
 pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 
+#[derive(Clone, Copy)]
+enum Source {
+    Registry,
+    UnverifiedRegistry,
+    Directory,
+    Prefix,
+}
+
+struct CargoCopy {
+    path: PathBuf,
+    source: Source,
+}
+
+impl CargoCopy {
+    fn location(&self) -> String {
+        let source = match self.source {
+            Source::Registry => "cargo's registry cache",
+            Source::UnverifiedRegistry => "an unverified Cargo registry",
+            Source::Directory => "the Cargo directory source",
+            Source::Prefix => "the supplied Cargo source",
+        };
+        format!("{source} ({})", self.path.display())
+    }
+}
+
+fn remedy(copies: &[CargoCopy]) -> &'static str {
+    if copies.iter().all(|c| matches!(c.source, Source::Registry)) {
+        "Fix the problem and retry, or save any local changes and move the affected cache copy aside. Cargo unpacks it again on the next build."
+    } else {
+        "Save any local changes, restore the affected files from the original source and retry."
+    }
+}
+
 /// What [`restore`] restored, or on a dry run would restore.
 #[derive(Default)]
 pub(crate) struct Restored {
     /// Files put back on their original bytes, over every copy.
     files: usize,
     /// The copies written.
-    copies: Vec<PathBuf>,
-    /// Compiled copies of the crate that could not be invalidated
-    /// (`cargo_build_cache_stale`).
-    pub(crate) stale_builds: Vec<VendorWarning>,
+    copies: Vec<CargoCopy>,
+    /// Warnings from file restoration and compiled crate invalidation.
+    pub(crate) advisories: Vec<VendorWarning>,
+    /// Integrity files resynced by the rollback engine.
+    sidecars: Vec<String>,
 }
 
 impl Restored {
-    fn copies(&self) -> String {
-        let shown: Vec<String> = self
-            .copies
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        shown.join(", ")
+    /// Scan and get carry both kinds of Cargo handoff on the same channel.
+    pub(crate) fn report_handoff(
+        self,
+        common: &GlobalArgs,
+        env: &mut crate::json_envelope::Envelope,
+        purl: &str,
+    ) {
+        if common.json {
+            env.warn(RESTORED, self.note(purl, false).detail);
+        } else if !common.silent {
+            println!("{}", self.line(purl, false));
+        }
+        for warning in self.advisories {
+            let warning = crate::json_envelope::RunWarning::new(warning.code, warning.detail);
+            if !common.json && !common.silent {
+                eprintln!("Warning: {}", warning.detail);
+            }
+            env.warnings.push(warning);
+        }
+    }
+
+    pub(crate) fn copies(&self) -> String {
+        let shown: Vec<String> = self.copies.iter().map(CargoCopy::location).collect();
+        let mut summary = shown.join(", ");
+        if !self.sidecars.is_empty() {
+            summary.push_str(&format!("; resynced {}", self.sidecars.join(", ")));
+        }
+        summary
     }
 
     fn files(&self) -> &'static str {
@@ -70,8 +126,7 @@ impl Restored {
     /// What a human run prints after its own line for the entry.
     pub(crate) fn line(&self, purl: &str, dry_run: bool) -> String {
         format!(
-            "{} the original {} of {purl} in cargo's registry cache ({}): that copy {} the \
-             patched {}",
+            "{} the original {} of {purl} in {}: that copy {} the patched {}",
             if dry_run { "Would restore" } else { "Restored" },
             self.files(),
             self.copies(),
@@ -90,8 +145,7 @@ impl Restored {
         VendorWarning::new(
             code,
             format!(
-                "{purl}: {verb} the original {} of the copy in cargo's registry cache ({}), \
-                 which {} the patched {}",
+                "{purl}: {verb} the original {} in {}, which {} the patched {}",
                 self.files(),
                 self.copies(),
                 if dry_run { "holds" } else { "held" },
@@ -101,7 +155,86 @@ impl Restored {
     }
 }
 
-/// Restore every registry cache copy of the crate `purl` that holds the
+/// An undo can outlive Cargo.toml or Cargo.lock. Always check the registry,
+/// including when a configured directory source now shadows the cache.
+/// Do not treat a failed listing as proof that no copy exists.
+async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec<CargoCopy>> {
+    use socket_patch_core::crawlers::CargoCrawler;
+    use socket_patch_core::utils::cargo_home::cargo_home;
+    use std::io::{Error, ErrorKind};
+    let crawler = CargoCrawler::new();
+    let mut roots = BTreeMap::new();
+    let mut other_indexes = Vec::new();
+    if let Some(prefix) = &common.global_prefix {
+        roots.insert(prefix.clone(), Source::Prefix);
+    } else {
+        // An outside config makes the directory-source chain uncertain.
+        // The crates.io cache is independent of that chain.
+        if !common.global
+            && socket_patch_core::vendor::cargo_config::config_above_repo(&common.cwd).is_none()
+        {
+            if let Some(source) = crawler.directory_source(&common.cwd).await {
+                roots.insert(source, Source::Directory);
+            }
+        }
+        let home = cargo_home().ok_or_else(|| {
+            Error::other(
+                "cannot locate Cargo home. Set CARGO_HOME to the Cargo home directory and retry",
+            )
+        })?;
+        let src = home.join("registry/src");
+        let unreadable = |e: std::io::Error| {
+            Error::other(format!(
+                "cannot list {}: {e}. Restore access to this registry directory and retry",
+                src.display()
+            ))
+        };
+        match tokio::fs::read_dir(&src).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(unreadable(e)),
+            Ok(mut indexes) => {
+                while let Some(index) = indexes.next_entry().await.map_err(unreadable)? {
+                    let path = index.path();
+                    if is_crates_io_index(&path) {
+                        let kind = index.file_type().await.map_err(unreadable)?;
+                        if kind.is_symlink() {
+                            return Err(Error::other(format!(
+                                "expected a registry directory at {}. Replace the link with the registry directory and retry",
+                                path.display()
+                            )));
+                        }
+                        if kind.is_dir() {
+                            roots.entry(path).or_insert(Source::Registry);
+                        }
+                    } else if index.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                        other_indexes.push(path);
+                    }
+                }
+            }
+        }
+    }
+    let mut copies = Vec::new();
+    for (root, source) in roots {
+        if let Some(path) = crawler.recorded_copy(&root, purl).await? {
+            copies.push(CargoCopy { path, source });
+        }
+    }
+    // Agent mode can pick the first registry match if no crates.io
+    // copy exists. Listing order cannot tell us which copy it chose.
+    if !copies.iter().any(|c| matches!(c.source, Source::Registry)) {
+        for root in other_indexes {
+            if let Ok(Some(path)) = crawler.recorded_copy(&root, purl).await {
+                copies.push(CargoCopy {
+                    path,
+                    source: Source::UnverifiedRegistry,
+                });
+            }
+        }
+    }
+    Ok(copies)
+}
+
+/// Restore every identified copy of the crate `purl` that holds the
 /// patched bytes of `record`.
 ///
 /// `Ok(None)` when no copy holds them: the crate is not unpacked, or its
@@ -119,21 +252,37 @@ pub(crate) async fn restore(
     dry_run: bool,
     api_client: &RunApiClient,
 ) -> Result<Option<Restored>, String> {
+    if record.files.is_empty() {
+        return Ok(None);
+    }
     let blobs = common.socket_dir().join("blobs");
-    let copies = find_cargo_copies(vec![purl.to_string()], &common.crawler_options(), true)
+    let copies = recorded_copies(common, purl)
         .await
-        .remove(purl)
-        .unwrap_or_default();
+        .map_err(|e| format!("could not check the Cargo copies of {purl}: {e}"))?;
 
     let mut restored = Restored::default();
     // The before-blobs a patched file needs that `.socket/blobs` does not
     // hold, and a before-hash of such a file that names no blob at all.
     let mut missing: HashSet<String> = HashSet::new();
     let mut unusable: Option<String> = None;
+    let mut recheck = Vec::new();
     for copy in copies {
         let mut patched = 0;
+        let mut blocked = None;
         for (file, info) in &record.files {
-            let verified = verify_file_rollback(&copy, file, info, &blobs).await;
+            let verified = verify_file_rollback(&copy.path, file, info, &blobs).await;
+            if matches!(copy.source, Source::UnverifiedRegistry) {
+                if matches!(verified.status, VerifyRollbackStatus::Ready)
+                    || (verified.status == VerifyRollbackStatus::MissingBlob
+                        && verified.current_hash.as_deref() == Some(info.after_hash.as_str()))
+                {
+                    return Err(format!(
+                        "{file} in {} matches the patch for {purl}, but the record cannot identify the registry. Save any local changes, check the source and move the matching cache copy aside before retrying.",
+                        copy.location()
+                    ));
+                }
+                continue;
+            }
             match verified.status {
                 VerifyRollbackStatus::Ready => patched += 1,
                 // Reported before the file is compared with the patched
@@ -141,6 +290,7 @@ pub(crate) async fn restore(
                 // record's to restore, blob or no blob.
                 VerifyRollbackStatus::MissingBlob => {
                     if verified.current_hash.as_deref() != Some(info.after_hash.as_str()) {
+                        blocked = Some(file);
                         continue;
                     }
                     patched += 1;
@@ -154,27 +304,66 @@ pub(crate) async fn restore(
                 }
                 // A file that is there and cannot be read may hold the
                 // patch: fail closed, as `scan --prune` judges it.
-                VerifyRollbackStatus::NotFound if !verified.is_absent() => patched += 1,
-                VerifyRollbackStatus::NotFound
-                | VerifyRollbackStatus::AlreadyOriginal
-                | VerifyRollbackStatus::HashMismatch => {}
+                VerifyRollbackStatus::NotFound if !verified.is_absent() => {
+                    return Err(format!(
+                        "cannot check {file} in {} for {purl}: {}",
+                        copy.location(),
+                        verified.message.unwrap_or_default()
+                    ));
+                }
+                VerifyRollbackStatus::NotFound | VerifyRollbackStatus::HashMismatch => {
+                    blocked = Some(file);
+                }
+                VerifyRollbackStatus::AlreadyOriginal => {}
             }
         }
         if patched > 0 {
+            if let Some(file) = blocked {
+                return Err(format!(
+                    "the copy of {purl} in {} still carries the patch's bytes in some files but cannot be restored because {file} is missing or holds different bytes. {}",
+                    copy.location(),
+                    remedy(std::slice::from_ref(&copy)),
+                ));
+            }
             restored.files += patched;
             restored.copies.push(copy);
+        } else if !dry_run
+            && blocked.is_none()
+            && matches!(copy.source, Source::Directory | Source::Prefix)
+        {
+            recheck.push(copy);
+        }
+    }
+    // A previous restore may have put the files back but failed to
+    // resync Cargo's checksums. Retry the engine's all-original path
+    // before giving up the record, without claiming a file restore.
+    for copy in recheck {
+        let result = rollback_package_patch(
+            common.read_scope(),
+            purl,
+            &copy.path,
+            &record.files,
+            &blobs,
+            false,
+        )
+        .await;
+        if !result.success {
+            return Err(format!(
+                "could not recheck the checksums of {purl} in {}: {}. Fix the checksum file and retry.",
+                copy.location(),
+                result.error.as_deref().unwrap_or("the recheck failed")
+            ));
         }
     }
     if restored.copies.is_empty() {
         return Ok(None);
     }
 
+    let advice = remedy(&restored.copies);
     let unrestored_copies = |copies: &str, why: &str| {
         format!(
-            "the copy of {purl} in cargo's registry cache ({copies}) still carries the patch \
-             and could not be restored: {why}. The vendored state was left untouched. Fix \
-             that and run this again, or delete the copy: cargo unpacks the crate again on \
-             the next build"
+            "the copy of {purl} in {copies} still carries the patch \
+             and could not be restored: {why}. {advice}"
         )
     };
     let all_copies = restored.copies();
@@ -232,7 +421,7 @@ pub(crate) async fn restore(
             let result = rollback_package_patch(
                 common.read_scope(),
                 purl,
-                copy,
+                &copy.path,
                 &record.files,
                 &blobs,
                 false,
@@ -245,15 +434,32 @@ pub(crate) async fn restore(
                 }
                 let earlier: Vec<String> = restored.copies[..done]
                     .iter()
-                    .map(|p| p.display().to_string())
+                    .map(CargoCopy::location)
                     .collect();
                 return Err(unrestored_copies(
-                    &copy.display().to_string(),
+                    &copy.location(),
                     &format!(
                         "{why}; the copies already restored to their original files: {}",
                         earlier.join(", ")
                     ),
                 ));
+            }
+            let mut advise = |message: String| {
+                restored.advisories.push(VendorWarning::new(
+                    "cargo_cache_restore_advisory",
+                    format!("{purl} in {}: {message}", copy.location()),
+                ));
+            };
+            if let Some(message) = result.error {
+                advise(message);
+            }
+            if let Some(sidecar) = result.sidecar {
+                restored
+                    .sidecars
+                    .extend(sidecar.files.into_iter().map(|file| file.path));
+                if let Some(advisory) = sidecar.advisory {
+                    advise(advisory.message);
+                }
             }
             done += 1;
             files += result.files_rolled_back.len();
@@ -280,10 +486,10 @@ pub(crate) async fn restore(
         let _ = cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl]);
     }
     restored.files = outcome?;
-    restored.stale_builds =
+    restored.advisories.extend(
         cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl])
             .into_iter()
-            .map(|(_, detail)| VendorWarning::new(cargo_build_cache::STALE_WARNING, detail))
-            .collect();
+            .map(|(_, detail)| VendorWarning::new(cargo_build_cache::STALE_WARNING, detail)),
+    );
     Ok(Some(restored))
 }
