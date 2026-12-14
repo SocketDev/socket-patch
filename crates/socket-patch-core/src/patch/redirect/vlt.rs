@@ -423,21 +423,26 @@ fn grant_sha512(dep: &DepOverride) -> Option<&str> {
     dep.integrity.sha512.as_deref().filter(|s| !s.is_empty())
 }
 
-/// Position of the first invalid grant for each refused patch. Different
-/// releases can have different tarballs even under the same patch UUID.
-/// A missing or inconsistent digest invalidates the patch before splicing.
-fn invalid_grants<'a>(npm: &[(&'a DepOverride, String)]) -> HashMap<&'a str, usize> {
+/// One patch can cover multiple releases with different tarballs.
+type ReleaseGrant<'a> = (&'a str, &'a str, &'a str);
+
+fn release_grant<'a>(dep: &'a DepOverride, name: &'a str) -> ReleaseGrant<'a> {
+    (&dep.patch_uuid, name, &dep.version)
+}
+
+/// A bad digest refuses the entire patch, but retain diagnostics for
+/// its other releases. Report the first invalid grant of each release.
+fn invalid_grants<'a>(npm: &'a [(&'a DepOverride, String)]) -> HashMap<ReleaseGrant<'a>, usize> {
     let mut invalid = HashMap::new();
     let mut digests = HashMap::new();
     for (index, (dep, name)) in npm.iter().enumerate() {
-        let uuid = dep.patch_uuid.as_str();
+        let key = release_grant(dep, name);
         if let Some(sha512) = grant_sha512(dep) {
-            let key = (uuid, name, &dep.version);
             if *digests.entry(key).or_insert(sha512) == sha512 {
                 continue;
             }
         }
-        invalid.entry(uuid).or_insert(index);
+        invalid.entry(key).or_insert(index);
     }
     invalid
 }
@@ -610,15 +615,26 @@ fn settled_conflicts(
     let uuid = |i: usize| checks[i].dep.patch_uuid.as_str();
     let owner = |i: usize| winners[checks[i].first_id()];
     let mut blocked = HashMap::new();
+    let mut last_difference = HashMap::new();
+    // Conflicts follow reverse request order, like `last`. The first one
+    // for each release is the last request with different slots.
     for &(i, _) in conflicts {
         blocked.insert(uuid(i), i);
+        last_difference.entry(checks[i].first_id()).or_insert(i);
     }
     // Record one reason each provisional owner depends on an unresolved
     // grant. A matching pair without a disputed pin needs no decision.
     loop {
         let before = blocked.len();
         for &i in last {
-            if blocked.contains_key(uuid(owner(i))) {
+            // Losing the current owner can only change a matching pin
+            // if it exposes a different grant *after* this one. Otherwise
+            // the matching request itself keeps those slots in place.
+            if last_difference
+                .get(checks[i].first_id())
+                .is_some_and(|&j| j > i)
+                && blocked.contains_key(uuid(owner(i)))
+            {
                 blocked.entry(uuid(i)).or_insert(i);
             }
         }
@@ -834,22 +850,22 @@ pub(super) fn rewrite_vlt_lock(
     let mut checks = Vec::new();
     // Plan only the current URL for a patch and release. That avoids
     // repeating a full lock search and its warnings on every refresh.
-    // A refused UUID instead reports the first invalid grant.
+    // An invalid release instead reports its first invalid grant.
     let mut seen = HashSet::new();
     let requests: Vec<_> = npm
         .iter()
         .enumerate()
         .rev()
         .filter(|(i, (dep, name))| {
-            let uuid = dep.patch_uuid.as_str();
-            match invalid.get(uuid) {
+            let key = release_grant(dep, name);
+            match invalid.get(&key) {
                 Some(bad) => bad == i,
-                None => seen.insert((uuid, name, &dep.version)),
+                None => seen.insert(key),
             }
         })
         .collect();
     for (_, (dep, name)) in requests.into_iter().rev() {
-        if invalid.contains_key(dep.patch_uuid.as_str()) && grant_sha512(dep).is_some() {
+        if invalid.contains_key(&release_grant(dep, name)) && grant_sha512(dep).is_some() {
             result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
             result.warnings.push(pin_conflict(dep, None));
             continue;
@@ -1639,6 +1655,53 @@ mod tests {
             assert_eq!(again.refused_vlt_uuids, result.refused_vlt_uuids);
             assert_eq!(again.warnings, result.warnings);
         }
+    }
+
+    #[test]
+    fn agreeing_grants_do_not_create_a_cross_release_cycle() {
+        let lock = lock_with(&[&registry_entry(), r#""~npm~ms@2.1.3": [0,"ms"]"#]);
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let mut agrees = first.clone();
+        agrees.patch_uuid = "loser".into();
+        let mut loses = dep("ms", "2.1.3", Some("sha512-OLD"));
+        loses.patch_uuid = agrees.patch_uuid.clone();
+        let mut wins = dep("ms", "2.1.3", Some("sha512-NEW"));
+        wins.patch_uuid = first.patch_uuid.clone();
+        let expected = rewrite(&lock, &[first.clone(), wins.clone()]);
+        let grants = [first, agrees, loses, wins];
+        let result = rewrite(&lock, &grants);
+        assert_eq!(result.confirmed_vlt_uuids, expected.confirmed_vlt_uuids);
+        assert_eq!(result.refused_vlt_uuids, ["loser".into()].into());
+        assert_eq!(result.files, expected.files);
+        assert_eq!(result.edits, expected.edits);
+        assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+        assert!(result.warnings[0].detail.contains("ms@2.1.3"));
+        let again = rewrite(&result.files[VLT_LOCK], &grants);
+        assert!(again.files.is_empty() && again.edits.is_empty());
+        assert_eq!(again.confirmed_vlt_uuids, result.confirmed_vlt_uuids);
+        assert_eq!(again.refused_vlt_uuids, result.refused_vlt_uuids);
+        assert_eq!(again.warnings, result.warnings);
+    }
+
+    #[test]
+    fn refusing_a_patch_keeps_lookup_warnings_for_its_other_releases() {
+        let lock = lock_with(&[&registry_entry()]);
+        let invalid = dep("left-pad", "1.3.0", None);
+        let mut missing = dep("missing", "1.0.0", Some(SHA));
+        missing.patch_uuid = invalid.patch_uuid.clone();
+        let mut valid = dep("left-pad", "1.3.0", Some(SHA));
+        valid.patch_uuid = invalid.patch_uuid.clone();
+        let result = rewrite(&lock, &[invalid, missing.clone(), missing, valid]);
+        assert_eq!(
+            codes(&result),
+            [
+                "redirect_vlt_missing_sha512",
+                "redirect_vlt_entry_not_found"
+            ]
+        );
+        assert_eq!(result.refused_vlt_uuids, ["uuid-left-pad".into()].into());
+        assert!(result.confirmed_vlt_uuids.is_empty());
+        assert!(result.files.is_empty() && result.edits.is_empty());
     }
 
     #[test]
