@@ -719,6 +719,34 @@ fn records(name: &str, source: &str, edits: &[FileEdit]) -> Vec<WiringRecord> {
     ]
 }
 
+/// If both pairs exist, prefer the hub's lock over the user's current
+/// Bundler settings. A split or ambiguous hub cannot select a safe pair.
+pub(super) async fn archive_lock(project: &Path) -> Result<&'static str, String> {
+    let dir = project.to_path_buf();
+    let Some(root) = run_blocking(move || crate::bazel::root_of(&dir)).await else {
+        return Ok(GEMFILE_LOCK);
+    };
+    let mut loaded = None;
+    for (manifest, lock) in [(GEMFILE, GEMFILE_LOCK), ("gems.rb", "gems.locked")] {
+        let reads = |file: &str| reader(&root, "gem", vec![file.to_owned()]);
+        let answer = |r: Option<crate::bazel::built::Reader>| match r {
+            Some(Ok(_)) => Ok(true),
+            Some(Err(doubt)) => Err(uncertain(&doubt)),
+            None => Ok(false),
+        };
+        match (answer(reads(manifest).await)?, answer(reads(lock).await)?) {
+            (true, true) if loaded.is_none() => loaded = Some(lock),
+            (false, false) => {}
+            _ => {
+                return Err(
+                    "Cannot select one complete Gemfile pair from the Bazel hub labels".into(),
+                )
+            }
+        }
+    }
+    Ok(loaded.unwrap_or(GEMFILE_LOCK))
+}
+
 /// Revert the entry of a gem committed as its archive: the `Gemfile` loses
 /// the source, the lock's entry goes back to the section it came from with
 /// its `DEPENDENCIES` entry and its `CHECKSUMS` line, and the directory of
@@ -736,11 +764,14 @@ pub(super) async fn revert(
         return RevertOutcome::failed(format!("not a gem purl: {}", entry.base_purl));
     };
     let source = format!("file:{uuid_dir_rel}/");
-    let mut files =
-        match RevertFiles::for_entry(project, &name, |text| text.contains(&source)).await {
-            Ok(files) => files,
-            Err(why) => return RevertOutcome::failed(why),
-        };
+    // Only unwind exact generated records, but keep an archive any
+    // surviving path spelling may still reference.
+    let needle = crate::utils::path_spelling::PathNeedle::keep(uuid_dir_rel);
+    let references = |text: &str| needle.found_in(text);
+    let mut files = match RevertFiles::for_entry(project, &name, true, references).await {
+        Ok(files) => files,
+        Err(why) => return RevertOutcome::failed(why),
+    };
     let (manifest, lockfile) = (files.manifest_name, files.lock_name);
     let mut texts = Vec::new();
     for file in [GEMFILE_LOCK, GEMFILE] {
@@ -790,6 +821,13 @@ pub(super) async fn revert(
             "vendor_lockfile_missing",
             format!("{manifest} or {lockfile} is missing. The {name} entry cannot be restored"),
         )),
+    }
+    match files.reference(&references).await {
+        Ok(Some(file)) => {
+            files.residual = Some(format!("{file} still names the vendored archive of {name}"))
+        }
+        Err(why) => return RevertOutcome::failed(why),
+        Ok(None) => {}
     }
     if !opts.dry_run {
         if let Err(e) = files.write_changed().await {
@@ -1300,6 +1338,64 @@ ruby.bundle_fetch(name = "bundle", gemfile = "//:Gemfile", gemfile_lock = "//:Ge
     async fn reverted(entry: &VendorEntry, dir: &Path) -> RevertOutcome {
         let rel = vendor_uuid_dir_rel("gem", &entry.uuid).unwrap();
         revert(entry, dir, &rel, RevertOpts::new(false)).await
+    }
+
+    #[tokio::test]
+    async fn a_hub_uses_its_labels_even_when_bundler_selects_another_pair() {
+        let original = lock();
+        let files = [(GEMFILE, GEMFILE_TEXT), (GEMFILE_LOCK, original.as_str())];
+        let (_tmp, root) = checkout(MODULE, &files);
+        let entry = wire(&root, "rack", "2.2.3", UUID);
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        fs::create_dir_all(root.join(".bundle")).unwrap();
+        fs::write(
+            root.join(".bundle/config"),
+            "---\nBUNDLE_GEMFILE: gems.rb\n",
+        )
+        .unwrap();
+        fs::write(root.join("gems.rb"), GEMFILE_TEXT).unwrap();
+        fs::write(root.join("gems.locked"), &original).unwrap();
+        let outcome = reverted(&entry, &root).await;
+        assert!(outcome.success && !outcome.kept_artifact, "{outcome:?}");
+        assert_eq!(read(GEMFILE), GEMFILE_TEXT);
+        assert_eq!(read(GEMFILE_LOCK), original);
+        assert_eq!(read("gems.rb"), GEMFILE_TEXT);
+        assert_eq!(read("gems.locked"), original);
+    }
+
+    #[tokio::test]
+    async fn an_archive_survives_an_alternate_reference_or_a_missing_partner() {
+        for inactive in [true, false] {
+            let original = lock();
+            let files = [(GEMFILE, GEMFILE_TEXT), (GEMFILE_LOCK, original.as_str())];
+            let (_tmp, root) = checkout(MODULE, &files);
+            let entry = wire(&root, "rack", "2.2.3", UUID);
+            let wired = fs::read_to_string(root.join(GEMFILE_LOCK)).unwrap();
+            let alternate = wired.replace("file:.socket/", "file:./.socket/");
+            assert_ne!(alternate, wired);
+            if inactive {
+                fs::write(root.join("gems.locked"), &alternate).unwrap();
+            } else {
+                fs::remove_file(root.join(GEMFILE)).unwrap();
+            }
+            let out = reverted(&entry, &root).await;
+            assert!(out.success && out.kept_for_residual_reference(), "{out:?}");
+            assert!(root
+                .join(vendor_uuid_dir_rel("gem", UUID).unwrap())
+                .exists());
+            if inactive {
+                assert_eq!(
+                    fs::read_to_string(root.join("gems.locked")).unwrap(),
+                    alternate
+                );
+                assert_eq!(
+                    fs::read_to_string(root.join(GEMFILE_LOCK)).unwrap(),
+                    original
+                );
+            } else {
+                assert_eq!(fs::read_to_string(root.join(GEMFILE_LOCK)).unwrap(), wired);
+            }
+        }
     }
 
     #[tokio::test]

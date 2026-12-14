@@ -62,6 +62,8 @@ struct Staged {
     purl: String,
     uuid: String,
     entry: VendorEntry,
+    /// A renamed Bundler pair uses the paths staged by the revert.
+    gem_files: Vec<String>,
     /// The revert's own advisories that outlive the takeover (vlt's
     /// reinstall notice, a deleted wiring file).
     advisories: Vec<serde_json::Value>,
@@ -263,27 +265,36 @@ impl Takeover {
                     ),
                 }))
             } else if let Some(residual) = residual_only_keep(&outcome) {
-                // Nothing drifted: another project file (an exported
-                // requirements file) still installs from the vendored
-                // wheel. Name it, not a drift.
-                let pin = purl
-                    .strip_prefix("pkg:pypi/")
-                    .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
-                    .and_then(|rest| rest.split_once('@'))
-                    .map_or_else(
-                        || "the registry release".to_string(),
-                        |(name, version)| format!("`{name}=={version}`"),
-                    );
-                Some(serde_json::json!({
-                    "code": REVERT_FAILED,
-                    "detail": format!(
-                        "{purl} is vendored and another project file still installs from its \
-                         vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
-                         first replace the wheel path in that file with {pin} by hand (the lock is \
-                         still vendored, so a re-export now would name the wheel again), re-run \
-                         `scan --mode hosted`, and only then re-export the file from the rewired lock"
-                    ),
-                }))
+                if socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                    == Some(socket_patch_core::crawlers::Ecosystem::Gem)
+                {
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!("{purl} remains vendored because {residual}. Check Gemfile, Gemfile.lock, gems.rb and gems.locked for references to the vendored gem before retrying the hosted scan"),
+                    }))
+                } else {
+                    // Nothing drifted: another project file (an exported
+                    // requirements file) still installs from the vendored
+                    // wheel. Name it, not a drift.
+                    let pin = purl
+                        .strip_prefix("pkg:pypi/")
+                        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
+                        .and_then(|rest| rest.split_once('@'))
+                        .map_or_else(
+                            || "the registry release".to_string(),
+                            |(name, version)| format!("`{name}=={version}`"),
+                        );
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!(
+                            "{purl} is vendored and another project file still installs from its \
+                             vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
+                             first replace the wheel path in that file with {pin} by hand (the lock is \
+                             still vendored, so a re-export now would name the wheel again), re-run \
+                             `scan --mode hosted`, and only then re-export the file from the rewired lock"
+                        ),
+                    }))
+                }
             } else if outcome.kept_artifact
                 || (outcome.drift_skipped() && !outcome.dependency_moved_on())
             {
@@ -321,7 +332,20 @@ impl Takeover {
                 })
                 .map(|w| serde_json::json!({ "code": w.code, "detail": w.detail }))
                 .collect();
+            let mut gem_files = Vec::new();
+            if socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                == Some(socket_patch_core::crawlers::Ecosystem::Gem)
+            {
+                for rel in ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"] {
+                    if socket_patch_core::utils::group_commit::exists(&common.cwd.join(rel))
+                        .is_some()
+                    {
+                        gem_files.push(rel.to_owned());
+                    }
+                }
+            }
             self.staged.push(Staged {
+                gem_files,
                 purl,
                 uuid,
                 entry,
@@ -451,7 +475,11 @@ impl Takeover {
                     });
                 }
             }
-            files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            if staged.gem_files.is_empty() {
+                files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            } else {
+                files.extend(staged.gem_files);
+            }
             migrated.push(staged.purl);
         }
         Finished {

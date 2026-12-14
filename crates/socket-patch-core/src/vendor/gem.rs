@@ -3133,7 +3133,7 @@ pub async fn revert_gem_opts(
         version: version.into_owned(),
     };
     let needle = PathNeedle::keep(&uuid_dir_rel);
-    let mut files = match RevertFiles::for_entry(project_root, &own.name, |text| {
+    let mut files = match RevertFiles::for_entry(project_root, &own.name, false, |text| {
         needle.found_in(text) || names_a_vendored_copy_of(text, &own.name, &own.version)
     })
     .await
@@ -5162,6 +5162,7 @@ impl<'a> RevertFiles<'a> {
     async fn for_entry(
         root: &'a Path,
         name: &str,
+        archive: bool,
         references: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
         use crate::crawlers::ruby_crawler::bundler_loaded_lock_diagnosed_in;
@@ -5176,34 +5177,57 @@ impl<'a> RevertFiles<'a> {
         // Preserve the usual missing-file and drift handling when no other
         // file could depend on the copy.
         let moved_ref = moved.reference(&references).await;
-        if matches!(moved_ref, Ok(None)) {
+        if matches!(moved_ref, Ok(None))
+            && moved.text(GEMFILE).await?.is_none()
+            && moved.text(GEMFILE_LOCK).await?.is_none()
+        {
             return Ok(original);
         }
-        let loaded = bundler_loaded_lock_diagnosed_in(&ProjectView::Disk(root))
-            .await
-            .map_err(|why| {
-                format!("Cannot select the Bundler files to revert for {name}. {why}")
-            })?;
         let original_ref = original.reference(&references).await;
+        // Both pairs may have been restored by hand. Do not turn that
+        // converged case into an ambiguity refusal.
+        if matches!((&moved_ref, &original_ref), (Ok(None), Ok(None))) {
+            return Ok(original);
+        }
+        let loaded = if archive {
+            // Bazel reads the hub labels regardless of BUNDLE_GEMFILE.
+            // If the original pair was moved away, only the renamed pair
+            // can be unwired, even if the old labels are now stale.
+            if original.text(GEMFILE).await?.is_none()
+                && original.text(GEMFILE_LOCK).await?.is_none()
+            {
+                moved.lock_name
+            } else {
+                bazel::archive_lock(root).await?
+            }
+        } else {
+            bundler_loaded_lock_diagnosed_in(&ProjectView::Disk(root))
+                .await
+                .map_err(|why| {
+                    format!("Cannot select the Bundler files to revert for {name}. {why}")
+                })?
+        };
         let (mut active, active_ref, inactive_ref) = if loaded == moved.lock_name {
             (moved, moved_ref, original_ref)
         } else {
             (original, original_ref, moved_ref)
         };
         let (manifest, lock) = (active.manifest_name, active.lock_name);
-        if active_ref?.is_none() {
-            return Err(format!(
-                "Bundler loads {manifest} and {lock}, but the other pair may still use the vendored copy of {name}. Check the selected Gemfile and lock before reverting"
-            ));
-        }
-        if active.text(GEMFILE).await?.is_none() || active.text(GEMFILE_LOCK).await?.is_none() {
+        // A repeat after a residual keep finds a clean active pair.
+        // Preserve that success while the other pair still needs the copy.
+        let wired = active_ref?.is_some();
+        if wired
+            && (active.text(GEMFILE).await?.is_none() || active.text(GEMFILE_LOCK).await?.is_none())
+        {
             return Err(format!(
                 "Restore both {manifest} and {lock} before reverting the vendored copy of {name}"
             ));
         }
         active.residual = match inactive_ref {
             Ok(Some(file)) => Some(format!("{file} still names the vendored copy of {name}")),
-            Err(why) => Some(format!("another Bundler file may still need {name}. {why}")),
+            Err(_) => Some(format!(
+                "the other Bundler pair could not be checked for references to {name}"
+            )),
             Ok(None) => None,
         };
         Ok(active)
@@ -5238,10 +5262,12 @@ impl<'a> RevertFiles<'a> {
             if !outcome.drift_skipped() {
                 outcome.warnings.push(VendorWarning::new(
                     super::RESIDUAL_REFERENCE_CODE,
-                    format!("Keeping {dir}. {why}"),
+                    format!("kept {dir}: {why}"),
                 ));
                 if !opts.dry_run {
-                    outcome.keep_artifact_for_reference(dir);
+                    outcome.kept_artifact = true;
+                    outcome.warnings.push(VendorWarning::new("vendor_artifact_kept",
+                        format!("kept {dir}: check both Bundler pairs, remove any remaining reference to this copy and rerun the revert")));
                 }
                 return outcome;
             }
@@ -8065,6 +8091,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revert_leaves_the_inactive_wired_pair_alone() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (_, entry, _) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        let entry = entry.unwrap();
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let before = (read(GEMFILE), read(GEMFILE_LOCK));
+        std::fs::write(root.join("gems.rb"), GEMFILE_DIRECT).unwrap();
+        std::fs::write(root.join("gems.locked"), LOCK_DIRECT).unwrap();
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        std::fs::write(
+            root.join(".bundle/config"),
+            "---\nBUNDLE_GEMFILE: gems.rb\n",
+        )
+        .unwrap();
+        for dry_run in [true, false] {
+            let out = revert_gem(&entry, &root, dry_run).await;
+            assert!(out.success, "{out:?}");
+            if !dry_run {
+                assert!(out.kept_for_residual_reference(), "{out:?}");
+            }
+            assert_eq!((read(GEMFILE), read(GEMFILE_LOCK)), before);
+            assert_eq!(read("gems.rb"), GEMFILE_DIRECT);
+            assert_eq!(read("gems.locked"), LOCK_DIRECT);
+            assert!(root.join(copy_rel()).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn revert_restores_the_selected_pair_and_keeps_another_pairs_copy() {
         let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
         let (_, entry, _) =
@@ -8086,6 +8141,18 @@ mod tests {
         assert_eq!(read(GEMFILE_LOCK), LOCK_DIRECT);
         assert_eq!((read("gems.rb"), read("gems.locked")), before);
         assert!(root.join(copy_rel()).exists());
+        let retry = revert_gem(&entry, &root, false).await;
+        assert!(
+            retry.success && retry.kept_for_residual_reference(),
+            "{retry:?}"
+        );
+        assert_eq!((read("gems.rb"), read("gems.locked")), before);
+        assert!(root.join(copy_rel()).exists());
+        std::fs::remove_file(root.join("gems.rb")).unwrap();
+        std::fs::remove_file(root.join("gems.locked")).unwrap();
+        let last = revert_gem(&entry, &root, false).await;
+        assert!(last.success && !last.kept_artifact, "{last:?}");
+        assert!(!root.join(copy_rel()).exists());
     }
 
     #[tokio::test]
