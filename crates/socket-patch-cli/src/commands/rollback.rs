@@ -3486,7 +3486,7 @@ pub(crate) async fn rollback_patches_inner(
     // An out-of-scope record must never trigger a download or abort.
     let partitioned = partition_purls(&rollback_purls, common.ecosystems.as_deref());
     let in_scope: HashSet<_> = partitioned.values().flatten().map(String::as_str).collect();
-    let scoped_manifest = manifest_subset(manifest, |purl, _| in_scope.contains(purl));
+    let filtered_manifest = manifest_subset(manifest, |purl, _| in_scope.contains(purl));
 
     let crawler_options = common.crawler_options();
 
@@ -3507,7 +3507,7 @@ pub(crate) async fn rollback_patches_inner(
     crate::ecosystem_dispatch::boxed(|| {
         drop_untouched_unloaded_gem_copies(
             &mut all_packages_multi,
-            &scoped_manifest,
+            &filtered_manifest,
             &crawler_options,
             &blobs_dir,
         )
@@ -3555,9 +3555,9 @@ pub(crate) async fn rollback_patches_inner(
     // fallback the redirect silently survived the rollback: `rollback`
     // reported success while the build kept linking the patched copy, and
     // `remove` (which delegates here) then deleted the manifest record,
-    // leaving an active patch nothing tracks. Scoped to `scoped_manifest` so
+    // leaving an active patch nothing tracks. Scoped to `filtered_manifest` so
     // `--ecosystems` still applies.
-    let undiscovered_redirects: Vec<String> = scoped_manifest
+    let undiscovered_redirects: Vec<String> = filtered_manifest
         .patches
         .keys()
         .filter(|purl| is_local_go(purl, common) && !all_packages.contains_key(*purl))
@@ -3670,7 +3670,7 @@ pub(crate) async fn rollback_patches_inner(
         let candidates: Vec<(&str, &HashMap<String, PatchFileInfo>)> = purls
             .iter()
             .filter_map(|purl| {
-                scoped_manifest
+                filtered_manifest
                     .patches
                     .get(*purl)
                     .map(|p| (purl.as_str(), &p.files))
@@ -3726,7 +3726,7 @@ pub(crate) async fn rollback_patches_inner(
     }
     drop(selector);
     let (maven_targets, maven_narrowed) =
-        maven_rollback_targets(&maven_groups, &scoped_manifest).await;
+        maven_rollback_targets(&maven_groups, &filtered_manifest).await;
     rollback_targets.extend(maven_targets);
     narrowed_out.extend(maven_narrowed);
     narrowed_out.sort();
@@ -3748,14 +3748,14 @@ pub(crate) async fn rollback_patches_inner(
     //     reads no blobs, so a missing before-blob must not block an
     //     offline redirect rollback.
     let attempted_purls: HashSet<&str> = rollback_targets.iter().map(|t| t.purl.as_str()).collect();
-    let gate_manifest = before_blob_gate_manifest(&scoped_manifest, &attempted_purls, common);
+    let gate_manifest = before_blob_gate_manifest(&filtered_manifest, &attempted_purls, common);
 
     // Apply's `unmatched` twin: in-scope manifest entries the crawler found
     // no installed package for. Undiscovered local redirects are NOT
     // not-installed — their rollback runs from the manifest alone (the
     // fallback loop below). Sorted so every consumer sees a deterministic
     // order across the manifest HashMap's iteration order.
-    let mut not_installed: Vec<String> = scoped_manifest
+    let mut not_installed: Vec<String> = filtered_manifest
         .patches
         .keys()
         .filter(|purl| !all_packages.contains_key(*purl) && !undiscovered_redirects.contains(*purl))
@@ -4027,7 +4027,7 @@ pub(crate) async fn rollback_patches_inner(
     for (done, target) in rollback_targets.iter().enumerate() {
         restoring.progress(verb, done, rollback_targets.len());
         let (purl, pkg_path) = (&target.purl, &target.dir);
-        let patch = match scoped_manifest.patches.get(purl) {
+        let patch = match filtered_manifest.patches.get(purl) {
             Some(p) => p,
             None => continue,
         };
@@ -4153,7 +4153,7 @@ pub(crate) async fn rollback_patches_inner(
     // project root — what gets dropped is the `go.mod` directive + the
     // project-local copy, not anything under a package store.
     for purl in &undiscovered_redirects {
-        let Some(patch) = scoped_manifest.patches.get(purl) else {
+        let Some(patch) = filtered_manifest.patches.get(purl) else {
             continue;
         };
         let Some(result) = try_rollback_local_go(purl, &common.cwd, patch, common).await else {
