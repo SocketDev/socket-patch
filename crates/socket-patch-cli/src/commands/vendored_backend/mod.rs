@@ -182,7 +182,7 @@ impl<'a> VendoredBackend<'a> {
         // or not: what proves an installed copy unpatched (#2214).
         let mut gem_ledger_records = std::collections::BTreeMap::new();
         for key in keys {
-            let Some(mut entry) = state.entries.get(key) else {
+            let Some(mut entry) = state.entries.get(key).map(std::borrow::Cow::Borrowed) else {
                 out.push(RevertedEntry {
                     key: key.clone(),
                     flavor: None,
@@ -193,9 +193,9 @@ impl<'a> VendoredBackend<'a> {
                 });
                 continue;
             };
+            let flavor = entry.flavor.clone();
             let root = &self.common.cwd;
-            let outcome = dispatch_revert_one_opts(entry, root, opts).await;
-            let removed;
+            let outcome = dispatch_revert_one_opts(&entry, root, opts).await;
             let step = if !outcome.success {
                 VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
             } else if outcome.kept_artifact {
@@ -206,8 +206,8 @@ impl<'a> VendoredBackend<'a> {
                 VendorRevertStep::Preserved
             } else {
                 // The advisories still need the entry after the save.
-                removed = state.entries.remove(key).expect("entry found above");
-                entry = &removed;
+                entry =
+                    std::borrow::Cow::Owned(state.entries.remove(key).expect("entry found above"));
                 match save_state(root, state).await {
                     Ok(()) => VendorRevertStep::Reverted,
                     Err(e) => VendorRevertStep::LedgerWriteFailed(e.to_string()),
@@ -220,7 +220,7 @@ impl<'a> VendoredBackend<'a> {
             );
             let dry = matches!(step, VendorRevertStep::WouldRevert);
             if dry || step.unwired() {
-                push_revert_advisories(&self.common, key, entry, dry, &mut warnings).await;
+                push_revert_advisories(&self.common, key, &entry, dry, &mut warnings).await;
                 if !dry && is_gem(&entry.ecosystem) {
                     unwound_gems.push((out.len(), entry.base_purl.clone()));
                     if let Some(record) = &entry.record {
@@ -233,7 +233,7 @@ impl<'a> VendoredBackend<'a> {
             }
             out.push(RevertedEntry {
                 key: key.clone(),
-                flavor: entry.flavor.clone(),
+                flavor,
                 warnings,
                 progress: Vec::new(),
                 gem_install_upstream: false,
