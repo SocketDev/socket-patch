@@ -293,11 +293,21 @@ pub(crate) async fn restore(
     // names stays.
     let mut configs = Vec::new();
     for rel in CARGO_CONFIGS {
-        if let Ok(Some(config)) = view.read(rel).await {
-            // Use decoded registry names so a quoted key with a TOML escape
-            // gets the same cleanup as the declaration the planner accepted.
-            let names = registry_generations(&config);
+        let config = match view.read(rel).await {
+            Ok(None) => continue,
+            Ok(Some(config)) => Some(config),
+            Err(_) => None,
+        };
+        let names = config.as_deref().and_then(registry_generations);
+        if let (Some(config), Some(names)) = (config, names) {
             configs.push((rel, config, names));
+        } else {
+            // A line that looks like a registry can be part of a multiline
+            // string. Never guess which bytes to remove or quote a token.
+            result.warnings.push((
+                "upstream_cargo_config_unreadable",
+                format!("Could not read {rel} as TOML. Check it for unused socket-patch registry entries and remove their index URLs after restoring valid TOML."),
+            ));
         }
     }
     let mut referenced: BTreeSet<String> = BTreeSet::new();
@@ -437,32 +447,44 @@ fn unpin_line(line: &str, reg: &str) -> Option<Option<String>> {
     Some(Some(rebuilt))
 }
 
-fn registry_generations(config: &str) -> Vec<String> {
-    let Ok(doc) = toml_edit::Document::parse(crate::formats::text::strip_bom(config)) else {
-        return Vec::new();
-    };
-    let Some(registries) = doc
+/// Decode quoted and escaped registry names just as the planner does.
+/// A parse failure is distinct from a document with no registries.
+fn registry_generations(config: &str) -> Option<Vec<String>> {
+    let doc = toml_edit::Document::parse(crate::formats::text::strip_bom(config)).ok()?;
+    let registries = doc
         .get("registries")
-        .and_then(toml_edit::Item::as_table_like)
-    else {
-        return Vec::new();
-    };
-    registries
-        .iter()
-        .filter_map(|(name, _)| generation::pin_name_uuid(name, false).map(str::to_owned))
-        .collect()
+        .and_then(toml_edit::Item::as_table_like);
+    Some(
+        registries
+            .into_iter()
+            .flat_map(|t| t.iter())
+            .filter_map(|(name, _)| generation::pin_name_uuid(name, false).map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// Drop only the managed index. Use parsed spans so a header in a multiline
 /// string, neighboring dotted keys and comments all survive.
 pub(crate) fn remove_registry_block(config: &str, reg: &str) -> Option<String> {
-    let text = crate::formats::text::strip_bom(config);
-    let bom = &config[..config.len() - text.len()];
+    let (bom, text) = crate::formats::text::split_bom(config);
     let doc = toml_edit::Document::parse(text).ok()?;
     let registries = doc.get("registries")?;
     let entry = registries.get(reg)?;
-    let sole = entry.as_table_like()?.len() == 1;
-    let mut span = entry.get("index")?.span()?;
+    let table = entry.as_table_like()?;
+    let header = entry
+        .as_table()
+        .is_some_and(super::super::explicit_cargo_table);
+    let sole = table.len() == 1;
+    let empty_header = header && table.is_empty();
+    let mut span = if empty_header {
+        entry.span()?
+    } else {
+        // A subtable called "index" is never a managed URL. Removing
+        // its header would move the following keys into another table.
+        let index = entry.get("index")?;
+        index.as_str()?;
+        index.span()?
+    };
     let outer = registries.as_inline_table().filter(|t| !t.is_dotted());
     let inner = entry.as_inline_table().filter(|t| !t.is_dotted());
     let mut out = text.to_owned();
@@ -528,12 +550,8 @@ pub(crate) fn remove_registry_block(config: &str, reg: &str) -> Option<String> {
         }
         out.replace_range(start..end, "");
     };
-    drop_line(span, false);
-    if sole
-        && entry
-            .as_table()
-            .is_some_and(|t| !t.is_dotted() && !t.is_implicit())
-    {
+    drop_line(span, empty_header);
+    if sole && header {
         drop_line(entry.span()?, true);
     }
     Some(format!("{bom}{out}"))
@@ -861,6 +879,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_warns_without_rewriting_an_invalid_registry_document() {
+        let config = format!("{}\n[invalid\n", block(B));
+        let (outcome, after) = restore_b(&manifest(""), &config).await;
+        assert_eq!(outcome.restored().count(), 1);
+        assert_eq!(after.as_deref(), Some(config.as_str()));
+        let [(code, message)] = outcome.warnings.as_slice() else {
+            panic!("missing registry cleanup warning")
+        };
+        assert_eq!(*code, "upstream_cargo_config_unreadable");
+        assert!(message.contains(".cargo/config.toml"));
+        assert!(!message.contains("tok/"));
+    }
+
+    #[test]
+    fn cleanup_keeps_non_string_registry_indexes() {
+        let reg = format!("socket-patch-{B}");
+        for config in [
+            format!("[registries.{reg}.index]\ncustom = 42\n"),
+            format!("registries.{reg}.index = {{ custom = 42 }}\n"),
+        ] {
+            assert_eq!(remove_registry_block(&config, &reg), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_drops_empty_registry_headers_but_keeps_settings() {
+        let header = format!("[registries.socket-patch-{B}]");
+        let (outcome, after) = restore_b(&manifest(""), &format!("{header} # user note\n")).await;
+        assert_eq!(outcome.restored().count(), 1);
+        assert_eq!(after.as_deref(), Some("# user note\n"));
+        let config = format!("{header}\ntoken = 'user'\n");
+        let (_, after) = restore_b(&manifest(""), &config).await;
+        assert_eq!(after.as_deref(), Some(config.as_str()));
+    }
+
+    #[tokio::test]
     async fn restore_removes_the_managed_index_in_every_registry_shape() {
         let reg = format!("socket-patch-{B}");
         let index = format!("index = 'sparse+https://patch.socket.dev/token/{B}/index/'");
@@ -914,7 +968,7 @@ mod tests {
         );
     }
 
-    /// The rewriter's own append (`plan_cargo_config`), undone by the
+    /// The rewriter's own append (`checked_cargo_config`), undone by the
     /// restore `remove` runs: a config comes back as it was, with no final
     /// newline when it had none.
     #[tokio::test]
@@ -924,12 +978,13 @@ mod tests {
             "[net]\nretry = 3\n",
             "[net]\nretry = 3\n\n",
         ] {
-            let hosted = super::super::super::plan_cargo_config(
+            let hosted = super::super::super::checked_cargo_config(
                 original,
                 ".cargo/config.toml",
                 &format!("socket-patch-{B}"),
                 "sparse+https://patch.socket.dev/patch-registry/cargo/tok/b/index/",
             )
+            .unwrap()
             .expect("block appended")
             .content;
             let (outcome, after) = restore_b(&manifest(""), &hosted).await;

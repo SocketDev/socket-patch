@@ -4754,139 +4754,120 @@ struct CargoConfigPlan {
 /// A per-crate refusal. The detail starts with the crate and version.
 pub const CARGO_CONFIG_CONFLICT: &str = "redirect_cargo_config_conflict";
 
+/// Validate the config before committing the manifest and lock plans. A
+/// string can contain what looks like a header, so use parsed spans for
+/// edits and check that Cargo will see the requested index afterward.
 fn checked_cargo_config(
     config: &str,
     config_key: &str,
     reg: &str,
     index_url: &str,
 ) -> Result<Option<CargoConfigPlan>, &'static str> {
-    use crate::formats::text::strip_bom;
-    // Never include a TOML diagnostic in a warning. It can quote an index
-    // containing a token, including when a later section is malformed.
-    let doc = toml_edit::Document::parse(strip_bom(config))
+    use crate::formats::text::{split_bom, strip_bom};
+    let (bom, text) = split_bom(config);
+    // A TOML diagnostic can quote an index containing a token.
+    let doc = toml_edit::Document::parse(text)
         .map_err(|_| "is invalid TOML. Fix the configuration before using")?;
-    let existing = doc.get("registries").and_then(|table| table.get(reg));
+    let conflict = "conflicts with the requested index for";
     let matches = |entry: &toml_edit::Item| {
         entry.get("index").and_then(toml_edit::Item::as_str) == Some(index_url)
     };
-    if existing.is_some_and(matches) {
-        return Ok(None);
-    }
-    let conflict = "conflicts with the requested index for";
-    // Only a simple header block can be regenerated. A different index
-    // inside an inline declaration or beside user settings must survive.
-    if existing.is_some_and(|item| {
-        !item.as_table().is_some_and(|table| {
-            !table.is_implicit() && !table.is_dotted() && table.iter().all(|(k, _)| k == "index")
-        })
-    }) {
-        return Err(conflict);
-    }
-    let plan = plan_cargo_config(config, config_key, reg, index_url).ok_or(conflict)?;
-    if !toml_edit::Document::parse(strip_bom(&plan.content)).is_ok_and(|doc| {
+    let section = doc.get("registries");
+    let mut content = text.to_owned();
+    let (original, replacement) = if let Some(entry) = section.and_then(|r| r.get(reg)) {
+        if matches(entry) {
+            return Ok(None);
+        }
+        let table = entry.as_table_like().ok_or(conflict)?;
+        if let Some(index) = entry.get("index") {
+            // Only a simple managed section can have its old grant replaced.
+            // Keep the header, comments and neighboring tables byte-exact.
+            if table.len() != 1 || !entry.as_table().is_some_and(explicit_cargo_table) {
+                return Err(conflict);
+            }
+            let span = index.as_str().and_then(|_| index.span()).ok_or(conflict)?;
+            let old = text[span.clone()].to_owned();
+            let new = format!("\"{index_url}\"");
+            content.replace_range(span, &new);
+            (Some(old), new)
+        } else {
+            // Undo may have kept user settings here. Add just the index.
+            // Never copy those settings (such as a token) into the edit.
+            let (at, new) =
+                cargo_index_insertion(text, section.ok_or(conflict)?, entry, reg, index_url)
+                    .ok_or(conflict)?;
+            content.insert_str(at, &new);
+            (Some(String::new()), new)
+        }
+    } else {
+        // Undo takes the block and exactly one separator newline, including
+        // when the original config lacked a final newline.
+        let block = format!("[registries.{reg}]\nindex = \"{index_url}\"\n");
+        if !text.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&block);
+        (None, block)
+    };
+    let content = format!("{bom}{content}");
+    if !toml_edit::Document::parse(strip_bom(&content)).is_ok_and(|doc| {
         doc.get("registries")
-            .and_then(|table| table.get(reg))
+            .and_then(|r| r.get(reg))
             .is_some_and(matches)
     }) {
         return Err(
             "has a registries table that cannot take a new section. Expand the table before adding",
         );
     }
-    Ok(Some(plan))
-}
-
-/// Plan the managed `[registries.socket-patch-<uuid>]` block. `None` when a
-/// HEALTHY block is already wired in — an uncommented header with an
-/// uncommented `index = "<index_url>"` line. Comments never satisfy the
-/// check: a user who commented the managed block out gets it restored on the
-/// next run (a substring test would match the commented text and leave
-/// `registry = "socket-patch-…"` in Cargo.toml naming an undefined
-/// registry). A degraded block (missing/stale index line) is
-/// regenerated in place — it is ours, the header grammar proves it.
-fn plan_cargo_config(
-    config: &str,
-    config_key: &str,
-    reg: &str,
-    index_url: &str,
-) -> Option<CargoConfigPlan> {
-    let header = format!("[registries.{reg}]");
-    let index_line = format!("index = \"{index_url}\"");
-    let lines: Vec<&str> = config.split('\n').collect();
-    let header_idx = lines.iter().position(|line| {
-        if !line.trim_start().starts_with('[') {
-            return false;
-        }
-        let Ok(document) = line.parse::<toml_edit::DocumentMut>() else {
-            return false;
-        };
-        document
-            .get("registries")
-            .and_then(|registries| registries.get(reg))
-            .and_then(toml_edit::Item::as_table)
-            .is_some_and(|table| !table.is_implicit())
-    });
-    if let Some(i) = header_idx {
-        let mut end = lines.len();
-        for (j, l) in lines.iter().enumerate().skip(i + 1) {
-            if l.trim_start().starts_with('[') {
-                end = j;
-                break;
-            }
-        }
-        // Keep trailing blank separator lines out of the managed region.
-        while end > i + 1 && lines[end - 1].trim().is_empty() {
-            end -= 1;
-        }
-        let healthy = lines[i + 1..end]
-            .join("\n")
-            .parse::<toml_edit::DocumentMut>()
-            .ok()
-            .and_then(|document| {
-                document
-                    .get("index")
-                    .and_then(toml_edit::Item::as_str)
-                    .map(|index| index == index_url)
-            })
-            .unwrap_or(false);
-        if healthy {
-            return None;
-        }
-        let original_region = lines[i..end].join("\n");
-        let replacement = format!("{header}\n{index_line}");
-        let mut new_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        new_lines.splice(i..end, [header.clone(), index_line.clone()]);
-        return Some(CargoConfigPlan {
-            content: new_lines.join("\n"),
-            edit: FileEdit {
-                path: config_key.into(),
-                kind: "redirect_cargo_registry".into(),
-                action: "rewritten".into(),
-                key: Some(reg.to_string()),
-                original: Some(Value::String(original_region)),
-                new: Some(Value::String(replacement)),
-            },
-        });
-    }
-    // Absent (or surviving only in comments): append a fresh block after
-    // exactly one newline, whatever the config ends with. After a final
-    // newline that is a blank separator line; after none it is the line
-    // ending the config lacked, and the block follows its last line
-    // directly. `remove` keeps no record of the append and takes back the
-    // block plus that one newline (`upstream::cargo::remove_registry_block`),
-    // so a second newline here would stay behind in a config that had none.
-    let block = format!("{header}\n{index_line}\n");
-    let prefix = if config.is_empty() { "" } else { "\n" };
-    Some(CargoConfigPlan {
-        content: format!("{config}{prefix}{block}"),
+    Ok(Some(CargoConfigPlan {
+        content,
         edit: FileEdit {
             path: config_key.into(),
             kind: "redirect_cargo_registry".into(),
-            action: "added".into(),
+            action: if original.is_some() {
+                "rewritten"
+            } else {
+                "added"
+            }
+            .into(),
             key: Some(reg.to_string()),
-            original: None,
-            new: Some(Value::String(block)),
+            original: original.map(Value::String),
+            new: Some(Value::String(replacement)),
         },
-    })
+    }))
+}
+
+fn explicit_cargo_table(table: &toml_edit::Table) -> bool {
+    !table.is_implicit() && !table.is_dotted()
+}
+
+/// Write into the closest enclosing table, spelling the remaining keys
+/// as dotted keys. Prefix the first inline field so comments on the last
+/// one cannot swallow the new assignment.
+fn cargo_index_insertion(
+    text: &str,
+    registries: &toml_edit::Item,
+    entry: &toml_edit::Item,
+    reg: &str,
+    index_url: &str,
+) -> Option<(usize, String)> {
+    let mut assignment = format!("index = \"{index_url}\"");
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    for (item, key) in [(entry, reg), (registries, "registries")] {
+        if let Some(inline) = item.as_inline_table().filter(|t| !t.is_dotted()) {
+            let comma = if inline.is_empty() { "" } else { "," };
+            return Some((inline.span()?.start + 1, format!(" {assignment}{comma}")));
+        }
+        if let Some(table) = item.as_table().filter(|t| explicit_cargo_table(t)) {
+            let start = table.span()?.start;
+            return Some(match text[start..].find('\n') {
+                Some(offset) => (start + offset + 1, format!("{assignment}{newline}")),
+                None => (text.len(), format!("{newline}{assignment}")),
+            });
+        }
+        assignment = format!("{key}.{assignment}");
+    }
+    Some((0, format!("{assignment}{newline}")))
 }
 
 // ── yarn.lock (classic) ──────────────────────────────────────────────────────
@@ -22942,6 +22923,41 @@ mod tests {
     }
 
     #[test]
+    fn cargo_repin_keeps_other_settings_and_uses_the_parsed_header() {
+        let (reg, url) = (cargo_reg(), cargo_index_url());
+        let key = ".cargo/config.toml";
+        let note = format!("note = \"\"\"\n[registries.{reg}]\nindex = 'example'\n\"\"\"\n");
+        for config in [
+            format!("{note}[registries.{reg}] # keep\ntoken = 'user'\n"),
+            format!("\u{feff}[registries.'{reg}']\r\ntoken = 'user'\r\n"),
+            format!("registries.{reg}.token = 'user'\n"),
+            format!("[registries]\n{reg}.token = 'user'\n"),
+            format!("registries.{reg} = {{ token = 'user' }}\n"),
+            format!("registries = {{ {reg}.token = 'user' }}\n"),
+            format!("registries = {{ {reg} = {{ token = 'user' }} }}\n"),
+        ] {
+            let plan = checked_cargo_config(&config, key, &reg, &url)
+                .unwrap()
+                .unwrap();
+            assert!(plan.content.contains("token = 'user'"), "{config}");
+            assert!(!format!("{:?}", plan.edit).contains("user"));
+            assert!(checked_cargo_config(&plan.content, key, &reg, &url)
+                .unwrap()
+                .is_none());
+            let restored = upstream::cargo::remove_registry_block(&plan.content, &reg).unwrap();
+            assert_eq!(restored, config, "{config}");
+        }
+        for prefix in [note, "\u{feff}".to_owned()] {
+            let config = format!("{prefix}[registries.{reg}]\nindex = 'old' # keep\n");
+            let plan = checked_cargo_config(&config, key, &reg, &url)
+                .unwrap()
+                .unwrap();
+            assert!(plan.content.starts_with(&prefix));
+            assert!(plan.content.ends_with(" # keep\n"));
+        }
+    }
+
+    #[test]
     fn cargo_inline_and_dotted_registries_can_already_supply_the_requested_index() {
         let (reg, url) = (cargo_reg(), cargo_index_url());
         for config in [
@@ -24325,24 +24341,26 @@ mod tests {
                 let config = format!("{header}\n{index}\n\n[build]\njobs = 4\n");
                 assert!(config.parse::<toml_edit::DocumentMut>().is_ok());
                 assert!(
-                    plan_cargo_config(
+                    checked_cargo_config(
                         &config,
                         ".cargo/config.toml",
                         &cargo_reg(),
                         &cargo_index_url()
                     )
+                    .unwrap()
                     .is_none(),
                     "{config}"
                 );
             }
             let config =
                 format!("{header}\nindex = 'sparse+https://old.example/'\n\n[build]\njobs = 4\n");
-            let plan = plan_cargo_config(
+            let plan = checked_cargo_config(
                 &config,
                 ".cargo/config.toml",
                 &cargo_reg(),
                 &cargo_index_url(),
             )
+            .unwrap()
             .expect("stale registry repaired");
             let document = plan
                 .content
@@ -36298,7 +36316,7 @@ packages:
         let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
                         [dependencies]\nserde = \"1.0.190\"\n";
 
-        // Degraded block followed by [build]: regenerate only the block.
+        // Degraded block followed by [build]: replace the value and retain user comments.
         let mut files = cargo_files(manifest);
         files.insert(
             ".cargo/config.toml".to_string(),
@@ -36315,11 +36333,11 @@ packages:
         assert_eq!(
             cfg,
             &format!(
-                "[registries.{}]\nindex = \"{}\"\n\n[build]\njobs = 4\n",
+                "[registries.{}]\n# stale, hand-edited\nindex = \"{}\"\n\n[build]\njobs = 4\n",
                 cargo_reg(),
                 cargo_index_url()
             ),
-            "the splice must stop at the next section header"
+            "the splice must leave comments and the next section untouched"
         );
         assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
 
@@ -36383,20 +36401,22 @@ packages:
         // order.
         let original = "[net]\nretry = 3";
         let other_reg = format!("socket-patch-{CARGO_UUID_2}");
-        let one = plan_cargo_config(
+        let one = checked_cargo_config(
             original,
             ".cargo/config.toml",
             &cargo_reg(),
             &cargo_index_url(),
         )
+        .unwrap()
         .expect("first block appended")
         .content;
-        let both = plan_cargo_config(
+        let both = checked_cargo_config(
             &one,
             ".cargo/config.toml",
             &other_reg,
             &format!("sparse+https://patch.test/cargo/{CARGO_UUID_2}/index/"),
         )
+        .unwrap()
         .expect("second block appended")
         .content;
         for order in [[&cargo_reg(), &other_reg], [&other_reg, &cargo_reg()]] {

@@ -491,10 +491,10 @@ async fn explain(
     // wording ("wheel", "uv", "sync") can read as another package's name,
     // so neither pass may pick one. Nor one of the pnpm env document
     // warnings, which speak of a config dependency ("config", "registry").
+    use socket_patch_core::patch::redirect::{
+        CARGO_CONFIG_CONFLICT, PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
+    };
     let candidates = || {
-        use socket_patch_core::patch::redirect::{
-            CARGO_CONFIG_CONFLICT, PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
-        };
         warnings.iter().filter(|w| {
             // A config path and words such as "index" can also be crate
             // names. A config conflict belongs only to its named crate.
@@ -513,6 +513,11 @@ async fn explain(
                 && !PNPM_ENV_DOCUMENT_WARNINGS.contains(&w.code.as_str())
         })
     };
+    // An exact crate and version match takes precedence over incidental
+    // mentions, including when the served PURL folds a hyphen to an underscore.
+    if let Some(w) = candidates().find(|w| w.code == CARGO_CONFIG_CONFLICT) {
+        return (w.code.clone(), vec![w.clone()]);
+    }
     if let Some(w) = dep.and_then(|dep| candidates().find(|w| names_package(&w.detail, &dep.name)))
     {
         return (w.code.clone(), vec![w.clone()]);
@@ -687,6 +692,23 @@ mod tests {
         warnings.push(own.clone());
         assert_eq!(
             explain(root, &entry, Some(&dep), &warnings).await.1,
+            vec![own]
+        );
+
+        let folded = DepOverride {
+            name: "cfg_if".into(),
+            ..dep
+        };
+        let own = conflict("cfg-if@1.0.0");
+        let warnings = [
+            RewriteWarning {
+                code: "redirect_other".into(),
+                detail: "Some other package".into(),
+            },
+            own.clone(),
+        ];
+        assert_eq!(
+            explain(root, &entry, Some(&folded), &warnings).await.1,
             vec![own]
         );
     }
