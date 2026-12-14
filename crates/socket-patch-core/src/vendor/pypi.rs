@@ -127,12 +127,11 @@ fn render_hosted_wheel_metadata(metadata: &str) -> Result<Option<String>, String
 
 /// [`decode_hosted_wheel_metadata`] from the core metadata the patch API's
 /// reference states (`pypiWheelMetadata`: the header block of the served
-/// wheel's `METADATA`), with no wheel downloaded (#2625). `None` for a
-/// text the wheel's own would be refused for (a missing required header,
-/// dependency metadata a `uv.lock` cannot hold, more text than a wheel's
-/// `METADATA` is read up to): the caller then downloads the wheel and
-/// reports what it finds there, as it does for a reference that states
-/// none.
+/// wheel's `METADATA`), with no wheel downloaded (#2625). Missing required
+/// headers, unrepresentable dependencies and oversized text return `None`
+/// so the caller can try the wheel. The size limit applies here to the
+/// supplied headers. A download checks the entire metadata file and can
+/// fail on a long description even when the headers alone are usable.
 ///
 /// The reference is also where the sha256 a download is checked against
 /// comes from, so its text is trusted as far as the wheel's would be.

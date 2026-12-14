@@ -2727,11 +2727,11 @@ pub fn wheel_targets<'a>(
 /// Hosted mode sets a project up from the reference response. The three
 /// lock shapes that read the archive ([`wheel_targets`],
 /// [`yarn_berry_manifest_targets`], [`yarn_classic_artifact_targets`]) read
-/// these fields instead, and download the archive only for a target the
-/// references do not answer: a patch service that sends neither field, a
-/// patch stored without one, or a text the archive's own would be refused
-/// for (#2625). The fields come from the response that states the hash a
-/// download is checked against, so a run that trusts one trusts the other.
+/// the fields directly when usable (#2625). Missing, oversized or invalid
+/// text leaves the target to the download. So does an unusable tarball
+/// sha512 when supplied. Classic Yarn needs both sha512 and sha1.
+/// The reference supplies both the metadata and the hash a download would
+/// check. Reading it alone does not check the rest of the archive.
 #[derive(Debug, Clone, Default)]
 pub struct ReferenceMetadata {
     npm_package_json: HashMap<String, String>,
@@ -2742,11 +2742,12 @@ impl ReferenceMetadata {
     /// The metadata `references` state, keyed as they are: by patch uuid.
     pub fn of(references: &HashMap<String, PackageVendorResult>) -> Self {
         let mut out = Self::default();
+        let bounded = |text: &&String| text.len() <= super::MAX_REFERENCE_FIELD_BYTES;
         for (uuid, reference) in references {
-            if let Some(text) = &reference.npm_package_json {
+            if let Some(text) = reference.npm_package_json.as_ref().filter(bounded) {
                 out.npm_package_json.insert(uuid.clone(), text.clone());
             }
-            if let Some(text) = &reference.pypi_wheel_metadata {
+            if let Some(text) = reference.pypi_wheel_metadata.as_ref().filter(bounded) {
                 out.pypi_wheel_metadata.insert(uuid.clone(), text.clone());
             }
         }
@@ -2824,9 +2825,9 @@ impl ReferenceMetadata {
 
     /// Answer `targets` ([`yarn_classic_artifact_targets`]) from the
     /// references, like [`Self::answer_berry_manifests`]. A classic pin
-    /// also needs the tarball's sha1 (#558), so only a target whose grant
-    /// carries one is answered: the download is the only other source of
-    /// it ([`record_classic_artifact`]). An empty sha1 is none.
+    /// requires a usable tarball sha512 and a nonempty sha1 (#558).
+    /// The download is the only other source of a missing sha1
+    /// ([`record_classic_artifact`]).
     pub fn answer_classic_artifacts<'a>(
         &self,
         targets: Vec<&'a DepOverride>,
@@ -7652,6 +7653,25 @@ mod tests {
             sha1s,
             ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
         );
+    }
+
+    #[test]
+    fn reference_metadata_bounds_both_fields_before_copying() {
+        let limit = crate::hosted::MAX_REFERENCE_FIELD_BYTES;
+        let mut grant = reference(serde_json::json!({ "status": "granted" }));
+        grant.npm_package_json = Some(" ".repeat(limit));
+        grant.pypi_wheel_metadata = Some(" ".repeat(limit + 1));
+        let mut other = reference(serde_json::json!({ "status": "granted" }));
+        other.npm_package_json = Some(" ".repeat(limit + 1));
+        other.pypi_wheel_metadata = Some(" ".repeat(limit));
+        let metadata = ReferenceMetadata::of(&HashMap::from([
+            ("first".into(), grant),
+            ("second".into(), other),
+        ]));
+        assert_eq!(metadata.npm_package_json.len(), 1);
+        assert_eq!(metadata.npm_package_json["first"].len(), limit);
+        assert_eq!(metadata.pypi_wheel_metadata.len(), 1);
+        assert_eq!(metadata.pypi_wheel_metadata["second"].len(), limit);
     }
 
     #[test]

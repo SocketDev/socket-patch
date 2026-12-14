@@ -567,10 +567,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   URL would share the slot of an unpatched copy of the same version and a warm
   cache would install those bytes (or fail the integrity check). The scan
   takes the sha1 from the grant and the tarball's own `package.json` from the
-  Socket API's answer for the patch, and downloads nothing. When that answer
-  has no sha1 or no `package.json` (a patch stored before the API returned
-  them), the scan downloads the served tarball instead, checks it against the
-  grant's sha512 and reads the `package.json` from those bytes; it pins their
+  Socket API's answer for the patch. Skipping the download requires a valid
+  sha512, a nonempty sha1 and a usable `package.json` of at most 4 MiB.
+  Otherwise the scan downloads the tarball, checks it against the grant's
+  sha512 and reads its `package.json`. It pins the downloaded tarball's
   sha1 only when the grant has none. It compares the
   `package.json` with the lock: yarn 1 installs only the dependencies the lock
   names, so when the patch adds a dependency (or changes a range) that no
@@ -618,10 +618,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   puts the dependency back while the lock still resolves node-gyp; otherwise it
   warns `yarn_berry_node_gyp_unresolved` (run `yarn install` once). For an entry
   that has a `bin:` map or that implicit dependency, the scan reads that
-  `package.json` from the Socket API's answer for the patch. When the answer
-  has none (a patch stored before the API returned it), the scan downloads
-  the served tarball to read it; if that download fails, the patch
-  is skipped as `npm_manifest_unavailable`. A user-authored `resolutions` entry for the package
+  `package.json` from the Socket API's answer for the patch. If the field
+  is missing, unusable or larger than 4 MiB, the scan downloads the tarball.
+  Berry allows an absent sha512. An empty or malformed sha512 that passes
+  grant validation goes through download verification. If the download or
+  verification fails, the patch is skipped as `npm_manifest_unavailable`. A user-authored `resolutions` entry for the package
   is never overwritten (`redirect_yarn_berry_resolutions_conflict`), and
   `.yarnrc.yml`'s `compressionLevel` must stay 0. A range of the package
   added after the pin (say a workspace member's `"left-pad": "1.3.0"`) is not

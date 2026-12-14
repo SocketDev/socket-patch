@@ -1,9 +1,9 @@
 //! The served npm tarball's own `package.json`, for the yarn berry hosted
 //! pin: yarn builds a tarball entry's `bin:` from that manifest, not from
 //! the registry metadata the locked `npm:` entry came from (#718). The
-//! patch API's reference states it ([`reference_npm_manifest`]), and no
-//! tarball is downloaded then (#2625). For a reference that states none,
-//! the disk flow fetches it with [`fetch_hosted_npm_manifest`]; the
+//! patch API can state it in the reference ([`reference_npm_manifest`]).
+//! With usable text and a valid sha512 if supplied, no tarball is needed
+//! (#2625). Otherwise the disk flow uses [`fetch_hosted_npm_manifest`] and the
 //! in-memory engine downloads through its provider and decodes with
 //! [`decode_hosted_npm_manifest`].
 
@@ -38,13 +38,16 @@ fn manifest_text(text: &str) -> Result<String, String> {
 
 /// The served tarball's `package.json` text from the one the patch API's
 /// reference states (`npmPackageJson`), read exactly as
-/// [`decode_hosted_npm_manifest`] reads the tarball's member. `None` for a
-/// text that is no JSON object: the caller then downloads the tarball, as
-/// it does for a reference that states none.
+/// [`decode_hosted_npm_manifest`] reads the tarball's member. Oversized
+/// fields and values other than JSON objects return `None` so the caller
+/// can download the tarball.
 ///
 /// The reference is also where the sha512 a download is checked against
 /// comes from, so its text is trusted as far as the tarball's would be.
 pub fn reference_npm_manifest(text: &str) -> Option<String> {
+    if text.len() > super::MAX_REFERENCE_FIELD_BYTES {
+        return None;
+    }
     manifest_text(text).ok()
 }
 
@@ -189,6 +192,16 @@ mod tests {
             reference_npm_manifest(&format!("\u{feff}{manifest}")).as_deref(),
             Some(manifest)
         );
+        let mut large = format!(
+            "{{}}{}",
+            " ".repeat(crate::hosted::MAX_REFERENCE_FIELD_BYTES - 2)
+        );
+        assert_eq!(
+            reference_npm_manifest(&large).as_deref(),
+            Some(large.as_str())
+        );
+        large.push(' ');
+        assert!(reference_npm_manifest(&large).is_none());
         for unusable in ["", "[]", "null", "{", "\u{feff}\u{feff}{}"] {
             assert_eq!(reference_npm_manifest(unusable), None, "{unusable:?}");
         }
