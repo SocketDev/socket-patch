@@ -12,7 +12,7 @@ use serde_json::json;
 use super::gen::{self, Rng, Tree};
 use super::npm::view_json;
 use super::pypi::pretty4;
-use super::{fixture, Fixture, Size, PATCH_HOST};
+use super::{fixture, Fixture, NoticeScope, Size, PATCH_HOST};
 use crate::mock::PatchSpec;
 
 /// A generic package of a non-npm ecosystem.
@@ -88,6 +88,40 @@ fn spec(purl: String, uuid: String, view_file: &str, reference: serde_json::Valu
 
 // ── RubyGems (bundler) ─────────────────────────────────────────────────
 
+/// The patch replaces only the main source file. Refreshing the entire
+/// gem must preserve the version file and README byte for byte.
+fn gem_files(g: &Pkg, source: String) -> [(String, String); 3] {
+    let module = g.name.replace('-', "_");
+    [
+        (format!("lib/{module}.rb"), source),
+        (
+            format!("lib/{module}/version.rb"),
+            format!("module X\n  VERSION = \"{}\"\nend\n", g.version),
+        ),
+        ("README.md".into(), format!("# {}\n", g.name)),
+    ]
+}
+
+fn gem_archive(g: &Pkg, files: &[(String, String); 3]) -> Vec<u8> {
+    let mut meta = format!(
+        "--- !ruby/object:Gem::Specification\nname: {}\nversion: !ruby/object:Gem::Version\n  \
+         version: {}\nplatform: ruby\nextensions: []\nfiles:\n",
+        g.name, g.version
+    );
+    for (path, _) in files {
+        let _ = writeln!(meta, "- {path}");
+    }
+    let data = gen::tar(
+        &files
+            .each_ref()
+            .map(|(path, body)| (path.as_str(), body.as_bytes())),
+    );
+    gen::tar(&[
+        ("metadata.gz", &gen::gzip(meta.as_bytes())),
+        ("data.tar.gz", &gen::gzip(&data)),
+    ])
+}
+
 pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
     let gems = universe(
         "gem",
@@ -139,38 +173,48 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         "project/.bundle/config",
         "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
     )?;
+    // Model an install after the gem cache was pruned. The scan must
+    // check the installed file against its patch view in this case.
     let root = "project/vendor/bundle/ruby/3.3.0";
     let mut rng = Rng::new("gem-install");
     for g in &gems {
         let dir = format!("{root}/gems/{}-{}", g.name, g.version);
-        let module = g.name.replace('-', "_");
-        t.write(
-            &format!("{dir}/lib/{module}.rb"),
-            gen::js_source(&g.name, &mut rng).replace("//", "#"),
-        )?;
-        t.write(
-            &format!("{dir}/lib/{module}/version.rb"),
-            format!("module X\n  VERSION = \"{}\"\nend\n", g.version),
-        )?;
-        t.write(&format!("{dir}/README.md"), format!("# {}\n", g.name))?;
+        let installed = gem_files(g, gen::js_source(&g.name, &mut rng).replace("//", "#"));
+        for (path, body) in &installed {
+            t.write(&format!("{dir}/{path}"), body)?;
+        }
+        let paths = installed.each_ref().map(|(path, _)| path.as_str());
         t.write(
             &format!("{root}/specifications/{}-{}.gemspec", g.name, g.version),
-            format!("Gem::Specification.new do |s|\n  s.name = \"{}\"\n  s.version = \"{}\"\n  s.files = [\"lib/{module}.rb\"]\nend\n", g.name, g.version),
+            format!("Gem::Specification.new do |s|\n  s.name = \"{}\"\n  s.version = \"{}\"\n  s.files = {paths:?}\nend\n", g.name, g.version),
         )?;
     }
     t.mkdir("home")?;
+    let mut files = Vec::new();
     let patches = gems
         .iter()
         .filter(|g| g.patched)
         .map(|g| {
+            use sha2::Digest as _;
             let purl = format!("pkg:gem/{}@{}", g.name, g.version);
             let (uuid, token) = grant(&purl);
-            let url = format!("{PATCH_HOST}/patch/gem/{}/{}/{token}/{uuid}/{}-{}.gem", g.name, g.version, g.name, g.version);
-            let sha = gen::sha256_hex(&format!("patched-gem:{}", g.name));
-            spec(
+            let leaf = format!("{}-{}.gem", g.name, g.version);
+            let artifact = format!("/patch/gem/{}/{}/{token}/{uuid}/{leaf}", g.name, g.version);
+            let url = format!("{PATCH_HOST}{artifact}");
+            let index = format!("/patch-registry/gem/{token}/{uuid}/");
+            let patched = gem_files(g, format!("# patched {}\n", g.name));
+            let (file, body) = &patched[0];
+            let gem = gem_archive(g, &patched);
+            let sha = hex::encode(sha2::Sha256::digest(&gem));
+            // Refresh tries the registry first. Its checksum matches here,
+            // so the benchmark never requests the artifact URL fallback.
+            files.push((artifact, gem.clone(), "application/octet-stream"));
+            files.push((format!("{index}gems/{leaf}"), gem, "application/octet-stream"));
+            let path = format!("package/{file}");
+            let mut patch = spec(
                 purl.clone(),
                 uuid.clone(),
-                &format!("package/lib/{}.rb", g.name.replace('-', "_")),
+                &path,
                 json!({
                     "status": "granted",
                     "url": url,
@@ -178,19 +222,23 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
                     "artifacts": [{ "kind": "tarball", "url": url, "integrity": { "sha256": sha } }],
                     "registryOverride": {
                         "kind": "rubygems-compact-index",
-                        "indexUrl": format!("{PATCH_HOST}/patch-registry/gem/{token}/{uuid}/"),
+                        "indexUrl": format!("{PATCH_HOST}{index}"),
                         "identifiers": { "name": g.name, "version": g.version, "gemChecksumSha256": sha },
                     },
                 }),
-            )
+            );
+            patch.view["files"][path]["afterHash"] =
+                json!(gen::sha256_hex(&format!("blob {}\0{body}", body.len())));
+            patch
         })
         .collect();
-    Ok(fixture(
-        gems.len(),
-        patches,
-        &["Gemfile", "Gemfile.lock"],
-        &["redirect_gem_stale_install"],
-    ))
+    let mut f = fixture(gems.len(), patches, &["Gemfile", "Gemfile.lock"], &[]);
+    f.expect.rewrite_notice = Some((
+        "redirect_gem_install_refreshed",
+        NoticeScope::Packages(f.patches.iter().map(|patch| patch.purl.clone()).collect()),
+    ));
+    f.files = files;
+    Ok(f)
 }
 
 // ── Composer ───────────────────────────────────────────────────────────
@@ -821,7 +869,7 @@ pub fn build_maven(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
             )
         })
         .collect();
-    Ok(fixture(
+    let mut f = fixture(
         arts.len(),
         patches,
         &[
@@ -830,7 +878,18 @@ pub fn build_maven(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
             ".mvn/checksums/checksums.sha256",
         ],
         &[],
-    ))
+    );
+    // Each suffixed pin restricts its repository to that version.
+    f.expect.rewrite_notice = Some((
+        "redirect_maven_repository_filter_enabled",
+        NoticeScope::Project,
+    ));
+    f.expect.rewritten.extend(
+        f.patches
+            .iter()
+            .map(|patch| format!(".mvn/socket-patch/prefixes-socket-patch-{}.txt", patch.uuid)),
+    );
+    Ok(f)
 }
 
 /// The mock's patch for one Maven coordinate: a suffixed-version maven2

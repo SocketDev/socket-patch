@@ -7,7 +7,7 @@ use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, wr
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::utils::purl_key::PurlKey;
-use socket_patch_core::vendor::{purl_keys_cover, VENDOR_STATE_REL};
+use socket_patch_core::vendor::VENDOR_STATE_REL;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -335,14 +335,8 @@ async fn apply_gc_locked(
         Ok(None) => return GcSummary::vendor_only(vendor_gc),
         Err(e) => return GcSummary::manifest_unloadable(vendor_gc, manifest_path, &e),
     };
-    let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
-    keep_project_entries(common, &mut prunable).await;
-    keep_entries_locked_below(common, &mut prunable).await;
-    let mut kept = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
-    kept.extend(keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await);
-    for purl in &prunable {
-        manifest.patches.remove(purl);
-    }
+    let (prunable, kept) =
+        prune_manifest(common, &mut manifest, socket_dir, scanned_purls, vendored).await;
     if !prunable.is_empty() {
         if let Err(e) = write_manifest(manifest_path, &manifest).await {
             // The manifest on disk still names every entry, so nothing was
@@ -364,6 +358,26 @@ async fn apply_gc_locked(
     gc.absorb_vendor_gc(vendor_gc);
     gc.warnings.extend(kept);
     gc
+}
+
+/// Apply the same retention rules to the in-memory manifest for preview
+/// and commit. Only the caller of the live pass writes it to disk.
+async fn prune_manifest(
+    common: &GlobalArgs,
+    manifest: &mut PatchManifest,
+    socket_dir: &Path,
+    scanned_purls: &HashSet<String>,
+    vendored: &HashSet<PurlKey>,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let (mut prunable, _) = detect_prunable(manifest, scanned_purls, vendored);
+    keep_project_entries(common, &mut prunable).await;
+    keep_entries_locked_below(common, &mut prunable).await;
+    let mut kept = keep_patched_cargo_copies(common, manifest, socket_dir, &mut prunable).await;
+    kept.extend(keep_patched_pypi_copies(common, manifest, socket_dir, &mut prunable).await);
+    for purl in &prunable {
+        manifest.patches.remove(purl);
+    }
+    (prunable, kept)
 }
 
 /// Under global scope, drop from `prunable` every entry the `--cwd` project
@@ -409,7 +423,7 @@ async fn keep_entries_locked_below(common: &GlobalArgs, prunable: &mut Vec<Strin
     if prunable.is_empty() {
         return;
     }
-    let in_use = crate::commands::stale_patch::resolved_below(common, prunable).await;
+    let in_use = crate::commands::stale_patch::resolved_below(common, prunable.iter()).await;
     prunable.retain(|purl| !in_use.contains(purl));
 }
 
@@ -677,15 +691,9 @@ async fn preview_artifact_gc(
             }
         }
     }
-    let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
-    keep_project_entries(common, &mut prunable).await;
-    keep_entries_locked_below(common, &mut prunable).await;
-    let _ = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
-    let _ = keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await;
     // The sweep derives the referenced set from this in-memory manifest.
-    for purl in &prunable {
-        manifest.patches.remove(purl);
-    }
+    let (prunable, _) =
+        prune_manifest(common, &mut manifest, socket_dir, scanned_purls, vendored).await;
     let mut gc = run_gc(&manifest, prunable, socket_dir, /*dry_run=*/ true).await;
     gc.absorb_vendor_gc(vendor_gc);
     gc
@@ -897,7 +905,8 @@ impl GcSummary {
 }
 
 /// PURL strings present in the manifest but absent from `scanned_purls`:
-/// packages that were once patched but are no longer installed.
+/// packages that were once patched but are no longer installed. Return
+/// the scanned release keys as well for the stale-record check.
 ///
 /// Comparison is by [`PurlKey`] on both sides: a manifest may hold several
 /// qualified release variants of one installed package, API keys are
@@ -916,18 +925,23 @@ fn detect_prunable(
     manifest: &PatchManifest,
     scanned_purls: &HashSet<String>,
     vendored: &HashSet<PurlKey>,
-) -> Vec<String> {
-    let scanned_bases: HashSet<PurlKey> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
-    manifest
+) -> (Vec<String>, HashSet<PurlKey>) {
+    if manifest.patches.is_empty() {
+        return Default::default();
+    }
+    let scanned: HashSet<_> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
+    let prunable = manifest
         .patches
         .keys()
         .filter(|p| {
-            !scanned_bases.contains(&PurlKey::new(p))
-                && !purl_keys_cover(vendored, p)
+            let key = PurlKey::new(p);
+            !scanned.contains(&key)
+                && !vendored.contains(&key)
                 && crate::ecosystem_dispatch::crawl_covers_purl(p.as_str())
         })
         .cloned()
-        .collect()
+        .collect();
+    (prunable, scanned)
 }
 
 /// The stale records of `manifest`: the entries a `--prune` would judge
@@ -956,17 +970,25 @@ pub(super) async fn stale_records(
     if common.is_global() {
         return Vec::new();
     }
-    let mut prunable = detect_prunable(manifest, scanned_purls, vendored);
-    prunable.sort();
-    let scanned: Vec<PurlKey> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
+    let found = {
+        let (prunable, scanned) = detect_prunable(manifest, scanned_purls, vendored);
+        classify(&prunable, &scanned, Evidence::Project).0
+    };
+    if found.is_empty() {
+        return found;
+    }
     // What the scan found in a store other projects share may be another
     // project's version: there, only a lockfile says what this one uses.
-    let found = classify(&prunable, &scanned, Evidence::Project).0;
-    let purls: Vec<String> = found.iter().map(|patch| patch.purl.clone()).collect();
-    let evident = with_installed_evidence(common, &purls).await;
-    let (mut stale, shared): (Vec<_>, Vec<_>) = found
-        .into_iter()
-        .partition(|patch| evident.contains(&patch.purl));
+    let (mut stale, shared): (Vec<_>, Vec<_>) = {
+        let purls: Vec<String> = found.iter().map(|patch| patch.purl.clone()).collect();
+        let evident: HashSet<_> = with_installed_evidence(common, &purls)
+            .await
+            .into_iter()
+            .collect();
+        found
+            .into_iter()
+            .partition(|patch| evident.contains(&patch.purl))
+    };
     if !shared.is_empty() {
         let shared: Vec<String> = shared.into_iter().map(|patch| patch.purl).collect();
         stale.extend(stale_by_lock(common, &shared).await.0);
@@ -1030,7 +1052,7 @@ mod tests {
     #[test]
     fn detect_prunable_returns_missing_entries() {
         let m = manifest_with(&[("pkg:npm/foo@1.0", "uuid-a"), ("pkg:npm/bar@2.0", "uuid-b")]);
-        let out = detect_prunable(&m, &scanned(&["pkg:npm/foo@1.0"]), &no_vendored());
+        let (out, _) = detect_prunable(&m, &scanned(&["pkg:npm/foo@1.0"]), &no_vendored());
         assert_eq!(out, vec!["pkg:npm/bar@2.0".to_string()]);
     }
 
@@ -1063,10 +1085,10 @@ mod tests {
             "pkg:composer/symfony/console@6.4.10",
         ]);
         assert_eq!(
-            detect_prunable(&m, &s, &no_vendored()),
+            detect_prunable(&m, &s, &no_vendored()).0,
             vec!["pkg:composer/symfony/console@6.4.1.0".to_string()]
         );
-        let mut gone = detect_prunable(&m, &scanned(&[]), &no_vendored());
+        let (mut gone, _) = detect_prunable(&m, &scanned(&[]), &no_vendored());
         gone.sort();
         let mut all: Vec<String> = m.patches.keys().cloned().collect();
         all.sort();
@@ -1085,7 +1107,7 @@ mod tests {
             ("pkg:nuget/Some.Package@1.0.0", "uuid-c"),
             ("pkg:npm/gone@1.0.0", "uuid-d"),
         ]);
-        let mut out = detect_prunable(&m, &scanned(&[]), &no_vendored());
+        let (mut out, _) = detect_prunable(&m, &scanned(&[]), &no_vendored());
         out.sort();
         assert_eq!(
             out,
@@ -1114,7 +1136,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(
-            detect_prunable(&m, &scanned(&[]), &vendored),
+            detect_prunable(&m, &scanned(&[]), &vendored).0,
             vec!["pkg:npm/bar@2.0".to_string()]
         );
     }

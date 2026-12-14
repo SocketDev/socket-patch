@@ -52,7 +52,9 @@ use crate::crawlers::python_crawler::{
 };
 use crate::crawlers::Ecosystem;
 use crate::manifest::schema::PatchFileInfo;
-use crate::utils::fs::{list_dir_entries, read_regular_to_string};
+use crate::utils::fs::{
+    list_dir_entries, read_dir_entries_sync, read_regular_to_string, run_blocking,
+};
 use crate::utils::purl::{parse_pypi_purl, strip_purl_qualifiers};
 
 /// The stable code every refusal starts with.
@@ -116,7 +118,7 @@ pub async fn conda_build(purl: &str, site_packages: &Path) -> Option<CondaBuild>
     let Some((name, version)) = parse_pypi_purl(strip_purl_qualifiers(purl)) else {
         return unknown;
     };
-    let candidates = metadata_dirs(site_packages, &name, &version).await;
+    let candidates = metadata_dirs(None, site_packages, &name, &version).await;
     if candidates.is_empty() {
         return unknown;
     }
@@ -428,30 +430,99 @@ pub(crate) async fn metadata_dir(
     name: &str,
     version: &str,
 ) -> Option<PathBuf> {
-    metadata_dirs(site_packages, name, version)
+    metadata_dir_in(None, site_packages, name, version).await
+}
+
+pub(crate) async fn metadata_dir_in(
+    listings: Option<&mut MetadataListings>,
+    site: &Path,
+    name: &str,
+    version: &str,
+) -> Option<PathBuf> {
+    metadata_dirs(listings, site, name, version)
         .await
         .into_iter()
         .next()
 }
 
-/// Every `.dist-info` and `.egg-info` directory of `name` at `version` in
-/// `site_packages`, the `.dist-info` ones first.
-async fn metadata_dirs(site_packages: &Path, name: &str, version: &str) -> Vec<PathBuf> {
+struct MetadataName {
+    name: String,
+    canonical: String,
+    position: usize,
+}
+
+/// Only names are shared within a read-only pass. Always check the
+/// distribution and version in the candidate's metadata.
+#[derive(Default)]
+pub(crate) struct MetadataListings(HashMap<PathBuf, Vec<MetadataName>>);
+
+/// Names in directory order whose canonical form begins with the
+/// distribution name. Only a read-only pass builds a prefix index.
+async fn metadata_candidates(
+    listings: Option<&mut MetadataListings>,
+    site: &Path,
+    wanted: &str,
+) -> Vec<String> {
+    if let Some(names) = listings.as_ref().and_then(|l| l.0.get(site)) {
+        let start = names.partition_point(|n| n.canonical.as_str() < wanted);
+        let mut matches: Vec<_> = names[start..]
+            .iter()
+            .take_while(|n| n.canonical.starts_with(wanted))
+            .collect();
+        matches.sort_unstable_by_key(|n| n.position);
+        return matches.into_iter().map(|n| n.name.clone()).collect();
+    }
+    let root = site.to_owned();
+    let wanted = wanted.to_owned();
+    let reuse = listings.is_some();
+    let (matches, index) = run_blocking(move || {
+        let (entries, complete) = read_dir_entries_sync(&root).unwrap_or_default();
+        // A failed or truncated listing only answers this probe.
+        let mut index = (complete && reuse).then(Vec::new);
+        let mut matches = Vec::new();
+        for (position, entry) in entries.into_iter().enumerate() {
+            let file = entry.file_name();
+            let name = file.to_string_lossy();
+            if !name.ends_with(".dist-info") && !name.ends_with(".egg-info") {
+                continue;
+            }
+            let canonical = canonicalize_pypi_name(&name);
+            if canonical.starts_with(&wanted) {
+                matches.push(name.to_string());
+            }
+            if let Some(index) = &mut index {
+                index.push(MetadataName {
+                    name: name.into_owned(),
+                    canonical,
+                    position,
+                });
+            }
+        }
+        if let Some(index) = &mut index {
+            index.sort_unstable_by(|a, b| a.canonical.cmp(&b.canonical));
+        }
+        (matches, index)
+    })
+    .await;
+    if let (Some(listings), Some(index)) = (listings, index) {
+        listings.0.insert(site.to_owned(), index);
+    }
+    matches
+}
+
+/// Every metadata directory of the release, dist-info first and in
+/// listing order within each kind, even for a noncanonical spelling.
+async fn metadata_dirs(
+    listings: Option<&mut MetadataListings>,
+    site_packages: &Path,
+    name: &str,
+    version: &str,
+) -> Vec<PathBuf> {
     let wanted = canonicalize_pypi_name(name);
     let (mut dist_infos, mut egg_infos) = (Vec::new(), Vec::new());
-    for entry in list_dir_entries(site_packages).await {
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
+    for file_name in metadata_candidates(listings, site_packages, &wanted).await {
         let dist_info = file_name.ends_with(".dist-info");
-        if !dist_info && !file_name.ends_with(".egg-info") {
-            continue;
-        }
-        // The directory is named after the distribution: skip the others
-        // without opening their metadata.
-        if !canonicalize_pypi_name(&file_name).starts_with(&wanted) {
-            continue;
-        }
-        let dir = site_packages.join(&*file_name);
+        let dir = site_packages.join(file_name);
         let found = if dist_info {
             read_python_metadata(&dir).await
         } else {
@@ -541,6 +612,74 @@ mod tests {
 
     async fn compiled(purl: &str, site: &Path) -> Option<Option<bool>> {
         conda_build(purl, site).await.map(|build| build.compiled)
+    }
+
+    #[tokio::test]
+    async fn reuse_only_complete_listings_and_read_matching_metadata_each_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site-packages");
+        let mut listings = MetadataListings::default();
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "a-b", "1").await,
+            None
+        );
+        assert!(listings.0.is_empty());
+
+        dist_info(&site, "A._B", "1", None, None);
+        dist_info(&site, "a-b-extra", "1", None, None);
+        dist_info(&site, "a-b", "2", None, None);
+        dist_info(&site, "other", "3", None, None);
+        let dir = site.join("A._B-1.dist-info");
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "a-b", "1").await,
+            Some(dir.clone())
+        );
+        assert_eq!(listings.0.len(), 1);
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "other", "3").await,
+            Some(site.join("other-3.dist-info"))
+        );
+        assert_eq!(listings.0.len(), 1);
+        std::fs::write(dir.join("METADATA"), "Name: A_B\nVersion: 3\n").unwrap();
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "a-b", "1").await,
+            None
+        );
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "a-b", "3").await,
+            Some(dir)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_lookup_keeps_listing_order_within_each_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path();
+        let mut names = Vec::new();
+        for (position, name) in ["abc.egg-info", "abc-z.dist-info", "abc-a.dist-info"]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = site.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let info = if position == 0 {
+                "PKG-INFO"
+            } else {
+                "METADATA"
+            };
+            std::fs::write(dir.join(info), "Name: abc\nVersion: 1\n").unwrap();
+            names.push(MetadataName {
+                canonical: canonicalize_pypi_name(name),
+                name: name.into(),
+                position,
+            });
+        }
+        names.sort_unstable_by(|a, b| a.canonical.cmp(&b.canonical));
+        let mut listings = MetadataListings(HashMap::from([(site.to_owned(), names)]));
+        assert_eq!(
+            metadata_dirs(Some(&mut listings), site, "abc", "1").await,
+            ["abc-z.dist-info", "abc-a.dist-info", "abc.egg-info"].map(|n| site.join(n))
+        );
     }
 
     /// A release with a `.dist-info` and an `.egg-info` an older install

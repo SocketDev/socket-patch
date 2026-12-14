@@ -11,6 +11,40 @@ fn entry<'a>(entries: &'a [LockfileEntry], name: &str) -> &'a LockfileEntry {
         .unwrap_or_else(|| panic!("no entry for {name}: {entries:?}"))
 }
 
+#[tokio::test]
+async fn selected_inventory_uses_the_same_locks_as_the_full_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(root, "package-lock.json", PACKAGE_LOCK).await;
+    write(
+        root,
+        "Gemfile.lock",
+        &rack_lock("https://rubygems.org/", "2.2.8"),
+    )
+    .await;
+    write(root, "requirements.txt", "httpx==0.28.1\n").await;
+    write(root, "Cargo.lock", "version = 3\n[[package]]\nname = \"bytes\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n").await;
+
+    let all = inventory_project(root).await;
+    for selected in [
+        HashSet::new(),
+        HashSet::from([Ecosystem::Npm, Ecosystem::Gem]),
+        HashSet::from([Ecosystem::Cargo, Ecosystem::Pypi]),
+    ] {
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|entry| selected.contains(&Ecosystem::from_purl(&entry.purl).unwrap()))
+            .map(|entry| &entry.purl)
+            .collect();
+        assert!(expected.len() >= selected.len());
+        let found = inventory_selected_in(&ProjectView::Disk(root), &selected).await;
+        assert_eq!(
+            found.iter().map(|entry| &entry.purl).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
 // ── package-lock ──────────────────────────────────────────────────────
 
 const PACKAGE_LOCK: &str = r#"{

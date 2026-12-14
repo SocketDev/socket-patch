@@ -94,12 +94,15 @@ pub(crate) struct Unwound {
 
 impl Unwound {
     /// `purl` under `tool`, keeping the requirements files among `files`.
-    pub(crate) fn new<S: AsRef<str>>(purl: &str, tool: Tool, files: &[S]) -> Self {
+    pub(crate) fn new<S: AsRef<str>>(
+        purl: &str,
+        tool: Tool,
+        files: impl IntoIterator<Item = S>,
+    ) -> Self {
         let mut requirements: Vec<String> = files
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|f| Tool::of_file(f) == Some(Tool::Pip))
-            .map(str::to_string)
+            .into_iter()
+            .filter(|f| Tool::of_file(f.as_ref()) == Some(Tool::Pip))
+            .map(|f| f.as_ref().to_owned())
             .collect();
         requirements.sort();
         requirements.dedup();
@@ -244,21 +247,19 @@ pub(crate) async fn advisory(
     ))
 }
 
-/// Push the vendored revert's advisory onto `warnings` when the reverted
-/// ledger entry `key` (lockfile flavor `flavor`, wiring files `files`) is
-/// a PyPI package under pip (a requirements file), PDM, uv or Pipenv. The
-/// caller decides the revert unwired the entry.
+/// Report a reinstall for an unwired PyPI entry under pip (a requirements
+/// file), PDM, uv or Pipenv.
 pub(crate) async fn push_vendor_advisory(
     project_root: &std::path::Path,
     key: &str,
-    flavor: Option<&str>,
-    files: &[String],
+    entry: &socket_patch_core::vendor::VendorEntry,
     warnings: &mut Vec<socket_patch_core::vendor::VendorWarning>,
 ) {
-    let Some(tool) = flavor.and_then(Tool::of_flavor) else {
+    let Some(tool) = entry.flavor.as_deref().and_then(Tool::of_flavor) else {
         return;
     };
-    if let Some(detail) = advisory(project_root, &[Unwound::new(key, tool, files)]).await {
+    let unwound = Unwound::new(key, tool, entry.wiring.iter().map(|w| &w.file));
+    if let Some(detail) = advisory(project_root, &[unwound]).await {
         warnings.push(socket_patch_core::vendor::VendorWarning::new(
             VENDOR_CODE,
             detail,

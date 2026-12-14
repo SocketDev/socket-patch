@@ -319,7 +319,7 @@ pub struct PackageVendorResult {
     /// one patch. Absent from a patch service that does not serve it, null
     /// for every other ecosystem and for a patch that has no document; any
     /// other shape reads as no address.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub npm_registry_url: Option<String>,
     /// The uuid of the patch this one was built from, `null` (or absent)
     /// for a patch that is itself a source. The patch of a platform gem
@@ -331,6 +331,23 @@ pub struct PackageVendorResult {
     /// would cost every package of the response its grant.
     #[serde(default, deserialize_with = "lenient_string")]
     pub rebuilt_from_uuid: Option<String>,
+    /// npm only: the text of the served tarball's own
+    /// `package/package.json`. Hosted-mode `scan` reads it for a Yarn pin
+    /// (the dependencies a classic block must carry, the `bin:` map of a
+    /// berry entry) where it would otherwise download the tarball. Absent
+    /// from a patch service that does not send it, null for every other
+    /// ecosystem and for a patch that has none stored; hosted mode then
+    /// downloads the tarball as before. A value that is no string reads as
+    /// absent.
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub npm_package_json: Option<String>,
+    /// pypi wheels only: the header block of the served wheel's
+    /// `*.dist-info/METADATA` (every line before the first empty one).
+    /// Hosted-mode `scan` renders a `uv.lock` entry's dependency metadata
+    /// from it where it would otherwise download the wheel. Absent, null
+    /// or no string: hosted mode downloads the wheel as before.
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub pypi_wheel_metadata: Option<String>,
 }
 
 /// One served artifact: the native tarball (`kind: "tarball"`), or a
@@ -363,8 +380,10 @@ fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_str().map(str::to_string))
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

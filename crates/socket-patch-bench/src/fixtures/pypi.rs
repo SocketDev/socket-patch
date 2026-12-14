@@ -12,7 +12,7 @@ use std::io::Write as _;
 use serde_json::json;
 
 use super::gen::{self, Rng, Tree};
-use super::{Fixture, Served, Size, PATCH_HOST};
+use super::{Fixture, NoticeScope, Served, Size, PATCH_HOST};
 use crate::mock::PatchSpec;
 
 const SITE: &str = "project/.venv/lib/python3.12/site-packages";
@@ -306,7 +306,18 @@ pub fn build_uv(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
     t.write("project/uv.lock", s)?;
     install_venv(t, &ds)?;
     t.mkdir("home")?;
-    Ok(fixture(&ds, &["pyproject.toml", "uv.lock"], &[]))
+    // Transitive pins use override-dependencies, which older uv ignores.
+    let mut f = fixture(&ds, &["pyproject.toml", "uv.lock"], &[]);
+    f.expect.rewrite_notice = Some((
+        "redirect_uv_override_requires_uv_0_5_6",
+        NoticeScope::Packages(
+            ds.iter()
+                .filter(|d| d.patched && !d.direct)
+                .map(|d| format!("{}=={}", d.name, d.version))
+                .collect(),
+        ),
+    ));
+    Ok(f)
 }
 
 // ── PEP 751 pylock.toml ────────────────────────────────────────────────

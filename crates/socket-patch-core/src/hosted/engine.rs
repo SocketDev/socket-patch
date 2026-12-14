@@ -11,6 +11,8 @@
 //! 3. (caller) the apply lock and the vendored→hosted takeover.
 //! 4. [`read_candidate_files`] → [`wheel_targets`] → (caller) wheel metadata,
 //!    and [`yarn_berry_manifest_targets`] → (caller) served npm manifests.
+//!    [`ReferenceMetadata`] answers each of those targets the references
+//!    state the metadata of, and the caller downloads only the rest.
 //! 5. [`rewrite`] — the rewriters, the pnpm named-registry /
 //!    `trustLockfile` and npm `allow-remote` auto-configs, and the
 //!    per-ecosystem confirmation.
@@ -811,12 +813,27 @@ pub fn withhold_foreign_host_pins(
     skipped: &mut Vec<SkippedPatch>,
     warnings: &mut Vec<RewriteWarning>,
 ) {
+    use crate::vex::discover::{foreign_hosted_host_in_text, foreign_hosted_pins};
+
+    // A few literal searches are cheaper than examining all the dashes in
+    // a lockfile. For larger batches, search once for all candidates.
+    let pins = (candidates.len() > 4).then(|| {
+        foreign_hosted_pins(
+            files,
+            candidates.iter().map(|c| c.dep.patch_uuid.as_str()),
+            accepted_origins,
+        )
+    });
     candidates.retain(|c| {
         let uuid = c.dep.patch_uuid.as_str();
-        let Some((file, host)) = files.iter().find_map(|(path, text)| {
-            crate::vex::discover::foreign_hosted_host_in_text(text, uuid, accepted_origins)
-                .map(|host| (path.as_str(), host))
-        }) else {
+        let pin = match &pins {
+            Some(pins) => pins.get(uuid).cloned(),
+            None => files.iter().find_map(|(path, text)| {
+                foreign_hosted_host_in_text(text, uuid, accepted_origins)
+                    .map(|host| (path.as_str(), host))
+            }),
+        };
+        let Some((file, host)) = pin else {
             return true;
         };
         let detail = format!(
@@ -1923,7 +1940,8 @@ pub async fn read_candidate_files_in(
     }
     // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
     // PEP 751 lock (#1603) also takes uv's settings from above the root
-    // when the root holds none; only a disk view has an above.
+    // when the root holds none. An in-memory project carries the files
+    // above it that its host handed in.
     if (uv_lane || pylock_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
@@ -1936,18 +1954,49 @@ pub async fn read_candidate_files_in(
             .disk_root_reading(std::iter::empty::<&std::path::Path>())
             .map(crate::utils::python_script::ancestor_uv_config_files)
             .unwrap_or_default();
-        if let Some(config) = view
-            .disk_root_reading(files.iter().map(|(_, path)| path))
-            .and_then(crate::utils::python_script::find_ancestor_uv_config)
-        {
+        let (config, unknown) = match view {
+            // The root's own `uv.toml` came without its text (a link, a
+            // file marked present): it governs, and as an advisory file
+            // it is left out, so nothing above is asked either.
+            ProjectView::Memory(project)
+                if project.contains(crate::utils::python_script::UV_TOML) =>
+            {
+                (None, None)
+            }
+            // A file above that came without its text may be the one uv
+            // applies, so the wiring is refused as it is under a settings
+            // file above the repository.
+            ProjectView::Memory(project) => match project.ancestor_uv_config() {
+                Ok(config) => (config, None),
+                Err(rel) => (
+                    None,
+                    Some(format!(
+                        "uv may apply the settings in {rel}, whose content this scan was not \
+                         given (a symbolic link, or a file passed without its text)"
+                    )),
+                ),
+            },
+            _ => {
+                let config = view
+                    .disk_root_reading(files.iter().map(|(_, path)| path))
+                    .and_then(crate::utils::python_script::find_ancestor_uv_config);
+                let outside = match config {
+                    Some(_) => None,
+                    None => view
+                        .disk_root_reading(std::iter::empty::<&std::path::Path>())
+                        .and_then(|root| {
+                            crate::utils::python_script::uv_config_above_repo(root, None)
+                        }),
+                };
+                (config, outside)
+            }
+        };
+        if let Some(config) = config {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_CONFIG_KEY.to_string(),
                 format!("{}\n{}", config.rel, config.text),
             );
-        } else if let Some(why) = view
-            .disk_root_reading(std::iter::empty::<&std::path::Path>())
-            .and_then(|root| crate::utils::python_script::uv_config_above_repo(root, None))
-        {
+        } else if let Some(why) = unknown {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_OUTSIDE_KEY.to_string(),
                 why,
@@ -2448,7 +2497,8 @@ async fn read_gradle_file(
 }
 
 /// The Bundler manifest/lock spellings among the candidate files.
-const GEM_MANIFEST_FILES: [&str; 4] = ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
+pub(crate) const GEM_MANIFEST_FILES: [&str; 4] =
+    ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
 
 /// Leave only the gem manifest pair bundler loads in the candidate set
 /// (see [`crate::formats::gem::manifest`]). The gem rewriter picks between
@@ -2718,6 +2768,143 @@ pub fn wheel_targets<'a>(
     out
 }
 
+/// What the patch API's references state about the served archives
+/// themselves, by patch uuid: an npm tarball's own `package.json`
+/// (`npmPackageJson`) and a wheel's core metadata (`pypiWheelMetadata`).
+///
+/// Hosted mode sets a project up from the reference response. The three
+/// lock shapes that read the archive ([`wheel_targets`],
+/// [`yarn_berry_manifest_targets`], [`yarn_classic_artifact_targets`]) read
+/// the fields directly when usable (#2625). Missing, oversized or invalid
+/// text leaves the target to the download. So does an unusable tarball
+/// sha512 when supplied. Classic Yarn needs both sha512 and sha1.
+/// The reference supplies both the metadata and the hash a download would
+/// check. Reading it alone does not check the rest of the archive.
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceMetadata {
+    npm_package_json: HashMap<String, String>,
+    pypi_wheel_metadata: HashMap<String, String>,
+}
+
+impl ReferenceMetadata {
+    /// The metadata `references` state, keyed as they are: by patch uuid.
+    pub fn of(references: &HashMap<String, PackageVendorResult>) -> Self {
+        let mut out = Self::default();
+        let bounded = |text: &&String| text.len() <= super::MAX_REFERENCE_FIELD_BYTES;
+        for (uuid, reference) in references {
+            if let Some(text) = reference.npm_package_json.as_ref().filter(bounded) {
+                out.npm_package_json.insert(uuid.clone(), text.clone());
+            }
+            if let Some(text) = reference.pypi_wheel_metadata.as_ref().filter(bounded) {
+                out.pypi_wheel_metadata.insert(uuid.clone(), text.clone());
+            }
+        }
+        out
+    }
+
+    /// The served tarball's `package.json` text the reference of `dep`
+    /// states, if it is one the tarball's own would be read as.
+    fn npm_manifest(&self, dep: &DepOverride) -> Option<String> {
+        let text = self.npm_package_json.get(&dep.patch_uuid)?;
+        // Berry permits an absent sha512. A supplied one must be a
+        // canonical 64-byte digest or the download's SRI check would
+        // fail. Leave that failure to the download, including for "".
+        if let Some(sri) = dep.integrity.sha512.as_deref() {
+            use base64::Engine as _;
+            let digest = sri.strip_prefix("sha512-")?;
+            let len = base64::engine::general_purpose::STANDARD
+                .decode_slice(digest, &mut [0; 64])
+                .ok()?;
+            if len != 64 {
+                return None;
+            }
+        }
+        super::npm_manifest::reference_npm_manifest(text)
+    }
+
+    /// Answer `targets` ([`wheel_targets`]) from the references: the
+    /// `[package.metadata]` block of each answered wheel goes into
+    /// `metadata` under its artifact URL, as the caller's own download
+    /// would record it (a wheel with no dependency metadata is answered
+    /// with no block). Returns the targets still to download, in order.
+    pub fn answer_wheels<'a>(
+        &self,
+        targets: Vec<(&'a DepOverride, &'a str)>,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> Vec<(&'a DepOverride, &'a str)> {
+        targets
+            .into_iter()
+            .filter(|(dep, sha256)| {
+                let Some(block) = self
+                    .pypi_wheel_metadata
+                    .get(&dep.patch_uuid)
+                    .and_then(|text| crate::vendor::pypi::reference_wheel_metadata(text, sha256))
+                else {
+                    return true;
+                };
+                if let Some(block) = block {
+                    metadata.insert(dep.artifact_url.clone(), block);
+                }
+                false
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_berry_manifest_targets`]) from the
+    /// references: each answered tarball's `package.json` text goes into
+    /// `manifests` under its artifact URL. Returns the targets still to
+    /// download, in order.
+    pub fn answer_berry_manifests<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| match self.npm_manifest(dep) {
+                Some(manifest) => {
+                    manifests.insert(dep.artifact_url.clone(), manifest);
+                    false
+                }
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_classic_artifact_targets`]) from the
+    /// references, like [`Self::answer_berry_manifests`]. A classic pin
+    /// requires a usable tarball sha512 and a nonempty sha1 (#558).
+    /// The download is the only other source of a missing sha1
+    /// ([`record_classic_artifact`]).
+    pub fn answer_classic_artifacts<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| {
+                if dep.integrity.sha512.is_none() || !grants_sha1(dep) {
+                    return true;
+                }
+                match self.npm_manifest(dep) {
+                    Some(manifest) => {
+                        manifests.insert(dep.artifact_url.clone(), manifest);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether the grant of `dep` carries the tarball's sha1. An empty one is
+/// none: it would pin `resolved "<url>#"`, the fragmentless URL of #558.
+fn grants_sha1(dep: &DepOverride) -> bool {
+    dep.integrity.sha1.as_deref().is_some_and(|s| !s.is_empty())
+}
+
 /// `text` about one hosted artifact made safe to show: every URL in it
 /// through [`crate::utils::redact::redact_urls_in`], and then the grant
 /// token of `artifact_url` wherever it is still spelled as a path level.
@@ -2883,6 +3070,36 @@ fn classic_registry_copies(lock: &str) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// Record a downloaded classic tarball after checking its cache key.
+/// Several candidates can share a URL. Reject only the ones whose granted
+/// sha1 disagrees with the bytes, even when the sha512 matched.
+pub fn record_checked_classic_artifact(
+    candidates: &mut Vec<Candidate>,
+    manifests: &mut BTreeMap<String, String>,
+    url: &str,
+    artifact: &crate::hosted::npm_manifest::HostedClassicArtifact,
+    skipped: &mut Vec<SkippedPatch>,
+) {
+    candidates.retain(|candidate| {
+        let dep = &candidate.dep;
+        if dep.artifact_url == url
+            && dep
+                .integrity
+                .sha1
+                .as_deref()
+                .is_some_and(|sha1| !sha1.is_empty() && !sha1.eq_ignore_ascii_case(&artifact.sha1))
+        {
+            skipped.push(npm_tarball_unavailable(
+                dep,
+                "hosted tarball does not match its published sha1",
+            ));
+            return false;
+        }
+        true
+    });
+    record_classic_artifact(candidates, manifests, url, artifact);
+}
+
 /// Record what the served tarball at `url` yielded: its sha1 on every
 /// candidate granted that artifact without one, and its manifest (keyed by
 /// URL) for the rewriter.
@@ -2894,7 +3111,7 @@ pub fn record_classic_artifact(
 ) {
     for candidate in candidates
         .iter_mut()
-        .filter(|c| c.dep.artifact_url == url && c.dep.integrity.sha1.is_none())
+        .filter(|c| c.dep.artifact_url == url && !grants_sha1(&c.dep))
     {
         candidate.dep.integrity.sha1 = Some(artifact.sha1.clone());
     }
@@ -2902,7 +3119,7 @@ pub fn record_classic_artifact(
 }
 
 /// The skip recorded for an npm dep whose served tarball could not be
-/// fetched, did not match its grant's sha512 or had no readable
+/// fetched, disagreed with a granted digest or had no readable
 /// package.json, so its yarn classic pin could not be checked (`detail`
 /// redacted by [`redact_artifact_text`]).
 pub fn npm_tarball_unavailable(dep: &DepOverride, detail: &str) -> SkippedPatch {
@@ -7229,6 +7446,30 @@ mod tests {
         assert_eq!(skipped[0].reason, MIRROR_URL_REFUSED);
     }
 
+    #[test]
+    fn batched_foreign_pins_report_every_candidate_in_input_order() {
+        let mut candidates: Vec<_> = ["d", "a", "b", "c", "e", "f"]
+            .map(|name| mirror_candidate("npm", name, "1.0.0"))
+            .into();
+        // A grant token in the same URL is not a pin for that uuid.
+        candidates[2].dep.patch_uuid = candidates[0].dep.token.clone();
+        let url = candidates[0]
+            .dep
+            .artifact_url
+            .replace("patch.socket.dev", "other.example");
+        let files = BTreeMap::from([("package-lock.json".to_string(), url)]);
+        let (mut skipped, mut warnings) = (Vec::new(), Vec::new());
+        withhold_foreign_host_pins(&files, &[], &mut candidates, &mut skipped, &mut warnings);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].dep.name, "b");
+        assert_eq!(skipped.len(), 5);
+        assert_eq!(warnings.len(), 5);
+        for (i, name) in ["d", "a", "c", "e", "f"].iter().enumerate() {
+            assert_eq!(skipped[i].purl, format!("pkg:npm/{name}@1.0.0"));
+            assert_eq!(skipped[i].detail.as_ref(), Some(&warnings[i].detail));
+        }
+    }
+
     /// A patch the project's files already pin through a host the run was
     /// not given is withheld; one pinned on an accepted origin, or not
     /// pinned at all, is not.
@@ -7431,12 +7672,277 @@ mod tests {
         let mut dep = grant_dep("npm", url);
         dep.name = name.into();
         dep.version = version.into();
-        dep.integrity.sha512 = Some("sha512-x".into());
+        dep.integrity.sha512 = Some(crate::utils::digest::sha512_sri_of(b"archive"));
         dep.integrity.sha1 = sha1.map(Into::into);
         Candidate {
             purl: format!("pkg:npm/{name}@{version}"),
             dep,
         }
+    }
+
+    /// #2625: the archive reads are answered from what the references
+    /// state, by patch uuid, and only an unanswered target is left to
+    /// download. A classic pin also needs the grant's sha1; a text the
+    /// archive's own would be refused for answers nothing.
+    #[test]
+    fn reference_metadata_answers_only_the_targets_it_states() {
+        let mut stated = classic_candidate("stated", "1.0.0", Some("s1"));
+        let mut no_sha1 = classic_candidate("no-sha1", "1.0.0", None);
+        let mut empty_sha1 = classic_candidate("empty-sha1", "1.0.0", Some(""));
+        let mut unusable = classic_candidate("unusable", "1.0.0", Some("s1"));
+        let mut silent = classic_candidate("silent", "1.0.0", Some("s1"));
+        let mut references = HashMap::new();
+        for (candidate, uuid, field) in [
+            (&mut stated, "u-stated", Some(r#"{"name":"stated"}"#)),
+            (&mut no_sha1, "u-no-sha1", Some(r#"{"name":"no-sha1"}"#)),
+            (
+                &mut empty_sha1,
+                "u-empty-sha1",
+                Some(r#"{"name":"empty-sha1"}"#),
+            ),
+            (&mut unusable, "u-unusable", Some("[]")),
+            (&mut silent, "u-silent", None),
+        ] {
+            candidate.dep.patch_uuid = uuid.into();
+            references.insert(
+                uuid.to_string(),
+                reference(serde_json::json!({ "status": "granted", "npmPackageJson": field })),
+            );
+        }
+        let metadata = ReferenceMetadata::of(&references);
+        let mut candidates = [stated, no_sha1, empty_sha1, unusable, silent];
+        let targets = || candidates.iter().map(|c| &c.dep).collect::<Vec<_>>();
+        let names = |left: Vec<&DepOverride>| -> Vec<String> {
+            left.into_iter().map(|d| d.name.clone()).collect()
+        };
+
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_classic_artifacts(targets(), &mut manifests)),
+            ["no-sha1", "empty-sha1", "unusable", "silent"]
+        );
+        assert_eq!(
+            manifests,
+            BTreeMap::from([(
+                candidates[0].dep.artifact_url.clone(),
+                r#"{"name":"stated"}"#.to_string()
+            )])
+        );
+
+        // A berry pin needs no sha1.
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_berry_manifests(targets(), &mut manifests)),
+            ["unusable", "silent"]
+        );
+        assert_eq!(manifests.len(), 3);
+
+        // Nothing stated: every target is left.
+        let mut manifests = BTreeMap::new();
+        let nothing = ReferenceMetadata::default();
+        assert_eq!(
+            nothing
+                .answer_classic_artifacts(targets(), &mut manifests)
+                .len(),
+            5
+        );
+        assert_eq!(
+            nothing
+                .answer_berry_manifests(targets(), &mut manifests)
+                .len(),
+            5
+        );
+        assert!(manifests.is_empty());
+
+        // The download fills the sha1 an empty grant left out, as it does
+        // for a grant with none, and never replaces a granted one.
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "from-the-tarball".into(),
+            manifest: "{}".into(),
+        };
+        for candidate in &mut candidates {
+            let url = candidate.dep.artifact_url.clone();
+            record_classic_artifact(
+                std::slice::from_mut(candidate),
+                &mut manifests,
+                &url,
+                &artifact,
+            );
+        }
+        let sha1s: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.dep.integrity.sha1.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            sha1s,
+            ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
+        );
+    }
+
+    #[test]
+    fn downloaded_classic_tarball_checks_each_grant_sharing_its_url() {
+        let claimed = "B".repeat(40);
+        let mut candidates: Vec<_> = [Some("a".repeat(40)), Some(claimed.clone()), None]
+            .into_iter()
+            .map(|hash| classic_candidate("same", "1.0.0", hash.as_deref()))
+            .collect();
+        candidates[0].dep.patch_uuid = "bad".into();
+        candidates.push(classic_candidate("other", "2.0.0", None));
+        let url = candidates[0].dep.artifact_url.clone();
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "b".repeat(40),
+            manifest: "{}".into(),
+        };
+        let mut skipped = Vec::new();
+        let mut manifests = BTreeMap::new();
+        record_checked_classic_artifact(
+            &mut candidates,
+            &mut manifests,
+            &url,
+            &artifact,
+            &mut skipped,
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].uuid, "bad");
+        assert_eq!(skipped[0].reason, "npm_tarball_unavailable");
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].dep.integrity.sha1, Some(claimed));
+        assert_eq!(candidates[1].dep.integrity.sha1, Some(artifact.sha1));
+        assert!(candidates[2].dep.integrity.sha1.is_none());
+        assert_eq!(manifests[&url], artifact.manifest);
+    }
+
+    #[test]
+    fn reference_metadata_bounds_both_fields_before_copying() {
+        let limit = crate::hosted::MAX_REFERENCE_FIELD_BYTES;
+        let mut grant = reference(serde_json::json!({ "status": "granted" }));
+        grant.npm_package_json = Some(" ".repeat(limit));
+        grant.pypi_wheel_metadata = Some(" ".repeat(limit + 1));
+        let mut other = reference(serde_json::json!({ "status": "granted" }));
+        other.npm_package_json = Some(" ".repeat(limit + 1));
+        other.pypi_wheel_metadata = Some(" ".repeat(limit));
+        let metadata = ReferenceMetadata::of(&HashMap::from([
+            ("first".into(), grant),
+            ("second".into(), other),
+        ]));
+        assert_eq!(metadata.npm_package_json.len(), 1);
+        assert_eq!(metadata.npm_package_json["first"].len(), limit);
+        assert_eq!(metadata.pypi_wheel_metadata.len(), 1);
+        assert_eq!(metadata.pypi_wheel_metadata["second"].len(), limit);
+    }
+
+    #[test]
+    fn reference_metadata_leaves_unusable_tarball_digests_to_the_download() {
+        let mut dep = classic_candidate("one", "1.0.0", Some(&"a".repeat(40))).dep;
+        let references = HashMap::from([(
+            dep.patch_uuid.clone(),
+            reference(serde_json::json!({ "status": "granted", "npmPackageJson": "{}" })),
+        )]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut manifests = BTreeMap::new();
+        // The grant gate accepts empty optional fields and checks the
+        // alphabet of an SRI. A download would reject all these digests.
+        for sri in [
+            "",
+            "sha512-x",
+            "sha512-YQ==",
+            &format!("sha512-{}", "A".repeat(88)),
+        ] {
+            dep.integrity.sha512 = Some(sri.into());
+            assert_eq!(
+                metadata
+                    .answer_classic_artifacts(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert_eq!(
+                metadata
+                    .answer_berry_manifests(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert!(manifests.is_empty());
+        }
+        // Berry can rely on its own cache checksum when no tarball
+        // integrity was supplied. Classic needs both hashes.
+        dep.integrity.sha512 = None;
+        assert_eq!(
+            metadata
+                .answer_classic_artifacts(vec![&dep], &mut manifests)
+                .len(),
+            1
+        );
+        assert!(metadata
+            .answer_berry_manifests(vec![&dep], &mut manifests)
+            .is_empty());
+        assert_eq!(manifests[&dep.artifact_url], "{}");
+    }
+
+    /// #2625: a wheel whose metadata declares no dependencies is answered
+    /// with no block to record, which is not the same as left to download.
+    #[test]
+    fn reference_metadata_answers_wheels_with_and_without_a_block() {
+        let sha = "a".repeat(64);
+        let wheel = |name: &str, uuid: &str| {
+            let mut dep = grant_dep("pypi", format!("https://h/serve/{GRANT}/{name}.whl"));
+            dep.name = name.into();
+            dep.patch_uuid = uuid.into();
+            dep
+        };
+        let headers = "Metadata-Version: 2.1\nName: x\nVersion: 1.0\n";
+        let deps = [
+            wheel("with-deps", "u-deps"),
+            wheel("no-deps", "u-plain"),
+            wheel("unusable", "u-unusable"),
+            wheel("silent", "u-silent"),
+        ];
+        let references = HashMap::from([
+            (
+                "u-deps".to_string(),
+                reference(serde_json::json!({
+                    "status": "granted",
+                    "pypiWheelMetadata": format!("{headers}Requires-Dist: requests>=2\n"),
+                })),
+            ),
+            (
+                "u-plain".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": headers })),
+            ),
+            (
+                "u-unusable".to_string(),
+                reference(
+                    serde_json::json!({ "status": "granted", "pypiWheelMetadata": "Name: x\n" }),
+                ),
+            ),
+            (
+                "u-silent".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": 7 })),
+            ),
+        ]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut blocks = BTreeMap::new();
+        let left = metadata.answer_wheels(
+            deps.iter().map(|dep| (dep, sha.as_str())).collect(),
+            &mut blocks,
+        );
+        assert_eq!(
+            left.iter()
+                .map(|(d, _)| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["unusable", "silent"]
+        );
+        assert_eq!(
+            blocks.keys().collect::<Vec<_>>(),
+            [&deps[0].artifact_url],
+            "only the wheel with dependency metadata records a block"
+        );
+        assert!(blocks[&deps[0].artifact_url].contains("requests"));
+
+        // A sha256 no lock can pin is the download's to report.
+        let left = metadata.answer_wheels(vec![(&deps[0], "short")], &mut BTreeMap::new());
+        assert_eq!(left.len(), 1);
     }
 
     #[test]
@@ -12395,6 +12901,10 @@ snapshots:
         assert_eq!(carried(serde_json::json!(address)), Some(address.clone()));
         // A patch service that gives no address omits the field.
         assert_eq!(carried(serde_json::Value::Null), None);
+        // An unusable optional address must not cost the batch its grants.
+        for value in serde_json::json!([false, 42, {}, []]).as_array().unwrap() {
+            assert_eq!(carried(value.clone()), None, "{value:?}");
+        }
         let without_slash = address.trim_end_matches('/').to_string();
         let above = format!("https://patch.test/patch/npm/left-pad/1.3.0/{FIXTURE_TOKEN}/");
         let other_patch = address.replace(FIXTURE_UUID, IS_NUMBER_UUID);

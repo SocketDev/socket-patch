@@ -210,6 +210,11 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   distribution name, an extra that is not a PEP 508 identifier, a version
   specifier that is not a PEP 440 specifier set, a control character in a
   marker, or a direct reference (`name @ url`). The refusal names the header.
+  Hosted mode requires a 64-digit hexadecimal SHA-256 to pin a wheel.
+  It reads the headers from the Socket API's answer or downloads the
+  wheel if the header block is missing, exceeds 4 MiB,
+  lacks `Metadata-Version`, `Name` or `Version`,
+  or contains a requirement or extra the lock cannot represent.
   uv reads these strings back strictly: measured on 0.11.19, a `specifier`
   such as `>=1.26.*`, `>=1.26,`, `~=1`, `>=1.0+local` or `===1.0x`, an
   `extras` entry that is not a name, or a malformed `marker` makes every uv
