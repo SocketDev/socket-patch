@@ -119,7 +119,7 @@ async fn refresh_restored_gems(
     out: &mut HostedLegOutcome,
     api: &RunApiClient,
 ) {
-    use crate::commands::gem_refresh::after_restore;
+    use crate::commands::gem_refresh::{after_restore, Direction};
     use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
 
     // Each restored gem with the patches it was pinned to.
@@ -145,17 +145,33 @@ async fn refresh_restored_gems(
     });
     out.refreshed_installs = refresh.refreshed_installs;
     let report = refresh.report;
-    if !common.json && !common.silent {
+    if common.json {
+        out.warnings.extend(
+            report
+                .warnings
+                .into_iter()
+                .map(|(code, detail)| (code.to_string(), detail)),
+        );
+        return;
+    }
+    if !common.silent {
         for line in &report.progress {
             println!("{line}");
         }
     }
     out.warnings.extend(
         report
-            .into_unwind_warnings(common.json)
-            .into_iter()
-            .map(|(code, detail)| (code.to_string(), detail)),
+            .warnings
+            .iter()
+            .filter(|(code, _)| *code == GEM_STALE_CACHE)
+            .map(|(code, detail)| (code.to_string(), detail.clone())),
     );
+    if let Some(summary) = &report.summary {
+        out.warnings.push((
+            Direction::Upstream.stale_code().to_string(),
+            summary.paragraph(),
+        ));
+    }
 }
 
 /// Restore the in-scope hosted pins to their default upstream registry
