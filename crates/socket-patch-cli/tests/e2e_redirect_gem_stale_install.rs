@@ -6597,6 +6597,67 @@ async fn vendored_unwind_restores_an_install_a_hosted_scan_patched() {
     }
 }
 
+/// Retaining a copy for the inactive pair does not keep the active
+/// install patched. Check it against the selected lock in either spelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_refreshes_the_selected_pair_while_keeping_a_shared_copy() {
+    for manifest in ["Gemfile", "gems.rb"] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = hosted_then_vendored(&server, &proj).await;
+        let cache = proj
+            .join("vendor/cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::copy(&archive, &cache).unwrap();
+        std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+        std::fs::write(
+            proj.join(".bundle/config"),
+            format!("BUNDLE_GEMFILE: {manifest}\n"),
+        )
+        .unwrap();
+        for (from, to) in [("Gemfile", "gems.rb"), ("Gemfile.lock", "gems.locked")] {
+            std::fs::copy(proj.join(from), proj.join(to)).unwrap();
+        }
+        let inactive = if manifest == "Gemfile" {
+            "gems.rb"
+        } else {
+            "Gemfile"
+        };
+        let read = |file: &str| std::fs::read_to_string(proj.join(file)).unwrap();
+        let before = read(inactive);
+        let ledger = read(".socket/vendor/state.json");
+        for dry in [true, false] {
+            let mut args = vec!["vendor", "--revert", "--yes", "--json"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+            assert_eq!(code, 0, "{stdout}\n{stderr}");
+            assert!(stdout.contains("vendor_revert_kept"), "{stdout}");
+            assert_eq!(
+                stdout.contains("upstream_gem_stale_cache"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(
+                stdout.contains("upstream_gem_install_refreshed"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(read(manifest).contains(".socket/vendor/gem/"), dry);
+            assert_eq!(read(inactive), before);
+            assert_eq!(read(".socket/vendor/state.json"), ledger);
+            assert_eq!(
+                installed_lib(&gem_dir),
+                if dry { PATCHED_LIB } else { UPSTREAM_LIB }
+            );
+            assert_eq!(std::fs::read(&cache).unwrap(), real_gem(PATCHED_LIB));
+        }
+    }
+}
+
 /// The human run says what it replaced, after its own line for the gem,
 /// and rollback's "keeps its patched bytes" note no longer counts the gem.
 #[tokio::test(flavor = "multi_thread")]

@@ -6129,7 +6129,7 @@ pub(crate) async fn reconcile_dropped(
                      vendoring; artifacts and ledger entry kept",
                 ),
             ),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => env.record(
+            VendorRevertStep::Kept(cause) => env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.clone()).with_reason(
                     "vendor_revert_kept",
                     format!(
@@ -6260,7 +6260,7 @@ async fn run_revert(
                      — undo the drift and re-run `vendor --revert` to finish",
                 ),
             ),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => env.record(
+            VendorRevertStep::Kept(cause) => env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.clone()).with_reason(
                     "vendor_revert_kept",
                     format!(
@@ -6496,7 +6496,7 @@ impl VendorGcSummary {
     /// succeeded and was not drift-kept. A keep for a residual reference
     /// restored it too.
     fn take_advisories(&mut self, outcome: &RevertOutcome) {
-        let drift_kept = outcome.kept_artifact && KeepCause::of(outcome) == KeepCause::Drift;
+        let drift_kept = outcome.kept_artifact && !outcome.kept_for_residual_reference();
         if !outcome.success || drift_kept {
             return;
         }
@@ -6528,8 +6528,8 @@ impl VendorGcSummary {
         if !outcome.kept_artifact {
             return false;
         }
-        let cause = KeepCause::of(outcome);
-        if cause == KeepCause::Reference {
+        let cause = KeepCause::of(purl, outcome);
+        if cause != KeepCause::Drift {
             self.advisories.extend(
                 outcome
                     .warnings
@@ -6676,7 +6676,10 @@ pub(crate) async fn run_vendor_gc(
             // the restored lock pins the version the vendored build is
             // installed as, which pip, PDM, uv and Pipenv keep (#477), and a
             // patched gem archive in Bundler's cache installs again (#1594).
-            if outcome.success && !outcome.kept_artifact {
+            if outcome.success
+                && (!outcome.kept_artifact
+                    || KeepCause::of(&purl, &outcome) == KeepCause::GemReference)
+            {
                 crate::commands::vendored_backend::push_revert_advisories(
                     common,
                     &purl,
@@ -8363,6 +8366,67 @@ mod gc_tests {
                 .exists(),
             "artifact dir removed by the revert"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn vendor_gc_checks_the_restored_gem_cache_when_the_other_pair_keeps_the_copy() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_GEMFILE", Some("gems.rb")),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.into(),
+            offline: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        let path = format!(".socket/vendor/gem/{UUID}/rack-1.0.0");
+        let wired = format!("gem \"rack\", path: \"{path}\"");
+        std::fs::create_dir_all(root.join(&path)).unwrap();
+        std::fs::create_dir_all(root.join("vendor/cache")).unwrap();
+        std::fs::write(root.join("vendor/cache/rack-1.0.0.gem"), "cached").unwrap();
+        for file in ["Gemfile", "gems.rb"] {
+            std::fs::write(root.join(file), &wired).unwrap();
+        }
+        std::fs::write(root.join("Gemfile.lock"), "PLATFORMS\n  ruby\n").unwrap();
+        std::fs::write(root.join("gems.locked"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n\nPLATFORMS\n  ruby\n").unwrap();
+        let manifest = root.join(".socket/manifest.json");
+        write_manifest(&manifest, &PatchManifest::new())
+            .await
+            .unwrap();
+        let mut state = VendorState::new();
+        state.entries.insert(
+            purl.to_string(),
+            serde_json::from_value(serde_json::json!({
+                "ecosystem": "gem", "basePurl": purl, "uuid": UUID, "artifact": { "path": path },
+                "wiring": [{ "file": "Gemfile", "kind": "gemfile_line", "action": "rewritten",
+                    "key": "rack", "original": "gem \"rack\"", "new": wired }],
+            }))
+            .unwrap(),
+        );
+        save_state(root, &state).await.unwrap();
+        let out = run_vendor_gc(&common, &manifest, false).await;
+        assert_eq!(
+            out.kept,
+            [(purl.to_string(), KeepCause::GemReference)],
+            "{out:?}"
+        );
+        assert!(
+            out.advisories
+                .iter()
+                .any(|(code, _)| *code == "upstream_gem_stale_cache"),
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+            wired
+        );
+        assert!(root.join(path).exists());
     }
 
     /// (b) the dependency left the lockfile graph: revert + drop BOTH the

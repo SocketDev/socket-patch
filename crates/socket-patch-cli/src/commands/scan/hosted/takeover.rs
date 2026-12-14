@@ -62,6 +62,9 @@ struct Staged {
     purl: String,
     uuid: String,
     entry: VendorEntry,
+    /// A renamed Bundler pair uses the paths staged by the revert.
+    /// An already restored pair stages no edits.
+    gem_files: Option<Vec<String>>,
     /// The revert's own advisories that outlive the takeover (vlt's
     /// reinstall notice, a deleted wiring file).
     advisories: Vec<serde_json::Value>,
@@ -267,27 +270,36 @@ impl Takeover {
                     ),
                 }))
             } else if let Some(residual) = residual_only_keep(&outcome) {
-                // Nothing drifted: another project file (an exported
-                // requirements file) still installs from the vendored
-                // wheel. Name it, not a drift.
-                let pin = purl
-                    .strip_prefix("pkg:pypi/")
-                    .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
-                    .and_then(|rest| rest.split_once('@'))
-                    .map_or_else(
-                        || "the registry release".to_string(),
-                        |(name, version)| format!("`{name}=={version}`"),
-                    );
-                Some(serde_json::json!({
-                    "code": REVERT_FAILED,
-                    "detail": format!(
-                        "{purl} is vendored and another project file still installs from its \
-                         vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
-                         first replace the wheel path in that file with {pin} by hand (the lock is \
-                         still vendored, so a re-export now would name the wheel again), re-run \
-                         `scan --mode hosted`, and only then re-export the file from the rewired lock"
-                    ),
-                }))
+                if socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                    == Some(socket_patch_core::crawlers::Ecosystem::Gem)
+                {
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!("{purl} remains vendored because {residual}. Check Gemfile, Gemfile.lock, gems.rb and gems.locked for references to the vendored gem before retrying the hosted scan"),
+                    }))
+                } else {
+                    // Nothing drifted: another project file (an exported
+                    // requirements file) still installs from the vendored
+                    // wheel. Name it, not a drift.
+                    let pin = purl
+                        .strip_prefix("pkg:pypi/")
+                        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
+                        .and_then(|rest| rest.split_once('@'))
+                        .map_or_else(
+                            || "the registry release".to_string(),
+                            |(name, version)| format!("`{name}=={version}`"),
+                        );
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!(
+                            "{purl} is vendored and another project file still installs from its \
+                             vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
+                             first replace the wheel path in that file with {pin} by hand (the lock is \
+                             still vendored, so a re-export now would name the wheel again), re-run \
+                             `scan --mode hosted`, and only then re-export the file from the rewired lock"
+                        ),
+                    }))
+                }
             } else if outcome.kept_artifact
                 || (outcome.drift_skipped() && !outcome.dependency_moved_on())
             {
@@ -325,7 +337,23 @@ impl Takeover {
                 })
                 .map(|w| serde_json::json!({ "code": w.code, "detail": w.detail }))
                 .collect();
+            // Count the staged writes. An untouched file on disk (None)
+            // and an earlier staged removal (Some(false)) are neither
+            // edits of this revert nor evidence for the old ledger paths.
+            let gem_files = (socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                == Some(socket_patch_core::crawlers::Ecosystem::Gem))
+            .then(|| {
+                ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"]
+                    .into_iter()
+                    .filter(|rel| {
+                        socket_patch_core::utils::group_commit::exists(&common.cwd.join(rel))
+                            == Some(true)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            });
             self.staged.push(Staged {
+                gem_files,
                 purl,
                 uuid,
                 entry,
@@ -455,7 +483,11 @@ impl Takeover {
                     });
                 }
             }
-            files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            if let Some(gem_files) = staged.gem_files {
+                files.extend(gem_files);
+            } else {
+                files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            }
             migrated.push(staged.purl);
         }
         Finished {
@@ -623,6 +655,65 @@ fn residual_only_keep(outcome: &RevertOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn gem_takeover_counts_only_files_staged_for_restore() {
+        use socket_patch_core::utils::{fs, group_commit};
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_GEMFILE", Some("gems.rb")),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+        ]);
+        for edited in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let common = crate::args::GlobalArgs {
+                cwd: root.to_path_buf(),
+                offline: true,
+                ..Default::default()
+            };
+            let uuid = "11111111-1111-4111-8111-111111111111";
+            let purl = "pkg:gem/rack@1.0.0";
+            let path = format!(".socket/vendor/gem/{uuid}/rack-1.0.0");
+            let original = "gem \"rack\"";
+            let wired = format!("{original}, path: \"{path}\"");
+            let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+                "ecosystem": "gem", "basePurl": purl, "uuid": uuid,
+                "artifact": { "path": path },
+                "wiring": [{ "file": "Gemfile", "kind": "gemfile_line", "action": "rewritten",
+                    "key": "rack", "original": original, "new": wired }],
+            }))
+            .unwrap();
+            std::fs::create_dir_all(root.join(&path)).unwrap();
+            std::fs::write(root.join("Gemfile"), original).unwrap();
+            std::fs::write(root.join("gems.rb"), if edited { &wired } else { original }).unwrap();
+            std::fs::write(root.join("gems.locked"), "PLATFORMS\n  ruby\n").unwrap();
+            let group = GroupCommit::begin(root);
+            group.defer_removals();
+            fs::remove_file(&root.join("Gemfile")).await.unwrap();
+            assert_eq!(group_commit::exists(&root.join("Gemfile")), Some(false));
+            assert_eq!(group_commit::exists(&root.join("gems.locked")), None);
+            let mut takeover = Takeover {
+                base: Some(group.savepoint()),
+                attempts: vec![(purl.into(), uuid.into(), entry)],
+                staged: vec![],
+                warnings: vec![],
+                explained: vec![],
+            };
+            takeover
+                .stage(&common, &group, &mut Vec::new(), &mut Vec::new())
+                .await;
+            let finished = takeover.finish(true, &mut Ok(VendorState::default()), &[]);
+            assert_eq!(finished.migrated, [purl], "{:?}", finished.warnings);
+            let expected = if edited {
+                BTreeSet::from(["gems.rb".to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(finished.files, expected);
+        }
+    }
 
     #[test]
     fn names_package_matches_whole_names_only() {

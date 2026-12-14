@@ -269,7 +269,16 @@ impl<'a> VendoredBackend<'a> {
                 }
                 VendorRevertStep::Failed(why)
             } else if outcome.kept_artifact {
-                VendorRevertStep::Kept(KeepCause::of(&outcome))
+                VendorRevertStep::Kept(KeepCause::of(key, &outcome))
+            } else if opts.dry_run
+                && is_gem(&entry.ecosystem)
+                && outcome.warnings.iter().any(|warning| {
+                    warning.code == socket_patch_core::vendor::RESIDUAL_REFERENCE_CODE
+                })
+            {
+                // The gem backend sets `kept_artifact` only on wet runs.
+                // Its residual warning also predicts the dry run's keep.
+                VendorRevertStep::Kept(KeepCause::GemReference)
             } else if opts.dry_run {
                 VendorRevertStep::WouldRevert
             } else if opts.keep_artifact {
@@ -289,7 +298,9 @@ impl<'a> VendoredBackend<'a> {
                 VendorRevertStep::Failed(_) | VendorRevertStep::LedgerWriteFailed(_)
             );
             let dry = matches!(step, VendorRevertStep::WouldRevert);
-            if dry || step.unwired() {
+            let gem_kept =
+                !opts.dry_run && matches!(step, VendorRevertStep::Kept(KeepCause::GemReference));
+            if dry || step.unwired() || gem_kept {
                 push_revert_advisories(&self.common, key, &entry, dry, &mut warnings).await;
                 if !dry && is_gem(&entry.ecosystem) {
                     unwound_gems.push((out.len(), entry.base_purl.clone()));
@@ -646,15 +657,22 @@ pub(crate) enum KeepCause {
     /// (`vendor_revert_residual_reference`). Nothing drifted: the
     /// way out is to point that file back at the registry release.
     Reference,
+    /// The other Bundler pair still refers to this gem, or a file could
+    /// not be checked. This includes the keep predicted by a preview.
+    GemReference,
 }
 
 impl KeepCause {
     /// Why `outcome`, a revert that kept its artifact, kept it.
-    pub(crate) fn of(outcome: &RevertOutcome) -> Self {
-        if outcome.kept_for_residual_reference() {
-            KeepCause::Reference
-        } else {
+    pub(crate) fn of(purl: &str, outcome: &RevertOutcome) -> Self {
+        use socket_patch_core::crawlers::Ecosystem;
+
+        if !outcome.kept_for_residual_reference() {
             KeepCause::Drift
+        } else if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
+            KeepCause::GemReference
+        } else {
+            KeepCause::Reference
         }
     }
 
@@ -665,6 +683,10 @@ impl KeepCause {
             KeepCause::Reference => {
                 "a project file still installs from the vendored artifact (see \
                  vendor_revert_residual_reference); the recorded wiring was restored"
+            }
+            KeepCause::GemReference => {
+                "the other Bundler pair may still need the vendored gem (see \
+                 vendor_revert_residual_reference)"
             }
         }
     }
@@ -679,6 +701,10 @@ impl KeepCause {
             KeepCause::Reference => format!(
                 "point the file named by vendor_revert_residual_reference back at the \
                  registry release (or re-export it from the restored lock), then {then}"
+            ),
+            KeepCause::GemReference => format!(
+                "check the Bundler file named by vendor_revert_residual_reference, remove \
+                 any remaining reference to the vendored gem, then {then}"
             ),
         }
     }

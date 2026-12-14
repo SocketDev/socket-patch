@@ -1312,7 +1312,7 @@ async fn run_vendored_leg(
                 key,
                 "lockfile wiring drifted; vendored state left untouched".to_string(),
             )),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => out.kept.push((
+            VendorRevertStep::Kept(cause) => out.kept.push((
                 key,
                 format!(
                     "{}; vendored state kept — {}",

@@ -1137,14 +1137,9 @@ pub(super) async fn unwound_stale_cache(
     let Some((_, name, version)) = crate::utils::purl::purl_parts(purl) else {
         return Vec::new();
     };
-    let mut lock = None;
-    for file in BUNDLER_LOCKS {
-        // Guarded: a FIFO or device squatting the lock path must not block.
-        if let Ok(text) = crate::utils::fs::read_regular_to_string(&root.join(file)).await {
-            lock = Some(to_lf(&text).into_owned());
-            break;
-        }
-    }
+    let lock = restored_lock(root)
+        .await
+        .map(|text| to_lf(&text).into_owned());
     let mut tokens = vec![version.clone()];
     if let Some(text) = &lock {
         let named = crate::formats::gem::parse(text)
@@ -1177,6 +1172,25 @@ pub(super) async fn unwound_stale_cache(
             .extend(stale_cache_warning(root, purl, &name, &token, lock.as_deref(), &client).await);
     }
     warnings
+}
+
+/// A second Bundler pair can still point at a vendored copy. Judge the
+/// cache and installed gems against the selected lock, even when both
+/// lockfiles exist. A lockfile-only project can still have a lone lock.
+async fn restored_lock(root: &std::path::Path) -> Option<String> {
+    use crate::crawlers::ruby_crawler::bundler_loaded_lock_in;
+    use crate::vendor::lock_inventory::ProjectView;
+    let view = ProjectView::Disk(root);
+    let file =
+        if !view.is_file("Gemfile") && !view.is_file("gems.rb") && !view.is_file("Gemfile.lock") {
+            "gems.locked"
+        } else {
+            bundler_loaded_lock_in(&view).await?
+        };
+    if view.is_symlink(file) {
+        return None;
+    }
+    view.read_text(file).await.ok()
 }
 
 /// What is known of the upstream archive of a gem that is back on its
@@ -1215,15 +1229,10 @@ impl GemUpstream {
         restored: Option<&str>,
         offline: bool,
     ) -> Self {
-        let mut lock = restored.map(str::to_string);
-        if lock.is_none() {
-            for file in BUNDLER_LOCKS {
-                if let Ok(text) = crate::utils::fs::read_regular_to_string(&root.join(file)).await {
-                    lock = Some(text);
-                    break;
-                }
-            }
-        }
+        let lock = match restored {
+            Some(text) => Some(text.to_string()),
+            None => restored_lock(root).await,
+        };
         GemUpstream {
             lock: lock.map(|text| to_lf(&text).into_owned()),
             client: UpstreamClient::new(offline),
