@@ -200,6 +200,15 @@ impl<'a> VendoredBackend<'a> {
                 VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
             } else if outcome.kept_artifact {
                 VendorRevertStep::Kept(KeepCause::of(&outcome))
+            } else if opts.dry_run
+                && is_gem(&entry.ecosystem)
+                && outcome.warnings.iter().any(|warning| {
+                    warning.code == socket_patch_core::vendor::RESIDUAL_REFERENCE_CODE
+                })
+            {
+                // The gem backend sets `kept_artifact` only on wet runs.
+                // Its residual warning also predicts the dry run's keep.
+                VendorRevertStep::Kept(KeepCause::Reference)
             } else if opts.dry_run {
                 VendorRevertStep::WouldRevert
             } else if opts.keep_artifact {

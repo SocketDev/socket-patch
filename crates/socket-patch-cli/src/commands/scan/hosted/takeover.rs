@@ -63,7 +63,8 @@ struct Staged {
     uuid: String,
     entry: VendorEntry,
     /// A renamed Bundler pair uses the paths staged by the revert.
-    gem_files: Vec<String>,
+    /// An already restored pair stages no edits.
+    gem_files: Option<Vec<String>>,
     /// The revert's own advisories that outlive the takeover (vlt's
     /// reinstall notice, a deleted wiring file).
     advisories: Vec<serde_json::Value>,
@@ -332,18 +333,21 @@ impl Takeover {
                 })
                 .map(|w| serde_json::json!({ "code": w.code, "detail": w.detail }))
                 .collect();
-            let mut gem_files = Vec::new();
-            if socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
-                == Some(socket_patch_core::crawlers::Ecosystem::Gem)
-            {
-                for rel in ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"] {
-                    if socket_patch_core::utils::group_commit::exists(&common.cwd.join(rel))
-                        .is_some()
-                    {
-                        gem_files.push(rel.to_owned());
-                    }
-                }
-            }
+            // Count the staged writes. An untouched file on disk (None)
+            // and an earlier staged removal (Some(false)) are neither
+            // edits of this revert nor evidence for the old ledger paths.
+            let gem_files = (socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                == Some(socket_patch_core::crawlers::Ecosystem::Gem))
+            .then(|| {
+                ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"]
+                    .into_iter()
+                    .filter(|rel| {
+                        socket_patch_core::utils::group_commit::exists(&common.cwd.join(rel))
+                            == Some(true)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            });
             self.staged.push(Staged {
                 gem_files,
                 purl,
@@ -475,10 +479,10 @@ impl Takeover {
                     });
                 }
             }
-            if staged.gem_files.is_empty() {
-                files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            if let Some(gem_files) = staged.gem_files {
+                files.extend(gem_files);
             } else {
-                files.extend(staged.gem_files);
+                files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
             }
             migrated.push(staged.purl);
         }
@@ -647,6 +651,65 @@ fn residual_only_keep(outcome: &RevertOutcome) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn gem_takeover_counts_only_files_staged_for_restore() {
+        use socket_patch_core::utils::{fs, group_commit};
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_GEMFILE", Some("gems.rb")),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+        ]);
+        for edited in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let common = crate::args::GlobalArgs {
+                cwd: root.to_path_buf(),
+                offline: true,
+                ..Default::default()
+            };
+            let uuid = "11111111-1111-4111-8111-111111111111";
+            let purl = "pkg:gem/rack@1.0.0";
+            let path = format!(".socket/vendor/gem/{uuid}/rack-1.0.0");
+            let original = "gem \"rack\"";
+            let wired = format!("{original}, path: \"{path}\"");
+            let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+                "ecosystem": "gem", "basePurl": purl, "uuid": uuid,
+                "artifact": { "path": path },
+                "wiring": [{ "file": "Gemfile", "kind": "gemfile_line", "action": "rewritten",
+                    "key": "rack", "original": original, "new": wired }],
+            }))
+            .unwrap();
+            std::fs::create_dir_all(root.join(&path)).unwrap();
+            std::fs::write(root.join("Gemfile"), original).unwrap();
+            std::fs::write(root.join("gems.rb"), if edited { &wired } else { original }).unwrap();
+            std::fs::write(root.join("gems.locked"), "PLATFORMS\n  ruby\n").unwrap();
+            let group = GroupCommit::begin(root);
+            group.defer_removals();
+            fs::remove_file(&root.join("Gemfile")).await.unwrap();
+            assert_eq!(group_commit::exists(&root.join("Gemfile")), Some(false));
+            assert_eq!(group_commit::exists(&root.join("gems.locked")), None);
+            let mut takeover = Takeover {
+                base: Some(group.savepoint()),
+                attempts: vec![(purl.into(), uuid.into(), entry)],
+                staged: vec![],
+                warnings: vec![],
+                explained: vec![],
+            };
+            takeover
+                .stage(&common, &group, &mut Vec::new(), &mut Vec::new())
+                .await;
+            let finished = takeover.finish(true, &mut Ok(VendorState::default()), &[]);
+            assert_eq!(finished.migrated, [purl], "{:?}", finished.warnings);
+            let expected = if edited {
+                BTreeSet::from(["gems.rb".to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(finished.files, expected);
+        }
+    }
 
     #[test]
     fn names_package_matches_whole_names_only() {

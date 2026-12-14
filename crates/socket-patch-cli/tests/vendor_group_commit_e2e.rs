@@ -503,3 +503,53 @@ fn a_forged_journal_is_set_aside_with_nothing_written() {
         );
     }
 }
+
+/// The dry run reports a residual keep just like a wet rollback. Explicit
+/// preservation still unwires the selected pair and leaves the copy.
+#[test]
+fn gem_rollback_previews_shared_references_and_honors_preservation() {
+    for switched_off in [false, true] {
+        let f = Fixture::new("gem");
+        let mut env = vec![("BUNDLE_GEMFILE", "Gemfile")];
+        if switched_off {
+            env.push(OFF);
+        }
+        let read = |rel: &str| std::fs::read(f.root.join(rel)).unwrap();
+        let original = (read("Gemfile"), read("Gemfile.lock"));
+        let (code, stdout, stderr) = f.vendor(&[], &env);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        let wired = (read("Gemfile"), read("Gemfile.lock"));
+        assert_ne!(original, wired);
+        std::fs::write(f.root.join("gems.rb"), &wired.0).unwrap();
+        std::fs::write(f.root.join("gems.locked"), &wired.1).unwrap();
+        let before = f.tree();
+        let ledger = read(".socket/vendor/state.json");
+        let rollback =
+            |flag: &str| f.run(&["rollback", "--yes", "--offline", "--json", flag], &env);
+        let (code, stdout, stderr) = rollback("--dry-run");
+        let preview = parse_json_envelope(&stdout);
+        assert_eq!(code, 1, "{preview}\n{stderr}");
+        assert!(stdout.contains("vendor_revert_kept"), "{preview}");
+        assert!(
+            stdout.contains("vendor_revert_residual_reference"),
+            "{preview}"
+        );
+        assert_eq!(f.tree(), before);
+
+        let (code, stdout, stderr) = rollback("--preserve-state");
+        let report = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{report}\n{stderr}");
+        assert!(
+            report["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["details"]["preserved"] == true),
+            "{report}"
+        );
+        assert!(!stdout.contains("vendor_revert_kept"), "{report}");
+        assert_eq!((read("Gemfile"), read("Gemfile.lock")), original);
+        assert_eq!((read("gems.rb"), read("gems.locked")), wired);
+        assert_eq!(read(".socket/vendor/state.json"), ledger);
+    }
+}
