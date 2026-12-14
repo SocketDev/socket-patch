@@ -1,0 +1,1201 @@
+From 7a86fa06fdca360aae359bb73a129f244227d46a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 21:32:20 +0000
+Subject: [PATCH 1/2] File an ejected package under its patch's purl
+
+`socket-patch vendor` in a hosted project filed each vendor ledger
+entry under the purl as lockfile discovery spells it. Every later
+vendored scan files a package under the purl its patch record names
+and replaced only an entry with exactly that key. Where the two
+differ, one package ended up with two entries: a Composer release
+the service names padded (3.0.2.0 for the lock's 3.0.2), a PyPI
+record that names its artifact, a NuGet id with a capital, a crate
+named with `_`, a scoped npm package the service percent-encodes.
+
+With two entries `vendor --check` exits 1 over the one nothing wires
+and names a remedy that changes nothing. On Composer the next
+`scan --mode vendored --prune` reverted the first entry, put the
+registry entry back in composer.lock, removed the directory both
+copies were in, printed "Patched 1 package" and exited 0. On npm,
+and on Composer after a newer patch, `rollback` failed.
+
+The eject now files a record under the purl its patch names, as the
+gem branch already did, when that purl names the pinned release.
+The vendored write replaces an entry of the package under another
+spelling of its purl, and for PyPI an entry under the release with
+no artifact named, as it already replaced a gem's entry under
+another patch's purl: the pre-vendor originals carry forward, the
+entry leaves the ledger and its patch uuid's directory is swept
+once no entry names that uuid. So a project ejected before this
+change is back to one entry at its next vendored write. The eject's
+telemetry finds a patch under the purl its events now carry.
+
+Refs #2822, #2828.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/src/commands/vendor.rs   | 236 +++++++++++++++---
+ 1 file changed, 202 insertions(+), 34 deletions(-)
+
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index a310f14..2b5b50e 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -2355,7 +2355,7 @@ async fn run_eject(
+ ) -> i32 {
+     let common = &args.common;
+     // The pins' patches, for the run's telemetry.
+-    let eject_uuids = pin_uuids(&pins);
++    let mut eject_uuids = pin_uuids(&pins);
+     // A ledger git would not commit refuses before anything is fetched or
+     // restored, so the project stays hosted (#1638).
+     let purls: Vec<String> = pins.iter().map(|pin| pin.purl.clone()).collect();
+@@ -2421,7 +2421,14 @@ async fn run_eject(
+ 
+     // One view per distinct uuid, fetched concurrently and consumed in pin
+     // order; only their records are needed to verify the artifacts.
+-    let mut gem_anchors = HashMap::new();
++    //
++    // A record is filed under the purl its patch names, as a vendored scan
++    // files it: the lock can spell the release another way (a Composer
++    // version unpadded, a PyPI release with no artifact, a NuGet id or a
++    // crate name folded), and a ledger entry under the lock's spelling is
++    // one the next vendored scan would not replace. `anchors` maps each
++    // pin to the purl its record is filed under.
++    let mut anchors: HashMap<&str, String> = HashMap::new();
+     let mut records: HashMap<String, PatchRecord> = HashMap::new();
+     let mut fetch_failures: Vec<(String, String)> = Vec::new();
+     let mut views = std::pin::pin!(ordered_concurrent(
+@@ -2451,7 +2458,10 @@ async fn run_eject(
+                         ));
+                         continue;
+                     }
+-                    gem_anchors.insert(pin.purl.as_str(), purl.clone());
++                    anchors.insert(pin.purl.as_str(), purl.clone());
++                    records.insert(purl, record);
++                } else if names_the_pinned_release(&purl, &pin.purl) {
++                    anchors.insert(pin.purl.as_str(), purl.clone());
+                     records.insert(purl, record);
+                 } else {
+                     records.insert(pin.purl.clone(), record);
+@@ -2468,6 +2478,16 @@ async fn run_eject(
+         }
+     }
+ 
++    // The vendored apply's events name a package by the purl its record
++    // is filed under: the run's telemetry finds the patch there too.
++    for pin in &pins {
++        if let Some(filed) = anchors.get(pin.purl.as_str()) {
++            eject_uuids
++                .entry(filed.clone())
++                .or_insert_with(|| pin.uuid.clone());
++        }
++    }
++
+     // A gem the lock names as platform gems is pinned through the registry
+     // of its fix's source patch, the one uuid the lock holds, while each
+     // platform gem has a patch of its own: the eject vendors those with it.
+@@ -2478,7 +2498,7 @@ async fn run_eject(
+         .iter()
+         .filter(|pin| {
+             Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
+-                && gem_anchors.contains_key(pin.purl.as_str())
++                && anchors.contains_key(pin.purl.as_str())
+         })
+         .collect();
+     let gem_lock = {
+@@ -2493,13 +2513,13 @@ async fn run_eject(
+     let mut siblings: Vec<socket_patch_core::api::types::PatchSearchResult> = Vec::new();
+     {
+         let mut found = std::pin::pin!(ordered_concurrent(gem_pins.iter(), at_once, |pin| {
+-            let (client, gem_lock, gem_anchors) = (&client, &gem_lock, &gem_anchors);
++            let (client, gem_lock, anchors) = (&client, &gem_lock, &anchors);
+             async move {
+                 socket_patch_core::hosted::gem_fixes::fix_siblings_in(
+                     gem_lock,
+                     client,
+                     use_public_proxy,
+-                    &gem_anchors[pin.purl.as_str()],
++                    &anchors[pin.purl.as_str()],
+                     &pin.uuid,
+                 )
+                 .await
+@@ -2623,7 +2643,7 @@ async fn run_eject(
+         let lead = eject_groups
+             .get(&pin.purl)
+             .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
+-            .or_else(|| gem_anchors.get(pin.purl.as_str()))
++            .or_else(|| anchors.get(pin.purl.as_str()))
+             .unwrap_or(&pin.purl);
+         if let Some((code, detail)) = takeover_dry_refusal(
+             &plan,
+@@ -2882,9 +2902,13 @@ async fn run_eject(
+                 .iter()
+                 .map(|p| p.purl.as_str())
+                 .filter(|purl| {
+-                    ledger
+-                        .as_ref()
+-                        .is_none_or(|l| lookup_entry(&l.entries, purl).is_none())
++                    // Under the purl the record was filed under, or the
++                    // pin's own.
++                    let filed = anchors.get(purl).map_or(*purl, String::as_str);
++                    ledger.as_ref().is_none_or(|l| {
++                        lookup_entry(&l.entries, filed).is_none()
++                            && lookup_entry(&l.entries, purl).is_none()
++                    })
+                 })
+                 .collect();
+             if !missing.is_empty() {
+@@ -3395,16 +3419,18 @@ async fn record_vendor_entry(
+     // must still undo every surface any earlier vendoring touched. See
+     // [`vendor::carry_forward_wiring`].
+     //
+-    // A gem has one entry, under the patch it was vendored through, and
+-    // that patch can change purl: a gem vendored as platform gems through
+-    // the patch of a platform that has since left the lock goes on through
+-    // another platform's (#2435). An entry of the gem under another purl
+-    // is one this entry replaces, exactly as an entry under this purl is:
+-    // its originals carry forward (an entry holds the pre-vendor original
+-    // of a fragment only when its own run found it unwired, so whichever
+-    // has one has the true one), it leaves the ledger and its copy is
+-    // swept.
+-    let replaced = replaced_gem_entries(&state.entries, &candidate, &entry);
++    // A package has one entry, and the purl it is filed under can change:
++    // a gem vendored as platform gems through the patch of a platform that
++    // has since left the lock goes on through another platform's (#2435),
++    // and an entry the eject of an earlier release filed is under the
++    // lock's spelling of the purl, not the patch's (#2822, #2828). An entry
++    // of the package under another purl is one this entry replaces,
++    // exactly as an entry under this purl is: its originals carry forward
++    // (an entry holds the pre-vendor original of a fragment only when its
++    // own run found it unwired, so whichever has one has the true one), it
++    // leaves the ledger, and the directory of its patch uuid is swept
++    // unless an entry still names that uuid.
++    let replaced = replaced_entries(&state.entries, &candidate, &entry);
+     let prevs: Vec<VendorEntry> = std::iter::once(&candidate)
+         .chain(&replaced)
+         .filter_map(|key| state.entries.get(key).cloned())
+@@ -3444,24 +3470,44 @@ async fn record_vendor_entry(
+     (false, stale)
+ }
+ 
+-/// The keys of the ledger's other entries of the gem `entry` vendors under
+-/// `candidate` (sorted; none for another ecosystem): a project holds one
+-/// copy of a gem, so an entry of it under another patch's purl is one
+-/// `entry` replaces.
+-fn replaced_gem_entries(
++/// The keys of the ledger's other entries that `entry`, vendored under
++/// `candidate`, replaces (sorted). A project holds one copy of a package
++/// release, so each is an entry of that copy under another purl:
++///
++/// - an entry filed under another spelling of `candidate`
++///   ([`PurlKey::qualified`]): `pkg:nuget/newtonsoft.json@13.0.3` for
++///   `pkg:nuget/Newtonsoft.Json@13.0.3`, `pkg:composer/psr/log@3.0.2` for
++///   `…@3.0.2.0`, `pkg:cargo/lazy-static@1.4.0` for `…/lazy_static@1.4.0`;
++/// - for PyPI, an entry filed under the release with no artifact named
++///   (`pkg:pypi/six@1.16.0`, or `…@1.16` as a lock can spell it), where a
++///   patch record names one (`?artifact_id=`);
++/// - for a gem, every other entry of the gem release, whichever patch's
++///   purl it is under.
++///
++/// The first two are what the hosted → vendored eject filed before it
++/// took the purl of the patch record: the purl as the lock spells it.
++fn replaced_entries(
+     ledger: &HashMap<String, VendorEntry>,
+     candidate: &str,
+     entry: &VendorEntry,
+ ) -> Vec<String> {
+-    if entry.ecosystem != "gem" {
+-        return Vec::new();
+-    }
++    let gem = entry.ecosystem == "gem";
++    let pypi = Ecosystem::from_purl(candidate) == Some(Ecosystem::Pypi);
++    let variant = PurlKey::qualified(candidate);
+     let mut keys: Vec<String> = ledger
+         .iter()
+         .filter(|(key, prev)| {
+-            key.as_str() != candidate
+-                && prev.ecosystem == "gem"
+-                && PurlKey::same(&prev.base_purl, &entry.base_purl)
++            let key = key.as_str();
++            if key == candidate || prev.ecosystem != entry.ecosystem {
++                return false;
++            }
++            if gem {
++                return PurlKey::same(&prev.base_purl, &entry.base_purl);
++            }
++            PurlKey::qualified(key) == variant
++                || (pypi
++                    && strip_purl_qualifiers(key) == key
++                    && names_the_pinned_release(candidate, key))
+         })
+         .map(|(key, _)| key.clone())
+         .collect();
+@@ -3469,6 +3515,14 @@ fn replaced_gem_entries(
+     keys
+ }
+ 
++/// Whether `patch_purl`, the purl a patch record names, is the release
++/// `lock_purl` names as a lockfile spells it: the same release under
++/// [`PurlKey`], or for PyPI under PEP 440 equality (`1.16` and `1.16.0`).
++fn names_the_pinned_release(patch_purl: &str, lock_purl: &str) -> bool {
++    PurlKey::same(patch_purl, lock_purl)
++        || socket_patch_core::utils::purl_key::pypi_same_release(patch_purl, lock_purl)
++}
++
+ /// Re-vendor under a newer patch uuid: the old uuid's dir is an orphan now —
+ /// the wiring and ledger both point at the new uuid — unless another entry
+ /// still shares it (the same `(eco, uuid)` ownership test as `--revert`'s
+@@ -3794,7 +3848,7 @@ impl GemUnits {
+     /// (`ledger`) keeps the lead it has while that patch is still one of
+     /// them, so its directory does not move. Once it is not (its platform
+     /// left the lock), the gem is vendored through its new lead and the
+-    /// entry of the old one is replaced ([`replaced_gem_entries`]).
++    /// entry of the old one is replaced ([`replaced_entries`]).
+     async fn of(
+         cwd: &Path,
+         variant_groups: &mut HashMap<String, Vec<String>>,
+@@ -9457,7 +9511,7 @@ mod revert_dispatch_tests {
+         .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
+         .collect();
+         let replaced =
+-            |eco: &str, purl: &str| replaced_gem_entries(&ledger, purl, &entry_for(eco, purl));
++            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
+         assert_eq!(
+             replaced("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
+             [gnu, musl]
+@@ -9466,7 +9520,121 @@ mod revert_dispatch_tests {
+         let none: [&str; 0] = [];
+         assert_eq!(replaced("gem", "pkg:gem/ffi@1.17.5?platform=ruby"), none);
+         assert_eq!(replaced("gem", "pkg:gem/rack@3.1.16?platform=ruby"), none);
+-        assert_eq!(replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"), none);
++        // Another ecosystem's entry replaces no gem's: only the entry of
++        // its own release (the next test).
++        assert_eq!(
++            replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"),
++            ["pkg:pypi/ffi@1.17.4"]
++        );
++    }
++
++    /// #2822, #2828: an entry filed under another spelling of the purl is
++    /// one the new entry replaces, and so is the entry the eject filed
++    /// for a PyPI release, under the purl with no artifact. Another
++    /// artifact, classifier, version or package is not.
++    #[test]
++    fn an_entry_replaces_the_entry_of_its_package_under_another_spelling() {
++        let wheel = "pkg:pypi/idna@3.7?artifact_id=py3-none-any-whl";
++        let ledger: HashMap<String, VendorEntry> = [
++            ("nuget", "pkg:nuget/newtonsoft.json@13.0.3"),
++            ("composer", "pkg:composer/psr/log@3.0.2"),
++            ("cargo", "pkg:cargo/lazy-static@1.4.0"),
++            ("npm", "pkg:npm/@scope/x@1.0.0"),
++            ("pypi", "pkg:pypi/six@1.16.0"),
++            ("pypi", wheel),
++            ("maven", "pkg:maven/org.example/lib@2.1"),
++        ]
++        .into_iter()
++        .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
++        .collect();
++        let replaced =
++            |eco: &str, purl: &str| replaced_entries(&ledger, purl, &entry_for(eco, purl));
++        for (eco, candidate, filed) in [
++            (
++                "nuget",
++                "pkg:nuget/Newtonsoft.Json@13.0.3",
++                "pkg:nuget/newtonsoft.json@13.0.3",
++            ),
++            (
++                "composer",
++                "pkg:composer/psr/log@3.0.2.0",
++                "pkg:composer/psr/log@3.0.2",
++            ),
++            (
++                "composer",
++                "pkg:composer/psr/log@v3.0.2",
++                "pkg:composer/psr/log@3.0.2",
++            ),
++            (
++                "cargo",
++                "pkg:cargo/lazy_static@1.4.0",
++                "pkg:cargo/lazy-static@1.4.0",
++            ),
++            ("npm", "pkg:npm/%40scope/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
++            (
++                "pypi",
++                "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl",
++                "pkg:pypi/six@1.16.0",
++            ),
++            // The lock's spelling of the name and the version (PEP 503,
++            // PEP 440).
++            (
++                "pypi",
++                "pkg:pypi/Six@1.16?artifact_id=py2-py3-none-any-whl",
++                "pkg:pypi/six@1.16.0",
++            ),
++        ] {
++            assert_eq!(replaced(eco, candidate), [filed], "{candidate}");
++        }
++        let none: [&str; 0] = [];
++        for (eco, candidate) in [
++            // Its own key.
++            ("nuget", "pkg:nuget/newtonsoft.json@13.0.3"),
++            // Another artifact of the release, and the release with no
++            // artifact named, beside an entry that names one.
++            ("pypi", "pkg:pypi/idna@3.7?artifact_id=tar-gz"),
++            ("pypi", "pkg:pypi/idna@3.7"),
++            // A Maven classifier is another artifact of the release.
++            ("maven", "pkg:maven/org.example/lib@2.1?classifier=tests"),
++            // Another release, another package, another ecosystem.
++            ("cargo", "pkg:cargo/lazy_static@1.5.0"),
++            ("composer", "pkg:composer/psr/log@3.0.3.0"),
++            ("npm", "pkg:npm/@scope/y@1.0.0"),
++            ("gem", "pkg:gem/six@1.16.0?platform=ruby"),
++        ] {
++            assert_eq!(replaced(eco, candidate), none, "{candidate}");
++        }
++        // The entry of a re-vendored package under its own key is found
++        // by that key, not here.
++        assert_eq!(replaced("pypi", wheel), none);
++    }
++
++    /// The purl a patch record names is its hosted pin's release under
++    /// every spelling a lock or the service uses, and no other release.
++    #[test]
++    fn a_record_names_its_pins_release_under_another_spelling() {
++        for (patch, pin) in [
++            ("pkg:cargo/lazy_static@1.4.0", "pkg:cargo/lazy-static@1.4.0"),
++            ("pkg:composer/psr/log@3.0.2.0", "pkg:composer/psr/log@3.0.2"),
++            (
++                "pkg:nuget/Newtonsoft.Json@13.0.3",
++                "pkg:nuget/newtonsoft.json@13.0.3",
++            ),
++            ("pkg:npm/%40scope/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
++            (
++                "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl",
++                "pkg:pypi/six@1.16",
++            ),
++        ] {
++            assert!(names_the_pinned_release(patch, pin), "{patch} / {pin}");
++        }
++        for (patch, pin) in [
++            ("pkg:cargo/lazy_static@1.5.0", "pkg:cargo/lazy-static@1.4.0"),
++            ("pkg:pypi/six@1.17.0", "pkg:pypi/six@1.16"),
++            ("pkg:npm/x@1.0.0", "pkg:npm/@scope/x@1.0.0"),
++        ] {
++            assert!(!names_the_pinned_release(patch, pin), "{patch} / {pin}");
++        }
+     }
+ 
+     /// [`Discovery::vendor_entry_in_use`]'s fail-safe arm: with no file of
+-- 
+2.43.0
+
+
+From 2bc06d4ecb2797d0dc5d70290750388c358d61ab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 21:32:20 +0000
+Subject: [PATCH 2/2] Cover a patch update and a prune after an eject
+
+Each test moves a hosted pin into the repository with
+`socket-patch vendor`, the service naming the package another way
+than the lock does, and then runs what a project runs next:
+
+- Composer, a release named padded: `scan --mode vendored --prune`
+  keeps the lock on the vendored copy, and after a newer patch
+  `rollback` restores the registry entry byte for byte;
+- PyPI on uv, Poetry and requirements.txt, a record that names its
+  artifact: a newer patch leaves one entry and `rollback` restores
+  every lock file byte for byte;
+- npm, a scoped package served percent-encoded: a newer patch
+  leaves one entry and `rollback` restores the registry entry.
+
+Each runs twice: on the ledger this release's eject writes, and on
+the ledger an earlier release's eject wrote, under the lock's
+spelling. The second is rebuilt from the first by renaming what the
+earlier eject spelled differently; the result was compared with a
+ledger, lock and vendor tree written by a build of the commit
+before, and is the same but for the timestamp.
+
+Composer's API mock takes the patch it serves, so two patches can
+share one server.
+
+Refs #2822, #2828.
+
+Assisted-by: Claude Code
+---
+ .../tests/mode_migration_composer.rs          | 252 ++++++++++++++++--
+ .../tests/mode_migration_pypi.rs              | 220 +++++++++++++++
+ crates/socket-patch-cli/tests/vendor_eject.rs | 227 +++++++++++++++-
+ 3 files changed, 678 insertions(+), 21 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/mode_migration_composer.rs b/crates/socket-patch-cli/tests/mode_migration_composer.rs
+index 3589bb9..1112810 100644
+--- a/crates/socket-patch-cli/tests/mode_migration_composer.rs
++++ b/crates/socket-patch-cli/tests/mode_migration_composer.rs
+@@ -124,16 +124,50 @@ fn hosted_url(server: &MockServer) -> String {
+ /// The patch API (discovery, view, the hosted grant) and packagist's p2
+ /// metadata for psr/log, which hosted `rollback` restores the entry from.
+ async fn mount_api(server: &MockServer) {
++    mount_patch(server, UUID, PURL, PATCHED, 5).await;
++}
++
++/// The view of patch `uuid`, whose record names the release `record_purl`
++/// and whose patched `FILE` is `patched`.
++fn patch_view(uuid: &str, record_purl: &str, patched: &[u8]) -> Value {
++    json!({
++        "uuid": uuid,
++        "purl": record_purl,
++        "publishedAt": "2026-01-01T00:00:00Z",
++        "files": {
++            format!("package/{FILE}"): {
++                "beforeHash": compute_git_sha256_from_bytes(ORIGINAL),
++                "afterHash": compute_git_sha256_from_bytes(patched),
++                "blobContent": base64::engine::general_purpose::STANDARD.encode(patched),
++            }
++        },
++        "vulnerabilities": {},
++        "description": "x", "license": "MIT", "tier": "free"
++    })
++}
++
++/// [`mount_api`] for patch `uuid`, every record of it naming the release
++/// `record_purl`. Discovery answers the purl the crawler asked about, as
++/// the service does. Of two patches mounted on one server, discovery
++/// answers the one with the lower `priority`.
++async fn mount_patch(
++    server: &MockServer,
++    uuid: &str,
++    record_purl: &str,
++    patched: &[u8],
++    priority: u8,
++) {
+     let url = hosted_url(server);
+     Mock::given(method("POST"))
+         .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+             "packages": [{ "purl": PURL, "patches": [{
+-                "uuid": UUID, "purl": PURL, "tier": "free", "cveIds": [], "ghsaIds": [],
++                "uuid": uuid, "purl": record_purl, "tier": "free", "cveIds": [], "ghsaIds": [],
+                 "severity": "high", "title": "composer takeover fixture"
+             }]}],
+             "canAccessPaidPatches": false,
+         })))
++        .with_priority(priority)
+         .mount(server)
+         .await;
+     Mock::given(method("GET"))
+@@ -142,37 +176,28 @@ async fn mount_api(server: &MockServer) {
+         )))
+         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+             "patches": [{
+-                "uuid": UUID, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
++                "uuid": uuid, "purl": record_purl, "publishedAt": "2026-01-01T00:00:00Z",
+                 "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
+             }],
+             "canAccessPaidPatches": false,
+         })))
++        .with_priority(priority)
+         .mount(server)
+         .await;
+-    let view = json!({
+-        "uuid": UUID,
+-        "purl": PURL,
+-        "publishedAt": "2026-01-01T00:00:00Z",
+-        "files": {
+-            format!("package/{FILE}"): {
+-                "beforeHash": compute_git_sha256_from_bytes(ORIGINAL),
+-                "afterHash": compute_git_sha256_from_bytes(PATCHED),
+-                "blobContent": base64::engine::general_purpose::STANDARD.encode(PATCHED),
+-            }
+-        },
+-        "vulnerabilities": {},
+-        "description": "x", "license": "MIT", "tier": "free"
+-    });
+     Mock::given(method("GET"))
+-        .and(path(format!("/v0/orgs/{ORG}/patches/view/{UUID}")))
+-        .respond_with(ResponseTemplate::new(200).set_body_json(view))
++        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(patch_view(
++            uuid,
++            record_purl,
++            patched,
++        )))
+         .mount(server)
+         .await;
+     Mock::given(method("POST"))
+         .and(path(format!("/v0/orgs/{ORG}/patches/package")))
+         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+-            "results": { UUID: {
+-                "status": "granted", "url": url, "purl": PURL,
++            "results": { uuid: {
++                "status": "granted", "url": url, "purl": record_purl,
+                 "artifacts": [{ "kind": "tarball", "url": url,
+                                 "integrity": { "sha1": SHA1 } }],
+                 "registryOverride": null
+@@ -359,3 +384,190 @@ async fn scan_hosted_leaves_a_vendored_entry_without_a_ledger_alone() {
+         "the vendored entry is left byte-identical"
+     );
+ }
++
++// ── The eject, then a vendored scan (#2822, #2828) ────────────────────
++
++/// The release as the patch service names it, in Composer's padded form;
++/// `composer.lock` says `3.0.2`.
++const PADDED: &str = "pkg:composer/psr/log@3.0.2.0";
++const UUID_NEWER: &str = "bbbbbbbb-2222-4222-8222-222222222222";
++const PATCHED_NEWER: &[u8] =
++    b"<?php\nnamespace Psr\\Log;\ninterface LoggerInterface {}\n// SOCKET-PATCH-NEWER\n";
++
++/// `scan --mode vendored`, with `more` flags.
++fn scan_vendored_args<'a>(uri: &'a str, more: &[&'a str]) -> Vec<&'a str> {
++    let mut args = vec!["scan", "--mode", "vendored", "--vendor-url", uri];
++    args.extend(more);
++    args.extend(api_args(uri));
++    args
++}
++
++/// A hosted psr/log project that `socket-patch vendor` has moved into the
++/// repository (the eject), with the service naming the release [`PADDED`].
++async fn ejected_project(server: &MockServer, base: &Path) -> std::path::PathBuf {
++    let root = base.join("proj");
++    write_project(&root);
++    mount_patch(server, UUID, PADDED, PATCHED, 5).await;
++    let uri = server.uri();
++    let (code, env) = run_json(&root, &scan_hosted_args(&uri), server);
++    assert_eq!(code, 0, "hosted scan: {env:#}");
++    let hosted = std::fs::read_to_string(root.join("composer.lock")).unwrap();
++    assert!(
++        hosted.contains(&hosted_url(server)),
++        "hosted first:\n{hosted}"
++    );
++    // The service's prebuilt artifact of the patch, which the eject vendors.
++    prebuilt_common::mount_view(server, &patch_view(UUID, PADDED, PATCHED), None).await;
++    let mut eject = vec!["vendor"];
++    eject.extend(api_args(&uri));
++    let (code, env) = run_json(&root, &eject, server);
++    assert_eq!(code, 0, "the eject: {env:#}");
++    root
++}
++
++/// Rewrite an ejected project into what the eject left before it filed a
++/// record under the purl its patch names: the ledger entry, the vendored
++/// copy and the lock's path, all under the lock's spelling of the release.
++/// Projects ejected by an earlier release hold this state.
++fn as_ejected_by_an_earlier_release(root: &Path) {
++    let copies = root.join(format!(".socket/vendor/composer/{UUID}/psr"));
++    std::fs::rename(copies.join("log@3.0.2.0"), copies.join("log@3.0.2")).unwrap();
++    for rel in [".socket/vendor/state.json", "composer.lock"] {
++        let text = std::fs::read_to_string(root.join(rel)).unwrap();
++        assert!(text.contains("psr/log@3.0.2.0"), "{rel}:\n{text}");
++        std::fs::write(
++            root.join(rel),
++            text.replace("psr/log@3.0.2.0", "psr/log@3.0.2"),
++        )
++        .unwrap();
++    }
++    assert_eq!(ledger(root), [(PURL.to_string(), UUID.to_string())]);
++}
++
++/// `(key, patch uuid)` of every vendor ledger entry, sorted.
++fn ledger(root: &Path) -> Vec<(String, String)> {
++    let Ok(bytes) = std::fs::read(root.join(".socket/vendor/state.json")) else {
++        return Vec::new();
++    };
++    let state: Value = serde_json::from_slice(&bytes).unwrap();
++    let mut entries: Vec<(String, String)> = state["entries"]
++        .as_object()
++        .into_iter()
++        .flatten()
++        .map(|(key, entry)| (key.clone(), entry["uuid"].as_str().unwrap().to_string()))
++        .collect();
++    entries.sort();
++    entries
++}
++
++/// The project holds psr/log vendored at patch `uuid`, once: one ledger
++/// entry, a lock entry that installs the committed copy holding `patched`,
++/// and a `vendor --check` that passes.
++fn assert_vendored_once(root: &Path, server: &MockServer, uuid: &str, patched: &[u8], tag: &str) {
++    let entries = ledger(root);
++    assert_eq!(
++        entries
++            .iter()
++            .map(|(_, uuid)| uuid.as_str())
++            .collect::<Vec<_>>(),
++        [uuid],
++        "{tag}: one ledger entry, of this patch: {entries:?}"
++    );
++    let text = std::fs::read_to_string(root.join("composer.lock")).unwrap();
++    let lock: Value = serde_json::from_str(&text).unwrap();
++    let dist = lock["packages"][0]["dist"]["url"].as_str().unwrap();
++    assert!(
++        dist.starts_with(&format!(".socket/vendor/composer/{uuid}/")),
++        "{tag}: composer.lock installs the vendored copy:\n{text}"
++    );
++    assert_eq!(
++        std::fs::read(root.join(dist).join(FILE)).ok().as_deref(),
++        Some(patched),
++        "{tag}: the copy composer.lock installs holds the patch"
++    );
++    let mut check = vec!["vendor", "--check"];
++    let uri = server.uri();
++    check.extend(api_args(&uri));
++    let (code, env) = run_json(root, &check, server);
++    assert_eq!(code, 0, "{tag}: vendor --check: {env:#}");
++}
++
++/// #2828: the eject filed its ledger entry under the lock's spelling of
++/// the release (`3.0.2`), and the next vendored scan vendored the package
++/// again under the patch's (`3.0.2.0`), beside it. The scan's `--prune`
++/// then reverted the first entry: it put the registry entry back in
++/// `composer.lock` and removed the directory both copies were in, while
++/// the run printed "Patched 1 package" and exited 0.
++#[tokio::test]
++async fn a_prune_after_the_eject_keeps_a_padded_release_vendored() {
++    for (tag, earlier) in [
++        ("ejected now", false),
++        ("ejected by an earlier release", true),
++    ] {
++        let server = MockServer::start().await;
++        let tmp = tempfile::tempdir().unwrap();
++        let root = ejected_project(&server, tmp.path()).await;
++        if earlier {
++            as_ejected_by_an_earlier_release(&root);
++        }
++        assert_vendored_once(&root, &server, UUID, PATCHED, tag);
++
++        let uri = server.uri();
++        let (code, env) = run_json(&root, &scan_vendored_args(&uri, &["--prune"]), &server);
++        assert_eq!(code, 0, "{tag}: scan --mode vendored --prune: {env:#}");
++        assert_vendored_once(&root, &server, UUID, PATCHED, tag);
++        assert!(
++            !env.to_string().contains("vendor_reverted"),
++            "{tag}: the prune reverts nothing: {env:#}"
++        );
++    }
++}
++
++/// #2828: a newer patch after the eject left two ledger entries, the
++/// eject's and the scan's, and every undo then failed: only the eject's
++/// entry held the registry `dist` to put back, and the first failed undo
++/// dropped it.
++#[tokio::test]
++async fn a_newer_patch_after_the_eject_replaces_its_entry_and_rollback_restores_the_lock() {
++    for (tag, earlier) in [
++        ("ejected now", false),
++        ("ejected by an earlier release", true),
++    ] {
++        let server = MockServer::start().await;
++        let tmp = tempfile::tempdir().unwrap();
++        let root = ejected_project(&server, tmp.path()).await;
++        if earlier {
++            as_ejected_by_an_earlier_release(&root);
++        }
++
++        mount_patch(&server, UUID_NEWER, PADDED, PATCHED_NEWER, 1).await;
++        let newer = patch_view(UUID_NEWER, PADDED, PATCHED_NEWER);
++        prebuilt_common::mount_view(&server, &newer, None).await;
++        let uri = server.uri();
++        let (code, env) = run_json(&root, &scan_vendored_args(&uri, &[]), &server);
++        assert_eq!(
++            code, 0,
++            "{tag}: scan --mode vendored at the newer patch: {env:#}"
++        );
++        assert_vendored_once(&root, &server, UUID_NEWER, PATCHED_NEWER, tag);
++        assert!(
++            !root
++                .join(format!(".socket/vendor/composer/{UUID}"))
++                .exists(),
++            "{tag}: the first patch's copy is swept"
++        );
++
++        let (code, env) = run_json(
++            &root,
++            &["rollback", "--yes", "--patch-server-url", &uri],
++            &server,
++        );
++        assert_eq!(code, 0, "{tag}: rollback: {env:#}");
++        assert_eq!(
++            std::fs::read_to_string(root.join("composer.lock")).unwrap(),
++            original_lock(),
++            "{tag}: rollback restores the registry entry byte for byte"
++        );
++        assert_eq!(ledger(&root), [], "{tag}: no ledger entry is left");
++    }
++}
+diff --git a/crates/socket-patch-cli/tests/mode_migration_pypi.rs b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+index 93137f2..46ab8d7 100644
+--- a/crates/socket-patch-cli/tests/mode_migration_pypi.rs
++++ b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+@@ -1318,6 +1318,226 @@ async fn hosted_to_vendored_ejects_the_hosted_pin_over_a_hosted_venv() {
+     }
+ }
+ 
++/// six's patch record as the service names it: a PyPI record's purl names
++/// the artifact its patch was made from. A lock names the release, [`PURL`].
++const QUALIFIED: &str = "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl";
++
++/// Discovery answering patch `uuid` for six under the release's purl, and
++/// the record of `uuid` under [`QUALIFIED`]. It outranks the discovery of
++/// [`mount_hosted_api`] and the records of `prebuilt_common::mount_project`.
++async fn mount_qualified_patch(server: &MockServer, uuid: &str, patched: &[u8]) {
++    use base64::Engine as _;
++    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "packages": [{ "purl": PURL, "patches": [{
++                "uuid": uuid, "purl": PURL, "tier": "free", "cveIds": [], "ghsaIds": [],
++                "severity": "high", "title": "pypi eject fixture"
++            }]}],
++            "canAccessPaidPatches": false,
++        })))
++        .with_priority(2)
++        .mount(server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.+$"
++        )))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "patches": [{
++                "uuid": uuid, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
++                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .with_priority(2)
++        .mount(server)
++        .await;
++    for view in [
++        format!("/v0/orgs/{ORG}/patches/view/{uuid}"),
++        format!("/patch/view/{uuid}"),
++    ] {
++        Mock::given(method("GET"))
++            .and(path(view))
++            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++                "uuid": uuid,
++                "purl": QUALIFIED,
++                "publishedAt": "2026-01-01T00:00:00Z",
++                "files": { "six.py": {
++                    "beforeHash": compute_git_sha256_from_bytes(ORIG),
++                    "afterHash": compute_git_sha256_from_bytes(patched),
++                    "blobContent": encode(patched),
++                    "beforeBlobContent": encode(ORIG),
++                }},
++                "vulnerabilities": {},
++                "description": "pypi eject fixture",
++                "license": "MIT",
++                "tier": "free"
++            })))
++            .with_priority(2)
++            .mount(server)
++            .await;
++    }
++}
++
++/// Serve the prebuilt artifact of patch `uuid` (patched `six.py`:
++/// `patched`) from `server`, leaving the project with no agent manifest:
++/// a hosted or vendored project holds none.
++async fn mount_prebuilt(server: &MockServer, root: &Path, uuid: &str, patched: &[u8]) {
++    stage_manifest_with(root, uuid, patched);
++    prebuilt_common::mount_project(server, root).await;
++    std::fs::remove_file(root.join(".socket/manifest.json")).unwrap();
++    std::fs::remove_dir_all(root.join(".socket/blobs")).unwrap();
++    // A hosted project has no `.socket/` at all.
++    let _ = std::fs::remove_dir(root.join(".socket"));
++}
++
++/// `(key, patch uuid)` of every vendor ledger entry, sorted.
++fn vendor_ledger(root: &Path) -> Vec<(String, String)> {
++    let Ok(bytes) = std::fs::read(root.join(".socket/vendor/state.json")) else {
++        return Vec::new();
++    };
++    let state: Value = serde_json::from_slice(&bytes).unwrap();
++    let mut entries: Vec<(String, String)> = state["entries"]
++        .as_object()
++        .into_iter()
++        .flatten()
++        .map(|(key, entry)| (key.clone(), entry["uuid"].as_str().unwrap().to_string()))
++        .collect();
++    entries.sort();
++    entries
++}
++
++/// #2828: the eject filed six under the release's purl, as the lock names
++/// it, and the next patch update filed it again under the purl the patch
++/// record names ([`QUALIFIED`]), beside the first entry. `vendor --check`
++/// failed from then on, over an entry nothing wires any more, and no
++/// remedy it named changed that. The update replaces the eject's entry,
++/// whether this release filed it or an earlier one did, and `rollback`
++/// still restores the registry lock.
++#[tokio::test]
++async fn a_newer_patch_after_the_eject_replaces_the_ejects_entry() {
++    let lanes: [(&str, StageFn); 3] = [
++        ("uv", stage_uv_with_sibling),
++        ("poetry", stage_poetry),
++        ("requirements", stage_requirements),
++    ];
++    for (lane, stage) in lanes {
++        for earlier in [true, false] {
++            let tag = format!(
++                "{lane}, ejected {}",
++                if earlier {
++                    "by an earlier release"
++                } else {
++                    "now"
++                }
++            );
++            let (_tmp, root) = project();
++            let files = stage(&root);
++            let originals: Vec<Vec<u8>> = files
++                .iter()
++                .map(|f| std::fs::read(root.join(f)).unwrap())
++                .collect();
++            let venv = root.join("../hosted-venv");
++            let venv_var = ("VIRTUAL_ENV", venv.to_str().unwrap());
++
++            // Hosted at A, installed, then ejected.
++            let server = MockServer::start().await;
++            let uri = server.uri();
++            mount_hosted_api(&server, true).await;
++            let (code, env) = hosted_scan(&root, &server);
++            assert_eq!(code, 0, "{tag}: hosted scan at A: {env:#}");
++            venv_installed_from_patch_a(&venv);
++            mount_prebuilt(&server, &root, UUID, PATCHED).await;
++            mount_qualified_patch(&server, UUID, PATCHED).await;
++            mount_pypi_json(&server).await;
++            let pypi = format!("{uri}/pypi");
++            let extra = [venv_var, ("SOCKET_PYPI_JSON_API", pypi.as_str())];
++            let mut eject = vec!["vendor", "--yes", "--patch-server-url", &uri];
++            eject.extend(["--vendor-url", &uri]);
++            eject.extend(api_args(&uri));
++            let (code, env) = run_cli(&root, &eject, &extra);
++            assert_eq!(code, 0, "{tag}: the eject: {env:#}");
++            if earlier {
++                // The ledger as the eject wrote it before it filed a record
++                // under the purl its patch names: under the lock's.
++                let path = root.join(".socket/vendor/state.json");
++                let mut state: Value =
++                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++                let entries = state["entries"].as_object_mut().unwrap();
++                if let Some(entry) = entries.remove(QUALIFIED) {
++                    entries.insert(PURL.to_string(), entry);
++                }
++                std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
++            }
++            let filed = if earlier { PURL } else { QUALIFIED };
++            assert_eq!(
++                vendor_ledger(&root),
++                [(filed.to_string(), UUID.to_string())],
++                "{tag}: the eject's entry"
++            );
++
++            // The service publishes B. Its prebuilt answers come from a
++            // second server, which holds A's record too.
++            let newer = MockServer::start().await;
++            let uri = newer.uri();
++            mount_prebuilt(&newer, &root, UUID_B, PATCHED_B).await;
++            mount_qualified_patch(&newer, UUID_B, PATCHED_B).await;
++            mount_qualified_patch(&newer, UUID, PATCHED).await;
++            mount_pypi_json(&newer).await;
++            let pypi = format!("{uri}/pypi");
++            let extra = [venv_var, ("SOCKET_PYPI_JSON_API", pypi.as_str())];
++            let service = [
++                "--patch-server-url",
++                uri.as_str(),
++                "--vendor-url",
++                uri.as_str(),
++            ];
++            let mut scan = vec!["scan", "--mode", "vendored", "--yes"];
++            scan.extend(service);
++            scan.extend(api_args(&uri));
++            let (code, env) = run_cli(&root, &scan, &extra);
++            assert_eq!(code, 0, "{tag}: scan --mode vendored at B: {env:#}");
++            assert_eq!(
++                vendor_ledger(&root),
++                [(QUALIFIED.to_string(), UUID_B.to_string())],
++                "{tag}: B's entry replaces the eject's"
++            );
++            let wired: String = files
++                .iter()
++                .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
++                .collect();
++            assert!(
++                wired.contains(&format!(".socket/vendor/pypi/{UUID_B}/")) && !wired.contains(UUID),
++                "{tag}: wired to B alone:\n{wired}"
++            );
++            assert!(
++                !root.join(format!(".socket/vendor/pypi/{UUID}")).exists(),
++                "{tag}: A's copy is swept"
++            );
++            let mut check = vec!["vendor", "--check"];
++            check.extend(service);
++            check.extend(api_args(&uri));
++            let (code, env) = run_cli(&root, &check, &extra);
++            assert_eq!(code, 0, "{tag}: vendor --check: {env:#}");
++
++            let mut rollback = vec!["rollback", "--yes"];
++            rollback.extend(service);
++            rollback.extend(api_args(&uri));
++            let (code, env) = run_cli(&root, &rollback, &extra);
++            assert_eq!(code, 0, "{tag}: rollback: {env:#}");
++            for (file, original) in files.iter().zip(&originals) {
++                assert_eq!(
++                    std::fs::read(root.join(file)).unwrap(),
++                    *original,
++                    "{tag}: rollback restores {file} byte for byte"
++                );
++            }
++        }
++    }
++}
++
+ const UV_LOCK: &str = r#"version = 1
+ revision = 2
+ requires-python = ">=3.9"
+diff --git a/crates/socket-patch-cli/tests/vendor_eject.rs b/crates/socket-patch-cli/tests/vendor_eject.rs
+index 6bc59d7..2d754e3 100644
+--- a/crates/socket-patch-cli/tests/vendor_eject.rs
++++ b/crates/socket-patch-cli/tests/vendor_eject.rs
+@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
+ use base64::Engine as _;
+ use serde_json::{json, Value};
+ use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+-use wiremock::matchers::{method, path};
++use wiremock::matchers::{method, path, path_regex};
+ use wiremock::{Mock, MockServer, ResponseTemplate};
+ 
+ const ORG: &str = "test-org";
+@@ -564,3 +564,228 @@ async fn no_manifest_and_no_hosted_pins_is_a_noop() {
+         "{stdout}"
+     );
+ }
++
++// ── The eject, then a newer patch (#2822, #2828) ──────────────────────
++
++const SCOPED: &str = "@socktest/scoped-pkg";
++/// [`SCOPED`] 1.0.0 as the patch service names it, percent-encoded.
++const SCOPED_SERVED: &str = "pkg:npm/%40socktest/scoped-pkg@1.0.0";
++/// [`SCOPED`] 1.0.0 as lockfile discovery names it.
++const SCOPED_LOCKED: &str = "pkg:npm/@socktest/scoped-pkg@1.0.0";
++const UUID_NEWER: &str = "bbbbbbbb-2222-4222-8222-222222222222";
++const PATCHED_NEWER: &[u8] = b"module.exports = () => 'patched again';\n";
++
++/// [`hosted_project`] for [`SCOPED`], with the registry's version document.
++async fn hosted_scoped_project() -> Project {
++    let server = MockServer::start().await;
++    let tmp = tempfile::tempdir().unwrap();
++    let project = Project { tmp, server };
++    let root = project.root();
++    std::fs::write(
++        root.join("package.json"),
++        format!(
++            r#"{{"name":"fixture","version":"1.0.0","private":true,"dependencies":{{"{SCOPED}":"1.0.0"}}}}"#
++        ),
++    )
++    .unwrap();
++    let pkg = root.join("node_modules").join(SCOPED);
++    std::fs::create_dir_all(&pkg).unwrap();
++    std::fs::write(
++        pkg.join("package.json"),
++        format!(r#"{{"name":"{SCOPED}","version":"1.0.0"}}"#),
++    )
++    .unwrap();
++    std::fs::write(pkg.join("index.js"), ORIG_INDEX).unwrap();
++    let uri = project.server.uri();
++    let lock = json!({
++        "name": "fixture",
++        "version": "1.0.0",
++        "lockfileVersion": 3,
++        "requires": true,
++        "packages": {
++            "": { "name": "fixture", "version": "1.0.0", "dependencies": { SCOPED: "1.0.0" } },
++            format!("node_modules/{SCOPED}"): {
++                "version": "1.0.0",
++                "resolved": format!(
++                    "{uri}/patch/npm/%40socktest/scoped-pkg/1.0.0/{GRANT}/{UUID}/scoped-pkg-1.0.0.tgz"
++                ),
++                "integrity": HOSTED_INTEGRITY,
++                "license": "MIT"
++            }
++        }
++    });
++    let mut bytes = serde_json::to_vec_pretty(&lock).unwrap();
++    bytes.push(b'\n');
++    std::fs::write(root.join("package-lock.json"), bytes).unwrap();
++    Mock::given(method("GET"))
++        .and(path_regex("^/@socktest(%2[fF]|/)scoped-pkg/1.0.0$"))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "name": SCOPED,
++            "version": "1.0.0",
++            "dist": {
++                "tarball": scoped_upstream_tarball(&project),
++                "integrity": UPSTREAM_INTEGRITY,
++                "shasum": "0000000000000000000000000000000000000000"
++            }
++        })))
++        .mount(&project.server)
++        .await;
++    project
++}
++
++fn scoped_upstream_tarball(p: &Project) -> String {
++    format!("{}/{SCOPED}/-/scoped-pkg-1.0.0.tgz", p.server.uri())
++}
++
++/// Patch `uuid` of [`SCOPED`] on the service, every record of it under
++/// [`SCOPED_SERVED`]: the record, its prebuilt artifact and discovery,
++/// which answers the purl the crawler asked about. Of two patches,
++/// discovery answers the one with the lower `priority`.
++async fn mount_scoped_patch(p: &Project, uuid: &str, patched: &[u8], priority: u8) {
++    let view = json!({
++        "uuid": uuid,
++        "purl": SCOPED_SERVED,
++        "publishedAt": "2026-01-01T00:00:00Z",
++        "files": {
++            "package/index.js": {
++                "beforeHash": compute_git_sha256_from_bytes(ORIG_INDEX),
++                "afterHash": compute_git_sha256_from_bytes(patched),
++                "blobContent": base64::engine::general_purpose::STANDARD.encode(patched)
++            }
++        },
++        "vulnerabilities": {},
++        "description": "eject fixture",
++        "license": "MIT",
++        "tier": "free"
++    });
++    prebuilt_common::mount_view(&p.server, &view, None).await;
++    Mock::given(method("GET"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(view))
++        .mount(&p.server)
++        .await;
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "packages": [{ "purl": SCOPED_LOCKED, "patches": [{
++                "uuid": uuid, "purl": SCOPED_SERVED, "tier": "free", "cveIds": [],
++                "ghsaIds": [], "severity": "high", "title": "eject fixture"
++            }]}],
++            "canAccessPaidPatches": false,
++        })))
++        .with_priority(priority)
++        .mount(&p.server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.+$"
++        )))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "patches": [{
++                "uuid": uuid, "purl": SCOPED_SERVED, "publishedAt": "2026-01-01T00:00:00Z",
++                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .with_priority(priority)
++        .mount(&p.server)
++        .await;
++}
++
++/// `(key, patch uuid)` of every vendor ledger entry, sorted.
++fn vendor_ledger(p: &Project) -> Vec<(String, String)> {
++    let Ok(bytes) = std::fs::read(p.root().join(".socket/vendor/state.json")) else {
++        return Vec::new();
++    };
++    let state: Value = serde_json::from_slice(&bytes).unwrap();
++    let mut entries: Vec<(String, String)> = state["entries"]
++        .as_object()
++        .into_iter()
++        .flatten()
++        .map(|(key, entry)| (key.clone(), entry["uuid"].as_str().unwrap().to_string()))
++        .collect();
++    entries.sort();
++    entries
++}
++
++/// #2828: the eject filed a scoped package under the purl as the lock
++/// spells it (`pkg:npm/@scope/…`), and the next patch update filed it
++/// again under the purl the patch record names (`pkg:npm/%40scope/…`),
++/// beside the first entry. `vendor --check` then failed over the entry
++/// nothing wires, and `rollback` refused both entries and restored
++/// nothing. The update replaces the eject's entry, whether this release
++/// filed it or an earlier one did, and `rollback` restores the registry
++/// entry.
++#[tokio::test]
++async fn a_newer_patch_after_the_eject_replaces_the_entry_of_a_scoped_package() {
++    for earlier in [true, false] {
++        let tag = if earlier {
++            "ejected by an earlier release"
++        } else {
++            "ejected now"
++        };
++        let p = hosted_scoped_project().await;
++        mount_scoped_patch(&p, UUID, PATCHED_INDEX, 5).await;
++        let (code, env) = p.run_json(&["vendor", "--yes"]);
++        assert_eq!(code, 0, "{tag}: the eject: {env:#}");
++        if earlier {
++            // The ledger as the eject wrote it before it filed a record
++            // under the purl its patch names: under the lock's.
++            let path = p.root().join(".socket/vendor/state.json");
++            let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++            let entries = state["entries"].as_object_mut().unwrap();
++            if let Some(mut entry) = entries.remove(SCOPED_SERVED) {
++                entry["basePurl"] = json!(SCOPED_LOCKED);
++                entries.insert(SCOPED_LOCKED.to_string(), entry);
++            }
++            std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
++        }
++        let filed = if earlier {
++            SCOPED_LOCKED
++        } else {
++            SCOPED_SERVED
++        };
++        assert_eq!(
++            vendor_ledger(&p),
++            [(filed.to_string(), UUID.to_string())],
++            "{tag}: the eject's entry"
++        );
++
++        mount_scoped_patch(&p, UUID_NEWER, PATCHED_NEWER, 1).await;
++        let (code, env) = p.run_json(&["scan", "--mode", "vendored", "--yes"]);
++        assert_eq!(
++            code, 0,
++            "{tag}: scan --mode vendored at the newer patch: {env:#}"
++        );
++        assert_eq!(
++            vendor_ledger(&p),
++            [(SCOPED_SERVED.to_string(), UUID_NEWER.to_string())],
++            "{tag}: the newer patch's entry replaces the eject's"
++        );
++        let entry = &p.lock()["packages"][format!("node_modules/{SCOPED}")];
++        assert_eq!(
++            entry["resolved"],
++            format!("file:.socket/vendor/npm/{UUID_NEWER}/{SCOPED}-1.0.0.tgz"),
++            "{tag}: the lock installs the newer patch"
++        );
++        assert!(
++            !p.root().join(format!(".socket/vendor/npm/{UUID}")).exists(),
++            "{tag}: the first patch's copy is swept"
++        );
++        let (code, env) = p.run_json(&["vendor", "--check"]);
++        assert_eq!(code, 0, "{tag}: vendor --check: {env:#}");
++
++        let (code, env) = p.run_json(&["rollback", "--yes"]);
++        assert_eq!(code, 0, "{tag}: rollback: {env:#}");
++        let entry = &p.lock()["packages"][format!("node_modules/{SCOPED}")];
++        assert_eq!(
++            (&entry["resolved"], &entry["integrity"]),
++            (
++                &json!(scoped_upstream_tarball(&p)),
++                &json!(UPSTREAM_INTEGRITY)
++            ),
++            "{tag}: rollback restores the registry entry"
++        );
++        assert_eq!(vendor_ledger(&p), [], "{tag}: no ledger entry is left");
++    }
++}
+-- 
+2.43.0
+
