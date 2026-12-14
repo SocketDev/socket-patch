@@ -23,8 +23,8 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 
 ## Backlog
 
-1. #2658 variants: `get --mode vendored` over an agent patch; a `cargo vendor` project; two index dirs; whether the ledger entry's embedded `record` alone is enough for a restore. Fixes are in #2665 (#2658) and #2663 (#2659), both unmerged on 2026-12-14. Don't re-file either; report variants as comments on those issues. Once the fixes merge, re-triage #2658 / #2659 on main.
-2. Vendored dry run from a workspace member: covered by #2668 (unmerged on 2026-12-14), don't file. Once it merges:
+1. #2658 variants: `get --mode vendored` over an agent patch; a `cargo vendor` project; two index dirs; whether the ledger entry's embedded `record` alone is enough for a restore. The fixes merged on 2026-12-14: #2665 (#2658) and #2663 (#2659). Re-triage #2658 / #2659 on main, and file a variant that still fails as a new issue.
+2. Vendored dry run from a workspace member: #2668 merged on 2026-12-14. On main:
    - re-test `[would-refuse]` for each refusal (member dir, git-sourced lock entry, user `[patch]` entry, in-tree `cargo vendor` copy);
    - test the two gaps #2668 names: a live hosted pin for another version of the same crate, and a hosted-pinned crate with a user `[patch]` entry.
 3. Agent `scan --sync` after a version bump (#1278 keep message); needs a `--proxy-url` stand-in for the API. Same stand-in also unblocks `scan -g` report-only and `scan -g --mode agent`.
@@ -32,7 +32,10 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 5. Hosted `--frozen` with a cold cache; hosted with a mirror on 1.97.0 lock v1–v4.
 6. Vendored `cargo vendor` project interplay since v5.1: the undo case is #2768 (not bughunt, open), so look only for adjacent cases.
 7. Hosted pin vs `cargo publish`: proposal #2666 (`agent:needs-human`). Only comment on its open questions when a hosted harness shape is spare.
-8. #2510 / #2507 / #2577 (open, not bughunt): don't re-file; look for adjacent cases only.
+8. #2510 / #2507 (open, not bughunt): don't re-file; look for adjacent cases only.
+9. Owner rulings of 2026-12-14, both in open PRs, don't re-file:
+   - #2577 (no `Cargo.lock`): #2833 makes hosted and vendored mode leave a lockless Cargo project alone (`cargo_no_lockfile`, `redirect_cargo_no_lockfile`). Agent mode and the NuGet twin are not covered. Once it merges, test lockless shapes on main: a workspace root, a broken `Cargo.toml`, an existing hosted pin, an already vendored crate.
+   - #2541 (vendored crates build without capped lints): #2832 adds the `cargo_vendored_lints_uncapped` note. The other option (wire through a source cargo caps) waits on #2666.
 
 ## Known non-bugs
 
