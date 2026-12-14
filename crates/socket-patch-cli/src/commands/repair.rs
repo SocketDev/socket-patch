@@ -737,25 +737,19 @@ async fn repair_inner(
     // entry: the committed artifact is the patch, so a no-ledger repair
     // must not litter `.socket/` with sources for it (the vendored phase
     // reports the missing ledger instead).
-    let referenced_uuids: std::collections::HashSet<String> = vendor_references
-        .iter()
-        .map(|(_, uuid, _)| uuid.clone())
-        .collect();
     let scoped_manifest = manifest.as_ref().map(|m| {
-        let patches = m
-            .patches
-            .iter()
-            .filter(|(purl, rec)| {
-                !referenced_uuids.contains(&rec.uuid)
-                    && socket_patch_core::vendor::lookup_entry(vendor_entries, purl)
-                        .is_none_or(|e| e.uuid != rec.uuid)
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        socket_patch_core::manifest::schema::PatchManifest {
-            patches,
-            setup: m.setup.clone(),
+        if vendor_entries.is_empty() && vendor_references.is_empty() {
+            return std::borrow::Cow::Borrowed(m);
         }
+        let referenced_uuids: std::collections::HashSet<_> = vendor_references
+            .iter()
+            .map(|(_, uuid, _)| uuid.as_str())
+            .collect();
+        crate::commands::manifest_subset(m, |purl, rec| {
+            !referenced_uuids.contains(rec.uuid.as_str())
+                && socket_patch_core::vendor::lookup_entry(vendor_entries, purl)
+                    .is_none_or(|e| e.uuid != rec.uuid)
+        })
     });
     // A blob that is on disk is not thereby usable: one whose bytes no
     // longer hash to its name (a `core.autocrlf` checkout, a truncated
