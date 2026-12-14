@@ -83,7 +83,6 @@ use crate::vendor::npm_dir::ignored_root_refusal;
 use crate::vendor::path::vendor_uuid_dir_rel;
 use crate::vendor::refusals::ALLOW_IN_BAZEL_ENV;
 use crate::vendor::registry_fetch::{extract_gem_data, extract_on_blocking_pool};
-use crate::vendor::revert::{self, KeepPolicy};
 use crate::vendor::service_fetch::ServicePolicy;
 use crate::vendor::state::{
     write_marker_or_warn, VendorArtifact, VendorEntry, VendorMarker, WiringAction, WiringRecord,
@@ -737,7 +736,12 @@ pub(super) async fn revert(
         return RevertOutcome::failed(format!("not a gem purl: {}", entry.base_purl));
     };
     let source = format!("file:{uuid_dir_rel}/");
-    let mut files = RevertFiles::new(project);
+    let mut files =
+        match RevertFiles::for_entry(project, &name, |text| text.contains(&source)).await {
+            Ok(files) => files,
+            Err(why) => return RevertOutcome::failed(why),
+        };
+    let (manifest, lockfile) = (files.manifest_name, files.lock_name);
     let mut texts = Vec::new();
     for file in [GEMFILE_LOCK, GEMFILE] {
         match files.text(file).await {
@@ -775,7 +779,7 @@ pub(super) async fn revert(
                 _ => outcome.warnings.push(VendorWarning::new(
                     "vendor_lock_entry_drifted",
                     format!(
-                        "{GEMFILE} and {GEMFILE_LOCK} no longer carry what vendor wrote for \
+                        "{manifest} and {lockfile} no longer carry what vendor wrote for \
                          {name}; left alone, and neither was changed"
                     ),
                 )),
@@ -784,7 +788,7 @@ pub(super) async fn revert(
         (Some(_), Some(_)) => {}
         _ => outcome.warnings.push(VendorWarning::new(
             "vendor_lockfile_missing",
-            format!("{GEMFILE} or {GEMFILE_LOCK} is missing; the {name} entry cannot be restored"),
+            format!("{manifest} or {lockfile} is missing. The {name} entry cannot be restored"),
         )),
     }
     if !opts.dry_run {
@@ -792,7 +796,7 @@ pub(super) async fn revert(
             return RevertOutcome::failed(e);
         }
     }
-    revert::finish(outcome, project, uuid_dir_rel, opts, KeepPolicy::OnDrift).await
+    files.finish(outcome, uuid_dir_rel, opts).await
 }
 
 /// What an undo in the project at `project` says of a call of the hub
@@ -1296,6 +1300,27 @@ ruby.bundle_fetch(name = "bundle", gemfile = "//:Gemfile", gemfile_lock = "//:Ge
     async fn reverted(entry: &VendorEntry, dir: &Path) -> RevertOutcome {
         let rel = vendor_uuid_dir_rel("gem", &entry.uuid).unwrap();
         revert(entry, dir, &rel, RevertOpts::new(false)).await
+    }
+
+    #[tokio::test]
+    async fn a_renamed_archive_pair_is_restored_in_place() {
+        let original = lock();
+        let files = [(GEMFILE, GEMFILE_TEXT), (GEMFILE_LOCK, original.as_str())];
+        let (_tmp, root) = checkout(MODULE, &files);
+        let entry = wire(&root, "rack", "2.2.3", UUID);
+        fs::rename(root.join(GEMFILE), root.join("gems.rb")).unwrap();
+        fs::rename(root.join(GEMFILE_LOCK), root.join("gems.locked")).unwrap();
+        let out = reverted(&entry, &root).await;
+        assert!(out.success, "{out:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("gems.rb")).unwrap(),
+            GEMFILE_TEXT
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("gems.locked")).unwrap(),
+            original
+        );
+        assert!(!root.join(GEMFILE).exists() && !root.join(GEMFILE_LOCK).exists());
     }
 
     /// Every pair the planner writes goes back byte for byte, with the
