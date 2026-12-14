@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::api::blob_fetcher::{
-    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, read_legacy_blob,
+    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, resolve_legacy_blobs,
     FetchMissingBlobsResult, LEGACY_BLOBS_DIR,
 };
 use socket_patch_core::crawlers::Ecosystem;
@@ -85,30 +85,6 @@ impl StagedSources {
 /// Run-warning code: the run read patch files from the legacy
 /// `.socket/blob` folder.
 pub(crate) const LEGACY_BLOB_DIR: &str = "legacy_blob_dir";
-
-/// The blobs of `missing` (hashes `.socket/blobs` lacks) that the legacy
-/// folder `socket_dir/blob` holds, verified ([`read_legacy_blob`]). Empty,
-/// after one `lstat`, for a project with no such folder.
-///
-/// All of them are read up front, on every run, a no-op run included: the
-/// offline gate and the download plan need to know now which hashes have a
-/// usable source, and only a read can tell (a file is one only when its
-/// bytes hash to its name). Holding the verified bytes is also what makes
-/// the bytes checked the bytes written. It replaces a download of the same
-/// blobs on every run; `repair` ends it.
-async fn legacy_blobs(socket_dir: &Path, missing: &HashSet<String>) -> HashMap<String, Vec<u8>> {
-    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
-    let mut found = HashMap::new();
-    if !legacy_dir_exists(&legacy_dir).await {
-        return found;
-    }
-    for hash in missing {
-        if let Some(bytes) = read_legacy_blob(&legacy_dir, hash).await {
-            found.insert(hash.clone(), bytes);
-        }
-    }
-    found
-}
 
 /// The staging outcome.
 pub(crate) enum StageOutcome {
@@ -303,11 +279,11 @@ pub(crate) async fn stage_patch_sources(
     let quiet = common.silent || common.json;
     let socket_blobs_path = socket_dir.join("blobs");
 
-    let mut missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
+    let missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
     // What the cache lacks and the legacy folder holds is not missing: it
     // is neither an offline failure nor a download.
-    let legacy = legacy_blobs(socket_dir, &missing_blobs).await;
-    missing_blobs.retain(|hash| !legacy.contains_key(hash));
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    let (missing_blobs, legacy) = resolve_legacy_blobs(missing_blobs, &legacy_dir).await;
 
     if common.offline {
         let no_source_purls = needing_sources(
@@ -376,7 +352,6 @@ pub(crate) async fn stage_patch_sources(
     // earlier patch wrote (`PatchSources::legacy_blobs_path`). An entry
     // that could not be mirrored vouches for nothing, and the file it
     // would have vouched for is refused as a local edit.
-    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
     if legacy_dir_exists(&legacy_dir).await {
         let mirror = staged.blobs.with_file_name(LEGACY_BLOBS_DIR);
         if tokio::fs::create_dir(&mirror).await.is_ok() {
