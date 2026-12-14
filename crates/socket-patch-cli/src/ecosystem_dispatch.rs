@@ -99,16 +99,7 @@ pub async fn pypi_copies_still_patched_within<'a>(
     }
     let partitioned = HashMap::from([(Ecosystem::Pypi, pypi)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    if machine
-        && PythonCrawler::new()
-            .installs_into_a_shared_interpreter(options)
-            .await
-    {
-        let machine = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
+    if let Some(machine) = additional_rollback_scope(options, Ecosystem::Pypi, machine).await {
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &machine, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {
@@ -171,7 +162,33 @@ async fn purls_still_patched(
     patched
 }
 
-pub(crate) async fn cargo_registry_is_shadowed(options: &CrawlerOptions) -> bool {
+/// The copies reachable only with global rollback. Both the stale
+/// notice and prune must use the same eligibility rule.
+pub(crate) async fn additional_rollback_scope(
+    options: &CrawlerOptions,
+    ecosystem: Ecosystem,
+    enabled: bool,
+) -> Option<CrawlerOptions> {
+    if !enabled {
+        return None;
+    }
+    let reachable = match ecosystem {
+        Ecosystem::Cargo => cargo_registry_is_shadowed(options).await,
+        Ecosystem::Pypi => {
+            PythonCrawler::new()
+                .installs_into_a_shared_interpreter(options)
+                .await
+        }
+        _ => false,
+    };
+    reachable.then(|| CrawlerOptions {
+        cwd: options.cwd.clone(),
+        global: true,
+        global_prefix: None,
+    })
+}
+
+async fn cargo_registry_is_shadowed(options: &CrawlerOptions) -> bool {
     let local = !options.global && options.global_prefix.is_none();
     let cargo_project =
         options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
@@ -198,12 +215,9 @@ pub async fn find_cargo_copies(
 ) -> HashMap<String, Vec<PathBuf>> {
     let partitioned = HashMap::from([(Ecosystem::Cargo, purls)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    if shadowed_registry && cargo_registry_is_shadowed(options).await {
-        let registry = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
+    if let Some(registry) =
+        additional_rollback_scope(options, Ecosystem::Cargo, shadowed_registry).await
+    {
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &registry, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {

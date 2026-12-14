@@ -320,7 +320,7 @@ pub(crate) async fn mark_still_patched(
     stale: &mut [StalePatch],
 ) {
     use crate::ecosystem_dispatch::{
-        cargo_copies_still_patched, cargo_registry_is_shadowed, pypi_copies_still_patched_within,
+        additional_rollback_scope, cargo_copies_still_patched, pypi_copies_still_patched_within,
     };
     let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
     let options = common.crawler_options();
@@ -338,22 +338,25 @@ pub(crate) async fn mark_still_patched(
             .filter(move |p| Ecosystem::from_purl(p) == Some(ecosystem))
             .filter(|p| !in_scope.contains(*p))
     };
-    let global = socket_patch_core::crawlers::CrawlerOptions {
-        cwd: options.cwd.clone(),
-        global: true,
-        global_prefix: None,
-    };
     let mut anywhere = HashSet::new();
-    if missing(Ecosystem::Cargo).next().is_some() && cargo_registry_is_shadowed(&options).await {
+    if let Some(global) = additional_rollback_scope(
+        &options,
+        Ecosystem::Cargo,
+        missing(Ecosystem::Cargo).next().is_some(),
+    )
+    .await
+    {
         anywhere.extend(
             cargo_copies_still_patched(manifest, missing(Ecosystem::Cargo), &global, &blobs, false)
                 .await,
         );
     }
-    if missing(Ecosystem::Pypi).next().is_some()
-        && PythonCrawler::new()
-            .installs_into_a_shared_interpreter(&options)
-            .await
+    if let Some(global) = additional_rollback_scope(
+        &options,
+        Ecosystem::Pypi,
+        missing(Ecosystem::Pypi).next().is_some(),
+    )
+    .await
     {
         anywhere.extend(
             pypi_copies_still_patched_within(
