@@ -2406,9 +2406,15 @@ worse, lets a warm cache silently serve unpatched bytes):
   `gems.locked`. When both pairs exist it respects the configured manifest, or the
   Bazel hub labels for a committed archive. With no configured manifest, a single
   wired pair identifies what to restore. Two wired pairs need an explicit choice.
+  A direct compatibility symlink to a restored file can stay in place. The
+  revert refuses to write through a link. If a partner file was deleted, a
+  path-based gem revert restores the surviving file and reports the missing one.
+  A custom Bundler manifest or lockfile outside the two supported pairs
+  blocks a path-based revert, even if only one pair is present.
   If the other pair still names the copy or cannot be checked,
   `vendor_revert_residual_reference` names the file. The copy and ledger entry stay,
-  and a dry run predicts the keep. `rollback --preserve-state` and
+  and a dry run predicts the keep. The wet revert still checks Bundler's
+  cache and installed copies against the selected lock. `rollback --preserve-state` and
   `remove --preserve-state` restore the selected pair and retain the copy as requested.
 * Re-running `vendor` is idempotent (byte-stable lockfiles, deterministic artifacts →
   `already_vendored` skips). Manifest-tracked entries whose patches were dropped from the manifest

@@ -1632,11 +1632,15 @@ fn kept_error_line(causes: &[KeepCause], retained: &str) -> String {
 /// One remedy per distinct keep cause.
 fn kept_remedies(causes: &[KeepCause]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for cause in [KeepCause::Reference, KeepCause::Drift] {
+    for cause in [
+        KeepCause::Reference,
+        KeepCause::GemReference,
+        KeepCause::Drift,
+    ] {
         if causes.contains(&cause) {
             let remedy = cause.remedy("remove again");
             out.push(match cause {
-                KeepCause::Reference => remedy,
+                KeepCause::Reference | KeepCause::GemReference => remedy,
                 KeepCause::Drift => format!("for a drift-kept entry, {remedy}"),
             });
         }
@@ -1766,7 +1770,7 @@ async fn revert_vendored_matches(
                 // contract the ledger entry stays — and so must any
                 // manifest entry, or `vendor`'s reconcile would re-revert
                 // an entry whose backing record is gone.
-                let reason = cause.revert_reason(&key);
+                let reason = cause.reason();
                 let (note, detail) = if manifest_backed {
                     (
                         "; its manifest entry was kept too",

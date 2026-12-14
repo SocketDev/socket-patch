@@ -539,6 +539,8 @@ fn gem_rollback_previews_shared_references_and_honors_preservation() {
                 "{preview}"
             );
             assert!(stdout.contains("would keep"), "{preview}");
+            assert!(stdout.contains("Bundler"), "{preview}");
+            assert!(!stdout.contains("re-export"), "{preview}");
             assert!(!stdout.contains("wiring was restored"), "{preview}");
             assert_eq!(f.tree(), before);
         }

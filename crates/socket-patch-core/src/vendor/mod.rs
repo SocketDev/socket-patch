@@ -794,8 +794,8 @@ pub struct RevertOpts {
     pub dry_run: bool,
     /// Restore the lockfile wiring but KEEP the artifact directory (and the
     /// caller keeps the ledger entry) — `rollback/remove --preserve-state`.
-    /// Never sets [`RevertOutcome::kept_artifact`], which stays reserved for
-    /// drift-keeps.
+    /// This request alone never sets [`RevertOutcome::kept_artifact`],
+    /// which reports a keep required by the state of the project.
     pub keep_artifact: bool,
 }
 
@@ -829,10 +829,10 @@ pub fn git_metadata_written_detail(uuid_dir_rel: &str, what: &str) -> String {
 /// time (the dependency was removed). See [`RevertOutcome::lock_entry_removed`].
 pub const LOCK_ENTRY_REMOVED_CODE: &str = "vendor_lock_entry_removed";
 
-/// A PyPI revert restored the wiring it recorded, but another project file
-/// (a `pipenv requirements` / `uv export` / `poetry export` requirements
-/// file, a moved vendor line) still installs from the vendored wheel, so
-/// the artifact and ledger entry are kept until nothing references them.
+/// A project file outside the selected wiring may still need the artifact,
+/// such as an exported requirements file or a second Bundler pair. The
+/// artifact and ledger entry stay until no reference remains. A gem
+/// preview also emits this warning when it predicts such a keep.
 pub const RESIDUAL_REFERENCE_CODE: &str = "vendor_revert_residual_reference";
 
 /// The result of one backend `revert_*` call.
@@ -842,8 +842,8 @@ pub struct RevertOutcome {
     pub warnings: Vec<VendorWarning>,
     pub error: Option<String>,
     /// True when the backend deliberately KEPT the artifact uuid dir
-    /// because at least one wiring record was left alone during the
-    /// restore (a `vendor_lock_entry_drifted` skip). The
+    /// because a wiring record drifted (`vendor_lock_entry_drifted`) or
+    /// a file may still need the artifact ([`RESIDUAL_REFERENCE_CODE`]). The
     /// entry's recorded pre-vendor originals and vendored blob may be the
     /// only surviving inputs a later restore needs (the lockfile — or the
     /// hosted redirect ledger's recorded `original` fragments — can still
@@ -922,9 +922,8 @@ impl RevertOutcome {
     }
 
     /// True when the artifact was kept ONLY because another project file
-    /// still references it ([`RESIDUAL_REFERENCE_CODE`]): the recorded
-    /// wiring was restored and nothing drifted, so the way out is to point
-    /// that file back at the registry release, not to undo a drift (#1184).
+    /// may still reference it ([`RESIDUAL_REFERENCE_CODE`]). Check the
+    /// file named in that warning before retrying the cleanup (#1184).
     pub fn kept_for_residual_reference(&self) -> bool {
         self.kept_artifact
             && !self.drift_skipped()

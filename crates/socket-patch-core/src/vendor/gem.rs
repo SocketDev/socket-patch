@@ -3194,7 +3194,7 @@ pub async fn revert_gem_opts(
                 // The selected files have moved on, but another pair may
                 // still need the copy. Its residual warning explains the
                 // keep without claiming the gem was removed everywhere.
-                if files.residual.is_some() {
+                if files.residual.is_some() && !opts.keep_artifact {
                     continue;
                 }
                 warnings.push(VendorWarning::new(
@@ -3202,7 +3202,7 @@ pub async fn revert_gem_opts(
                     format!(
                         "{} no longer carries what vendor wrote for {key}, and neither \
                          {manifest_name} nor {lock_name} names a vendored copy of the gem \
-                         any more (it was removed from the project, moved to another \
+                         any more (it was removed from this pair, moved to another \
                          release or pointed at another source); nothing to restore",
                         physical
                     ),
@@ -5181,18 +5181,15 @@ impl<'a> RevertFiles<'a> {
             manifest_name: "gems.rb",
             ..Self::new(root)
         };
-        // Preserve the usual missing-file and drift handling when no other
-        // file could depend on the copy.
+        // A configured custom Bundler file can still use the copy even
+        // in a project with no gems.rb. Only a Bazel archive ignores it.
         let moved_ref = moved.reference(&references, None).await;
-        if moved.absent() {
+        if archive && moved.absent() {
             return Ok(original);
         }
         let original_ref = original.reference(&references, None).await;
-        // After a hand restore there may still be a bare CHECKSUMS line
-        // to put back. It moved with the lock.
-        if matches!((&moved_ref, &original_ref), (Ok(None), Ok(None))) {
-            return Ok(if original.absent() { moved } else { original });
-        }
+        // Even after a hand restore the selected lock can still have a
+        // bare CHECKSUMS line to put back. Honor its selection below.
         let loaded = if archive {
             // Bazel reads the hub labels regardless of BUNDLE_GEMFILE.
             // If the original pair was moved away, only the renamed pair
@@ -5209,14 +5206,26 @@ impl<'a> RevertFiles<'a> {
                 format!("Cannot select the Bundler files to revert for {name}. {why}")
             };
             let twin = view.is_file(moved.manifest_name);
-            if choice == LoadedManifest::Default && twin && view.is_file(original.manifest_name) {
-                // No configured pair. A clean twin leaves only one possible
-                // owner. Never use this shortcut over an explicit selection:
-                // after a prior revert only the inactive pair can be wired.
+            if choice == LoadedManifest::Default {
+                // Only a uniquely wired, readable pair can be inferred.
+                // The other pair still participates in the keep decision,
+                // including unreadable files and direct compatibility links.
                 match (&original_ref, &moved_ref) {
-                    (Ok(Some(_)), Ok(None)) => original.lock_name,
-                    (Ok(None), Ok(Some(_))) => moved.lock_name,
-                    _ => return Err(refuse(twin_manifest_refusal())),
+                    (Ok(Some(_)), Ok(Some(_))) => return Err(refuse(twin_manifest_refusal())),
+                    (Ok(Some(_)), _) => original.lock_name,
+                    (_, Ok(Some(_))) => moved.lock_name,
+                    (Ok(None), Ok(None)) if moved.absent() => original.lock_name,
+                    (Ok(None), Ok(None))
+                        if original.absent() || (twin && !view.is_file(original.manifest_name)) =>
+                    {
+                        moved.lock_name
+                    }
+                    (Ok(None), Ok(None)) => original.lock_name,
+                    _ if twin && view.is_file(original.manifest_name) => {
+                        return Err(refuse(twin_manifest_refusal()));
+                    }
+                    _ if twin => moved.lock_name,
+                    _ => original.lock_name,
                 }
             } else {
                 choice
@@ -5230,16 +5239,12 @@ impl<'a> RevertFiles<'a> {
         } else {
             (original, original_ref, moved, moved_ref)
         };
-        let (manifest, lock) = (active.manifest_name, active.lock_name);
-        // A repeat after a residual keep finds a clean active pair.
-        // Preserve that success while the other pair still needs the copy.
-        let wired = active_ref?.is_some();
-        if wired
-            && (active.text(GEMFILE).await?.is_none() || active.text(GEMFILE_LOCK).await?.is_none())
-        {
-            return Err(format!(
-                "Restore both {manifest} and {lock} before reverting the vendored copy of {name}"
-            ));
+        // A deleted partner cannot route through the copy. Restore the
+        // surviving file and report FileMissing as for the original pair.
+        // A link or unreadable file must still stop the entire edit.
+        if active_ref?.is_some() {
+            active.text(GEMFILE).await?;
+            active.text(GEMFILE_LOCK).await?;
         }
         // A compatibility link directly to a restored file has no
         // independent content. All other unreadable paths remain a keep.
@@ -5288,11 +5293,14 @@ impl<'a> RevertFiles<'a> {
                     };
                     // Compare only the link itself. Never follow it, resolve a
                     // chain or replace a link in the pair being edited.
-                    if !tokio::fs::read_link(self.root.join(physical))
-                        .await
-                        .is_ok_and(|target| self.root.join(target) == self.root.join(expected))
-                    {
-                        return Err(why);
+                    match tokio::fs::read_link(self.root.join(physical)).await {
+                        Ok(target) if self.root.join(&target) == self.root.join(expected) => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "{physical} is a symbolic link. Its target was not checked"
+                            ))
+                        }
+                        Err(_) => return Err(why),
                     }
                 }
             }
@@ -8116,7 +8124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revert_keeps_a_copy_named_by_a_second_or_incomplete_pair() {
+    async fn revert_refuses_two_wired_pairs_even_when_the_wiring_is_split() {
         let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
         let (_, entry, _) =
             unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
@@ -8131,12 +8139,53 @@ mod tests {
         assert!(copy.exists());
         assert_eq!((read(GEMFILE), read(GEMFILE_LOCK)), before);
         assert_eq!((read("gems.rb"), read("gems.locked")), before);
-        for name in [GEMFILE, GEMFILE_LOCK, "gems.locked"] {
+        for name in [GEMFILE, "gems.locked"] {
             std::fs::remove_file(root.join(name)).unwrap();
         }
         assert!(!revert_gem(&entry, &root, false).await.success);
         assert!(copy.exists());
         assert_eq!(read("gems.rb"), before.0);
+        assert_eq!(read(GEMFILE_LOCK), before.1);
+    }
+
+    #[tokio::test]
+    async fn revert_restores_a_single_surviving_wired_file() {
+        for moved in [false, true] {
+            for missing_lock in [false, true] {
+                let (_tmp, root, entry) = vendored_pair_for_revert().await;
+                let (manifest, lock, other_lock) = if moved {
+                    std::fs::rename(root.join(GEMFILE), root.join("gems.rb")).unwrap();
+                    std::fs::rename(root.join(GEMFILE_LOCK), root.join("gems.locked")).unwrap();
+                    ("gems.rb", "gems.locked", GEMFILE_LOCK)
+                } else {
+                    (GEMFILE, GEMFILE_LOCK, "gems.locked")
+                };
+                let (missing, survivor, expected) = if missing_lock {
+                    (lock, manifest, GEMFILE_DIRECT)
+                } else {
+                    (manifest, lock, LOCK_DIRECT)
+                };
+                std::fs::remove_file(root.join(missing)).unwrap();
+                std::fs::write(root.join(other_lock), LOCK_DIRECT).unwrap();
+                let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+                let before = read(survivor);
+                for dry_run in [true, false] {
+                    let out = revert_gem(&entry, &root, dry_run).await;
+                    assert!(out.success && !out.kept_artifact, "{out:?}");
+                    assert!(
+                        out.warnings
+                            .iter()
+                            .any(|w| w.code == "vendor_lockfile_missing"
+                                && w.detail.starts_with(missing)),
+                        "{out:?}"
+                    );
+                    assert!(!root.join(missing).exists());
+                    assert_eq!(read(other_lock), LOCK_DIRECT);
+                    assert_eq!(read(survivor), if dry_run { &before } else { expected });
+                    assert_eq!(root.join(copy_rel()).exists(), dry_run);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -8210,7 +8259,11 @@ mod tests {
         let (_, entry, _) =
             unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
         std::fs::write(root.join("gems.locked"), [0xff]).unwrap();
-        let out = revert_gem(&entry.unwrap(), &root, false).await;
+        let entry = entry.unwrap();
+        let preview = revert_gem(&entry, &root, true).await;
+        assert!(preview.success);
+        std::fs::write(root.join("gems.rb"), GEMFILE_DIRECT).unwrap();
+        let out = revert_gem(&entry, &root, false).await;
         assert!(out.success && out.kept_for_residual_reference(), "{out:?}");
         assert_eq!(
             std::fs::read_to_string(root.join(GEMFILE)).unwrap(),
@@ -8305,16 +8358,29 @@ mod tests {
     async fn revert_does_not_guess_when_bundler_selects_a_third_manifest() {
         let (_tmp, root, entry) = vendored_pair_for_revert().await;
         let wired = std::fs::read(root.join(GEMFILE)).unwrap();
-        std::fs::write(root.join("gems.rb"), GEMFILE_DIRECT).unwrap();
-        std::fs::write(root.join("gems.locked"), LOCK_DIRECT).unwrap();
+        let lock = std::fs::read(root.join(GEMFILE_LOCK)).unwrap();
         std::fs::write(root.join("custom.rb"), &wired).unwrap();
+        std::fs::write(root.join("custom.lock"), &lock).unwrap();
         std::fs::create_dir_all(root.join(".bundle")).unwrap();
-        std::fs::write(root.join(".bundle/config"), "BUNDLE_GEMFILE: custom.rb\n").unwrap();
-        let outcome = revert_gem(&entry, &root, false).await;
-        assert!(!outcome.success, "{outcome:?}");
-        assert_eq!(std::fs::read(root.join(GEMFILE)).unwrap(), wired);
-        assert_eq!(std::fs::read(root.join("custom.rb")).unwrap(), wired);
-        assert!(root.join(copy_rel()).exists());
+        for twin in [false, true] {
+            if twin {
+                std::fs::write(root.join("gems.rb"), GEMFILE_DIRECT).unwrap();
+                std::fs::write(root.join("gems.locked"), LOCK_DIRECT).unwrap();
+            }
+            for config in [
+                "BUNDLE_GEMFILE: custom.rb\n",
+                "BUNDLE_LOCKFILE: custom.lock\n",
+            ] {
+                std::fs::write(root.join(".bundle/config"), config).unwrap();
+                let outcome = revert_gem(&entry, &root, false).await;
+                assert!(!outcome.success, "{config}: {outcome:?}");
+                assert_eq!(std::fs::read(root.join(GEMFILE)).unwrap(), wired);
+                assert_eq!(std::fs::read(root.join(GEMFILE_LOCK)).unwrap(), lock);
+                assert_eq!(std::fs::read(root.join("custom.rb")).unwrap(), wired);
+                assert_eq!(std::fs::read(root.join("custom.lock")).unwrap(), lock);
+                assert!(root.join(copy_rel()).exists());
+            }
+        }
     }
 
     #[tokio::test]
@@ -8366,6 +8432,24 @@ mod tests {
             "{outcome:?}"
         );
         assert!(!outcome.lock_entry_removed(), "{outcome:?}");
+        let preserved = revert_gem_opts(
+            &entry,
+            &root,
+            RevertOpts {
+                keep_artifact: true,
+                dry_run: false,
+            },
+        )
+        .await;
+        assert!(
+            preserved.success && preserved.lock_entry_removed(),
+            "{preserved:?}"
+        );
+        assert!(!preserved.kept_artifact);
+        assert_eq!(
+            std::fs::read_to_string(root.join("gems.rb")).unwrap(),
+            "gem 'rack', path: 'other'\n"
+        );
         assert!(root.join(copy_rel()).exists());
         assert!(std::fs::read_to_string(root.join(GEMFILE))
             .unwrap()
@@ -8387,6 +8471,16 @@ mod tests {
             let out = revert_gem(&entry, &root, false).await;
             assert!(out.success, "{out:?}");
             assert_eq!(out.kept_for_residual_reference(), !alias, "{out:?}");
+            if !alias {
+                assert!(out
+                    .warnings
+                    .iter()
+                    .any(|w| w.detail.contains("gems.rb is a symbolic link")));
+                assert!(!out
+                    .warnings
+                    .iter()
+                    .any(|w| w.detail.contains("nothing was written")));
+            }
             assert_eq!(root.join(copy_rel()).exists(), !alias);
             assert_eq!(
                 std::fs::read_link(root.join("gems.rb")).unwrap(),
@@ -8405,6 +8499,35 @@ mod tests {
                 std::fs::read_to_string(root.join(GEMFILE_LOCK)).unwrap(),
                 LOCK_DIRECT
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revert_follows_the_only_real_pair_beside_direct_aliases() {
+        for moved in [false, true] {
+            let (_tmp, root, entry) = vendored_pair_for_revert().await;
+            for (file, renamed) in [(GEMFILE, "gems.rb"), (GEMFILE_LOCK, "gems.locked")] {
+                let (target, link) = if moved {
+                    std::fs::rename(root.join(file), root.join(renamed)).unwrap();
+                    (renamed, file)
+                } else {
+                    (file, renamed)
+                };
+                std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+            }
+            let out = revert_gem(&entry, &root, false).await;
+            assert!(out.success && !out.kept_artifact, "{out:?}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("gems.rb")).unwrap(),
+                GEMFILE_DIRECT
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("gems.locked")).unwrap(),
+                LOCK_DIRECT
+            );
+            assert_eq!(root.join(GEMFILE).is_symlink(), moved);
+            assert_eq!(root.join("gems.rb").is_symlink(), !moved);
         }
     }
 
@@ -9741,35 +9864,44 @@ mod tests {
 
     #[tokio::test]
     async fn revert_restores_the_remaining_checksum_in_the_renamed_pair() {
-        let (_tmp, root, installed, blobs, record) =
-            fixture_318(SPIKE_GEMFILE_CHECKSUMS, SPIKE_LOCK_CHECKSUMS_BEFORE).await;
-        let (_, entry, _) =
-            unwrap_done(run_vendor_318(&root, &blobs, &installed, &record, false).await);
-        // The user restored the declaration and source, leaving the bare
-        // checksum line that names no vendored directory.
-        for name in [GEMFILE, GEMFILE_LOCK] {
-            std::fs::remove_file(root.join(name)).unwrap();
+        for twin in [false, true] {
+            let (_tmp, root, installed, blobs, record) =
+                fixture_318(SPIKE_GEMFILE_CHECKSUMS, SPIKE_LOCK_CHECKSUMS_BEFORE).await;
+            let (_, entry, _) =
+                unwrap_done(run_vendor_318(&root, &blobs, &installed, &record, false).await);
+            // The user restored the declaration and source, leaving the bare
+            // checksum line that names no vendored directory.
+            if twin {
+                std::fs::create_dir_all(root.join(".bundle")).unwrap();
+                std::fs::write(root.join(".bundle/config"), "BUNDLE_GEMFILE: gems.rb\n").unwrap();
+                std::fs::write(root.join(GEMFILE), SPIKE_GEMFILE_CHECKSUMS).unwrap();
+                std::fs::write(root.join(GEMFILE_LOCK), SPIKE_LOCK_CHECKSUMS_BEFORE).unwrap();
+            } else {
+                for name in [GEMFILE, GEMFILE_LOCK] {
+                    std::fs::remove_file(root.join(name)).unwrap();
+                }
+            }
+            std::fs::write(root.join("gems.rb"), SPIKE_GEMFILE_CHECKSUMS).unwrap();
+            let lock = SPIKE_LOCK_CHECKSUMS_BEFORE
+                .lines()
+                .map(|line| line.split_once(" sha256=").map_or(line, |(left, _)| left))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            assert_ne!(lock, SPIKE_LOCK_CHECKSUMS_BEFORE);
+            std::fs::write(root.join("gems.locked"), lock).unwrap();
+            let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+            assert!(
+                outcome.success && outcome.warnings.is_empty(),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("gems.locked")).unwrap(),
+                SPIKE_LOCK_CHECKSUMS_BEFORE
+            );
+            assert_eq!(root.join(GEMFILE).exists(), twin);
+            assert_eq!(root.join(GEMFILE_LOCK).exists(), twin);
         }
-        std::fs::write(root.join("gems.rb"), SPIKE_GEMFILE_CHECKSUMS).unwrap();
-        let lock = SPIKE_LOCK_CHECKSUMS_BEFORE
-            .lines()
-            .map(|line| line.split_once(" sha256=").map_or(line, |(left, _)| left))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        assert_ne!(lock, SPIKE_LOCK_CHECKSUMS_BEFORE);
-        std::fs::write(root.join("gems.locked"), lock).unwrap();
-        let outcome = revert_gem(&entry.unwrap(), &root, false).await;
-        assert!(
-            outcome.success && outcome.warnings.is_empty(),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("gems.locked")).unwrap(),
-            SPIKE_LOCK_CHECKSUMS_BEFORE
-        );
-        assert!(!root.join(GEMFILE).exists());
-        assert!(!root.join(GEMFILE_LOCK).exists());
     }
 
     #[tokio::test]

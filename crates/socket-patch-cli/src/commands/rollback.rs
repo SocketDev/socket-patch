@@ -1327,16 +1327,14 @@ async fn run_vendored_leg(
                 key,
                 "lockfile wiring drifted; vendored state left untouched".to_string(),
             )),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => {
-                let reason = cause.revert_reason(&key);
-                out.kept.push((
-                    key,
-                    format!(
-                        "{reason}; vendored state kept — {}",
-                        cause.remedy("roll back again")
-                    ),
-                ));
-            }
+            VendorRevertStep::Kept(cause) => out.kept.push((
+                key,
+                format!(
+                    "{}; vendored state kept — {}",
+                    cause.reason(),
+                    cause.remedy("roll back again")
+                ),
+            )),
             VendorRevertStep::WouldRevert if preserve => {
                 if loud {
                     println!("Would unwire vendoring for {key} (artifact preserved)");

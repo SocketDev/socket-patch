@@ -199,7 +199,7 @@ impl<'a> VendoredBackend<'a> {
             let step = if !outcome.success {
                 VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
             } else if outcome.kept_artifact {
-                VendorRevertStep::Kept(KeepCause::of(&outcome))
+                VendorRevertStep::Kept(KeepCause::of(key, &outcome))
             } else if opts.dry_run
                 && is_gem(&entry.ecosystem)
                 && outcome.warnings.iter().any(|warning| {
@@ -208,7 +208,7 @@ impl<'a> VendoredBackend<'a> {
             {
                 // The gem backend sets `kept_artifact` only on wet runs.
                 // Its residual warning also predicts the dry run's keep.
-                VendorRevertStep::Kept(KeepCause::Reference)
+                VendorRevertStep::Kept(KeepCause::GemReference)
             } else if opts.dry_run {
                 VendorRevertStep::WouldRevert
             } else if opts.keep_artifact {
@@ -229,7 +229,12 @@ impl<'a> VendoredBackend<'a> {
             // The wiring is back on the registry while the installed tree
             // may still hold the vendored build, which pip, PDM, uv and
             // Pipenv keep through a plain sync: name the reinstall.
-            if dry || step.unwired() {
+            // The inactive pair can keep the artifact even after the
+            // selected pair returned to its upstream lock. Only the wet
+            // revert may check that lock and refresh installed copies.
+            let gem_kept =
+                !opts.dry_run && matches!(step, VendorRevertStep::Kept(KeepCause::GemReference));
+            if dry || step.unwired() || gem_kept {
                 crate::commands::pypi_reinstall::push_vendor_advisory(
                     root,
                     key,
@@ -516,15 +521,20 @@ pub(crate) enum KeepCause {
     /// (`vendor_revert_residual_reference`). Nothing drifted: the
     /// way out is to point that file back at the registry release.
     Reference,
+    /// The other Bundler pair still refers to this gem, or a file could
+    /// not be checked. This includes the keep predicted by a preview.
+    GemReference,
 }
 
 impl KeepCause {
     /// Why `outcome`, a revert that kept its artifact, kept it.
-    pub(crate) fn of(outcome: &RevertOutcome) -> Self {
-        if outcome.kept_for_residual_reference() {
-            KeepCause::Reference
-        } else {
+    pub(crate) fn of(purl: &str, outcome: &RevertOutcome) -> Self {
+        if !outcome.kept_for_residual_reference() {
             KeepCause::Drift
+        } else if purl.starts_with("pkg:gem/") {
+            KeepCause::GemReference
+        } else {
+            KeepCause::Reference
         }
     }
 
@@ -536,16 +546,10 @@ impl KeepCause {
                 "a project file still installs from the vendored artifact (see \
                  vendor_revert_residual_reference); the recorded wiring was restored"
             }
-        }
-    }
-
-    /// A gem revert can predict a keep on a dry run, or encounter a
-    /// second pair it cannot read. Neither proves a restore or an install.
-    pub(crate) fn revert_reason(self, purl: &str) -> &'static str {
-        if self == Self::Reference && purl.starts_with("pkg:gem/") {
-            "another Bundler file may still need the vendored gem (see vendor_revert_residual_reference)"
-        } else {
-            self.reason()
+            KeepCause::GemReference => {
+                "the other Bundler pair may still need the vendored gem (see \
+                 vendor_revert_residual_reference)"
+            }
         }
     }
 
@@ -559,6 +563,10 @@ impl KeepCause {
             KeepCause::Reference => format!(
                 "point the file named by vendor_revert_residual_reference back at the \
                  registry release (or re-export it from the restored lock), then {then}"
+            ),
+            KeepCause::GemReference => format!(
+                "check the Bundler file named by vendor_revert_residual_reference, remove \
+                 any remaining reference to the vendored gem, then {then}"
             ),
         }
     }
