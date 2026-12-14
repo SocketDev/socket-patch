@@ -761,10 +761,10 @@ async fn repair_inner(
             .iter()
             .map(|(_, uuid, _)| uuid.as_str())
             .collect();
+        let lookup = socket_patch_core::vendor::entry_lookup(vendor_entries);
         crate::commands::manifest_subset(m, |purl, rec| {
             !referenced_uuids.contains(rec.uuid.as_str())
-                && socket_patch_core::vendor::lookup_entry(vendor_entries, purl)
-                    .is_none_or(|e| e.uuid != rec.uuid)
+                && lookup(purl).is_none_or(|e| e.uuid != rec.uuid)
         })
     });
     // A blob that is on disk is not thereby usable: one whose bytes no

@@ -2819,6 +2819,7 @@ async fn synthesize_go_patches(
         by_release.entry(PurlKey::new(key)).or_default().push(key);
     }
     let mut go_patches = HashMap::new();
+    let lookup = socket_patch_core::vendor::entry_lookup(entries);
     for entry in read_replace_entries(&common.cwd).await {
         if entry.owner != Some(ReplaceOwner::GoPatches) {
             continue;
@@ -2844,7 +2845,7 @@ async fn synthesize_go_patches(
         for purl in records {
             // Explicit vendor entries take precedence over the synthesis
             // (vendor may have taken over an apply redirect).
-            if socket_patch_core::vendor::lookup_entry(entries, purl).is_some() {
+            if lookup(purl).is_some() {
                 continue;
             }
             go_patches.insert(
