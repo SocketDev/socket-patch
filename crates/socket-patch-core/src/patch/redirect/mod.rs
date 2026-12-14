@@ -5136,7 +5136,7 @@ fn rewrite_yarn_classic_with(
         // installs those bytes or fails the integrity check (#558). The
         // hosted flows derive the sha1 from the served tarball when the
         // grant carries none; a dep that still lacks one is never pinned.
-        let Some(sha1) = dep.integrity.sha1.clone() else {
+        let Some(sha1) = dep.integrity.sha1.as_deref().filter(|s| !s.is_empty()) else {
             result.warnings.push(RewriteWarning {
                 code: "redirect_yarn_classic_missing_sha1".into(),
                 detail: format!(
@@ -34942,7 +34942,6 @@ packages:
     #[test]
     fn issue_558_yarn_classic_refuses_a_dep_without_sha1() {
         let mut ovr = npm_override("left-pad", "1.3.0", "http://p.test/lp.tgz", "sha512-P==");
-        ovr.integrity.sha1 = None;
         let mut files = BTreeMap::new();
         files.insert(
             "yarn.lock".to_string(),
@@ -34951,17 +34950,20 @@ packages:
              integrity sha512-UP==\n"
                 .to_string(),
         );
-        let mut r = RewriteResult::default();
-        rewrite_yarn_classic(&files, std::slice::from_ref(&ovr), &mut r);
-        assert!(
-            r.files.is_empty() && r.edits.is_empty(),
-            "no fragmentless pin: {:?}",
-            r.files
-        );
-        assert_eq!(
-            warning_codes(&r),
-            vec!["redirect_yarn_classic_missing_sha1"]
-        );
+        for sha1 in [None, Some(String::new())] {
+            ovr.integrity.sha1 = sha1;
+            let mut r = RewriteResult::default();
+            rewrite_yarn_classic(&files, std::slice::from_ref(&ovr), &mut r);
+            assert!(
+                r.files.is_empty() && r.edits.is_empty(),
+                "no fragmentless pin: {:?}",
+                r.files
+            );
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_yarn_classic_missing_sha1"]
+            );
+        }
 
         ovr.integrity.sha1 = Some("abc123".into());
         let mut r = RewriteResult::default();

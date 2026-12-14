@@ -20,6 +20,10 @@
 //!   subprocesses, environment or telemetry), embedded by the Node addon
 //!   (`socket-patch-node`) and the CLI's hidden `hosted-bundle` harness.
 
+/// Limit each metadata field before copying it into a run or parsing it.
+/// Larger values leave the target to the archive reader and its own limits.
+const MAX_REFERENCE_FIELD_BYTES: usize = 4 * 1024 * 1024;
+
 pub mod engine;
 pub mod gem_fixes;
 pub mod gem_index;
