@@ -1653,7 +1653,12 @@ async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
 /// config? Used by the hosted takeover to refuse redirecting over
 /// ledger-less vendored wiring; another vendored version of the same crate
 /// (with its own ledger entry) does not count.
+///
+/// `name` may be a hosted purl's folded crate name (`lazy-static`): the
+/// wiring is keyed and pathed by the lock's spelling (`lazy_static`).
 pub async fn socket_wiring_present(project_root: &Path, name: &str, version: &str) -> bool {
+    let spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    let name = spelled.as_deref().unwrap_or(name);
     socket_patch_paths(project_root, name)
         .await
         .iter()
@@ -3268,6 +3273,9 @@ mod tests {
                 "{lock}"
             );
             assert!(!lock.contains(folded), "{lock}");
+            // The hosted takeover's missing-ledger probe, asked with the
+            // served (folded) purl name, sees the wiring.
+            assert!(socket_wiring_present(root, folded, "1.0.4").await);
 
             let out = revert_cargo_vendor(&entry, root, false).await;
             assert!(out.success, "{spelled}: {:?}", out.error);
