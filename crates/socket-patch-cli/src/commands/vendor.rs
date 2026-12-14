@@ -6510,7 +6510,7 @@ pub(crate) async fn run_vendor_gc(
                     common,
                     &purl,
                     entry,
-                    dry_run,
+                    false,
                     &mut outcome.warnings,
                 )
                 .await;
