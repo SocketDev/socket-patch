@@ -37,15 +37,16 @@ coverage are distinct; neither should be inferred from the other.
 
 ### Bundler
 
-The RubyGems proof pins `activesupport` 6.0.3 for GHSA-2p68-f74v-9wc6.
-Both Bundler preflights check that the CLI’s top-ranked free patch is in
-the accepted set and that its package reference is available. A withdrawn
-reference can remain listed in the catalog.
+The fixture pins `activestorage` 6.0.3. Its Rails dependencies can receive
+their own patches. The scan must change the direct gem's source and
+SHA-256 checksum. After a frozen reinstall, the test checks each installed
+file the selected patch changes against its published hash.
 
-The scan must change the direct gem's source and SHA-256 checksum. After a
-frozen reinstall, the test checks each installed file the patch changes
-against the published hashes. The [vendored proof](vendored-production-e2e.md#rubygems-artifact-validation)
-uses the same patch.
+Only the Bundler preflights also check the package reference of the
+top-ranked free patch for the pure Ruby build. A withdrawn reference can
+remain listed in the catalog while a transitive gem still redirects.
+The [vendored proof](vendored-production-e2e.md#rubygems-artifact-validation)
+uses the same accepted patches.
 
 ### If a required patch is withdrawn
 
@@ -56,8 +57,8 @@ uses the same patch.
    [Artifactory mirror test](../../crates/socket-patch-cli/tests/e2e_artifactory_mirror.rs)
    in sync. Verify the selected record and each changed file.
 3. Run preflight and every affected native install proof. Keep the production
-   fixtures and assertions consistent; a missing fixture must not silently turn a
-   required install check into a pass.
+   fixtures and assertions consistent. A missing fixture must fail the
+   required install check.
 
 To promote a canary into installation coverage, add its catalog fixture, preflight
 registration, install-proof test, and CI toolchain. Update this coverage table and

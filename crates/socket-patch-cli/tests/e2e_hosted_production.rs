@@ -33,7 +33,7 @@
 //! |-----------|------|------------|----------|
 //! | npm    | `pkg:npm/minimist@1.2.2`        | `642d7f02-ebc1-4ab0-99e2-07f5dd8463cb` | GHSA-xvch-5gv4-984h (CVE-2021-44906) |
 //! | PyPI   | `pkg:pypi/urllib3@1.26.18`      | *any of three* (see [`PYPI_UUIDS`])    | GHSA-gm62-xv2j-4w53 &co |
-//! | gem    | `pkg:gem/activesupport@6.0.3`   | [`GEM_UUIDS`] | GHSA-2p68-f74v-9wc6 |
+//! | gem    | `pkg:gem/activestorage@6.0.3`   | *any of* [`GEM_UUIDS`] (six today, one advisory each) | GHSA-m42x-37p3-fv5w (CVE-2020-8162), GHSA-w749-p3v6-hccq (CVE-2022-21831), GHSA-9xrj-h377-fr87 (CVE-2026-33195), GHSA-r4mg-4433-c7g3 (CVE-2025-24293), GHSA-xr9x-r78c-5hrm (CVE-2026-66066), GHSA-f3w6-w445-fwh9 (CVE-2026-122006) |
 //! | Maven  | `pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.7.9.2` | `8e82692a-a5bd-40ac-97a7-4f1483449fd6` | GHSA-qr7j-h6gg-jmgc (CVE-2018-11307) |
 //!
 //! `docs/testing/hosted-production-e2e.md` explains how these were chosen and
@@ -151,14 +151,37 @@ const PYPI_UUIDS: &[&str] = &[
 
 /// Use the bare purl the crawler produces. The public catalog also
 /// accepts the equivalent platform-qualified Ruby purl.
-const GEM_PURL: &str = "pkg:gem/activesupport@6.0.3";
-const GEM_NAME: &str = "activesupport";
+const GEM_PURL: &str = "pkg:gem/activestorage@6.0.3";
+const GEM_NAME: &str = "activestorage";
 const GEM_VERSION: &str = "6.0.3";
-/// The catalog currently has one free patch. Keep an any-of set because
-/// a new or merged patch can change which one the CLI ranks first. Verify
-/// its installed hashes and add its vendored marker before accepting it.
-/// GHSA-2p68-f74v-9wc6 changes the MemCacheStore and RedisCacheStore files.
-const GEM_UUIDS: &[&str] = &["f6e9cc97-51e4-4d84-b646-4635a781765b"];
+/// Scan ranks free patches by severity, advisory count and publication
+/// date. Read the direct gem's UUID from the Gemfile and verify its files
+/// against that patch's `/patch/view` manifest. Keep these approved UUIDs
+/// aligned with the vendored proof's `GEM_PATCHES`.
+const GEM_UUIDS: &[&str] = &[
+    // GHSA-m42x-37p3-fv5w / CVE-2020-8162 (s3_service.rb), from the
+    // 2026-08-18 catalog republish.
+    "15e960b5-f432-4b6c-b8aa-534a2b419323",
+    // GHSA-9xrj-h377-fr87 / CVE-2026-33195 (disk_service.rb +
+    // disk_controller.rb + errors.rb), published 2026-08-20T16:14Z when
+    // production extended 6.0.3 with a third advisory.
+    "eeb6bf9f-96c0-4963-a0f1-2e88f91f8b1a",
+    // GHSA-r4mg-4433-c7g3 / CVE-2025-24293 (image_processing_transformer.rb),
+    // published 2026-08-20T20:31Z — the fourth advisory.
+    "c1a1cd3c-b670-4e44-b4fa-1a63ecd42db6",
+    // GHSA-xr9x-r78c-5hrm / CVE-2026-66066 (image_processing_transformer.rb +
+    // NEW lib/active_storage/vips.rb backporting the libvips
+    // unfuzzed-operations hardening), published 2026-08-21T19:07Z — the fifth
+    // advisory.
+    "9c2b4925-b413-4a3a-bb3a-9990440fb446",
+    // GHSA-f3w6-w445-fwh9 / CVE-2026-122006 (analyzer/image_analyzer.rb +
+    // engine.rb, NEW image_magick.rb and image_magick/policy.xml), published
+    // 2026-11-06T20:56Z. Next in the ranking after the pick below.
+    "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
+    // GHSA-w749-p3v6-hccq / CVE-2022-21831, republished 2026-12-14.
+    // Updates image_processing_transformer.rb, engine.rb and active_storage.rb.
+    "6646553e-aa76-4140-9a03-3a74897d1bc6",
+];
 
 /// Header the patch service injects into patched npm / PyPI source files.
 const PATCH_MARKER: &str = "Socket Community Patch";
@@ -698,9 +721,9 @@ async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_depend
     let proxy = MockServer::start().await;
     let direct = "pkg:gem/activestorage@6.0.3";
     let dependency = "pkg:gem/activesupport@6.0.3";
-    let withdrawn = "11111111-1111-4111-8111-111111111111";
+    let withdrawn = "33333333-3333-4333-8333-333333333333";
     let available = "22222222-2222-4222-8222-222222222222";
-    let older = "33333333-3333-4333-8333-333333333333";
+    let older = "11111111-1111-4111-8111-111111111111";
     let mut packages = Vec::new();
     for (name, purl, uuid) in [
         ("activestorage", direct, withdrawn),
@@ -713,13 +736,23 @@ async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_depend
         });
         let mut patches = vec![patch];
         if purl == direct {
-            // An older accepted patch still appears first in the response.
+            // The older patch wins on response order and the UUID tiebreak.
+            // Only the publication date puts the withdrawn patch first.
             let mut previous = patches[0].clone();
             previous["uuid"] = json!(older);
             previous["publishedAt"] = json!("2025-01-01T00:00:00Z");
             patches.insert(0, previous);
         }
         packages.push(json!({"purl": purl, "patches": patches}));
+        if purl == direct {
+            // A newer native build must not displace the pure Ruby patch.
+            let mut native = patches[0].clone();
+            native["uuid"] = json!("44444444-4444-4444-8444-444444444444");
+            native["purl"] = json!(format!("{direct}?platform=x86_64-linux"));
+            native["publishedAt"] = json!("2026-02-01T00:00:00Z");
+            patches[1]["purl"] = json!(format!("{direct}?platform=ruby"));
+            patches.push(native);
+        }
         Mock::given(method("GET"))
             .and(path_regex(format!("^/patch/by-package/.*{name}.*$")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -851,10 +884,9 @@ fn urlencode(s: &str) -> String {
 // Preflight — the catalog canary
 // ===========================================================================
 
-/// Verify every patch this suite depends on is still published and free-tier.
-///
-/// For Bundler, also check the package reference of the top-ranked free
-/// patch. It can be withdrawn while the catalog still lists it.
+/// Check each fixture for an accepted free patch in the catalog. Only
+/// Bundler also checks the package reference of the top-ranked free patch.
+/// That reference can be withdrawn while the catalog still lists it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
 async fn preflight_required_patches_are_published() {
@@ -2233,6 +2265,9 @@ async fn gem_bundler_hosted_install_proof() {
     let env = [
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_path.as_str()),
+        // ActiveStorage pulls in mimemagic through marcel. Use its bundled
+        // placeholder on hosts without the shared-mime-info database.
+        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
 
     std::fs::write(
@@ -2350,6 +2385,7 @@ async fn gem_bundler_hosted_install_proof() {
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_path.as_str()),
         ("BUNDLE_FROZEN", "true"),
+        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
     let reinstall = tool(&proj, "bundle", &["install"], &reinstall_env);
     assert!(

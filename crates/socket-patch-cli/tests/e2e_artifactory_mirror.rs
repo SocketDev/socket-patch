@@ -53,8 +53,7 @@ const NPM_NAME: &str = "minimist";
 const NPM_VERSION: &str = "1.2.2";
 const PYPI_NAME: &str = "urllib3";
 const PYPI_VERSION: &str = "1.26.18";
-// Use the direct gem whose checksum the hosted production proof verifies.
-const GEM_NAME: &str = "activesupport";
+const GEM_NAME: &str = "activestorage";
 const GEM_VERSION: &str = "6.0.3";
 /// The banner every Socket patch adds to the files it changes.
 const PATCH_MARKER: &str = "Socket Community Patch";
