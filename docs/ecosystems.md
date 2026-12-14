@@ -5661,18 +5661,23 @@ A single unconditional `force_ruby_platform: true` in the active manifest or a l
 `eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
 do not force the ruby platform. Conflicting declarations leave the choice uncertain.
 
-Computed options, a conditional declaration or a Gemfile include the scan cannot follow
-can leave the choice uncertain. The scan keeps the prebuild, warns and withholds the gem
-from `--vex`. A dynamic gem name can affect other gems only when the setting cannot be
-attributed to a particular declaration. On unwind, if Bundler's active manifest or the
+The scan may be unable to determine which gem Bundler loads if an argument is
+incomplete, options are computed or the manifest evaluates additional Ruby code.
+A conditional declaration or an include the scan cannot follow can also hide the
+choice. In these cases the scan leaves the prebuild alone, warns and withholds
+the gem from `--vex`. With a dynamic gem name, options such as `**opts` may apply
+to any gem. On unwind, if Bundler's active manifest or the
 setting is uncertain, `upstream_gem_stale_install` warns that a prebuild may still be
 patched. Check which copy Bundler loads before changing a shared installation.
 
 A `vendor/cache` archive of a platform gem the lock does not name stays untouched
-during scan and unwind. When it differs from the patched checksum of an installed
-prebuild, the scan reports `redirect_gem_unlisted_cache`. On unwind, a mismatch with the
-verified upstream checksum triggers `upstream_gem_stale_cache`. Delete the named archive,
-then run `bundle cache` before reinstalling. Bundler can reuse a file already in the cache.
+during scan and unwind. For an installed prebuild, scan checks both the installed
+and registry names if their Linux platform spellings differ. The warning
+`redirect_gem_unlisted_cache` says whether the archive differs from the patched checksum
+or the checksum is unavailable and the archive could not be verified. On unwind, a
+mismatch with the verified upstream checksum triggers `upstream_gem_stale_cache`.
+Bundler can reuse a file already in the cache. Delete a stale archive and run
+`bundle cache` before reinstalling.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only
