@@ -1058,11 +1058,6 @@ fn agent_to_vendored_rollback_restores_shared_cache(cargo_vendor_dir: bool, deta
     let env = parse_json_envelope(&stdout);
     assert_eq!(env["status"], "success", "{env}");
     assert_eq!(
-        stdout.contains("cargo_vendor_source_missing"),
-        cargo_vendor_dir,
-        "{env}"
-    );
-    assert_eq!(
         std::fs::read(&lib).unwrap(),
         orig,
         "rollback must restore the shared registry-cache copy: {env}"

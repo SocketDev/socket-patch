@@ -172,7 +172,7 @@ pub(crate) async fn restore(
     let unrestored_copies = |copies: &str, why: &str| {
         format!(
             "the copy of {purl} in cargo's registry cache ({copies}) still carries the patch \
-             and could not be restored: {why}. The vendored state was left untouched. Fix \
+             and could not be restored: {why}. Fix \
              that and run this again, or delete the copy: cargo unpacks the crate again on \
              the next build"
         )

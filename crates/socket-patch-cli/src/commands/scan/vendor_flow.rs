@@ -660,6 +660,7 @@ async fn vendor_under_lock(
     // The SAME service-config assembler the `vendor` command uses
     // (`--vendor-source` / `--vendor-url` / `--patch-server-url`), so
     // `scan --mode vendored` and `vendor` commit byte-identical artifacts.
+    let run_client = crate::args::RunApiClient::new_with(Some(client.clone()));
     let service = common.vendor_service_config(Some(client), use_public_proxy);
     let applied = VendoredBackend::new(common, Some(&service))
         .with_closing(closing)
@@ -679,8 +680,19 @@ async fn vendor_under_lock(
             &mut env,
         )
         .await;
-    let has_errors = applied;
-    migrate_legacy_manifest_records(common, &manifest_path, &manifest.patches, &mut env).await;
+    migrate_legacy_manifest_records(
+        common,
+        &manifest_path,
+        &manifest.patches,
+        &run_client,
+        &mut env,
+    )
+    .await;
+    let has_errors = applied
+        || matches!(
+            env.status,
+            crate::json_envelope::Status::PartialFailure | crate::json_envelope::Status::Error
+        );
     if has_errors {
         env.mark_partial_failure();
     }
@@ -707,14 +719,14 @@ fn ledger_key_for(state: &VendorState, purl: &str) -> Option<String> {
 /// empty from missing). Scoped to the selection on purpose: an agent-mode
 /// `get X` may record X at a NEWER uuid than the ledger's, a pending signal
 /// a vendored run for another purl must not destroy. Idempotent; a project
-/// with no manifest is untouched. Best-effort: failures are run-level
-/// warnings, never run errors.
+/// with no manifest is untouched. A failed Cargo handoff requires a retry.
 ///
 /// Caller holds the apply lock (both files are rewritten).
 async fn migrate_legacy_manifest_records(
     common: &GlobalArgs,
     manifest_path: &Path,
     records: &HashMap<String, PatchRecord>,
+    run_client: &crate::args::RunApiClient,
     env: &mut Envelope,
 ) {
     let mut manifest = match read_manifest(manifest_path).await {
@@ -771,6 +783,8 @@ async fn migrate_legacy_manifest_records(
     // purls only, and only when the ledger holds the purl at the record's
     // uuid (a purl whose vendoring FAILED this run keeps its manifest record
     // and the standalone `vendor` remedy it drives).
+    let mut attempted = std::collections::HashSet::new();
+    let mut restored_copy = false;
     let mut dropped: Vec<String> = Vec::new();
     for (purl, record) in records {
         let Some(key) = ledger_key_for(&state, purl) else {
@@ -789,27 +803,46 @@ async fn migrate_legacy_manifest_records(
             .collect();
         for k in keys {
             let previous = &manifest.patches[&k];
-            if k.starts_with("pkg:cargo/") && previous.uuid != entry.uuid {
-                let client = crate::args::RunApiClient::new();
+            if entry.ecosystem == "cargo" && previous.uuid != entry.uuid {
+                if !attempted.insert(k.clone()) {
+                    continue;
+                }
                 let restored = crate::ecosystem_dispatch::boxed(|| {
                     crate::commands::cargo_cache_restore::restore(
-                        common, &k, previous, false, &client,
+                        common,
+                        &entry.base_purl,
+                        previous,
+                        false,
+                        run_client,
                     )
                 })
                 .await;
                 match restored {
                     Err(why) => {
-                        push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, why);
-                        continue;
-                    }
-                    Ok(Some(restored)) => {
-                        let note = restored.note(&k, false);
+                        env.mark_partial_failure();
                         push_run_warning(
                             env,
                             common,
-                            crate::commands::cargo_cache_restore::RESTORED,
-                            note.detail,
+                            VENDOR_MANIFEST_MIGRATION_FAILED,
+                            format!(
+                                "Kept the earlier manifest record for {k} after vendoring: {why}"
+                            ),
                         );
+                        continue;
+                    }
+                    Ok(Some(restored)) => {
+                        restored_copy = true;
+                        if common.json {
+                            let note = restored.note(&entry.base_purl, false);
+                            push_run_warning(
+                                env,
+                                common,
+                                crate::commands::cargo_cache_restore::RESTORED,
+                                note.detail,
+                            );
+                        } else if !common.silent {
+                            println!("{}", restored.line(&entry.base_purl, false));
+                        }
                         for warning in restored.stale_builds {
                             push_run_warning(
                                 env,
@@ -842,16 +875,21 @@ async fn migrate_legacy_manifest_records(
                 dropped.join(", ")
             ),
         ),
-        Err(e) => push_run_warning(
-            env,
-            common,
-            VENDOR_MANIFEST_MIGRATION_FAILED,
-            format!(
-                "could not rewrite {} after moving {} to the vendor ledger: {e}",
-                manifest_path.display(),
-                dropped.join(", ")
-            ),
-        ),
+        Err(e) => {
+            if restored_copy {
+                env.mark_partial_failure();
+            }
+            push_run_warning(
+                env,
+                common,
+                VENDOR_MANIFEST_MIGRATION_FAILED,
+                format!(
+                    "could not rewrite {} after moving {} to the vendor ledger: {e}",
+                    manifest_path.display(),
+                    dropped.join(", ")
+                ),
+            )
+        }
     }
 }
 
@@ -1427,6 +1465,99 @@ mod migration_tests {
         env.warnings.iter().map(|w| w.code.as_str()).collect()
     }
 
+    #[tokio::test]
+    async fn cargo_handoff_keeps_qualified_record_until_restore_succeeds() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let base = "pkg:cargo/qa-handoff@1.0.0";
+        let qualified = format!("{base}?artifact_id=x");
+        let mut e = entry(UUID, true, Some(record(UUID)));
+        e.ecosystem = "cargo".into();
+        e.base_purl = base.into();
+        let mut state = VendorState::default();
+        state.entries.insert(base.into(), e);
+        save_state(root, &state).await.unwrap();
+        let dir = root.join("vendor/qa-handoff");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nqa-handoff='1.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='qa-handoff'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let file = dir.join("src/lib.rs");
+        std::fs::write(&file, b"patched").unwrap();
+        let mut old = record(OTHER_UUID);
+        old.files.insert(
+            "src/lib.rs".into(),
+            PatchFileInfo {
+                before_hash: hash(b"original"),
+                after_hash: hash(b"patched"),
+                mode: None,
+            },
+        );
+        let manifest_path = root.join(".socket/manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({"patches":{(qualified.clone()):old}}).to_string(),
+        )
+        .unwrap();
+        let records = [(base.to_string(), record(UUID))].into();
+        let mut args = common(root);
+        args.offline = true;
+        args.json = true;
+        let client = crate::args::RunApiClient::new();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(
+            env.status,
+            crate::json_envelope::Status::PartialFailure,
+            "{:?}",
+            env.warnings
+        );
+        assert_eq!(
+            read_manifest(&manifest_path)
+                .await
+                .unwrap()
+                .unwrap()
+                .patches[&qualified]
+                .uuid,
+            OTHER_UUID
+        );
+        std::fs::create_dir_all(root.join(".socket/blobs")).unwrap();
+        std::fs::write(
+            root.join(".socket/blobs").join(hash(b"original")),
+            b"original",
+        )
+        .unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert!(
+            warning_codes(&env).contains(&"cargo_cache_copy_restored"),
+            "{:?}",
+            env.warnings
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"original");
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .is_empty());
+    }
+
     /// The same-uuid legacy case: the engine skipped `already_vendored`
     /// and persisted nothing, so the entry is upgraded in place (detached
     /// + embedded record) and its manifest record moves out; an unrelated
@@ -1441,7 +1572,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         let state = load_state(root).await.unwrap();
         let e = &state.entries[PURL];
@@ -1470,7 +1608,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(OTHER_UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(
             std::fs::read_to_string(&manifest_path).unwrap().trim(),
@@ -1503,7 +1648,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(OTHER.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before);
         assert_eq!(
@@ -1529,7 +1681,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(OTHER_UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before);
         assert_eq!(
@@ -1548,7 +1707,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert!(!root.join(".socket").exists(), "must not conjure .socket/");
         assert!(env.warnings.is_empty(), "{:?}", env.warnings);
@@ -1566,8 +1732,14 @@ mod migration_tests {
         let manifest_path = root.join(".socket/manifest.json");
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &HashMap::new(), &mut env)
-            .await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &HashMap::new(),
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(
             std::fs::read(&manifest_path).unwrap(),
