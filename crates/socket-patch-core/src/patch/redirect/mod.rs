@@ -22872,16 +22872,13 @@ mod tests {
 
     #[test]
     fn cargo_inline_registries_refuse_before_any_edits() {
-        let files = BTreeMap::from([
-            (
-                "Cargo.toml".into(),
-                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n".into(),
-            ),
-            (
-                ".cargo/config.toml".into(),
-                "registries = { local = { index = 'sparse+https://example.org/' } }\n".into(),
-            ),
-        ]);
+        let mut files = cargo_files(
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n",
+        );
+        files.insert(
+            ".cargo/config.toml".into(),
+            "registries = { local = { index = 'sparse+https://example.org/' } }\n".into(),
+        );
         let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
         assert!(result.files.is_empty() && result.edits.is_empty());
         assert!(result.confirmed_cargo_uuids.is_empty());
@@ -22964,14 +22961,10 @@ mod tests {
             format!("registries = {{ {reg} = {{ index = '{url}' }} }}\n"),
             format!("registries.{reg}.index = '{url}'\n"),
         ] {
-            let files = BTreeMap::from([
-                (
-                    "Cargo.toml".into(),
-                    "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n"
-                        .into(),
-                ),
-                (".cargo/config.toml".into(), config),
-            ]);
+            let mut files = cargo_files(
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n",
+            );
+            files.insert(".cargo/config.toml".into(), config);
             let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
             assert!(result.warnings.is_empty(), "{:?}", result.warnings);
             assert!(result.confirmed_cargo_uuids.contains(CARGO_UUID));
