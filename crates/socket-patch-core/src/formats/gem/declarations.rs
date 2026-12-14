@@ -198,6 +198,54 @@ impl Declarations {
     }
 }
 
+/// Whether the manifest `text` certainly makes Bundler install the
+/// ruby-platform gem of `name`: its one declaration of the gem is an
+/// unconditional top-level call whose every argument can be read and which
+/// carries `force_ruby_platform: true`.
+///
+/// Anything short of that is `false`: the word in a comment or a string,
+/// another value than the literal `true`, a second declaration of the gem,
+/// a declaration inside a block (`group`, `platforms`, `if`) or with a
+/// statement modifier, a splat, a hash or a trailing positional that may
+/// hold options, a `gem` call whose gem cannot be read, or a call the
+/// reader cannot follow. A caller that then judges the platform copy as
+/// well as the ruby one covers whichever Bundler loads; one that skipped a
+/// platform copy on a wrong `true` would leave the loaded build unjudged.
+pub(crate) fn forces_ruby_platform(text: &str, name: &str) -> bool {
+    let all = declarations(text);
+    if all.dynamic {
+        return false;
+    }
+    let mut of_gem = all.of(name);
+    let (Some(decl), None) = (of_gem.next(), of_gem.next()) else {
+        return false;
+    };
+    if decl.problem.is_some() || decl.dynamic(text).is_some() || decl.opaque_last(text).is_some() {
+        return false;
+    }
+    // Top level, and nothing but a comment after the call on its line.
+    let line_start = text[..decl.start].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = text[decl.end..]
+        .find('\n')
+        .map_or(text.len(), |at| decl.end + at);
+    let after = super::gemfile::code_of(&text[decl.end..line_end]);
+    if !text[line_start..decl.start].trim().is_empty()
+        || !after.is_some_and(|code| code.trim().is_empty())
+        || !block_stack(text, line_start).is_empty()
+    {
+        return false;
+    }
+    let mut forced = decl.args.iter().filter_map(|arg| match &arg.kind {
+        ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
+            // `:key => v` spells its key without the `=>`.
+            let value = text[arg.start..arg.end][spelling.len()..].trim_start();
+            Some(value.strip_prefix("=>").unwrap_or(value).trim() == "true")
+        }
+        _ => None,
+    });
+    matches!((forced.next(), forced.next()), (Some(true), None))
+}
+
 /// Words that end a `gem` call's arguments as a statement modifier.
 const MODIFIERS: [&str; 5] = ["if", "unless", "while", "until", "rescue"];
 
@@ -879,6 +927,42 @@ pub(crate) fn top_level_source_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an unconditional, fully readable, single top-level declaration
+    /// with the literal `true` says that Bundler installs the ruby gem.
+    #[test]
+    fn force_ruby_platform_counts_only_where_it_is_certain() {
+        let yes = [
+            "gem \"nokogiri\", force_ruby_platform: true\n",
+            "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
+            "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
+            "gem \"nokogiri\",\n    \"1.18.10\",\n    force_ruby_platform: true\n",
+        ];
+        for text in yes {
+            assert!(forces_ruby_platform(text, "nokogiri"), "{text}");
+            assert!(!forces_ruby_platform(text, "rack"), "{text}");
+        }
+        let no = [
+            "gem \"nokogiri\"\n",
+            "# force_ruby_platform\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\" # force_ruby_platform: true\n",
+            "gem \"nokogiri\", require: \"force_ruby_platform: true\"\n",
+            "gem \"nokogiri\", force_ruby_platform: false\n",
+            "gem \"nokogiri\", force_ruby_platform: FORCE\n",
+            "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
+            "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
+            "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",
+            "gem \"rack\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "gem name\ngem \"nokogiri\", force_ruby_platform: true\n",
+            "x = 1; gem \"nokogiri\", force_ruby_platform: true\n",
+        ];
+        for text in no {
+            assert!(!forces_ruby_platform(text, "nokogiri"), "{text}");
+        }
+    }
 
     const URL: &str = "https://patch.test/patch-registry/gem/tok/uuid/";
 

@@ -56,9 +56,10 @@
 //! lockfile is committed, tamperable input that later feeds filesystem paths
 //! and download URLs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::crawlers::Ecosystem;
 use crate::utils::purl_key::PurlKey;
 
 pub(crate) mod bun;
@@ -84,6 +85,7 @@ pub(crate) use self::npm::{
     npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
     NpmLockEntry, NpmLockNode, NpmLockSection,
 };
+pub use self::npm_family::npm_bundled_purls_in;
 #[cfg(test)]
 pub(crate) use self::npm_family::{inventory_npm_lock, inventory_npm_trees};
 pub(crate) use self::pypi::pipfile_lock_entries;
@@ -309,7 +311,7 @@ enum Instances {
 pub async fn inventory_project_diagnosed_in(
     view: &ProjectView<'_>,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
-    union_views_in(view, Instances::Collapsed).await
+    union_views_in(view, Instances::Collapsed, None).await
 }
 
 /// The union of the per-format views, in the one precedence order.
@@ -317,44 +319,70 @@ async fn union_views(
     project_root: &Path,
     instances: Instances,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
-    union_views_in(&ProjectView::Disk(project_root), instances).await
+    union_views_in(&ProjectView::Disk(project_root), instances, None).await
+}
+
+/// The same inventory restricted to the requested ecosystems.
+pub async fn inventory_selected_in(
+    view: &ProjectView<'_>,
+    selected: &HashSet<Ecosystem>,
+) -> Vec<LockfileEntry> {
+    union_views_in(view, Instances::Collapsed, Some(selected))
+        .await
+        .0
 }
 
 async fn union_views_in(
     view: &ProjectView<'_>,
     instances: Instances,
+    selected: Option<&HashSet<Ecosystem>>,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
+    let include = |ecosystem| selected.is_none_or(|set| set.contains(&ecosystem));
     let every = instances == Instances::Every;
     let mut out: Vec<LockfileEntry> = Vec::new();
     let mut unsupported: Vec<UnsupportedNpmLayout> = Vec::new();
-    match npm_family::inventory_npm_trees_raw_in(view).await {
-        Ok(entries) if every => out.extend(entries),
-        Ok(entries) => out.extend(dedup_prefer_integrity(entries)),
-        Err(diag) => unsupported.push(diag),
+    if include(Ecosystem::Npm) {
+        match npm_family::inventory_npm_trees_raw_in(view).await {
+            Ok(entries) if every => out.extend(entries),
+            Ok(entries) => out.extend(dedup_prefer_integrity(entries)),
+            Err(diag) => unsupported.push(diag),
+        }
     }
-    unsupported.extend(gem::unsupported_gem_layout_in(view).await);
+    if include(Ecosystem::Gem) {
+        unsupported.extend(gem::unsupported_gem_layout_in(view).await);
+    }
     let views = [
-        if every {
+        if !include(Ecosystem::Cargo) {
+            None
+        } else if every {
             cargo::inventory_cargo_lock_raw_in(view).await
         } else {
             cargo::inventory_cargo_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Golang) {
+            None
+        } else if every {
             golang::inventory_go_sum_raw_in(view).await
         } else {
             golang::inventory_go_sum_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Composer) {
+            None
+        } else if every {
             composer::inventory_composer_lock_raw_in(view).await
         } else {
             composer::inventory_composer_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Gem) {
+            None
+        } else if every {
             gem::inventory_gemfile_lock_raw_in(view).await
         } else {
             gem::inventory_gemfile_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Pypi) {
+            None
+        } else if every {
             pypi::inventory_pypi_locks_raw_in(view).await
         } else {
             pypi::inventory_pypi_locks_in(view).await

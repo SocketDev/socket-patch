@@ -819,7 +819,7 @@ async fn verify_installed_tree(
     Vec<SupersededRecord>,
 ) {
     use socket_patch_core::crawlers::gradle_cache::expands;
-    use socket_patch_core::patch::apply::select_installed_variants;
+    use socket_patch_core::patch::apply::VariantSelector;
     use socket_patch_core::vex::FailedPatch;
     let purls: Vec<String> = tree.patches.keys().cloned().collect();
     let found =
@@ -874,6 +874,7 @@ async fn verify_installed_tree(
     // place of their records, judged by `apply`'s own rule.
     let mut superseded = Superseded::new(common);
     let mut left: Vec<SupersededRecord> = Vec::new();
+    let mut selector = VariantSelector::default();
     for (base, mut keys) in groups {
         if keys.len() == 1 && keys[0] == base {
             // An unqualified singleton names no distribution: `apply`
@@ -902,7 +903,7 @@ async fn verify_installed_tree(
                 }
                 continue;
             }
-            let matched = select_installed_variants(&path, &variants).await;
+            let matched = selector.select(&path, &variants).await;
             if matched.is_empty() {
                 if !expands(&path) {
                     stray.push(path);
@@ -1466,6 +1467,28 @@ async fn variant_is_installed(
     let verified = verify_file_patch(pkg_path, name, info).await;
     if variant_matches_installed(Some(&verified.status)) {
         return true;
+    }
+    if verified.status == VerifyStatus::HashMismatch
+        && variants.len() > 1
+        && Ecosystem::from_purl(variant) == Some(Ecosystem::Gem)
+    {
+        let ruby = gem_ext::RubyRecord::for_graft(
+            pkg_path,
+            variant,
+            variants.iter().filter_map(|key| {
+                let record = earlier.manifest.patches.get(key)?;
+                Some((key.as_str(), &record.files))
+            }),
+        )
+        .await;
+        if let Some(ruby) = ruby {
+            if ruby
+                .matches_graft(pkg_path, variant, telling, &verified)
+                .await
+            {
+                return true;
+            }
+        }
     }
     if !matches!(
         earlier.policy,
@@ -4069,7 +4092,7 @@ async fn apply_patches_inner(
     // first record with no patch file or failure that such a patch's
     // build would explain.
     let mut superseded = Superseded::new(&args.common);
-    let staged = match stage_patch_sources(
+    let mut staged = match stage_patch_sources(
         &args.common,
         applied_in_place.as_ref().unwrap_or(&manifest),
         &socket_dir,
@@ -4316,20 +4339,6 @@ async fn apply_patches_inner(
         });
     }
 
-    // Apply patches
-    let sources = staged.as_patch_sources();
-    let policy = mismatch_policy(
-        args.force,
-        args.common.strict,
-        args.common.allow_patch_conflicts,
-    );
-    let earlier_patch = EarlierPatch {
-        sources: &sources,
-        manifest: &manifest,
-        policy,
-    };
-    let mut has_errors = results.iter().any(|r| !r.success);
-
     // Group release-variant PURLs by base. PyPI (`?artifact_id=`),
     // RubyGems (`?platform=`), and Maven (`?classifier=&ext=`) carry
     // qualifiers distinguishing releases of one `package@version`; the
@@ -4346,6 +4355,65 @@ async fn apply_patches_inner(
             }
         }
     }
+
+    let original_failures = if !args.common.offline && partitioned.contains_key(&Ecosystem::Gem) {
+        let mut originals = HashSet::new();
+        for (base, variants) in &variant_qualified_groups {
+            if variants.len() < 2
+                || Ecosystem::from_purl(base) != Some(Ecosystem::Gem)
+                || vendored_bases.contains(base)
+                || variants.iter().any(|key| is_vendored(key))
+            {
+                continue;
+            }
+            // Apply discovers copies under the base PURL. Only the
+            // manifest keys carry the platform qualifier.
+            let Some(paths) = all_packages.get(base) else {
+                continue;
+            };
+            for key in variants {
+                let Some(patch) = manifest.patches.get(key) else {
+                    continue;
+                };
+                for path in paths {
+                    let records = variants.iter().filter_map(|other| {
+                        Some((other.as_str(), &manifest.patches.get(other)?.files))
+                    });
+                    if let Some(ruby) = gem_ext::RubyRecord::for_graft(path, key, records).await {
+                        originals.extend(
+                            ruby.missing_before_blobs(
+                                path,
+                                key,
+                                &patch.files,
+                                staged.as_patch_sources().blobs_path,
+                                gem_ext::UndoFor::Apply,
+                            )
+                            .await,
+                        );
+                    }
+                }
+            }
+        }
+        staged
+            .stage_gem_originals(&args.common, client, originals)
+            .await?
+    } else {
+        HashMap::new()
+    };
+
+    // Apply patches
+    let sources = staged.as_patch_sources();
+    let policy = mismatch_policy(
+        args.force,
+        args.common.strict,
+        args.common.allow_patch_conflicts,
+    );
+    let earlier_patch = EarlierPatch {
+        sources: &sources,
+        manifest: &manifest,
+        policy,
+    };
+    let mut has_errors = results.iter().any(|r| !r.success);
 
     let mut applied_base_purls: HashSet<String> = HashSet::new();
 
@@ -4709,6 +4777,20 @@ async fn apply_patches_inner(
                         // Boxed: the gem future is the largest this loop
                         // awaits, and this frame is under its whole
                         // rebuild (see `boxed`).
+                        // A precompiled copy patched through the ruby
+                        // gem's record before its own platform's patch
+                        // was published has that record undone first
+                        // (#2512).
+                        let ruby_record = gem_ext::RubyRecord::for_graft(
+                            pkg_path,
+                            variant_purl,
+                            variants.iter().filter_map(|key| {
+                                let record = manifest.patches.get(key)?;
+                                Some((key.as_str(), &record.files))
+                            }),
+                        )
+                        .await
+                        .map(|record| record.with_original_failures(&original_failures));
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),
@@ -4719,6 +4801,7 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                                 &ruby_env,
+                                ruby_record,
                             )
                         })
                         .await;

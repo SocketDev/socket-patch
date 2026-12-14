@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::fixtures::{Fixture, PATCH_HOST};
+use crate::fixtures::{Expect, Fixture, NoticeScope, PATCH_HOST};
 use crate::mock::{Catalog, MockApi, Stats};
 use crate::report::{BinaryResult, Sample, ScenarioResult};
 use crate::scenarios::{Auth, Kind, Scenario};
@@ -260,14 +260,78 @@ fn replace_in_json(v: &mut Value, from: &str, to: &str) {
     }
 }
 
-fn warning_codes(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|w| w["code"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, String> {
+    if kind == Kind::DryRun && e.rewrite_notice.is_some() {
+        return Err("a fixture with rewrite notices needs separate dry-run expectations".into());
+    }
+    // Pre-v5 binaries nest hosted warnings under redirect.
+    let warnings = [&v["warnings"], &v["redirect"]["warnings"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten();
+    let mut codes = Vec::new();
+    let mut notices = Vec::new();
+    let mut unexpected = Vec::new();
+    for warning in warnings {
+        let Some(code) = warning["code"].as_str() else {
+            continue;
+        };
+        if e.rewrite_notice
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == code)
+        {
+            notices.push(warning);
+        } else if !e.allowed_warnings.contains(&code) {
+            unexpected.push(warning.to_string());
+        }
+        codes.push(code.to_owned());
+    }
+    if !unexpected.is_empty() {
+        return Err(format!("unexpected warnings: {}", unexpected.join(", ")));
+    }
+    if let Some((code, scope)) = &e.rewrite_notice {
+        match (kind, scope) {
+            (Kind::Rescan, _) if !notices.is_empty() => {
+                return Err(format!(
+                    "{code}: unexpected notice on rescan: {}",
+                    notices[0]
+                ));
+            }
+            (Kind::Hosted, NoticeScope::Project) if notices.len() != 1 => {
+                return Err(format!("{code}: got {} notices, want 1", notices.len()));
+            }
+            (Kind::Hosted, NoticeScope::Packages(keys)) => {
+                let mut missing: std::collections::BTreeSet<_> =
+                    keys.iter().map(String::as_str).collect();
+                for notice in notices {
+                    let detail = notice["detail"]
+                        .as_str()
+                        .ok_or_else(|| format!("{code}: expected notice detail in {notice}"))?;
+                    // Match the complete gem PURL or uv requirement. An install
+                    // path can also contain the name of a missing package.
+                    let subject = detail
+                        .split_whitespace()
+                        .map(|word| {
+                            word.trim_matches(['`', '\'', '"', ':', '.', ',', '(', ')', ';'])
+                        })
+                        .find(|word| word.starts_with("pkg:") || word.contains("=="))
+                        .ok_or_else(|| format!("{code}: no package subject in {detail:?}"))?;
+                    if !missing.remove(subject) {
+                        return Err(format!(
+                            "{code}: duplicate or unexpected package in {detail:?}"
+                        ));
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(format!("{code}: missing notices for {missing:?}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    codes.sort();
+    codes.dedup();
+    Ok(codes)
 }
 
 // The base and head binaries may straddle the v5 JSON envelope change
@@ -403,21 +467,8 @@ fn validate(
             return Err(format!("{field}: got {got}, want {want}"));
         }
     }
-    let mut codes = warning_codes(&v["warnings"]);
+    let codes = validate_warnings(&v, e, kind)?;
     let redirect = &v["redirect"];
-    // Pre-v5 binaries nest the hosted warnings under `redirect`.
-    codes.extend(warning_codes(&redirect["warnings"]));
-    let unexpected: Vec<&String> = codes
-        .iter()
-        .filter(|c| !e.allowed_warnings.contains(&c.as_str()))
-        .collect();
-    if !unexpected.is_empty() {
-        return Err(format!(
-            "unexpected warnings {unexpected:?}: {}",
-            serde_json::to_string(&v["warnings"]).unwrap_or_default()
-                + &serde_json::to_string(&redirect["warnings"]).unwrap_or_default()
-        ));
-    }
     let skipped = hosted_skips(&v);
     if !skipped.is_empty() {
         return Err(format!(
@@ -469,8 +520,6 @@ fn validate(
             }
         }
     }
-    codes.sort();
-    codes.dedup();
     Ok(codes)
 }
 
@@ -611,4 +660,118 @@ pub fn run_scenario(
         binaries: results,
         comparison: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rewrite_notices_cover_each_package_only_on_the_first_scan() {
+        let expect = Expect {
+            rewrite_notice: Some((
+                "refresh",
+                NoticeScope::Packages(vec!["pkg:gem/alpha@1".into(), "pkg:gem/bravo@2".into()]),
+            )),
+            ..Expect::default()
+        };
+        let a = json!({"code": "refresh", "detail": "pkg:gem/alpha@1: replaced the install"});
+        let b = json!({"code": "refresh", "detail": "pkg:gem/bravo@2: replaced the install"});
+        let partial = json!({"warnings": [a]});
+        assert!(validate_warnings(&partial, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("pkg:gem/bravo@2"));
+        let duplicate = json!({"warnings": [a,
+            {"code":"refresh", "detail":"pkg:gem/alpha@1: replaced the install at /tmp/bravo/gems"}
+        ]});
+        assert!(validate_warnings(&duplicate, &expect, Kind::Hosted).is_err());
+        let malformed = json!({"warnings": [a, {"code":"refresh"}]});
+        assert!(validate_warnings(&malformed, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("expected notice detail"));
+        for v in [
+            json!({"warnings": [a,b]}),
+            json!({"redirect": {"warnings": [b,a]}}),
+        ] {
+            assert_eq!(
+                validate_warnings(&v, &expect, Kind::Hosted).unwrap(),
+                ["refresh"]
+            );
+            assert!(validate_warnings(&v, &expect, Kind::Rescan).is_err());
+        }
+        for warnings in [
+            json!([]),
+            json!([a]),
+            json!([a, a]),
+            json!([a, b, a]),
+            json!([a,b,{"code":"unexpected"}]),
+        ] {
+            assert!(
+                validate_warnings(&json!({"warnings":warnings}), &expect, Kind::Hosted).is_err()
+            );
+        }
+        assert!(validate_warnings(&json!({}), &expect, Kind::Rescan).is_ok());
+    }
+
+    #[test]
+    fn unexpected_warnings_are_reported_together() {
+        let v = json!({
+            "warnings": [{"code": "first"}],
+            "redirect": {"warnings": [{"code": "second", "detail": "explanation"}]},
+        });
+        let err = validate_warnings(&v, &Expect::default(), Kind::Hosted).unwrap_err();
+        assert!(err.contains("first") && err.contains("second") && err.contains("explanation"));
+    }
+
+    #[test]
+    fn uv_notices_match_whole_requirements_with_optional_quotes() {
+        let expect = Expect {
+            rewrite_notice: Some((
+                "override",
+                NoticeScope::Packages(vec!["alpha==1".into(), "bravo==2".into()]),
+            )),
+            ..Expect::default()
+        };
+        let quoted = json!({"warnings": [
+            {"code": "override", "detail": "uv.lock: transitive wiring of `alpha==1`"},
+            {"code": "override", "detail": "override of 'bravo==2'."}
+        ]});
+        assert!(validate_warnings(&quoted, &expect, Kind::Hosted).is_ok());
+        let wrapped = json!({"warnings": [
+            {"code": "override", "detail": "wiring of (alpha==1) via uv"},
+            {"code": "override", "detail": "bravo==2; check uv"}
+        ]});
+        assert!(validate_warnings(&wrapped, &expect, Kind::Hosted).is_ok());
+        let unparseable = json!({"warnings": [
+            {"code": "override", "detail": "override without a requirement"}
+        ]});
+        assert!(validate_warnings(&unparseable, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("no package subject"));
+        let wrong_version = json!({"warnings": [
+            {"code": "override", "detail": "override of alpha==10"},
+            {"code": "override", "detail": "override of bravo==2"}
+        ]});
+        assert!(validate_warnings(&wrong_version, &expect, Kind::Hosted).is_err());
+    }
+
+    #[test]
+    fn a_project_notice_is_required_once_and_only_for_a_hosted_scan() {
+        let expect = Expect {
+            rewrite_notice: Some(("filter", NoticeScope::Project)),
+            ..Expect::default()
+        };
+        let notice = json!({"code":"filter"});
+        let once = json!({"warnings":[notice]});
+        assert!(validate_warnings(&once, &expect, Kind::Hosted).is_ok());
+        assert!(validate_warnings(&once, &expect, Kind::Rescan).is_err());
+        assert!(validate_warnings(&json!({}), &expect, Kind::Hosted).is_err());
+        assert!(
+            validate_warnings(&json!({"warnings":[notice,notice]}), &expect, Kind::Hosted).is_err()
+        );
+        assert!(validate_warnings(&json!({}), &expect, Kind::DryRun)
+            .unwrap_err()
+            .contains("dry-run"));
+    }
 }

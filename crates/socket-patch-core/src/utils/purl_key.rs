@@ -24,12 +24,13 @@
 //! a `%2f` decoding into a name can at worst make two distinct purls compare
 //! equal, never change where something is written.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use crate::crawlers::python_crawler::canonicalize_pypi_name;
+use crate::crawlers::python_crawler::{canonicalize_pypi_name, is_canonical_pypi_name};
 use crate::crawlers::Ecosystem;
 use crate::utils::composer_version::composer_version_key;
-use crate::utils::purl::{normalize_purl, strip_purl_qualifiers};
+use crate::utils::purl::{fold_cargo_name, normalize_purl, strip_purl_qualifiers};
 use crate::vendor::nuget_feed::normalize_nuget_version;
 
 /// The canonical spelling of a purl's package release: surrounding
@@ -41,7 +42,10 @@ use crate::vendor::nuget_feed::normalize_nuget_version;
 /// - `nuget`: case (name and version — NuGet compares both
 ///   case-insensitively);
 /// - `composer`: name case (`vendor/name`); the version keeps its spelling,
-///   since a `dev-` branch name is case-sensitive.
+///   since a `dev-` branch name is case-sensitive;
+/// - `cargo`: name case and `_`/`-` ([`fold_cargo_name`]), as crates.io
+///   compares crate names (`lazy_static` / `lazy-static`, `Inflector` /
+///   `inflector`); the version keeps its spelling.
 ///
 /// Every other ecosystem keeps its spelling: npm forbids uppercase, and
 /// Maven groups and Go module paths are case-sensitive.
@@ -50,61 +54,78 @@ use crate::vendor::nuget_feed::normalize_nuget_version;
 /// release spellings still differ here; compare with [`PurlKey`], which
 /// folds them.
 pub fn canonical_base_purl(purl: &str) -> String {
+    canonical_base(purl).into_owned()
+}
+
+fn canonical_base(purl: &str) -> Cow<'_, str> {
     // Scans key thousands of crawled purls, nearly all already canonical:
     // skip the rebuild for those (#1606, #1607).
     if is_canonical_base(purl) {
-        return purl.to_string();
+        return Cow::Borrowed(purl);
     }
-    rebuild_canonical_base_purl(purl)
+    Cow::Owned(rebuild_canonical_base_purl(purl))
 }
 
-/// Whether [`canonical_base_purl`] would return `purl` unchanged: trimmed,
-/// no qualifiers, subpath or percent escapes, and a lowercase type whose
-/// names and versions keep their spelling.
+/// A true result guarantees [`canonical_base_purl`] keeps this spelling.
+/// Otherwise run the full normalization, which can still return the same
+/// text (for example, a mixed-case Composer branch).
 fn is_canonical_base(purl: &str) -> bool {
     // A byte scan: these are ASCII, and no multi-byte UTF-8 sequence
     // contains an ASCII byte. Matching chars costs a decode per char.
     if purl.trim().len() != purl.len() || purl.bytes().any(|b| matches!(b, b'?' | b'#' | b'%')) {
         return false;
     }
-    let Some((ty, _)) = purl
+    let Some((ty, tail)) = purl
         .strip_prefix("pkg:")
         .and_then(|rest| rest.split_once('/'))
     else {
         return true;
     };
-    !ty.bytes().any(|b| b.is_ascii_uppercase()) && !folds_spelling(ty)
-}
-
-/// Whether [`canonical_base_purl`] folds the name or version spelling of
-/// a (lowercase) purl type; every other type keeps its spelling.
-fn folds_spelling(ty: &str) -> bool {
-    matches!(ty, "pypi" | "nuget" | "composer")
+    if ty.bytes().any(|b| b.is_ascii_uppercase()) {
+        return false;
+    }
+    match ty {
+        "cargo" => {
+            let name = tail
+                .rsplit_once('@')
+                .filter(|(n, _)| !n.is_empty())
+                .map_or(tail, |(n, _)| n);
+            !name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase())
+        }
+        "pypi" => {
+            let name = tail.rsplit_once('@').map_or(tail, |(n, _)| n);
+            !name.is_empty() && is_canonical_pypi_name(name)
+        }
+        // Send non-ASCII names through Unicode case folding. An uppercase
+        // composer branch also takes the full path to preserve its case.
+        "nuget" | "composer" => tail
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase()),
+        _ => true,
+    }
 }
 
 fn rebuild_canonical_base_purl(purl: &str) -> String {
-    let base = normalize_purl(strip_purl_qualifiers(purl.trim())).into_owned();
+    let base = normalize_purl(strip_purl_qualifiers(purl.trim()));
     let Some(rest) = base.strip_prefix("pkg:") else {
-        return base;
+        return base.into_owned();
     };
     let Some((ty, tail)) = rest.split_once('/') else {
-        return base;
+        return base.into_owned();
     };
     let ty = ty.to_ascii_lowercase();
     let (name, version) = match tail.rsplit_once('@').filter(|(name, _)| !name.is_empty()) {
         Some((name, version)) => (name, Some(version)),
         None => (tail, None),
     };
-    let (name, version) = match ty.as_str() {
-        "pypi" => (canonicalize_pypi_name(name), version.map(str::to_string)),
-        "nuget" => (name.to_lowercase(), version.map(str::to_lowercase)),
-        "composer" => (name.to_lowercase(), version.map(str::to_string)),
-        _ => {
-            debug_assert!(!folds_spelling(&ty), "{ty} folds but has no arm");
-            (name.to_string(), version.map(str::to_string))
-        }
+    let name = match ty.as_str() {
+        "pypi" => canonicalize_pypi_name(name),
+        "cargo" => fold_cargo_name(name).into_owned(),
+        "nuget" | "composer" => name.to_lowercase(),
+        _ => return format!("pkg:{ty}/{tail}"),
     };
     match version {
+        Some(version) if ty == "nuget" => format!("pkg:{ty}/{name}@{}", version.to_lowercase()),
         Some(version) => format!("pkg:{ty}/{name}@{version}"),
         None => format!("pkg:{ty}/{name}"),
     }
@@ -132,8 +153,7 @@ impl PurlKey {
     /// The key of `purl`'s package release; qualifiers and subpath are
     /// ignored, so every release variant of one `name@version` shares it.
     pub fn new(purl: &str) -> Self {
-        let canonical = canonical_base_purl(purl);
-        PurlKey(release_identity(&canonical).unwrap_or(canonical))
+        PurlKey(release_identity(purl).into_owned())
     }
 
     /// [`PurlKey::new`] followed by `purl`'s verbatim `?qualifiers` /
@@ -150,7 +170,7 @@ impl PurlKey {
 
     /// Whether `a` and `b` name the same package release.
     pub fn same(a: &str, b: &str) -> bool {
-        Self::new(a) == Self::new(b)
+        a == b || release_identity(a) == release_identity(b)
     }
 
     pub fn as_str(&self) -> &str {
@@ -203,10 +223,13 @@ impl AsRef<str> for PurlKey {
     }
 }
 
-/// The canonical base with its version replaced by the ecosystem's release
-/// identity; `None` where the spelling already is the identity.
-fn release_identity(canonical: &str) -> Option<String> {
-    composer_identity(canonical).or_else(|| nuget_identity(canonical))
+/// Borrow the input when its spelling is already the release identity.
+fn release_identity(purl: &str) -> Cow<'_, str> {
+    let base = canonical_base(purl);
+    match composer_identity(&base).or_else(|| nuget_identity(&base)) {
+        Some(key) => Cow::Owned(key),
+        None => base,
+    }
 }
 
 /// `pkg:nuget/<id>@<normalized version>` for a canonical NuGet base with an
@@ -246,7 +269,7 @@ fn composer_identity(canonical: &str) -> Option<String> {
 /// keys the release as the registry published it (#604). Empty for any
 /// other purl.
 pub fn pypi_equivalent_purls(purl: &str) -> Vec<String> {
-    let canonical = canonical_base_purl(purl);
+    let canonical = canonical_base(purl);
     let Some((name, version)) = canonical
         .strip_prefix("pkg:pypi/")
         .and_then(|rest| rest.rsplit_once('@'))
@@ -263,14 +286,13 @@ pub fn pypi_equivalent_purls(purl: &str) -> Vec<String> {
 /// (`@1.16` and `@1.16.0`), the way pip resolves an `==` pin. `false` for
 /// anything that is not two PyPI purls of one (PEP 503) name.
 pub fn pypi_same_release(a: &str, b: &str) -> bool {
-    let (a, b) = (canonical_base_purl(a), canonical_base_purl(b));
-    let split = |purl: &str| -> Option<(String, String)> {
-        let (name, version) = purl.strip_prefix("pkg:pypi/")?.rsplit_once('@')?;
-        Some((name.to_string(), version.to_string()))
-    };
+    fn split(purl: &str) -> Option<(&str, &str)> {
+        purl.strip_prefix("pkg:pypi/")?.rsplit_once('@')
+    }
+    let (a, b) = (canonical_base(a), canonical_base(b));
     match (split(&a), split(&b)) {
         (Some((name_a, version_a)), Some((name_b, version_b))) => {
-            name_a == name_b && crate::utils::pep440::versions_equal(&version_a, &version_b)
+            name_a == name_b && crate::utils::pep440::versions_equal(version_a, version_b)
         }
         _ => false,
     }
@@ -370,13 +392,29 @@ mod tests {
             "pkg:npm/left-pad@1.3.0\n",
             "pkg:npm/left-pad@1.3.0?vcs_url=x",
             "pkg:golang/github.com/Foo/Bar@v1.0.0#cmd/tool",
+            "pkg:pypi/typing-extensions@4.1RC2",
+            "pkg:pypi/six",
+            "pkg:pypi/x--y@1.0",
+            "pkg:pypi/x._y@1.0",
+            "pkg:pypi/ six @1.0",
+            "pkg:pypi/@F_OO",
+            "pkg:pypi/Δ@1.0",
             "pkg:pypi/Six@1.16",
             "pkg:PyPI/six@1.16",
+            "pkg:nuget/newtonsoft.json@13.0.3",
+            "pkg:nuget/αΒ@1.0-Β",
             "pkg:nuget/Newtonsoft.Json@13.0.3",
+            "pkg:composer/vendor/name@dev-Main",
+            "pkg:composer/vendor/name@v1.0",
             "pkg:composer/Vendor/Name@v1.0",
             "pkg:maven/org.Example/Lib@1.0",
             "pkg:gem/nokogiri@1.16.5",
             "pkg:cargo/serde@1.0.0",
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/Inflector@0.11.4-RC1",
+            "pkg:cargo/@A_B",
+            "pkg:cargo/Inflector@0.11.4",
+            "pkg:Cargo/serde@1.0.0",
             "pkg:npm/caf\u{e9}@1.0.0",
             "pkg:npm/caf\u{e9}%41@1.0.0",
             "pkg:npm/\u{2603}@1.0.0?x=\u{e9}",
@@ -408,6 +446,26 @@ mod tests {
             canonical_base_purl("pkg:nuget/Newtonsoft.Json@13.0.1-Beta"),
             "pkg:nuget/newtonsoft.json@13.0.1-beta"
         );
+        assert_eq!(
+            canonical_base_purl("pkg:cargo/lazy_static@1.4.0"),
+            "pkg:cargo/lazy-static@1.4.0"
+        );
+        assert_eq!(
+            canonical_base_purl("pkg:cargo/Inflector@0.11.4-RC1"),
+            "pkg:cargo/inflector@0.11.4-RC1"
+        );
+        assert!(PurlKey::same(
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/lazy-static@1.4.0"
+        ));
+        assert!(PurlKey::same(
+            "pkg:cargo/Inflector@0.11.4",
+            "pkg:cargo/inflector@0.11.4"
+        ));
+        assert!(!PurlKey::same(
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/lazy-static@1.4.1"
+        ));
         assert_eq!(
             canonical_base_purl("pkg:composer/Monolog/Monolog@dev-Main"),
             "pkg:composer/monolog/monolog@dev-Main"

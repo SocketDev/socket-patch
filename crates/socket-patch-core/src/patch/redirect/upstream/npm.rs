@@ -943,12 +943,21 @@ async fn restore_berry(
         if result.refused.contains_key(&uuid) {
             continue;
         }
+        let Some(found) = dists.get(&(name.clone(), version.clone())) else {
+            continue;
+        };
+        let dist = &found.dist;
+        // The patch host's checksum is checked against the document the
+        // entry is rebuilt from: when that document carries the archive's
+        // integrity, the registry yarn resolves the package against is the
+        // only one this restore asks (#2652).
         let checksum = match ctx
             .client
             .npm_berry_checksum(
                 &uuid,
                 &name,
                 &version,
+                dist,
                 ctx.origins
                     .first()
                     .map(String::as_str)
@@ -962,10 +971,6 @@ async fn restore_berry(
                 continue;
             }
         };
-        let Some(found) = dists.get(&(name.clone(), version.clone())) else {
-            continue;
-        };
-        let dist = &found.dist;
         let locator = berry_registry_locator(
             registries.get(&name).and_then(Option::as_deref),
             found.from_project,

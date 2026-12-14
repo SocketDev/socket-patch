@@ -210,6 +210,11 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   distribution name, an extra that is not a PEP 508 identifier, a version
   specifier that is not a PEP 440 specifier set, a control character in a
   marker, or a direct reference (`name @ url`). The refusal names the header.
+  Hosted mode requires a 64-digit hexadecimal SHA-256 to pin a wheel.
+  It reads the headers from the Socket API's answer or downloads the
+  wheel if the header block is missing, exceeds 4 MiB,
+  lacks `Metadata-Version`, `Name` or `Version`,
+  or contains a requirement or extra the lock cannot represent.
   uv reads these strings back strictly: measured on 0.11.19, a `specifier`
   such as `>=1.26.*`, `>=1.26,`, `~=1`, `>=1.0+local` or `===1.0x`, an
   `extras` entry that is not a name, or a malformed `marker` makes every uv
@@ -295,6 +300,33 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   `redirect_uv_lock_unsupported`, #1603). The settings count even when
   the header shows `--no-config`: that flag only kept them from the
   compile, and `uv pip sync` reads them.
+- For `requirements.txt`, hosted mode skips a wheel and vendored mode
+  refuses fresh wiring if the project's uv settings or a `--no-binary`
+  line in the file or a `-r` include cover the package. Hosted mode reports
+  `redirect_requirements_no_binary` and vendored mode reports
+  `pypi_uv_no_binary`. uv 0.11.19 and 0.11.32 still reject the wheel if a later line
+  says `--no-binary :none:`. A plain requirements file can be used with
+  either installer. Even without uv settings, `uv pip install` rejects
+  a wheel covered by an explicit `--no-binary` rule. pip 26.2.1 accepts
+  direct wheel paths in that case, so existing vendored and hosted pins
+  can still receive new patches for the same release with a warning.
+  Hosted mode updates the URL and integrity together.
+  With uv 0.11.19, `--no-index --no-binary six` blocks a wheel, while
+  `--pre --no-binary six` and `--index-url https://example.invalid/simple --no-binary six`
+  permit it. Two `--no-binary` flags on one line cause a parse error, as
+  does `--no-binary ${PKG}` even when `PKG` is set. In `[pip]` or `[tool.uv.pip]`,
+  `no-binary` takes a list. Only the top-level uv setting takes a boolean.
+- When a `-r` include is unavailable, hosted mode warns
+  (`redirect_requirements_include_unreadable`). Both modes skip new wheels
+  in this case if the project has uv settings or a uv-generated requirements
+  file (vendored `pypi_requirements_include_unreadable`). A settings file
+  outside the checkout alone does not identify a uv project. An ordinary
+  pip project can still use a remote include. Restrictions found in
+  readable files still count. The scanner never fetches remote files.
+  Provide local copies or inline the contents to make their settings visible.
+  For in-memory scans, supply referenced files, including nested includes.
+  The selector sees filenames only. It cannot infer arbitrary includes,
+  and the scan never resolves `-r` or `-c` paths from the host environment.
 - Native projects and scripts resolving multiple versions of the same package
   are refused when a global uv source would replace another version. Supporting
   those cases requires marker-specific source mappings. Standalone PEP 751
@@ -347,13 +379,25 @@ into its multi-line form. Revert restores or removes just that element.
 A path source records no specifier, so changing the vendored package's own
 declaration (`uv add "six>=1.16"`) leaves uv.lock unchanged. Revert then
 restores the `requires-dist`, `requires-dev` and `[manifest] constraints`
-entries with the specifier pyproject.toml declares at revert time, not the one
-recorded when vendoring. When uv's spelling can't be derived, as with a
-multi-clause range (uv orders clauses differently across releases), the edit is
-treated as drift and both files are kept. A PEP 723 script lock follows the
-same rule: its `[manifest]` entries are restored with the specifier the
-script's `# /// script` block declares at revert time. Tests also cover restoring one package while
-preserving another package's vendored entries.
+entries with the current specifier if it admits the restored release.
+When a user override determines the resolved release, uv keeps the original
+dependency range alongside the override. Revert preserves both, including
+when the override replaces a dependency's marker. Runtime constraints
+still apply, while `build-constraint-dependencies` applies in isolated
+build environments and may select another release. uv records declarations
+even for Python versions outside `requires-python`. Revert preserves their
+specifiers when the marker and the supported Python range have provably
+disjoint numeric bounds, including `==3.8.*`, `!=3.9.*` and `~=3.9`.
+It checks every potentially active branch. The same
+rules apply to the `[manifest]` entries in PEP 723 script locks. If the new
+requirement excludes that release, revert restores the recorded specifier.
+Hosted rollback and newly promoted direct dependencies have no recorded
+specifier, so they get an exact pin to the restored version. This leaves
+the lock visibly out of date. The `upstream_uv_requirement_changed` warning
+identifies the new requirement and tells you to run `uv lock` (or
+`uv lock --script <file>` for each affected script) before installing. A compatible edit whose
+spelling can't be derived, such as a multi-clause range that different uv
+versions order differently, counts as drift and both files stay wired.
 
 ## Reproduce the release-family matrix
 

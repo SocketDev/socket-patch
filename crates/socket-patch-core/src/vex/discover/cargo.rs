@@ -157,6 +157,7 @@ use crate::formats::cargo::{
 use crate::patch::redirect::generation::{hosted_pin_name, PIN_NAME_PREFIX};
 use crate::patch::redirect::{cargo_req_selects, CargoReqMatch};
 use crate::utils::digest::is_hex64_lower;
+use crate::utils::purl_key::canonical_base_purl;
 use crate::vendor::cargo_config::{
     effective_config_rel_in, patch_entries, registry_definitions, CONFIG_LEGACY, CONFIG_TOML,
 };
@@ -1855,15 +1856,17 @@ fn patch_bypassed(
     // otherwise (a stale lock, a lock line whose config index disagrees,
     // another locked version) nothing else says so. "Withheld" here is exactly
     // the CLI's `bypassed_ref`: a file-scoped mark on the ref's own file; any
-    // other mark leaves the ref in the conflict gate.
+    // other mark leaves the ref in the conflict gate. Refs and marks carry
+    // the canonical purl (cargo names folded), `purl` the lock's spelling.
+    let key = canonical_base_purl(purl);
     let gated = |uuid: &str| {
         out.refs.iter().any(|r| {
             r.uuid == uuid
-                && r.purl == purl
+                && r.purl == key
                 && !out.unattested.iter().any(|u| {
                     u.kind.file_scoped()
                         && u.uuid == uuid
-                        && u.purl == purl
+                        && u.purl == key
                         && u.file == r.source_file
                 })
         })
@@ -5456,6 +5459,48 @@ mod tests {
         // A requirement that excludes the vendored version says nothing.
         let p = vendored_workspace(&pinned("cfg-if", "0.1", UUID_B), "", &[]);
         let out = run(&p).await;
+        assert!(
+            out.unattested.iter().all(|u| u.uuid != UUID_A),
+            "{:#?}",
+            out.unattested
+        );
+    }
+
+    /// The locked conflict pair above, for a crate whose name folds
+    /// (`lazy_static`): refs carry the folded canonical purl while the
+    /// vendored copy's purl is built from the lock's spelling, so the two
+    /// must still be compared as one package. Otherwise the member pinned to
+    /// patch B, which the hosted pass does pair, marks A bypassed.
+    #[tokio::test]
+    async fn another_patch_locked_for_a_folded_crate_name_is_a_conflict_pair() {
+        let rel = vendor_path(UUID_A, "lazy_static-1.4.0");
+        let p = Project::new();
+        p.write(
+            "Cargo.toml",
+            format!(
+                "{}\n[patch.crates-io]\n\
+                 lazy_static-socket-aaaaaaaa = {{ package = \"lazy_static\", path = \"{rel}\" }}\n",
+                workspace_root("lazy_static = \"1\"")
+            ),
+        );
+        member(&p, "a", &pinned("lazy_static", "1", UUID_B));
+        let tagged = crate::vendor::cargo_tag::tag_version("1.4.0", UUID_A);
+        let b = index(UUID_B);
+        p.write(
+            "Cargo.lock",
+            lock(&[
+                ("lazy_static", tagged.as_str(), None, None),
+                ("lazy_static", "1.4.0", Some(b.as_str()), Some(CKSUM)),
+            ]),
+        );
+        let out = run(&p).await;
+        assert_refs(
+            &out,
+            &[
+                ("pkg:cargo/lazy-static@1.4.0", UUID_B, WiringMode::Hosted),
+                ("pkg:cargo/lazy-static@1.4.0", UUID_A, WiringMode::Vendored),
+            ],
+        );
         assert!(
             out.unattested.iter().all(|u| u.uuid != UUID_A),
             "{:#?}",

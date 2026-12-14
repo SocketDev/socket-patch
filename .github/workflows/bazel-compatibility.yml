@@ -175,6 +175,7 @@ jobs:
         # is also inside `cargo::`. The step fails when the module has no
         # test: a name that matches nothing would run no test and pass. Two
         # tests at a time: each runs a Bazel server of its own.
+        shell: bash
         run: |
           names=$(cargo test --locked -p socket-patch-cli --test e2e_bazel_build -- \
             --ignored --list | sed -n "s/^\(${ECO}::.*\): test\$/\1/p")

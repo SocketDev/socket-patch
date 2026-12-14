@@ -215,7 +215,6 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
         }
     }
 
-    let gas = live_gas(&pom.deps);
     // The project as the hosted rewriter reads it: every pom of a reactor,
     // and each parent pom one inherits from inside the checkout. Hosted
     // wiring may sit in any of them, so whenever there is more than the
@@ -293,7 +292,6 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
             extract_hosted(
                 ctx,
                 (&raw, &pom),
-                &gas,
                 &hosted,
                 unread.as_deref(),
                 config.as_deref(),
@@ -312,7 +310,6 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
 async fn extract_hosted(
     ctx: &DiscoverCtx<'_>,
     (raw, pom): (&str, &Pom),
-    gas: &BTreeSet<(String, String)>,
     hosted: &BTreeMap<String, String>,
     unread_reactor: Option<&str>,
     config: Option<&str>,
@@ -384,7 +381,7 @@ async fn extract_hosted(
         );
     }
 
-    for (group, artifact) in gas {
+    for (group, artifact) in hosted_pin_candidates(&pom.deps) {
         let versions = &ga_versions(&pom.deps, group, artifact, pom_version);
         let socket_pins: BTreeSet<&str> = versions
             .direct
@@ -510,8 +507,8 @@ async fn extract_hosted(
                 }
                 ties.entry(*uuid).or_default().insert((
                     purl,
-                    group.clone(),
-                    artifact.clone(),
+                    group.to_string(),
+                    artifact.to_string(),
                     pinned.clone(),
                 ));
             }
@@ -1298,17 +1295,27 @@ fn resolutions(d: &PomDep) -> impl Iterator<Item = Option<&str>> {
     )
 }
 
-/// Every GA with a versioned declaration that is not a variant
-/// ([`is_variant`]) Maven always reads: the candidates for a pin.
-fn live_gas(deps: &[PomDep]) -> BTreeSet<(String, String)> {
-    deps.iter()
-        .filter(|d| {
-            !d.in_profile
-                && !is_variant(d.type_text.as_deref(), d.classifier.as_deref())
-                && d.version.is_some()
-        })
-        .map(|d| (d.group.clone(), d.artifact.clone()))
-        .collect()
+/// Only a suffixed main-jar declaration outside profiles can supply a
+/// hosted pin. Resolving all versions for every GA would scan the entire
+/// POM once per dependency, including when there are no pins.
+fn hosted_pin_candidates(deps: &[PomDep]) -> BTreeSet<(&str, &str)> {
+    let live = deps
+        .iter()
+        .filter(|d| !d.in_profile && !is_variant(d.type_text.as_deref(), d.classifier.as_deref()))
+        .filter_map(|d| Some(((d.group.as_str(), d.artifact.as_str()), pom_version(d)?)));
+    let mut pins = BTreeSet::new();
+    for ((group, artifact), version) in live.clone() {
+        if split_socket_version(version).is_none() {
+            continue;
+        }
+        // An unresolved property can supply the version for a different
+        // GA through may_shadow. In that case consider every live GA.
+        if group.contains("${") || artifact.contains("${") {
+            return live.map(|(ga, _)| ga).collect();
+        }
+        pins.insert((group, artifact));
+    }
+    pins
 }
 
 /// The declarations `in_scope` keeps that may be `group:artifact`'s main
@@ -2985,6 +2992,49 @@ mod tests {
         let out = run(&p).await;
         assert_refs(&out, &[]);
         assert_eq!(diag_codes(&out), vec![DIAG_REF_UNATTRIBUTABLE]);
+    }
+
+    #[test]
+    fn only_main_jar_pins_need_version_resolution_for_literal_coordinates() {
+        let pin = suffixed(UUID_A);
+        let raw = pom(&format!(
+            "<dependencies>\n{}{}{}{}</dependencies>",
+            dep("org.example", "plain", Some("1.0")),
+            classified("tests", Some(&pin)),
+            dep("org.example", "pinned", Some(&pin)),
+            dep("org.example", "pinned", None),
+        ));
+        let parsed = crate::formats::maven::parse_pom(&raw).unwrap();
+        assert_eq!(
+            super::hosted_pin_candidates(&parsed.deps),
+            BTreeSet::from([("org.example", "pinned")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pin_with_unresolved_coordinates_can_shadow_a_literal_declaration() {
+        for (group, artifact) in [("${group}", "slf4j-api"), ("org.slf4j", "slf4j-${part}")] {
+            let p = Project::new();
+            p.write(
+                "pom.xml",
+                pom(&format!(
+                    "<dependencyManagement><dependencies>\n{}</dependencies></dependencyManagement>\n\
+                     <dependencies>\n{}</dependencies>\n<repositories>\n{}</repositories>\n",
+                    dep(group, artifact, Some(&suffixed(UUID_A))),
+                    dep("org.slf4j", "slf4j-api", Some("1.7.36")),
+                    hosted_repo_a(),
+                )),
+            );
+            let out = run(&p).await;
+            assert_refs(&out, &[]);
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.detail.contains("org.slf4j:slf4j-api carries")),
+                "{group}:{artifact}: {:?}",
+                out.diagnostics
+            );
+        }
     }
 
     #[tokio::test]

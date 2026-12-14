@@ -444,6 +444,11 @@ impl CargoHostedLock {
         self.parses.get()
     }
 
+    /// The lock text as the rewrite has it so far.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
     /// The lock as the rewrite has it so far, for the probes; `None` when
     /// it is not a lock cargo can read.
     pub(crate) fn model(&self) -> Option<&CargoLock> {

@@ -1238,7 +1238,7 @@ fn link_names(edges: &[&ImporterEdge]) -> String {
         .join(", ")
 }
 
-/// `vendor_vlt_reinstall_required`: from 0.0.0-30 a plain `vlt install`
+/// `vendor_vlt_reinstall_required`: on 0.0.0-30 … 1.3.8 a plain `vlt install`
 /// keeps an installed optional dependency whose spec moved to a `file:`
 /// dir, so every rewired or still-stale optional edge needs `vlt ci`; a
 /// stale link of any other edge needs a reinstall.
@@ -1260,12 +1260,13 @@ async fn reinstall_advisory(
         return Some(VendorWarning::new(
             REINSTALL_REQUIRED,
             format!(
-                "{name}@{version} is an optional dependency: `vlt install` (vlt 0.0.0-30 and \
-                 later) keeps an installed upstream copy of an optional dependency whose spec \
+                "{name}@{version} is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
+                 keeps an installed upstream copy of an optional dependency whose spec \
                  moved to a vendored `file:` directory, so run `vlt ci` (or delete node_modules \
                  and run `vlt install`) to link the vendored copy. vlt 0.0.0-30 … 1.0.4 \
                  install no optional dependency from the lock of a project that declares only \
-                 optional dependencies: upgrade vlt to 1.0.5 or later first."
+                 optional dependencies: upgrade vlt to 1.0.5 or later first. \
+                 On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency."
             ),
         ));
     }
@@ -1875,7 +1876,7 @@ fn lock_key_under(key: &str, uuid: &str) -> bool {
 
 /// A revert's `vendor_vlt_reinstall_required`: an importer's
 /// `node_modules/<dep>` still resolving into the vendored dir outlives the
-/// revert, and a plain `vlt install` keeps it for an optional dependency
+/// revert, and on 0.0.0-30 … 1.3.8 `vlt install` keeps it for an optional dependency
 /// whose spec moved back from the `file:` dir, so that one needs `vlt ci`.
 async fn revert_reinstall_advisory(
     project_root: &Path,
@@ -1912,12 +1913,13 @@ async fn revert_reinstall_advisory(
         return Some(VendorWarning::new(
             REINSTALL_REQUIRED,
             format!(
-                "{label} is an optional dependency: `vlt install` (vlt 0.0.0-30 and later) \
+                "{label} is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
                  keeps node_modules linked to the vendored `file:` directory of an optional \
                  dependency whose spec moved back from it, so run `vlt ci` (or delete \
                  node_modules and run `vlt install`) to link the restored copy. vlt 0.0.0-30 \
                  … 1.0.4 install no optional dependency from the lock of a project that \
-                 declares only optional dependencies: upgrade vlt to 1.0.5 or later first."
+                 declares only optional dependencies: upgrade vlt to 1.0.5 or later first. \
+                 On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency."
             ),
         ));
     }
@@ -3126,7 +3128,7 @@ mod tests {
         assert_eq!(advisory.len(), 1, "{warnings:?}");
         assert!(
             advisory[0].detail.starts_with(
-                "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 and later) \
+                "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
                  keeps an installed upstream copy"
             ),
             "{}",
@@ -3310,8 +3312,8 @@ mod tests {
         assert_eq!(advisory.len(), 1, "{out:?}");
         assert!(
             advisory[0].detail.starts_with(
-                "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 and \
-                 later) keeps node_modules linked to the vendored `file:` directory"
+                "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
+                 keeps node_modules linked to the vendored `file:` directory"
             ),
             "{}",
             advisory[0].detail

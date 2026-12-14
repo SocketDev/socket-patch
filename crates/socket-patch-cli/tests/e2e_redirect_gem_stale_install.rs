@@ -3369,6 +3369,433 @@ async fn stale_guard_follows_the_builds_the_lock_names_in_a_home_with_both() {
     ruby_copy_untouched();
 }
 
+/// The registry routes of the `ruby`-only lock arms: the patch registry
+/// serves the patched platform gem `prebuilt` under the platform gem's
+/// name, and rubygems.org's stand-in lists and serves the upstream one.
+async fn serve_platform_gem_for_a_ruby_lock(server: &MockServer, prebuilt: &[u8], upstream: &[u8]) {
+    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+    for (route, body) in [
+        (
+            format!("/patch-registry/gem/{TOKEN}/{UUID}/gems/{leaf}.gem"),
+            prebuilt.to_vec(),
+        ),
+        (format!("/upstream/gems/{leaf}.gem"), upstream.to_vec()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/octet-stream"))
+            .mount(server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/upstream/info/{DEP}")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "---\n{DEP_VERSION} |checksum:{}\n{DEP_VERSION}-{PLATFORM} |checksum:{}\n",
+            sha256_of(&real_gem(UPSTREAM_LIB)),
+            sha256_of(upstream),
+        )))
+        .mount(server)
+        .await;
+}
+
+/// #2619: a lock that names only the `ruby` platform (`nokogiri (1.18.10)`
+/// under `PLATFORMS ruby`). Bundler still installs the machine's
+/// precompiled platform gem for that entry, as
+/// `gems/<name>-<version>-<platform>`, a directory the lock never names,
+/// and loads it. That copy is the project's:
+///
+/// * the scan replaces it with the patched platform gem the patch registry
+///   lists and serves, verified against the sha256 that registry lists for
+///   it, and a re-scan has nothing left to do;
+/// * `rollback` puts it back on the upstream platform gem, verified
+///   against the sha256 rubygems.org lists.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
+    let server = MockServer::start().await;
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&real_gem(PATCHED_LIB)),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    let home = project_home(&proj);
+    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+    let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+    let archive = home.join("cache").join(format!("{leaf}.gem"));
+    // A committed `bundle cache` of the upstream platform gem. An archive
+    // of a build the lock does not name is the project's to replace: the
+    // run judges the installed copy only.
+    let committed = proj
+        .join("vendor")
+        .join("cache")
+        .join(format!("{leaf}.gem"));
+    std::fs::create_dir_all(committed.parent().unwrap()).unwrap();
+    std::fs::write(&committed, &upstream).unwrap();
+
+    let vex_path = proj.join("out.vex.json");
+    let uri = server.uri();
+    let args = scan_args(
+        &proj,
+        &uri,
+        &[
+            "--json",
+            "--vex",
+            vex_path.to_str().unwrap(),
+            "--vex-product",
+            "pkg:gem/app@1.0.0",
+        ],
+    );
+    let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "the lock names one build: {env}");
+    assert!(
+        stale_warnings(&env).is_empty(),
+        "nothing is left stale: {env}"
+    );
+    let notes = warnings_with_code(&env, "redirect_gem_install_refreshed");
+    assert_eq!(notes.len(), 1, "the installed copy: {env}");
+    assert!(
+        notes[0].contains(&gem_dir.display().to_string()),
+        "{notes:?}"
+    );
+    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB);
+    assert_eq!(
+        std::fs::read(&archive).unwrap(),
+        prebuilt,
+        "the archive RubyGems reinstalls from is the patched platform gem"
+    );
+    assert_eq!(std::fs::read(&committed).unwrap(), upstream);
+    let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
+    assert!(doc.contains(PURL), "the refreshed copy is attested:\n{doc}");
+
+    // A re-scan: the copy is the patched platform gem, by the sha256 the
+    // registry lists for it.
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty()
+            && warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "a re-scan has nothing to refresh or to warn about: {env}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), prebuilt);
+
+    let rubygems = format!("{uri}/upstream");
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &[
+            "rollback",
+            PURL,
+            "--json",
+            "--cwd",
+            proj.to_str().unwrap(),
+            "--api-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            uri.as_str(),
+        ],
+        &[("SOCKET_RUBYGEMS_URL", rubygems.as_str())],
+    );
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        lock,
+        "rollback restores the lock byte for byte"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+    assert_eq!(std::fs::read(&archive).unwrap(), upstream);
+    assert_eq!(std::fs::read(&committed).unwrap(), upstream);
+    assert_eq!(
+        warnings_with_code(&env, "upstream_gem_install_refreshed").len(),
+        1,
+        "the installed copy: {env}"
+    );
+    assert!(
+        warnings_with_code(&env, "upstream_gem_stale_cache").is_empty()
+            && warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
+        "nothing is left on the patched build: {env}"
+    );
+}
+
+/// A project that forces the ruby platform (`force_ruby_platform`, here in
+/// the environment; the same lock) loads the ruby-platform gem. A platform
+/// copy in the gem home is then not one Bundler loads for it: the scan
+/// neither reports nor replaces it, as before #2619.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_copy_under_force_ruby_platform_is_not_judged() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&patched),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = project_home(&proj);
+    install_real_gem(&home, PATCHED_LIB);
+    let platform_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+
+    let uri = server.uri();
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json"]),
+        &[("BUNDLE_FORCE_RUBY_PLATFORM", "true")],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty()
+            && warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "the platform copy is not this project's: {env}"
+    );
+    assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB);
+}
+
+/// Only a certain `force_ruby_platform` hides a platform copy. A Gemfile
+/// that merely mentions the word (a comment), or sets the option under a
+/// condition, does not say which build Bundler loads: the platform copy is
+/// judged and replaced like any other, so the gem is never attested over
+/// an unpatched copy. The gem's own unconditional declaration with the
+/// option does say it, and the copy is then left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_certain_force_ruby_platform_hides_the_platform_copy() {
+    let declared = |tail: &str| {
+        format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"{tail}\n")
+    };
+    for (gemfile, judged) in [
+        (format!("# force_ruby_platform\n{}", declared("")), true),
+        (
+            declared(", force_ruby_platform: true if ENV[\"MUSL\"]"),
+            true,
+        ),
+        (declared(", force_ruby_platform: true"), false),
+    ] {
+        let server = MockServer::start().await;
+        let patched = real_gem(PATCHED_LIB);
+        let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+        let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+        mount_api_with(
+            &server,
+            None,
+            &sha256_of(&patched),
+            &[(PLATFORM, sha256_of(&prebuilt))],
+        )
+        .await;
+        serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        let home = project_home(&proj);
+        install_real_gem(&home, PATCHED_LIB);
+        let platform_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+
+        let uri = server.uri();
+        let (_, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(hosted_pinned(&env), 1, "{gemfile}\n{env}\n{stderr}");
+        assert!(stale_warnings(&env).is_empty(), "{gemfile}\n{env}");
+        let refreshed = warnings_with_code(&env, "redirect_gem_install_refreshed");
+        if judged {
+            assert_eq!(refreshed.len(), 1, "{gemfile}\n{env}");
+            assert_eq!(installed_lib(&platform_dir), PATCHED_LIB, "{gemfile}");
+        } else {
+            assert!(refreshed.is_empty(), "{gemfile}\n{env}");
+            assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB, "{gemfile}");
+        }
+    }
+}
+
+/// #2619 in a gem home other projects share: the platform copy Bundler
+/// loads for the `ruby`-only lock entry is reported and left alone, like
+/// any stale copy there, and replaced on request (`--gem-refresh-shared`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_platform_copy_of_a_ruby_only_lock_entry_is_left_alone_unless_asked() {
+    let server = MockServer::start().await;
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&real_gem(PATCHED_LIB)),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    // The shared home holds the platform build alone.
+    let home = tmp.path().join("system-home");
+    let bin_dir = tmp.path().join("fake-bin");
+    let ruby_dir = stage_system_home_copy(&home, &bin_dir);
+    std::fs::remove_dir_all(&ruby_dir).unwrap();
+    for stale in [
+        home.join("cache").join(format!("{DEP}-{DEP_VERSION}.gem")),
+        home.join("specifications")
+            .join(format!("{DEP}-{DEP_VERSION}.gemspec")),
+    ] {
+        std::fs::remove_file(stale).unwrap();
+    }
+    let platform_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+    let path_env = [("PATH", bin_dir.to_str().unwrap())];
+
+    let uri = server.uri();
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &path_env);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    let stale = stale_warnings(&env);
+    assert_eq!(stale.len(), 1, "the platform copy is reported: {env}");
+    assert!(
+        stale[0].contains(&format!("install at {}, and", platform_dir.display())),
+        "{stale:?}"
+    );
+    assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB, "left alone");
+
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json", "--gem-refresh-shared"]),
+        &path_env,
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert_eq!(installed_lib(&platform_dir), PATCHED_LIB);
+}
+
+/// A platform dir with no gemspec beside the installed ruby-platform gem
+/// is a leftover nothing loads (what the stale-install remedy leaves of a
+/// precompiled build once the project installs the ruby gem, #2087). It is
+/// not one of the project's builds: with the ruby gem patched, the scan
+/// neither reports nor touches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_platform_dir_of_a_ruby_only_lock_entry_is_not_judged() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&patched),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = project_home(&proj);
+    install_real_gem(&home, PATCHED_LIB);
+    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+    let leftover = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+    for removed in [
+        home.join("cache").join(format!("{leaf}.gem")),
+        home.join("specifications").join(format!("{leaf}.gemspec")),
+    ] {
+        std::fs::remove_file(removed).unwrap();
+    }
+
+    let uri = server.uri();
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty()
+            && warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "the leftover is neither reported nor replaced: {env}"
+    );
+    assert_eq!(installed_lib(&leftover), UPSTREAM_LIB);
+}
+
+/// #2619, where the copy cannot be replaced: the patch registry neither
+/// lists nor serves a gem for the platform copy Bundler installed for the
+/// `ruby`-only lock entry. The scan leaves the copy as it is and says so
+/// (`redirect_gem_stale_install`, naming the platform gem's files), and the
+/// same run's `--vex` does not attest the gem.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreplaced_platform_copy_of_a_ruby_only_lock_entry_is_warned_about() {
+    let server = MockServer::start().await;
+    mount_api_for(&server, None, &sha256_of(&real_gem(PATCHED_LIB))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = project_home(&proj);
+    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+    let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+    let archive = home.join("cache").join(format!("{leaf}.gem"));
+    let archive_before = std::fs::read(&archive).unwrap();
+
+    let vex_path = proj.join("out.vex.json");
+    let uri = server.uri();
+    let args = scan_args(
+        &proj,
+        &uri,
+        &[
+            "--json",
+            "--vex",
+            vex_path.to_str().unwrap(),
+            "--vex-product",
+            "pkg:gem/app@1.0.0",
+        ],
+    );
+    let (_, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(hosted_pinned(&env), 1, "{env}\nstderr:\n{stderr}");
+    let stale = stale_warnings(&env);
+    assert_eq!(stale.len(), 1, "the platform copy is reported: {env}");
+    for named in [
+        gem_dir.display().to_string(),
+        archive.display().to_string(),
+        home.join("specifications")
+            .join(format!("{leaf}.gemspec"))
+            .display()
+            .to_string(),
+    ] {
+        assert!(stale[0].contains(&named), "{named} in {stale:?}");
+    }
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "nothing was changed");
+    assert_eq!(std::fs::read(&archive).unwrap(), archive_before);
+    let attested = std::fs::read_to_string(&vex_path).unwrap_or_default();
+    assert!(
+        !attested.contains(PURL),
+        "a gem whose loaded copy is unpatched is not attested:\n{attested}"
+    );
+}
+
 /// A fresh checkout: nothing is installed, and the lock names the gem only
 /// as platform builds. The hosted scan reads the gem from the lock alone
 /// and pins every build to its own patch, through the registry of the
@@ -6170,6 +6597,67 @@ async fn vendored_unwind_restores_an_install_a_hosted_scan_patched() {
     }
 }
 
+/// Retaining a copy for the inactive pair does not keep the active
+/// install patched. Check it against the selected lock in either spelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_refreshes_the_selected_pair_while_keeping_a_shared_copy() {
+    for manifest in ["Gemfile", "gems.rb"] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = hosted_then_vendored(&server, &proj).await;
+        let cache = proj
+            .join("vendor/cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::copy(&archive, &cache).unwrap();
+        std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+        std::fs::write(
+            proj.join(".bundle/config"),
+            format!("BUNDLE_GEMFILE: {manifest}\n"),
+        )
+        .unwrap();
+        for (from, to) in [("Gemfile", "gems.rb"), ("Gemfile.lock", "gems.locked")] {
+            std::fs::copy(proj.join(from), proj.join(to)).unwrap();
+        }
+        let inactive = if manifest == "Gemfile" {
+            "gems.rb"
+        } else {
+            "Gemfile"
+        };
+        let read = |file: &str| std::fs::read_to_string(proj.join(file)).unwrap();
+        let before = read(inactive);
+        let ledger = read(".socket/vendor/state.json");
+        for dry in [true, false] {
+            let mut args = vec!["vendor", "--revert", "--yes", "--json"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+            assert_eq!(code, 0, "{stdout}\n{stderr}");
+            assert!(stdout.contains("vendor_revert_kept"), "{stdout}");
+            assert_eq!(
+                stdout.contains("upstream_gem_stale_cache"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(
+                stdout.contains("upstream_gem_install_refreshed"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(read(manifest).contains(".socket/vendor/gem/"), dry);
+            assert_eq!(read(inactive), before);
+            assert_eq!(read(".socket/vendor/state.json"), ledger);
+            assert_eq!(
+                installed_lib(&gem_dir),
+                if dry { PATCHED_LIB } else { UPSTREAM_LIB }
+            );
+            assert_eq!(std::fs::read(&cache).unwrap(), real_gem(PATCHED_LIB));
+        }
+    }
+}
+
 /// The human run says what it replaced, after its own line for the gem,
 /// and rollback's "keeps its patched bytes" note no longer counts the gem.
 #[tokio::test(flavor = "multi_thread")]
@@ -8289,5 +8777,269 @@ async fn refresh_keeps_a_bootsnap_cache_that_is_not_at_risk() {
             warnings_with_code(&env, "gem_bootsnap_cache_stale").is_empty(),
             "{case}: {env}"
         );
+    }
+}
+
+/// #2500: a hosted `rollback` or `remove` stopped while it brings the
+/// installed gem back to the upstream build (a download here; minutes of
+/// native build for puma or nokogiri) must leave a project the next run
+/// can finish. The unwind refreshes the gem home first and writes the
+/// restored `Gemfile` and `Gemfile.lock` last, so a killed run leaves the
+/// hosted pins where they were: the app still loads the patch its lock
+/// names, and the same command run again restores the pair and the gem.
+/// Written the other way round, the pair was already upstream when the
+/// run died, no command found anything to undo, and `bundle pristine`
+/// failed on the checksum of the patched archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_unwind_killed_during_the_gem_refresh_is_finished_by_the_next_run() {
+    use std::time::{Duration, Instant};
+    for command in HOSTED_UNWINDS {
+        let server = MockServer::start().await;
+        let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
+        mount_api_for(&server, None, &sha256_of(&patched)).await;
+        serve_patched_gem(&server, patched.clone()).await;
+        // The upstream gem's download hangs: the refresh is under way for
+        // as long as the run lives.
+        let download = format!("/upstream/gems/{DEP}-{DEP_VERSION}.gem");
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/info/{DEP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "---\n{DEP_VERSION} |checksum:{}\n",
+                sha256_of(&upstream)
+            )))
+            .mount(&server)
+            .await;
+        let hung = Mock::given(method("GET"))
+            .and(path(download.clone()))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(300)))
+            .mount_as_scoped(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let home = project_home(&proj);
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        let cache = home.join("cache").join(format!("{DEP}-{DEP_VERSION}.gem"));
+        let uri = server.uri();
+        let (code, _, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}: premise");
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+        let pair = |proj: &Path| {
+            ["Gemfile", "Gemfile.lock"]
+                .map(|file| std::fs::read_to_string(proj.join(file)).unwrap())
+        };
+        let hosted = pair(&proj);
+
+        // The run, killed once it waits for the upstream gem.
+        let mut cmd = common::hermetic_command(&common::binary());
+        common::jvm_env::isolate_cli(&mut cmd);
+        cmd.args(command)
+            .args(["--cwd", proj.to_str().unwrap()])
+            .args(["--api-url", &uri, "--org", ORG, "--api-token", "fake"])
+            .args(["--patch-server-url", &uri])
+            .current_dir(&proj)
+            .env("SOCKET_RUBYGEMS_URL", format!("{uri}/upstream"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn socket-patch");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let asked = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == download);
+            if asked {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{command:?}: the run exited ({status}) before it refreshed the gem");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command:?}: the refresh never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // The killed run owes everything, and the project says so: the
+        // pins are still in the pair, over the patched gem they name.
+        assert_eq!(
+            pair(&proj),
+            hosted,
+            "{command:?}: the killed run left the hosted pair as it was"
+        );
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}");
+
+        // The same command again finishes the job.
+        drop(hung);
+        serve_upstream_gem(&server, &upstream).await;
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, command);
+        assert_eq!(code, 0, "{command:?}:\n{stdout}\n{stderr}");
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            !lock.contains("/patch-registry/"),
+            "{command:?}: the lock is back on upstream:\n{lock}"
+        );
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
+        assert_eq!(std::fs::read(&cache).unwrap(), upstream, "{command:?}");
+        assert!(
+            !home.join(".socket-patch-refresh").exists(),
+            "{command:?}: no stage directory is left in the gem home"
+        );
+    }
+}
+
+/// The upstream gem's download, which appends `line` to `gemfile` before
+/// it answers: an edit made while the unwind refreshes the gem home.
+struct EditsGemfile {
+    gemfile: PathBuf,
+    line: &'static str,
+    gem: Vec<u8>,
+}
+
+impl wiremock::Respond for EditsGemfile {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let mut text = std::fs::read_to_string(&self.gemfile).unwrap();
+        if !text.contains(self.line) {
+            text.push_str(self.line);
+            std::fs::write(&self.gemfile, text).unwrap();
+        }
+        ResponseTemplate::new(200).set_body_raw(self.gem.clone(), "application/octet-stream")
+    }
+}
+
+/// The refresh runs before the restored files are written (#2500), so the
+/// write can still be refused after it: here the `Gemfile` is edited while
+/// the upstream gem downloads. The run fails without writing over the
+/// edit, and says what it left: the gem it replaced is the upstream build
+/// under a lock that still pins the patch, and the same command finishes.
+/// It does not call the gem "back on its upstream registry entry". The
+/// second run restores the pair, keeps the edit, and has nothing left to
+/// refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_unwind_refused_after_the_gem_refresh_says_what_it_replaced() {
+    const EDIT: &str = "gem \"rake\"\n";
+    for (command, json) in [(HOSTED_UNWINDS[0], true), (HOSTED_UNWINDS[1], false)] {
+        let server = MockServer::start().await;
+        let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
+        mount_api_for(&server, None, &sha256_of(&patched)).await;
+        serve_patched_gem(&server, patched.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let home = project_home(&proj);
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        // An archive in Bundler's cache dir: the scan makes it the patched
+        // gem, and the unwind's refresh the upstream one again.
+        let committed = proj
+            .join("vendor")
+            .join("cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        std::fs::create_dir_all(committed.parent().unwrap()).unwrap();
+        std::fs::write(&committed, &upstream).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/info/{DEP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "---\n{DEP_VERSION} |checksum:{}\n",
+                sha256_of(&upstream)
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/gems/{DEP}-{DEP_VERSION}.gem")))
+            .respond_with(EditsGemfile {
+                gemfile: proj.join("Gemfile"),
+                line: EDIT,
+                gem: upstream.clone(),
+            })
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let (code, _, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}: premise");
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+        let hosted_gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+
+        let mut args = command.to_vec();
+        if json {
+            args.push("--json");
+        }
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, &args);
+        assert_eq!(code, 1, "{command:?}:\n{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            format!("{hosted_gemfile}{EDIT}"),
+            "{command:?}: the edit is not written over"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            converged_lock(&uri),
+            "{command:?}: the lock still pins the patch"
+        );
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
+        let said = if json { &stdout } else { &stderr };
+        assert!(
+            said.contains("changed on disk"),
+            "{command:?}: the refusal:\n{stdout}\n{stderr}"
+        );
+        for needle in [
+            "now hold their upstream builds while the project's files still pin the patched ones",
+            "run the same command again to finish the restore",
+        ] {
+            assert!(
+                said.contains(needle),
+                "{command:?}: missing {needle:?}:\n{stdout}\n{stderr}"
+            );
+        }
+        assert!(
+            !format!("{stdout}{stderr}").contains("is back on its upstream registry entry")
+                && !format!("{stdout}{stderr}").contains("upstream_gem_stale_install"),
+            "{command:?}: nothing was restored:\n{stdout}\n{stderr}"
+        );
+        // The archive the refresh replaced is not called a patched one
+        // either (the restore's own `upstream_gem_stale_cache`).
+        assert_eq!(std::fs::read(&committed).unwrap(), upstream, "{command:?}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("upstream_gem_stale_cache")
+                && !format!("{stdout}{stderr}").contains("non-upstream"),
+            "{command:?}: no stale archive is left:\n{stdout}\n{stderr}"
+        );
+        if json {
+            let env: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}\n{stderr}"));
+            assert_eq!(
+                details_with_code(&env, "upstream_gem_refreshed_restore_unwritten").len(),
+                1,
+                "{env}"
+            );
+            assert!(
+                !details_with_code(&env, "upstream_gem_install_refreshed").is_empty(),
+                "what the run replaced is still listed: {env}"
+            );
+        }
+
+        // The same command again: the pair is restored around the edit.
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, command);
+        assert_eq!(code, 0, "{command:?}:\n{stdout}\n{stderr}");
+        let gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+        assert!(
+            gemfile.ends_with(EDIT) && !gemfile.contains("/patch-registry/"),
+            "{command:?}:\n{gemfile}"
+        );
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(!lock.contains("/patch-registry/"), "{command:?}:\n{lock}");
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
     }
 }

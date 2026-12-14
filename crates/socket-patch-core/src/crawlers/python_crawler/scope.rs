@@ -32,7 +32,7 @@ use crate::utils::requirements::{
 };
 use crate::vendor::lock_inventory::ProjectView;
 use crate::vendor::pypi_requirements::{
-    decode_requirements, requirements_includes, NOT_READER_DIRS,
+    decode_requirements, requirements_includes_in, NOT_READER_DIRS,
 };
 
 /// The canonical names of the packages that belong to the project at `cwd`
@@ -239,7 +239,7 @@ async fn requirements_declare(
         for line in logical_lines(&content) {
             line_declares(strip_comment(&line.text), &rel, names)?;
         }
-        pending.extend(requirements_includes(&rel, &content));
+        pending.extend(requirements_includes_in(*view, &rel, &content));
     }
     Some(())
 }

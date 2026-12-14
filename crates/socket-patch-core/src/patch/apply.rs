@@ -696,12 +696,47 @@ pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
+    VariantSelector::default().select(pkg_path, variants).await
+}
+
+/// Select records for several releases in one read-only pass. This can
+/// reuse complete site-packages listings, so start a new pass after any
+/// change to the installed tree.
+#[derive(Default)]
+pub struct VariantSelector {
+    listings: crate::patch::conda_copy::MetadataListings,
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants`] within this pass.
+    pub async fn select(
+        &mut self,
+        pkg_path: &Path,
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        let matched = matching_variants(&mut self.listings, pkg_path, variants).await;
+        own_platform_alone(pkg_path, variants, matched).await
+    }
+}
+
+/// Match the files in one copy before choosing its preferred platform.
+async fn matching_variants(
+    listings: &mut crate::patch::conda_copy::MetadataListings,
+    pkg_path: &Path,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         let release = variants.iter().map(|(key, _)| *key);
-        if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
-            .await
-            .is_some()
+        if crate::patch::pypi_wheel::anothers_record_in(
+            Some(listings),
+            pkg_path,
+            key,
+            release,
+            files,
+        )
+        .await
+        .is_some()
         {
             continue;
         }
@@ -711,11 +746,11 @@ pub async fn select_installed_variants(
         {
             continue;
         }
-        if variant_installed_at(pkg_path, key, files).await {
+        if variant_installed_at(pkg_path, key, files, variants).await {
             matched.push(idx);
         }
     }
-    own_platform_alone(pkg_path, variants, matched).await
+    matched
 }
 
 /// Of the variants `matched` to the gem copy at `pkg_path`, the one written
@@ -757,26 +792,50 @@ pub async fn select_installed_variants_any(
     pkg_paths: &[std::path::PathBuf],
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
-    use crate::crawlers::types::Ecosystem;
-    // Gem and PyPI copies are selected one by one: a gem's takes its own
-    // platform's record alone, and a PyPI copy is asked which artifact of
-    // the release it came from.
-    if variants.iter().any(|(key, _)| {
-        matches!(
-            Ecosystem::from_purl(key),
-            Some(Ecosystem::Gem | Ecosystem::Pypi)
-        )
-    }) {
-        let mut matched = std::collections::BTreeSet::new();
-        for pkg_path in pkg_paths {
-            matched.extend(select_installed_variants(pkg_path, variants).await);
+    VariantSelector::default()
+        .select_any(pkg_paths, variants)
+        .await
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants_any`] within this pass.
+    pub async fn select_any(
+        &mut self,
+        pkg_paths: &[PathBuf],
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        use crate::crawlers::types::Ecosystem;
+        // Gem and PyPI copies are selected one by one: a gem's takes its own
+        // platform's record alone, and a PyPI copy is asked which artifact of
+        // the release it came from.
+        if variants.iter().any(|(key, _)| {
+            matches!(
+                Ecosystem::from_purl(key),
+                Some(Ecosystem::Gem | Ecosystem::Pypi)
+            )
+        }) {
+            if let [path] = pkg_paths {
+                return self.select(path, variants).await;
+            }
+            let mut matched = std::collections::BTreeSet::new();
+            for pkg_path in pkg_paths {
+                matched.extend(self.select(pkg_path, variants).await);
+            }
+            return matched.into_iter().collect();
         }
-        return matched.into_iter().collect();
+        matching_variants_any_copy(pkg_paths, variants).await
     }
+}
+
+/// For variants without per-copy selection rules, the first matching copy is enough.
+async fn matching_variants_any_copy(
+    pkg_paths: &[PathBuf],
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         for pkg_path in pkg_paths {
-            if variant_installed_at(pkg_path, key, files).await {
+            if variant_installed_at(pkg_path, key, files, variants).await {
                 matched.push(idx);
                 break;
             }
@@ -798,7 +857,9 @@ async fn variant_installed_at(
     pkg_path: &Path,
     key: &str,
     files: &HashMap<String, PatchFileInfo>,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> bool {
+    use crate::crawlers::types::Ecosystem;
     use crate::patch::jvm_jar::{self, RecordShape};
     if let RecordShape::Members { jar_leaf } = jvm_jar::classify(key, files) {
         for dir in jvm_jar::jar_copies(pkg_path, &jar_leaf) {
@@ -833,6 +894,22 @@ async fn variant_installed_at(
     for (dir, copy_files) in crate::crawlers::gradle_cache::installed_copies(pkg_path, &single) {
         for (name, info) in &copy_files {
             let verify = verify_file_patch(&dir, name, info).await;
+            if verify.status == VerifyStatus::HashMismatch
+                && variants.len() > 1
+                && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+            {
+                if let Some(ruby) = crate::patch::gem_ext::RubyRecord::for_graft(
+                    pkg_path,
+                    key,
+                    variants.iter().copied(),
+                )
+                .await
+                {
+                    if ruby.matches_graft(pkg_path, key, files, &verify).await {
+                        return true;
+                    }
+                }
+            }
             // `UnreadableMode` is a file whose content matches: the
             // variant is the installed one, and applying it reports the
             // mode.
@@ -3008,14 +3085,20 @@ async fn read_blob(blobs_path: &Path, hash: &str) -> Result<Vec<u8>, String> {
 /// `InvalidInput`; every other error keeps its kind (`NotFound` for a
 /// missing blob). Shared with rollback's before-blob read.
 pub(crate) async fn read_blob_entry(blob_path: &Path) -> std::io::Result<Vec<u8>> {
-    let meta = tokio::fs::symlink_metadata(blob_path).await?;
+    let path = blob_path.to_path_buf();
+    crate::utils::fs::asyncify(move || read_blob_entry_sync(&path)).await
+}
+
+/// Keep the entry check and the regular-file read on the same worker.
+pub(crate) fn read_blob_entry_sync(blob_path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(blob_path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", blob_path.display()),
         ));
     }
-    read_regular_to_bytes(blob_path).await
+    crate::utils::fs::read_regular_to_bytes_sync(blob_path)
 }
 
 #[cfg(all(test, unix))]

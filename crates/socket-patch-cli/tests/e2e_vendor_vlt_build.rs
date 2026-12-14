@@ -645,12 +645,12 @@ fn reinstall_advisories(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-/// An optional dependency moved to its vendored dir on a warm tree gets
-/// `vendor_vlt_reinstall_required`: from 0.0.0-30 a plain `vlt install`
-/// keeps the installed upstream copy linked (and an in-sync rerun repeats
-/// the advisory), and `vlt ci` links the vendored copy, after which the
-/// advisory is gone. Reverting it asks for `vlt ci` again: a plain `vlt
-/// install` then leaves the link to the removed vendored dir dangling.
+/// Vendoring an optional dependency on a warm tree emits
+/// `vendor_vlt_reinstall_required`. On vlt 0.0.0-30 … 1.3.8 a plain
+/// `vlt install` keeps the upstream link after vendoring and leaves a
+/// dangling link after revert. An in-sync rerun repeats the advisory
+/// while the upstream link remains. A clean `vlt ci` relinks in either
+/// direction, as does a plain `vlt install` on vlt 1.4.0 and later.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real vlt: SOCKET_PATCH_VLT_E2E_JS"]
 async fn vlt_pinned_matrix_vendored_optional_warm_reinstall() {
@@ -681,7 +681,7 @@ async fn vlt_pinned_matrix_vendored_optional_warm_reinstall() {
     assert_vendored(&fx, &t, "");
 
     fx.vlt_ok(&fx.proj, &["install"]);
-    let kept = fx.leg.at_least(VENDORED_OPTIONAL_INSTALL_KEPT_FROM);
+    let kept = keeps_optional_link(fx.leg.version());
     assert_eq!(
         state(&fx.proj, &t),
         if kept {
@@ -1587,6 +1587,7 @@ async fn vlt_pinned_matrix_vendored_manifestless_vex() {
     let cve = [t.cve.as_str()];
     let vulns = vec![(t.ghsa.as_str(), &cve[..])];
     let case = vlt_vex::VltVexCase {
+        socket_bin: socket_bin(),
         tag: "vendored",
         mode: vlt_vex::VltMode::Vendored,
         purl: &t.purl(),

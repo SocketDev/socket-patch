@@ -282,7 +282,8 @@ impl VendorPreview {
 /// refuses before any download
 /// ([`socket_patch_core::vendor::refusals::vendor_refusals`]: the npm
 /// flavor gates, the package-lock project refusal, a hosted pnpm pin's
-/// takeover (#853) and the npm / cargo lock-text gates, #1976), for PyPI
+/// takeover (#853), the npm lock-text gates (#1976) and every refusal the
+/// cargo backend raises before it asks the patch service, #2554), for PyPI
 /// purls the PyPI backend's wiring guards refuse ([`pypi_refusals`],
 /// #891), and for the gem hosted→vendored takeover refusals
 /// ([`crate::commands::vendor::gem_takeover_preview_refusals`]). The
@@ -292,7 +293,9 @@ impl VendorPreview {
 /// ledger (the PyPI one may also probe `pipenv --version` and list Hatch
 /// environments, as the wet run's guards do; the lock-text gates read the
 /// lock, the manifest and, for a refused package the lock does not resolve
-/// to a registry source, the installed tree).
+/// to a registry source, the installed tree; the cargo ones also read the
+/// project's `vendor/` tree, the manifests above it and the cargo config
+/// chain).
 ///
 /// The one answer to "which selected patches would the wet run refuse?":
 /// the dry-run rows and the rollout planning pass
@@ -660,6 +663,7 @@ async fn vendor_under_lock(
     // The SAME service-config assembler the `vendor` command uses
     // (`--vendor-source` / `--vendor-url` / `--patch-server-url`), so
     // `scan --mode vendored` and `vendor` commit byte-identical artifacts.
+    let run_client = crate::args::RunApiClient::new_with(Some(client.clone()));
     let service = common.vendor_service_config(Some(client), use_public_proxy);
     let applied = VendoredBackend::new(common, Some(&service))
         .with_closing(closing)
@@ -679,8 +683,19 @@ async fn vendor_under_lock(
             &mut env,
         )
         .await;
-    let has_errors = applied;
-    migrate_legacy_manifest_records(common, &manifest_path, &manifest.patches, &mut env).await;
+    migrate_legacy_manifest_records(
+        common,
+        &manifest_path,
+        &manifest.patches,
+        &run_client,
+        &mut env,
+    )
+    .await;
+    let has_errors = applied
+        || matches!(
+            env.status,
+            crate::json_envelope::Status::PartialFailure | crate::json_envelope::Status::Error
+        );
     if has_errors {
         env.mark_partial_failure();
     }
@@ -696,6 +711,21 @@ fn ledger_key_for(state: &VendorState, purl: &str) -> Option<String> {
     socket_patch_core::vendor::state::lookup_entry_kv(&state.entries, purl).map(|(k, _)| k.clone())
 }
 
+/// The vendoring succeeded but the older records still need a retry.
+/// Keep the migration warning and count the failed handoff separately.
+fn handoff_failure(common: &GlobalArgs, env: &mut Envelope, purls: &[String], detail: String) {
+    if !common.json {
+        eprintln!("Error: {detail}");
+    }
+    for purl in purls {
+        env.record(
+            PatchEvent::new(PatchAction::Failed, purl)
+                .with_error(VENDOR_MANIFEST_MIGRATION_FAILED, detail.clone()),
+        );
+    }
+    env.warn(VENDOR_MANIFEST_MIGRATION_FAILED, detail);
+}
+
 /// Migrate a project vendored by an older, manifest-mode CLI. For the purls
 /// THIS run vendored (`records`, in-sync `already_vendored` skips included):
 /// (1) a legacy entry in sync at a record's uuid is upgraded in place
@@ -707,14 +737,14 @@ fn ledger_key_for(state: &VendorState, purl: &str) -> Option<String> {
 /// empty from missing). Scoped to the selection on purpose: an agent-mode
 /// `get X` may record X at a NEWER uuid than the ledger's, a pending signal
 /// a vendored run for another purl must not destroy. Idempotent; a project
-/// with no manifest is untouched. Best-effort: failures are run-level
-/// warnings, never run errors.
+/// with no manifest is untouched. A failed Cargo handoff requires a retry.
 ///
 /// Caller holds the apply lock (both files are rewritten).
 async fn migrate_legacy_manifest_records(
     common: &GlobalArgs,
     manifest_path: &Path,
     records: &HashMap<String, PatchRecord>,
+    run_client: &crate::args::RunApiClient,
     env: &mut Envelope,
 ) {
     let mut manifest = match read_manifest(manifest_path).await {
@@ -771,6 +801,9 @@ async fn migrate_legacy_manifest_records(
     // purls only, and only when the ledger holds the purl at the record's
     // uuid (a purl whose vendoring FAILED this run keeps its manifest record
     // and the standalone `vendor` remedy it drives).
+    use socket_patch_core::crawlers::Ecosystem;
+    let mut attempted = std::collections::HashSet::new();
+    let mut restored_records = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for (purl, record) in records {
         let Some(key) = ledger_key_for(&state, purl) else {
@@ -788,6 +821,42 @@ async fn migrate_legacy_manifest_records(
             .cloned()
             .collect();
         for k in keys {
+            let previous = &manifest.patches[&k];
+            if Ecosystem::from_purl(&entry.base_purl) == Some(Ecosystem::Cargo)
+                && previous.uuid != entry.uuid
+            {
+                if !attempted.insert(k.clone()) {
+                    continue;
+                }
+                let restored = crate::ecosystem_dispatch::boxed(|| {
+                    crate::commands::cargo_cache_restore::restore(
+                        common,
+                        &entry.base_purl,
+                        previous,
+                        false,
+                        run_client,
+                    )
+                })
+                .await;
+                match restored {
+                    Err(why) => {
+                        handoff_failure(
+                            common,
+                            env,
+                            std::slice::from_ref(&k),
+                            format!(
+                                "Kept the earlier manifest record for {k} after vendoring: {why}"
+                            ),
+                        );
+                        continue;
+                    }
+                    Ok(Some(restored)) => {
+                        restored_records.push(k.clone());
+                        restored.report_handoff(common, env, &entry.base_purl);
+                    }
+                    Ok(None) => {}
+                }
+            }
             manifest.patches.remove(&k);
             dropped.push(k);
         }
@@ -808,16 +877,18 @@ async fn migrate_legacy_manifest_records(
                 dropped.join(", ")
             ),
         ),
-        Err(e) => push_run_warning(
-            env,
-            common,
-            VENDOR_MANIFEST_MIGRATION_FAILED,
-            format!(
+        Err(e) => {
+            let detail = format!(
                 "could not rewrite {} after moving {} to the vendor ledger: {e}",
                 manifest_path.display(),
                 dropped.join(", ")
-            ),
-        ),
+            );
+            if !restored_records.is_empty() {
+                handoff_failure(common, env, &restored_records, detail);
+            } else {
+                push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, detail);
+            }
+        }
     }
 }
 
@@ -1393,6 +1464,357 @@ mod migration_tests {
         env.warnings.iter().map(|w| w.code.as_str()).collect()
     }
 
+    /// Do not change the parent process's environment or inspect the user's cache.
+    fn isolated_cargo_home(test: &str, error: Option<&str>) -> Option<std::path::PathBuf> {
+        const CHILD: &str = "SOCKET_PATCH_CARGO_MIGRATION_TEST";
+        if let Some(home) = std::env::var_os(CHILD) {
+            assert_eq!(std::env::var_os("CARGO_HOME").as_ref(), Some(&home));
+            return Some(home.into());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let name = format!("commands::scan::vendor_flow::migration_tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, home.path())
+            .env("CARGO_HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        if let Some(detail) = error {
+            assert_eq!(stderr.matches(detail).count(), 2, "{stdout}{stderr}");
+            assert!(
+                !stderr.contains("Warning: Kept the earlier manifest record"),
+                "{stderr}"
+            );
+        }
+        None
+    }
+
+    /// Cargo can still build from the registry copy patched by the old
+    /// manifest. Keep that record until the before-blob can be restored.
+    #[tokio::test]
+    async fn restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+        use std::fs;
+
+        let Some(home) = isolated_cargo_home(
+            "restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy",
+            None,
+        ) else {
+            return;
+        };
+        let cached = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/fixture-1.0.0");
+        fs::create_dir_all(&cached).unwrap();
+        let package = "[package]\nname='fixture'\nversion='1.0.0'\n";
+        fs::write(cached.join("Cargo.toml"), package).unwrap();
+        let file = cached.join("lib.rs");
+        fs::write(&file, b"patched").unwrap();
+
+        let tmp = tempfile::tempdir_in(&home).unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let mut args = common(root);
+        args.offline = true;
+        const CRATE: &str = "pkg:cargo/fixture@1.0.0";
+        let mut previous = record(UUID);
+        previous.files.insert(
+            "lib.rs".into(),
+            PatchFileInfo {
+                before_hash: hash(b"original"),
+                after_hash: hash(b"patched"),
+                mode: None,
+            },
+        );
+        fs::create_dir_all(root.join(".socket/blobs")).unwrap();
+        // No project marker is needed. Another registry can be the
+        // mirror agent mode patched, or an unrelated hosted registry.
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        let hosted = home.join("registry/src/other-registry/fixture-1.0.0");
+        fs::create_dir_all(hosted.parent().unwrap()).unwrap();
+        fs::rename(&cached, &hosted).unwrap();
+        let client = crate::args::RunApiClient::new();
+        use crate::commands::cargo_cache_restore::restore;
+        for dry in [false, true] {
+            let why = restore(&args, CRATE, &previous, dry, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains("unverified Cargo registry") && why.contains("retry"),
+                "{why}"
+            );
+            assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"patched");
+        }
+        fs::write(hosted.join("lib.rs"), b"unrelated").unwrap();
+        assert!(restore(&args, CRATE, &previous, false, &client)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"unrelated");
+        fs::rename(&hosted, &cached).unwrap();
+        fs::write(&file, b"patched").unwrap();
+        // An ordinary file named like an index cannot hold a crate.
+        fs::write(home.join("registry/src/index.crates.io-unused"), b"").unwrap();
+
+        assert!(restore(&args, CRATE, &previous, true, &client)
+            .await
+            .is_err());
+        fs::write(
+            root.join(".socket/blobs").join(hash(b"original")),
+            b"original",
+        )
+        .unwrap();
+        let mut mixed = previous.clone();
+        mixed
+            .files
+            .insert("missing.rs".into(), mixed.files["lib.rs"].clone());
+        for dry in [true, false] {
+            let why = restore(&args, CRATE, &mixed, dry, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains("missing.rs") && why.contains("move the affected cache copy aside"),
+                "{why}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), b"patched");
+        }
+        let unknown = cached.join("missing.rs");
+        fs::write(&unknown, b"local edit").unwrap();
+        assert!(restore(&args, CRATE, &mixed, false, &client).await.is_err());
+        assert_eq!(fs::read(&unknown).unwrap(), b"local edit");
+        assert_eq!(fs::read(&file).unwrap(), b"patched");
+        fs::rename(cached.join("Cargo.toml"), cached.join("saved")).unwrap();
+        let why = restore(&args, CRATE, &previous, true, &client)
+            .await
+            .err()
+            .unwrap();
+        assert!(why.contains("Cargo.toml") && why.contains("retry"), "{why}");
+        fs::rename(cached.join("saved"), cached.join("Cargo.toml")).unwrap();
+
+        #[cfg(unix)]
+        for path in [cached.as_path(), cached.parent().unwrap()] {
+            let saved = path.with_file_name("saved");
+            fs::rename(path, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, path).unwrap();
+            let why = restore(&args, CRATE, &previous, false, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains(&path.display().to_string()) && why.contains("retry"),
+                "{why}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), b"patched");
+            fs::remove_file(path).unwrap();
+            fs::rename(saved, path).unwrap();
+        }
+
+        // Config above the checkout cannot identify a directory source.
+        // It must not hide a patched copy in the independent registry cache.
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::write(
+            home.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='outside'\n",
+        )
+        .unwrap();
+        assert!(socket_patch_core::vendor::cargo_config::config_above_repo(root).is_some());
+        let outside = home.join("outside/fixture");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Cargo.toml"), package).unwrap();
+        fs::write(outside.join("lib.rs"), b"patched").unwrap();
+
+        assert!(restore(&args, CRATE, &previous, false, &client)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read(file).unwrap(), b"original");
+        assert_eq!(fs::read(outside.join("lib.rs")).unwrap(), b"patched");
+    }
+
+    #[tokio::test]
+    async fn cargo_handoff_keeps_qualified_record_until_restore_succeeds() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+        let Some(home) = isolated_cargo_home(
+            "cargo_handoff_keeps_qualified_record_until_restore_succeeds",
+            Some("Error: Kept the earlier manifest record for pkg:cargo/qa-handoff@1.0.0"),
+        ) else {
+            return;
+        };
+        let tmp = tempfile::tempdir_in(&home).unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let base = "pkg:cargo/qa-handoff@1.0.0";
+        let qualified = format!("{base}?artifact_id=x");
+        let mut e = entry(UUID, true, Some(record(UUID)));
+        e.ecosystem = "cargo".into();
+        e.base_purl = base.into();
+        let mut state = VendorState::default();
+        state.entries.insert(base.into(), e);
+        save_state(root, &state).await.unwrap();
+        let dir = root.join("vendor/qa-handoff");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nqa-handoff='1.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='qa-handoff'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let file = dir.join("src/lib.rs");
+        std::fs::write(&file, b"patched").unwrap();
+        let mut old = record(OTHER_UUID);
+        old.files.insert(
+            "src/lib.rs".into(),
+            PatchFileInfo {
+                before_hash: hash(b"original"),
+                after_hash: hash(b"patched"),
+                mode: None,
+            },
+        );
+        let manifest_path = root.join(".socket/manifest.json");
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({"patches":{(qualified.clone()):old}}).to_string(),
+        )
+        .unwrap();
+        let records = [(base.to_string(), record(UUID))].into();
+        let mut args = common(root);
+        args.offline = true;
+        args.json = false;
+        let client = crate::args::RunApiClient::new();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(
+            env.status,
+            crate::json_envelope::Status::PartialFailure,
+            "{:?}",
+            env.warnings
+        );
+        assert_eq!(
+            read_manifest(&manifest_path)
+                .await
+                .unwrap()
+                .unwrap()
+                .patches[&qualified]
+                .uuid,
+            OTHER_UUID
+        );
+        assert!(env
+            .warnings
+            .iter()
+            .any(|w| w.detail.contains("Cargo directory source")
+                && !w.detail.contains("move the affected cache copy")));
+        assert_eq!(env.summary.failed, 1);
+        args.silent = false;
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
+        args.json = true;
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
+        assert_eq!(env.events[0].purl.as_deref(), Some(qualified.as_str()));
+        assert_eq!(
+            env.events[0].error_code.as_deref(),
+            Some(VENDOR_MANIFEST_MIGRATION_FAILED)
+        );
+        std::fs::create_dir_all(root.join(".socket/blobs")).unwrap();
+        std::fs::write(
+            root.join(".socket/blobs").join(hash(b"original")),
+            b"original",
+        )
+        .unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert!(
+            warning_codes(&env).contains(&"cargo_cache_copy_restored"),
+            "{:?}",
+            env.warnings
+        );
+        let restored = env
+            .warnings
+            .iter()
+            .find(|w| w.code == "cargo_cache_copy_restored")
+            .unwrap();
+        assert!(
+            restored.detail.contains("Cargo directory source"),
+            "{}",
+            restored.detail
+        );
+        assert!(!restored.detail.contains("registry cache"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .is_empty());
+
+        // An interrupted attempt may have put the files back before
+        // updating Cargo's checksum file. Retain the record until the
+        // engine can resync it, even when the before-blob is gone.
+        use sha2::{Digest, Sha256};
+        std::fs::remove_file(root.join(".socket/blobs").join(hash(b"original"))).unwrap();
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({"patches":{(qualified.clone()):old}}).to_string(),
+        )
+        .unwrap();
+        let checksum = dir.join(".cargo-checksum.json");
+        std::fs::write(&checksum, b"{invalid").unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .contains_key(&qualified));
+        assert_eq!(std::fs::read(&checksum).unwrap(), b"{invalid");
+        std::fs::write(
+            &checksum,
+            r#"{"files":{"src/lib.rs":"stale","other":"untouched"}}"#,
+        )
+        .unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 0);
+        assert!(!warning_codes(&env).contains(&"cargo_cache_copy_restored"));
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .is_empty());
+        let checks: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(checksum).unwrap()).unwrap();
+        assert_eq!(
+            checks["files"]["src/lib.rs"],
+            format!("{:x}", Sha256::digest(b"original"))
+        );
+        assert_eq!(checks["files"]["other"], "untouched");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    }
+
     /// The same-uuid legacy case: the engine skipped `already_vendored`
     /// and persisted nothing, so the entry is upgraded in place (detached
     /// + embedded record) and its manifest record moves out; an unrelated
@@ -1407,7 +1829,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         let state = load_state(root).await.unwrap();
         let e = &state.entries[PURL];
@@ -1436,7 +1865,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(OTHER_UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(
             std::fs::read_to_string(&manifest_path).unwrap().trim(),
@@ -1469,7 +1905,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(OTHER.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before);
         assert_eq!(
@@ -1495,7 +1938,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(OTHER_UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(std::fs::read(&manifest_path).unwrap(), before);
         assert_eq!(
@@ -1514,7 +1964,14 @@ mod migration_tests {
         let records: HashMap<String, PatchRecord> = [(PURL.to_string(), record(UUID))].into();
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &records, &mut env).await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &records,
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert!(!root.join(".socket").exists(), "must not conjure .socket/");
         assert!(env.warnings.is_empty(), "{:?}", env.warnings);
@@ -1532,8 +1989,14 @@ mod migration_tests {
         let manifest_path = root.join(".socket/manifest.json");
         let mut env = Envelope::new(EnvelopeCommand::Vendor);
 
-        migrate_legacy_manifest_records(&common(root), &manifest_path, &HashMap::new(), &mut env)
-            .await;
+        migrate_legacy_manifest_records(
+            &common(root),
+            &manifest_path,
+            &HashMap::new(),
+            &crate::args::RunApiClient::new(),
+            &mut env,
+        )
+        .await;
 
         assert_eq!(
             std::fs::read(&manifest_path).unwrap(),

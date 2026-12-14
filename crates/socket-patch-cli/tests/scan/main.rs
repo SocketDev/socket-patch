@@ -26,6 +26,7 @@ mod hosted_failure_paths;
 mod hosted_fixture;
 mod hosted_grant_validation;
 mod hosted_management_refusals;
+mod hosted_reference_metadata;
 mod hosted_render;
 mod hosted_symlinked_files;
 mod hosted_wheel_metadata_order;

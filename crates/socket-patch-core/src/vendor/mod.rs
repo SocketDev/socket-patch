@@ -134,10 +134,10 @@ pub(crate) use npm_common::is_safe_npm_name;
 pub use pnpm_lock::rush::wiring_files as rush_wiring_files;
 pub use pypi_requirements::requirements_include_names;
 pub use state::{
-    carry_forward_wiring, detached_record_at, file_gitignored, ledger_gitignore_refusal,
-    load_state, lookup_entry, lookup_entry_kv, lookup_gem_build, purl_keys_cover, save_state,
-    save_state_shared, vendored_uuid, VendorEntry, VendorState, LEDGER_GITIGNORED,
-    VENDOR_STATE_REL,
+    carry_forward_wiring, detached_record_at, entry_lookup, file_gitignored,
+    ledger_gitignore_refusal, load_state, lookup_entry, lookup_entry_kv, lookup_gem_build,
+    purl_keys_cover, save_state, save_state_shared, vendored_uuid, VendorEntry, VendorState,
+    LEDGER_GITIGNORED, VENDOR_STATE_REL,
 };
 pub use verify::{
     archive_limits_summary, artifact_is_file_shaped, check_vendored_artifact,
@@ -794,8 +794,8 @@ pub struct RevertOpts {
     pub dry_run: bool,
     /// Restore the lockfile wiring but KEEP the artifact directory (and the
     /// caller keeps the ledger entry) — `rollback/remove --preserve-state`.
-    /// Never sets [`RevertOutcome::kept_artifact`], which stays reserved for
-    /// drift-keeps.
+    /// This request alone never sets [`RevertOutcome::kept_artifact`],
+    /// which reports a keep required by the state of the project.
     pub keep_artifact: bool,
 }
 
@@ -829,10 +829,10 @@ pub fn git_metadata_written_detail(uuid_dir_rel: &str, what: &str) -> String {
 /// time (the dependency was removed). See [`RevertOutcome::lock_entry_removed`].
 pub const LOCK_ENTRY_REMOVED_CODE: &str = "vendor_lock_entry_removed";
 
-/// A PyPI revert restored the wiring it recorded, but another project file
-/// (a `pipenv requirements` / `uv export` / `poetry export` requirements
-/// file, a moved vendor line) still installs from the vendored wheel, so
-/// the artifact and ledger entry are kept until nothing references them.
+/// A project file outside the selected wiring may still need the artifact,
+/// such as an exported requirements file or a second Bundler pair. The
+/// artifact and ledger entry stay until no reference remains. A gem
+/// preview also emits this warning when it predicts such a keep.
 pub const RESIDUAL_REFERENCE_CODE: &str = "vendor_revert_residual_reference";
 
 /// The result of one backend `revert_*` call.
@@ -842,8 +842,8 @@ pub struct RevertOutcome {
     pub warnings: Vec<VendorWarning>,
     pub error: Option<String>,
     /// True when the backend deliberately KEPT the artifact uuid dir
-    /// because at least one wiring record was left alone during the
-    /// restore (a `vendor_lock_entry_drifted` skip). The
+    /// because a wiring record drifted (`vendor_lock_entry_drifted`) or
+    /// a file may still need the artifact ([`RESIDUAL_REFERENCE_CODE`]). The
     /// entry's recorded pre-vendor originals and vendored blob may be the
     /// only surviving inputs a later restore needs (the lockfile — or the
     /// hosted redirect ledger's recorded `original` fragments — can still
@@ -922,9 +922,8 @@ impl RevertOutcome {
     }
 
     /// True when the artifact was kept ONLY because another project file
-    /// still references it ([`RESIDUAL_REFERENCE_CODE`]): the recorded
-    /// wiring was restored and nothing drifted, so the way out is to point
-    /// that file back at the registry release, not to undo a drift (#1184).
+    /// may still reference it ([`RESIDUAL_REFERENCE_CODE`]). Check the
+    /// file named in that warning before retrying the cleanup (#1184).
     pub fn kept_for_residual_reference(&self) -> bool {
         self.kept_artifact
             && !self.drift_skipped()
@@ -1014,12 +1013,14 @@ pub async fn service_preflight(
     }
 }
 
-/// The lock-text refusals among `candidates` (purls with the uuid of the
-/// patch to vendor): each purl its backend refuses on the project's lock
-/// and manifest text alone, with the backend's `(code, detail)` — the npm
+/// The refusals among `candidates` (purls with the uuid of the patch to
+/// vendor) that a backend decides from the project's files alone: each
+/// such purl with the backend's `(code, detail)` — the npm
 /// package-lock, pnpm, yarn classic and yarn berry gates
 /// ([`npm_flavor::lock_text_refusals`])
-/// and cargo's locked-version gate ([`cargo::lock_text_refusal`]). None of
+/// and every refusal cargo raises before it asks the patch service
+/// ([`cargo::preflight_refusal`]: the lock gates, and the workspace-root
+/// manifest and `[patch]` checks with them). None of
 /// them reads the patch, so the answer needs no view: a vendored run asks
 /// before it fetches views and pristine sources, and a package that will
 /// be refused costs no network.
@@ -1056,7 +1057,7 @@ pub async fn lock_text_refusals(
     }
     for (purl, uuid) in candidates {
         if ecosystem_dir_for_purl(purl) == Some("cargo") {
-            if let Some(refusal) = cargo::lock_text_refusal(purl, project_root, &record(uuid)).await
+            if let Some(refusal) = cargo::preflight_refusal(purl, project_root, &record(uuid)).await
             {
                 refusals.insert(purl.to_string(), refusal);
             }

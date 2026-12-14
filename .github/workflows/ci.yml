@@ -1331,7 +1331,8 @@ jobs:
           # Real .NET SDK capstones: hosted + vendored nuget, one leg per SDK
           # major (the suite pins the major through a sandbox global.json):
           # the newest here, 7-9 on ubuntu in e2e-full.
-          - {os: ubuntu-latest, suite: e2e_vendor_composer_build e2e_redirect_composer_build e2e_redirect_uv_build e2e_nuget_dotnet_build, composer: '2', uv: '0.12.17', dotnet: '10'}
+          # Empty values declare the optional fields read by the shared steps.
+          - {os: ubuntu-latest, suite: e2e_vendor_composer_build e2e_redirect_composer_build e2e_redirect_uv_build e2e_nuget_dotnet_build, composer: '2', uv: '0.12.17', dotnet: '10', allow_empty: '', php: '', sbt: '', vlt_store_linker: '', vlt_upgrade: ''}
           # Real-bundler gem capstones, one leg per bundler era. Boundaries:
           # 1.17/2.1 merged GEM section, 2.2 separate sections, 2.5 last
           # pre-CHECKSUMS, 2.6 CHECKSUMS, 4.0.15/4.0.21 before/after the
@@ -2120,7 +2121,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, suite: e2e_vendor_composer_build e2e_redirect_composer_build, composer: '2.2'}
+          # Empty values declare the optional fields read by the shared steps.
+          - {os: ubuntu-latest, suite: e2e_vendor_composer_build e2e_redirect_composer_build, composer: '2.2', allow_empty: '', npm_required: '', pip: ''}
           # composer 1.10 keeps the PHP 8.2 it has always run on here
           # (composer-compatibility.yml runs 1.10.28 on 8.1).
           - {os: ubuntu-latest, suite: e2e_vendor_composer_build e2e_redirect_composer_build, composer: '1', php: '8.2'}
@@ -2243,7 +2245,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Empty values declare the optional fields read by the shared steps.
           - os: windows-latest
+            allow_empty: ''
+            bundler: ''
+            composer: ''
+            deno: ''
+            dotnet: ''
+            hatch: ''
+            pdm: ''
+            php: ''
+            pip: ''
+            pipenv: ''
+            poetry: ''
+            ruby: ''
+            sbt: ''
+            uv: ''
+            vlt_upgrade: ''
             suite: e2e_safety_pnpm
             pnpm_required: '1'
           - os: windows-latest
@@ -2282,7 +2300,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Empty values declare the optional fields read by the shared steps.
           - os: macos-latest
+            allow_empty: ''
+            bundler: ''
+            composer: ''
+            deno: ''
+            gradle: ''
+            java: ''
+            php: ''
+            ruby: ''
+            sbt: ''
+            vlt_upgrade: ''
             suite: e2e_safety_pnpm
             pnpm_required: '1'
           - os: macos-latest
@@ -2343,7 +2372,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, suite: e2e_redirect_gem_build e2e_vendor_gem_build, ruby: '3.3', bundler: '2.7.2'}
+          # Empty values declare the optional fields read by the shared steps.
+          - {os: ubuntu-latest, suite: e2e_redirect_gem_build e2e_vendor_gem_build, ruby: '3.3', bundler: '2.7.2', allow_empty: '', bun: '', composer: '', deno: '', gradle: '', hatch: '', java: '', jvm_tool: '', maven: '', npm_required: '', pdm: '', php: '', pip: '', pnpm_required: '', poetry: '', sbt: '', vlt: '', vlt_store_linker: '', vlt_upgrade: ''}
           - {os: ubuntu-latest, suite: e2e_redirect_uv_build, uv: '0.2.37'}
           - {os: ubuntu-latest, suite: e2e_redirect_uv_build, uv: '0.3.5'}
           - {os: ubuntu-latest, suite: e2e_redirect_uv_build, uv: '0.4.30'}

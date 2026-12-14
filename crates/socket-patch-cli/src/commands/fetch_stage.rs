@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::api::blob_fetcher::{
-    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, read_legacy_blob,
+    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, resolve_legacy_blobs,
     FetchMissingBlobsResult, LEGACY_BLOBS_DIR,
 };
 use socket_patch_core::crawlers::Ecosystem;
@@ -48,6 +48,70 @@ impl StagedSources {
             blobs_path: &self.blobs,
             mem_blobs: (!self.legacy.is_empty()).then_some(&self.legacy),
         }
+    }
+
+    /// A platform patch can also undo a source build. Keep its original
+    /// blobs in the same temporary overlay as downloads for ordinary apply.
+    /// Only copies that still need a failed hash report the failure.
+    pub(crate) async fn stage_gem_originals(
+        &mut self,
+        common: &GlobalArgs,
+        client: &RunApiClient,
+        hashes: HashSet<String>,
+    ) -> Result<HashMap<String, &'static str>, String> {
+        if hashes.is_empty() || common.offline {
+            return Ok(HashMap::new());
+        }
+        if !hashes
+            .iter()
+            .all(|hash| socket_patch_core::patch::apply::is_valid_blob_hash(hash))
+        {
+            return Err("Invalid original blob hash for a native gem build".to_string());
+        }
+        if self._stage.is_none() {
+            let socket_dir = common.socket_dir();
+            // The ordinary patch sources are already staged. If there is
+            // nowhere to put optional originals, the affected copy reports
+            // the staging failure at undo time and other patches still run.
+            let Ok((stage, blobs)) = stage_overlay(&socket_dir).await else {
+                return Ok(hashes
+                    .into_iter()
+                    .map(|hash| (hash, "could not be staged in a temporary directory"))
+                    .collect());
+            };
+            let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+            if legacy_dir_exists(&legacy_dir).await {
+                mirror_legacy(&legacy_dir, &blobs).await;
+            }
+            self.blobs = blobs;
+            self._stage = Some(stage);
+        }
+        let client = common.api_client(client).await;
+        let hashes: Vec<_> = hashes.into_iter().collect();
+        // Replacing a damaged mirror entry by rename leaves its hardlinked
+        // checkout file untouched. Never pass transport errors through to
+        // the user: they can contain a URL, credentials or a response body.
+        let fetched = fetch_blobs_replacing(&hashes, &self.blobs, client, None).await;
+        Ok(fetched
+            .results
+            .into_iter()
+            .filter(|result| !result.success)
+            .map(|result| {
+                let reason = match result.error.as_deref() {
+                    Some("Blob not found on server") => {
+                        "download failed (not found on the patch service)"
+                    }
+                    Some(e) if e.starts_with("Content hash mismatch:") => {
+                        "download failed (content hash mismatch)"
+                    }
+                    Some(e) if e.starts_with("Failed to write blob to disk:") => {
+                        "download failed (could not write the temporary file)"
+                    }
+                    _ => "download failed",
+                };
+                (result.hash, reason)
+            })
+            .collect())
     }
 
     /// Whether the run has no source for the blob `hash`: a write that
@@ -85,30 +149,6 @@ impl StagedSources {
 /// Run-warning code: the run read patch files from the legacy
 /// `.socket/blob` folder.
 pub(crate) const LEGACY_BLOB_DIR: &str = "legacy_blob_dir";
-
-/// The blobs of `missing` (hashes `.socket/blobs` lacks) that the legacy
-/// folder `socket_dir/blob` holds, verified ([`read_legacy_blob`]). Empty,
-/// after one `lstat`, for a project with no such folder.
-///
-/// All of them are read up front, on every run, a no-op run included: the
-/// offline gate and the download plan need to know now which hashes have a
-/// usable source, and only a read can tell (a file is one only when its
-/// bytes hash to its name). Holding the verified bytes is also what makes
-/// the bytes checked the bytes written. It replaces a download of the same
-/// blobs on every run; `repair` ends it.
-async fn legacy_blobs(socket_dir: &Path, missing: &HashSet<String>) -> HashMap<String, Vec<u8>> {
-    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
-    let mut found = HashMap::new();
-    if !legacy_dir_exists(&legacy_dir).await {
-        return found;
-    }
-    for hash in missing {
-        if let Some(bytes) = read_legacy_blob(&legacy_dir, hash).await {
-            found.insert(hash.clone(), bytes);
-        }
-    }
-    found
-}
 
 /// The staging outcome.
 pub(crate) enum StageOutcome {
@@ -287,6 +327,37 @@ async fn overlay_entries(src: &Path, dst: &Path, keep: impl Fn(&std::ffi::OsStr)
     }
 }
 
+async fn stage_overlay(socket_dir: &Path) -> Result<(TempDir, PathBuf), String> {
+    // The pipeline reads only from the overlay; dropping `StagedSources`
+    // removes it and any downloaded bytes. It sits under `.socket/`, beside
+    // the cache it mirrors: the same filesystem, so the mirror hardlinks
+    // instead of copying, and the place the next lock holder sweeps
+    // (`sweep_stale_stage_entries`) if this run is killed before that drop
+    // (nothing looks for a stage in the system temp dir). The system temp
+    // dir is only the fallback for a `.socket/` that cannot hold it.
+    let stage = tempfile::Builder::new()
+        .prefix(&format!(
+            "{}apply-blobs-",
+            socket_patch_core::utils::socket_dir::STAGE_PREFIX
+        ))
+        .tempdir_in(socket_dir)
+        .or_else(|_| tempfile::tempdir())
+        .map_err(|e| e.to_string())?;
+    let blobs = stage.path().join("blobs");
+    tokio::fs::create_dir_all(&blobs)
+        .await
+        .map_err(|e| e.to_string())?;
+    overlay_dir(&socket_dir.join("blobs"), &blobs).await;
+    Ok((stage, blobs))
+}
+
+async fn mirror_legacy(legacy_dir: &Path, blobs: &Path) {
+    let mirror = blobs.with_file_name(LEGACY_BLOBS_DIR);
+    if tokio::fs::create_dir(&mirror).await.is_ok() {
+        overlay_entries(legacy_dir, &mirror, is_blob_entry).await;
+    }
+}
+
 /// Resolve patch sources for `manifest`: read straight from `.socket/` when
 /// every blob needed is cached (or `--offline`), else stage an overlay
 /// tempdir and fetch the missing blobs through the run's `client`, which
@@ -303,11 +374,11 @@ pub(crate) async fn stage_patch_sources(
     let quiet = common.silent || common.json;
     let socket_blobs_path = socket_dir.join("blobs");
 
-    let mut missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
+    let missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
     // What the cache lacks and the legacy folder holds is not missing: it
     // is neither an offline failure nor a download.
-    let legacy = legacy_blobs(socket_dir, &missing_blobs).await;
-    missing_blobs.retain(|hash| !legacy.contains_key(hash));
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    let (missing_blobs, legacy) = resolve_legacy_blobs(missing_blobs, &legacy_dir).await;
 
     if common.offline {
         let no_source_purls = needing_sources(
@@ -346,42 +417,21 @@ pub(crate) async fn stage_patch_sources(
         }));
     }
 
-    // The pipeline reads only from the overlay; dropping `StagedSources`
-    // removes it and any downloaded bytes. It sits under `.socket/`, beside
-    // the cache it mirrors: the same filesystem, so the mirror hardlinks
-    // instead of copying, and the place the next lock holder sweeps
-    // (`sweep_stale_stage_entries`) if this run is killed before that drop
-    // (nothing looks for a stage in the system temp dir). The system temp
-    // dir is only the fallback for a `.socket/` that cannot hold it.
-    let stage = tempfile::Builder::new()
-        .prefix(&format!(
-            "{}apply-blobs-",
-            socket_patch_core::utils::socket_dir::STAGE_PREFIX
-        ))
-        .tempdir_in(socket_dir)
-        .or_else(|_| tempfile::tempdir())
-        .map_err(|e| e.to_string())?;
+    let (stage, blobs) = stage_overlay(socket_dir).await?;
     let mut staged = StagedSources {
-        blobs: stage.path().join("blobs"),
+        blobs,
         legacy,
         lacking: HashSet::new(),
         _stage: Some(stage),
     };
-    tokio::fs::create_dir_all(&staged.blobs)
-        .await
-        .map_err(|e| e.to_string())?;
-    overlay_dir(&socket_blobs_path, &staged.blobs).await;
+
     // The legacy folder is mirrored beside the staged blobs, as it sits
     // beside the cache: that is where the pipeline looks for content an
     // earlier patch wrote (`PatchSources::legacy_blobs_path`). An entry
     // that could not be mirrored vouches for nothing, and the file it
     // would have vouched for is refused as a local edit.
-    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
     if legacy_dir_exists(&legacy_dir).await {
-        let mirror = staged.blobs.with_file_name(LEGACY_BLOBS_DIR);
-        if tokio::fs::create_dir(&mirror).await.is_ok() {
-            overlay_entries(&legacy_dir, &mirror, is_blob_entry).await;
-        }
+        mirror_legacy(&legacy_dir, &staged.blobs).await;
     }
 
     // The first point this run needs the network: the client's advisories
@@ -539,6 +589,35 @@ mod tests {
                 "nothing to fetch must build no API client (offline: {offline})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gem_originals_validate_before_staging_or_building_a_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = GlobalArgs {
+            cwd: tmp.path().to_owned(),
+            offline: false,
+            ..offline_args()
+        };
+        let client = RunApiClient::new();
+        let mut staged = StagedSources {
+            blobs: args.socket_dir().join("blobs"),
+            legacy: HashMap::new(),
+            lacking: HashSet::new(),
+            _stage: None,
+        };
+        let invalid = HashSet::from(["../not-a-hash".to_owned()]);
+        assert!(staged
+            .stage_gem_originals(&args, &client, invalid)
+            .await
+            .is_err());
+        staged
+            .stage_gem_originals(&args, &client, HashSet::new())
+            .await
+            .unwrap();
+        assert!(staged._stage.is_none());
+        assert!(!client.initialized());
+        assert!(!args.socket_dir().exists());
     }
 
     /// Offline with no usable source → Unavailable, and the read-only
