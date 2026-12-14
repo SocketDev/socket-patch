@@ -6315,6 +6315,8 @@ pub(crate) struct VendorGcSummary {
 /// residual reference forwards the warning that names the file
 /// ([`VendorGcSummary::note_unreclaimed`]).
 const GC_FORWARDED_ADVISORIES: &[&str] = &[
+    socket_patch_core::vendor::cargo::SOURCE_MISSING,
+    socket_patch_core::vendor::cargo::SOURCE_UNVERIFIED,
     socket_patch_core::vendor::bun_lock::REINSTALL_REQUIRED,
     socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED,
     crate::commands::pypi_reinstall::VENDOR_CODE,
@@ -8957,6 +8959,20 @@ mod gc_tests {
                 .contains_key(PURL),
             "the wet body reverts under the caller's guard"
         );
+    }
+
+    #[test]
+    fn prune_forwards_cargo_source_advisories_after_a_successful_revert() {
+        use socket_patch_core::vendor::cargo::{SOURCE_MISSING, SOURCE_UNVERIFIED};
+        for code in [SOURCE_MISSING, SOURCE_UNVERIFIED] {
+            let mut outcome = RevertOutcome::ok();
+            outcome
+                .warnings
+                .push(VendorWarning::new(code, "check the source"));
+            let mut out = VendorGcSummary::default();
+            out.take_advisories(&outcome);
+            assert_eq!(out.advisories, [(code, "check the source".to_owned())]);
+        }
     }
 
     /// What the pass keeps of a kept revert follows from why it was kept.

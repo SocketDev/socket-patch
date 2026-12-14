@@ -1647,6 +1647,117 @@ async fn path_crate_version(base: &Path, rel: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A restored lock entry cannot be fetched from its configured offline source.
+pub const SOURCE_MISSING: &str = "cargo_vendor_source_missing";
+/// The configured offline source could not be checked within the workspace.
+pub const SOURCE_UNVERIFIED: &str = "cargo_vendor_source_unverified";
+
+/// A restored registry lock entry still goes through Cargo's source
+/// replacement. Check the usual layouts first, then any renamed directories.
+/// A shared source outside the checkout can be valid even when we cannot read it.
+fn restored_source_warning(
+    root: &Path,
+    name: &str,
+    version: &str,
+    checksum: Option<&str>,
+) -> Option<VendorWarning> {
+    use crate::crawlers::cargo_crawler::CargoCrawler;
+    use crate::formats::cargo::{
+        manifest::package_name_version, source_replacement::CratesIoSource,
+    };
+    use crate::utils::fs::read_regular_to_string_sync;
+    use crate::utils::repo_root::{ReadBoundary, ReadScope};
+    use std::io::{Error, ErrorKind};
+
+    let source = CargoCrawler::crates_io_source_for(root);
+    let (kind, dir) = source.offline_source()?;
+    let bound = ReadBoundary::of(ReadScope::Workspace, root);
+    let within = |path: &Path| {
+        if bound.contains(path) {
+            Ok(())
+        } else {
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }
+    };
+    let available = || -> std::io::Result<bool> {
+        within(dir)?;
+        if matches!(source, CratesIoSource::LocalRegistry(_)) {
+            let archive = dir.join(format!("{name}-{version}.crate"));
+            within(&archive)?;
+            return Ok(std::fs::metadata(archive)?.is_file());
+        }
+        let matches = |path: &Path| -> std::io::Result<bool> {
+            let manifest = path.join("Cargo.toml");
+            within(path)?;
+            within(&manifest)?;
+            let text = read_regular_to_string_sync(&manifest)?;
+            if !package_name_version(&text).is_some_and(|(n, v)| n == name && v == version) {
+                return Ok(false);
+            }
+            let file = path.join(".cargo-checksum.json");
+            within(&file)?;
+            let text = read_regular_to_string_sync(&file)?;
+            Ok(
+                serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|data| {
+                    data["files"].is_object()
+                        && checksum
+                            .is_none_or(|expected| data["package"].as_str() == Some(expected))
+                }),
+            )
+        };
+        let mut unreadable = false;
+        let mut check = |path: &Path| match matches(path) {
+            Ok(found) => found,
+            Err(err) => {
+                unreadable |= err.kind() != ErrorKind::NotFound;
+                false
+            }
+        };
+        let usual = [dir.join(name), dir.join(format!("{name}-{version}"))];
+        if usual.iter().any(|path| check(path)) {
+            return Ok(true);
+        }
+        for child in std::fs::read_dir(dir)? {
+            let child = child?;
+            if !child.file_name().as_encoded_bytes().starts_with(b".")
+                && !usual.contains(&child.path())
+                && child.file_type()?.is_dir()
+                && check(&child.path())
+            {
+                return Ok(true);
+            }
+        }
+        if unreadable {
+            return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+        Ok(false)
+    };
+    match available() {
+        Ok(true) => None,
+        Err(err) if err.kind() != ErrorKind::NotFound => Some(VendorWarning::new(
+            SOURCE_UNVERIFIED,
+            format!(
+                "Could not verify Cargo's {kind} {}. Check that it contains {name}@{version} before building",
+                dir.display()
+            ),
+        )),
+        _ => {
+            let refresh = if matches!(source, CratesIoSource::Directory(_)) {
+                "refresh it with `cargo vendor`"
+            } else {
+                "refresh its crate archive"
+            };
+            Some(VendorWarning::new(
+                SOURCE_MISSING,
+                format!(
+                    "The restored Cargo.lock needs {name}@{version}. Check the {kind} {} and {refresh} before building",
+                    dir.display()
+                ),
+            ))
+        }
+    }
+}
+
 /// Every Socket-owned `[patch.crates-io]` path wiring crate `name` (any
 /// version): the root manifest's (v5) and the legacy project config's.
 async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
@@ -1957,33 +2068,15 @@ pub async fn revert_cargo_vendor_opts(
         .await
         {
             Ok(true) => {
-                use crate::crawlers::cargo_crawler::CargoCrawler;
-                use crate::formats::cargo::source_replacement::CratesIoSource;
-                if let CratesIoSource::Directory(dir) =
-                    CargoCrawler::crates_io_source_for(project_root)
+                let root = project_root.to_path_buf();
+                let (name, version) = (name.to_owned(), version.to_owned());
+                let checksum = lock.checksum.clone();
+                if let Some(warning) = crate::utils::fs::run_blocking(move || {
+                    restored_source_warning(&root, &name, &version, checksum.as_deref())
+                })
+                .await
                 {
-                    let mut available = false;
-                    for leaf in [name.to_owned(), format!("{name}-{version}")] {
-                        let path = dir.join(leaf);
-                        if let Some(rel) = path.to_str() {
-                            if path_crate_version(project_root, rel).await.as_deref()
-                                == Some(version)
-                                && path.join(".cargo-checksum.json").is_file()
-                            {
-                                available = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !available {
-                        out.warnings.push(VendorWarning::new(
-                            "cargo_vendor_source_missing",
-                            format!(
-                                "Cargo needs {name}@{version} after rollback. Refresh the directory {} with `cargo vendor` before building and commit the refreshed directory",
-                                dir.display()
-                            ),
-                        ));
-                    }
+                    out.warnings.push(warning);
                 }
             }
             Ok(false) => out.warnings.push(VendorWarning::new(
@@ -3244,6 +3337,77 @@ mod tests {
         // The uuid dir is gone, and the empty eco level pruned with it.
         assert!(!root.join(format!(".socket/vendor/cargo/{UUID}")).exists());
         assert!(!root.join(".socket/vendor/cargo").exists());
+    }
+
+    #[tokio::test]
+    async fn revert_checks_the_restored_crates_directory_source() {
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let (_, entry, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        let entry = entry.unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        let configure = |kind: &str, source: &Path| {
+            std::fs::write(
+                root.join(".cargo/config.toml"),
+                format!(
+                    "[source.crates-io]\nreplace-with = 'local'\n[source.local]\n{kind} = '{}'\n",
+                    source.display()
+                ),
+            )
+            .unwrap();
+        };
+        let check = async |expected: Option<&str>| {
+            let out = revert_cargo_vendor(&entry, root, true).await;
+            assert!(out.success, "{:?}", out.error);
+            assert_eq!(
+                out.warnings.iter().map(|w| w.code).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{:?}",
+                out.warnings
+            );
+        };
+        let missing = Some(SOURCE_MISSING);
+        let valid = serde_json::json!({"files": {}, "package": CHECKSUM}).to_string();
+        configure("directory", Path::new("vendor"));
+        check(missing).await;
+        let package = root.join("vendor/cfg-if");
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = package.join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname='other'\nversion='1.0.4'\n").unwrap();
+        let checksum = package.join(".cargo-checksum.json");
+        std::fs::write(&checksum, &valid).unwrap();
+        check(missing).await;
+        std::fs::write(&manifest, "[package]\nname='cfg-if'\nversion='0.2.0'\n").unwrap();
+        check(missing).await;
+        std::fs::write(&manifest, "[package]\nname='cfg-if'\nversion='1.0.4'\n").unwrap();
+        check(None).await;
+        std::fs::write(&checksum, r#"{"files":{},"package":"different"}"#).unwrap();
+        check(missing).await;
+        std::fs::remove_file(&checksum).unwrap();
+        check(missing).await;
+        std::fs::write(&checksum, &valid).unwrap();
+        std::fs::rename(&package, root.join("vendor/cfg-if-1.0.4")).unwrap();
+        check(None).await;
+
+        std::fs::rename(
+            root.join("vendor/cfg-if-1.0.4"),
+            root.join("vendor/renamed"),
+        )
+        .unwrap();
+        check(None).await;
+
+        configure("local-registry", Path::new("local"));
+        check(missing).await;
+        std::fs::create_dir(root.join("local")).unwrap();
+        std::fs::write(root.join("local/cfg-if-1.0.4.crate"), b"archive").unwrap();
+        check(None).await;
+
+        // A shared directory outside the checkout might be complete.
+        let shared = tempfile::tempdir().unwrap();
+        configure("directory", shared.path());
+        check(Some("cargo_vendor_source_unverified")).await;
     }
 
     /// Without a `Cargo.lock`, a folded purl takes the spelling of the

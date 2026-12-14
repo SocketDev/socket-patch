@@ -2611,32 +2611,44 @@ fn rewrite_cargo_with(
             LockCommit::Absent
         };
 
-        // 3. Plan the managed `[registries.…]` block (never fails; `None`
-        // when a healthy block is already wired in).
-        let config_plan = plan_cargo_config(&cargo_config, cargo_config_key, &reg, index_url);
-
+        // 3. Validate the whole config before committing any of the
+        // plans. A dotted key or inline table can already supply the
+        // requested registry even though it has no [registries.…] header.
+        let defines_registry = |text: &str| {
+            toml_edit::Document::parse(crate::formats::text::strip_bom(text))
+                .map(|doc| {
+                    doc.get("registries")
+                        .and_then(|registries| registries.get(&reg))
+                        .and_then(|table| table.get("index"))
+                        .and_then(toml_edit::Item::as_str)
+                        == Some(index_url)
+                })
+                .ok()
+        };
+        let mut config_plan = plan_cargo_config(&cargo_config, cargo_config_key, &reg, index_url);
         let proposed = config_plan
             .as_ref()
             .map_or(cargo_config.as_str(), |plan| plan.content.as_str());
-        let valid = crate::formats::text::strip_bom(proposed)
-            .parse::<toml_edit::DocumentMut>()
-            .ok()
-            .is_some_and(|doc| {
-                doc.get("registries")
-                    .and_then(|registries| registries.get(&reg))
-                    .and_then(|table| table.get("index"))
-                    .and_then(toml_edit::Item::as_str)
-                    == Some(index_url)
-            });
-        if !valid {
-            result.warnings.push(RewriteWarning {
-                code: "redirect_cargo_config_conflict".into(),
-                detail: format!(
-                    "{cargo_config_key} cannot define [registries.{reg}] as a separate table. Check the TOML and expand inline registries before retrying. Nothing rewritten for {}@{}",
-                    dep.name, dep.version
-                ),
-            });
-            continue;
+        if defines_registry(proposed) != Some(true) {
+            match defines_registry(&cargo_config) {
+                Some(true) => config_plan = None,
+                current => {
+                    // Parser errors can quote token-bearing configuration.
+                    let reason = if current.is_none() {
+                        "is invalid TOML. Fix the configuration"
+                    } else {
+                        "conflicts with the requested index. Check existing definitions and expand inline or dotted registries"
+                    };
+                    result.warnings.push(RewriteWarning {
+                        code: "redirect_cargo_config_conflict".into(),
+                        detail: format!(
+                            "{cargo_config_key} {reason} before adding [registries.{reg}]. Nothing rewritten for {}@{}",
+                            dep.name, dep.version
+                        ),
+                    });
+                    continue;
+                }
+            }
         }
 
         // In a Bazel workspace, a rules_rust hub that reads these files
@@ -22810,24 +22822,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cargo_inline_registries_refuse_before_any_edits() {
-        let files = BTreeMap::from([
-            (
-                "Cargo.toml".into(),
-                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n".into(),
-            ),
-            (
-                ".cargo/config.toml".into(),
-                "registries = { local = { index = 'sparse+https://example.org/' } }\n".into(),
-            ),
-        ]);
-        let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
-        assert!(result.files.is_empty() && result.edits.is_empty());
-        assert!(result.confirmed_cargo_uuids.is_empty());
-        assert_eq!(result.warnings[0].code, "redirect_cargo_config_conflict");
-    }
-
     /// A re-run over already-redirected cargo output must be SILENT: the
     /// Cargo.toml dep already carries `registry = "socket-patch-…"`, which is
     /// "already redirected", not "dependency missing" — warning
@@ -22867,6 +22861,47 @@ mod tests {
             "re-run over redirected output must not warn: {:?}",
             second.warnings
         );
+    }
+
+    #[test]
+    fn cargo_inline_registries_refuse_before_any_edits() {
+        let files = BTreeMap::from([
+            (
+                "Cargo.toml".into(),
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n".into(),
+            ),
+            (
+                ".cargo/config.toml".into(),
+                "registries = { local = { index = 'sparse+https://example.org/' } }\n".into(),
+            ),
+        ]);
+        let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(result.files.is_empty() && result.edits.is_empty());
+        assert!(result.confirmed_cargo_uuids.is_empty());
+        assert_eq!(result.warnings[0].code, "redirect_cargo_config_conflict");
+    }
+
+    #[test]
+    fn cargo_inline_and_dotted_registries_can_already_supply_the_requested_index() {
+        let (reg, url) = (cargo_reg(), cargo_index_url());
+        for config in [
+            format!("registries = {{ {reg} = {{ index = '{url}' }} }}\n"),
+            format!("registries.{reg}.index = '{url}'\n"),
+        ] {
+            let files = BTreeMap::from([
+                (
+                    "Cargo.toml".into(),
+                    "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n"
+                        .into(),
+                ),
+                (".cargo/config.toml".into(), config),
+            ]);
+            let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            assert!(result.confirmed_cargo_uuids.contains(CARGO_UUID));
+            assert!(!result.files.contains_key(".cargo/config.toml"));
+            assert!(result.files["Cargo.toml"].contains(&reg));
+        }
     }
 
     /// A project carrying the LEGACY extensionless `.cargo/config` must have
