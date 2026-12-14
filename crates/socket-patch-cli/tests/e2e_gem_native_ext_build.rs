@@ -3113,9 +3113,10 @@ fn a_platform_only_or_missing_original_rollback_preserves_the_entire_source_buil
 }
 
 #[cfg(unix)]
-#[test]
-fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
+#[tokio::test]
+async fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
     use std::os::unix::fs::PermissionsExt;
+    let mock = wiremock::MockServer::start().await;
     let extra = [("lib/sp_native.rb", Some(LIB_RB), "# patched\n")];
     let (_tmp, proj, gem, ruby, _) = precompiled_copy_under_both_records(&extra, "read-only stage");
     let socket = proj.join(".socket");
@@ -3147,19 +3148,15 @@ fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
     manifest["patches"]["pkg:gem/side@1.0.0"] = sibling;
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let built = walk_files(&proj.join("vendor"));
-    // Allow lock acquisition while denying new staging directories.
-    std::fs::File::create(socket.join("apply.lock")).unwrap();
+    // Let apply lock the cache even when it cannot create files there.
+    std::fs::write(socket.join("apply.lock"), b"").unwrap();
+    // Make both overlay locations unavailable. A privileged test runner
+    // may still create one. Its download goes to the empty local fixture.
     let permissions = std::fs::metadata(&socket).unwrap().permissions();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o555)).unwrap();
     let (code, stdout, stderr) = ruby.run(
         &proj,
-        &[
-            "apply",
-            "--json",
-            "--dry-run",
-            "--proxy-url",
-            "http://127.0.0.1:0",
-        ],
+        &["apply", "--json", "--dry-run", "--proxy-url", &mock.uri()],
         &[("TMPDIR", path.to_str().unwrap())],
     );
     std::fs::set_permissions(&socket, permissions).unwrap();

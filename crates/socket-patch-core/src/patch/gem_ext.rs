@@ -7304,6 +7304,9 @@ impl<'a> RubyRecord<'a> {
         key: &str,
         records: impl IntoIterator<Item = (&'a str, &'a HashMap<String, PatchFileInfo>)>,
     ) -> Option<Self> {
+        use std::cmp::Reverse;
+        use std::collections::BTreeSet;
+
         if is_ruby_platform_record(key) {
             return None;
         }
@@ -7343,11 +7346,11 @@ impl<'a> RubyRecord<'a> {
         // A 5.2.0 build over the platform record's binaries can have the
         // same native inputs as the ruby record. Two ruby records can too.
         // Require one record to account for every installed extra change.
-        let mut installed = std::collections::BTreeSet::new();
-        let mut uncertain = std::collections::BTreeSet::new();
+        let mut installed = BTreeSet::new();
+        let mut uncertain = BTreeSet::new();
         let mut ranked = Vec::new();
         for record in candidates {
-            let mut hits = std::collections::BTreeSet::new();
+            let mut hits = BTreeSet::new();
             let mut missing = 0;
             for (file, entry) in record.files {
                 let path = normalize_file_path(file);
@@ -7369,16 +7372,16 @@ impl<'a> RubyRecord<'a> {
                     }
                 }
             }
-            ranked.push((std::cmp::Reverse(hits.len()), missing, record.key, record));
+            ranked.push((Reverse(hits.len()), missing, record.key, record));
             installed.extend(hits);
         }
-        let (hits, _, _, mut record) = ranked
+        let (Reverse(hits), _, _, mut record) = ranked
             .into_iter()
             .min_by_key(|(hits, missing, key, _)| (*hits, *missing, *key))?;
         for (path, _, _) in &installed {
             uncertain.remove(path);
         }
-        record.ambiguous = hits.0 != installed.len() || !uncertain.is_empty();
+        record.ambiguous = hits != installed.len() || !uncertain.is_empty();
         if own_matches && installed.is_empty() && !record.ambiguous {
             return None;
         }
@@ -7988,21 +7991,32 @@ pub async fn put_back_replaced_build(
     files: &HashMap<String, PatchFileInfo>,
     blobs_path: &Path,
 ) -> Result<bool, String> {
-    if replaced_build_files(pkg_path, key, files, blobs_path)
+    restore_replaced_files(pkg_path, key, files, blobs_path)
         .await
-        .is_empty()
-    {
-        return Ok(false);
+        .map(|restored| !restored.is_empty())
+}
+
+/// Keep the names for rollback's report even when the backup itself
+/// restored the original binaries and no before blob had to be written.
+async fn restore_replaced_files(
+    pkg_path: &Path,
+    key: &str,
+    files: &HashMap<String, PatchFileInfo>,
+    blobs_path: &Path,
+) -> Result<Vec<String>, String> {
+    let restored = replaced_build_files(pkg_path, key, files, blobs_path).await;
+    if restored.is_empty() {
+        return Ok(restored);
     }
     let Some(copy) = GemCopy::of(pkg_path) else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
     let gem_name = gem_name_of(&copy.full_name).to_string();
     crate::utils::fs::run_blocking(move || {
         restore_backup(&copy, read_marker_sync(&copy.gem_dir).as_ref())
     })
     .await
-    .map(|()| true)
+    .map(|()| restored)
     .map_err(|e| {
         format!(
             "an earlier socket-patch built over a binary this patch brings, and what that \
@@ -8094,9 +8108,10 @@ pub async fn rollback_gem_patch(
     } else if dry_run {
         restored_first = replaced_build_files(pkg_path, key, files, blobs_path).await;
     } else {
-        put_back_failed = put_back_replaced_build(pkg_path, key, files, blobs_path)
-            .await
-            .err();
+        match restore_replaced_files(pkg_path, key, files, blobs_path).await {
+            Ok(restored) => undone = restored,
+            Err(why) => put_back_failed = Some(why),
+        }
     }
     gem_files.retain(|file, _| !restored_first.contains(file));
     let mut result = crate::patch::rollback::rollback_package_patch(
@@ -11801,6 +11816,7 @@ mod tests {
             } else {
                 let result = rollback_record(&copy, &own, &blobs, false).await;
                 assert!(result.success, "{:?}", result.error);
+                assert!(result.files_rolled_back.iter().any(|file| file == GRAFTED));
             }
             assert!(!copy.gem_dir.join(MARKER_FILE).exists());
             assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
@@ -11872,10 +11888,12 @@ mod tests {
         // identify its owner. The shorter record must not win by default.
         std::fs::write(copy.gem_dir.join("lib/a.rb"), b"local edit").unwrap();
         let records = [(plain, &other), (RUBY_PURL, &ruby), (OWN_PURL, &own)];
-        assert!(RubyRecord::for_graft(&copy.gem_dir, OWN_PURL, records)
-            .await
-            .unwrap()
-            .ambiguous);
+        assert!(
+            RubyRecord::for_graft(&copy.gem_dir, OWN_PURL, records)
+                .await
+                .unwrap()
+                .ambiguous
+        );
         std::fs::write(copy.gem_dir.join("lib/a.rb"), b"rb, patched").unwrap();
         other.insert("lib/b.rb".into(), extra);
         std::fs::write(copy.gem_dir.join("lib/b.rb"), b"rb, patched").unwrap();
