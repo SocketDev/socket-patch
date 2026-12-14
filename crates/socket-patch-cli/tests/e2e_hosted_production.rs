@@ -719,6 +719,38 @@ async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_depend
     check_withdrawn_gem(direct, &format!("{direct}?platform=ruby")).await;
 }
 
+#[tokio::test]
+async fn gem_preflight_rejects_mixed_pure_ruby_catalog_groups() {
+    use serde_json::json;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let proxy = MockServer::start().await;
+    let purl = "pkg:gem/activestorage@6.0.3";
+    let bare = "11111111-1111-4111-8111-111111111111";
+    let ruby = "22222222-2222-4222-8222-222222222222";
+    let patch = |name: &str, uuid: &str| {
+        json!({
+            "purl": name, "uuid": uuid, "tier": "free", "vulnerabilities": {},
+            "publishedAt": "2026-01-01T00:00:00Z", "description": "", "license": "MIT",
+            "cveIds": [], "ghsaIds": [], "title": "gem fixture"
+        })
+    };
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": [patch(purl, bare), patch(&format!("{purl}?platform=ruby"), ruby)],
+            "canAccessPaidPatches": false
+        })))
+        .mount(&proxy)
+        .await;
+    let err = gem_preflight::check(&proxy.uri(), purl, &[bare, ruby])
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("mixes bare and Ruby-qualified offers"),
+        "{err}"
+    );
+}
+
 async fn check_withdrawn_gem(direct: &str, record: &str) {
     use serde_json::json;
     use wiremock::matchers::{method, path, path_regex};
@@ -751,7 +783,6 @@ async fn check_withdrawn_gem(direct: &str, record: &str) {
             previous["publishedAt"] = json!("2025-01-01T00:00:00Z");
             patches.insert(0, previous);
         }
-        packages.push(json!({"purl": purl, "patches": patches}));
         if purl == direct {
             // A newer native build must not displace the pure Ruby patch.
             let mut native = patches[0].clone();
@@ -760,6 +791,7 @@ async fn check_withdrawn_gem(direct: &str, record: &str) {
             native["publishedAt"] = json!("2026-02-01T00:00:00Z");
             patches.push(native);
         }
+        packages.push(json!({"purl": purl, "patches": patches}));
         Mock::given(method("GET"))
             .and(path_regex(format!("^/patch/by-package/.*{name}.*$")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -775,20 +807,24 @@ async fn check_withdrawn_gem(direct: &str, record: &str) {
         })))
         .mount(&proxy)
         .await;
-    let archive = format!("{}/activesupport-6.0.3.gem", proxy.uri());
+    let grant = |name: &str, purl: &str, uuid: &str| {
+        let archive = format!("{}/{name}-6.0.3.gem", proxy.uri());
+        json!({
+            "status": "reused", "purl": purl, "url": archive,
+            "artifacts": [{"kind": "tarball", "url": archive, "integrity": {"sha256": "a".repeat(64)}}],
+            "registryOverride": {
+                "kind": "rubygems-compact-index",
+                "indexUrl": format!("https://{PATCH_HOST}/patch-registry/gem/g/{uuid}/"),
+                "identifiers": {"name": name, "version": "6.0.3", "gemChecksumSha256": "a".repeat(64)}
+            }
+        })
+    };
     Mock::given(method("POST"))
         .and(path("/patch/package"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": {
             withdrawn: {"status": "withdrawn"},
-            available: {
-                "status": "reused", "purl": dependency, "url": archive,
-                "artifacts": [{"kind": "tarball", "url": archive, "integrity": {"sha256": "a".repeat(64)}}],
-                "registryOverride": {
-                    "kind": "rubygems-compact-index",
-                    "indexUrl": format!("https://{PATCH_HOST}/patch-registry/gem/g/{available}/"),
-                    "identifiers": {"name": "activesupport", "version": "6.0.3", "gemChecksumSha256": "a".repeat(64)}
-                }
-            }
+            older: grant("activestorage", record, older),
+            available: grant("activesupport", dependency, available)
         }})))
         .mount(&proxy)
         .await;
@@ -797,7 +833,9 @@ async fn check_withdrawn_gem(direct: &str, record: &str) {
         .await
         .unwrap_err();
     assert!(
-        err.contains(direct) && err.contains(withdrawn) && err.contains("withdrawn"),
+        err.contains(direct)
+            && err.contains(withdrawn)
+            && err.contains("package reference is withdrawn"),
         "{err}"
     );
     let tmp = tempfile::tempdir().unwrap();

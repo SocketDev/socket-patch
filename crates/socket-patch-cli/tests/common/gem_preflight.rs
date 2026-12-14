@@ -35,11 +35,18 @@ pub(super) async fn check(proxy: &str, purl: &str, accepted: &[&str]) -> Result<
         .await
         .map_err(|err| format!("{purl}: catalog lookup failed ({})", cause(err)))?;
     let ruby = format!("{purl}?platform=ruby");
-    let selected = catalog
+    let mut offers = catalog
         .patches
         .iter()
-        .find(|patch| patch.tier == "free" && (patch.purl == purl || patch.purl == ruby))
+        .filter(|patch| patch.tier == "free" && (patch.purl == purl || patch.purl == ruby));
+    let selected = offers
+        .next()
         .ok_or_else(|| format!("{purl}: no free pure Ruby patch is published. {REPIN}"))?;
+    // Scan ranks each exact PURL separately. A mixed catalog would give
+    // the fixture two groups and no single choice for this preflight.
+    if offers.any(|patch| patch.purl != selected.purl) {
+        return Err(format!("{purl}: catalog mixes bare and Ruby-qualified offers. Check both groups before selecting a fixture."));
+    }
     let uuid = &selected.uuid;
     if !accepted.contains(&uuid.as_str()) {
         return Err(format!(
@@ -55,13 +62,17 @@ pub(super) async fn check(proxy: &str, purl: &str, accepted: &[&str]) -> Result<
                 cause(err)
             )
         })?;
-    let status = references
-        .get(uuid)
-        .map_or("missing", |r| r.status.as_str());
-    match status {
-        "granted" | "reused" => Ok(()),
-        _ => Err(format!(
-            "{purl}: top-ranked free patch {uuid} is listed but its package reference is {status}. {REPIN}"
-        )),
-    }
+    let Some(reference) = references.get(uuid) else {
+        return Err(format!("{purl}: no package reference returned for {uuid}"));
+    };
+    let status = reference.status.as_str();
+    let advice = match status {
+        "granted" | "reused" => return Ok(()),
+        "withdrawn" | "not_found" => REPIN,
+        "pending_build" => "Retry after the build finishes.",
+        _ => "Check the package reference before retrying.",
+    };
+    Err(format!(
+        "{purl}: top-ranked free patch {uuid} is listed but its package reference is {status}. {advice}"
+    ))
 }
