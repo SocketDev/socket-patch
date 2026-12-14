@@ -1261,9 +1261,7 @@ itself never downloads them.
 lock is. Then only `vlt-lock.json` can confirm a redirect, and a dependency vlt refuses is
 refused for every lock. If two patches target the same release with different URLs or
 integrity hashes, the last accepted pin wins. `redirect_vlt_unsupported_lock_key` tells you
-which patch it superseded. A refreshed URL for the same patch ID and integrity hash keeps
-that patch confirmed. If grants for one patch ID disagree on the hash, vlt refuses to
-confirm it. With a sibling `package-lock.json` (or another npm-family lock)
+which patch it superseded. With a sibling `package-lock.json` (or another npm-family lock)
 and no vlt install state, both are rewritten and `redirect_vlt_sibling_lockfiles` asks you
 to delete the lock your installs do not use.
 
