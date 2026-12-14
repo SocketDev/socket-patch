@@ -1840,12 +1840,12 @@ mod tests {
         );
     }
 
-    /// CRLF settings and lock files keep their line endings; the apply
+    /// CRLF settings and lock files keep their BOM and line endings. The apply
     /// line is removed again byte-exactly.
     #[test]
     fn crlf_files_keep_their_line_endings() {
         let settings = "\u{feff}rootProject.name = 'app'\r\ninclude 'lib'\r\n";
-        let lock = "com.socketfixture:victim:1.10.0=runtimeClasspath\r\nempty=\r\n";
+        let lock = "\u{feff}com.socketfixture:victim:1.10.0=runtimeClasspath\r\nempty=\r\n";
         let input = files(&[
             ("settings.gradle", settings),
             ("build.gradle", ""),
@@ -1864,8 +1864,9 @@ mod tests {
         );
         assert_eq!(
             r.files["lib/gradle.lockfile"],
-            format!("com.socketfixture:victim:{SFX}=runtimeClasspath\r\nempty=\r\n")
+            format!("\u{feff}com.socketfixture:victim:{SFX}=runtimeClasspath\r\nempty=\r\n")
         );
+        assert!(r.confirmed_gradle_uuids.contains(UUID));
         assert_eq!(
             apply_line_digest(wired, Dsl::Groovy, "").as_deref(),
             Some(digest.as_str())

@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use super::{join_rel, ListFn};
+use crate::formats::text::{split_bom, strip_bom};
 
 /// Per-project lock file names.
 pub const LOCKFILE_NAMES: &[&str] = &[
@@ -162,7 +163,7 @@ fn split_confs(confs: &str) -> Vec<String> {
 /// Parse a lock file (either format; CRLF and a BOM are fine).
 pub fn parse(text: &str) -> LockState {
     let mut state = LockState::default();
-    for (idx, raw) in crate::formats::text::strip_bom(text).lines().enumerate() {
+    for (idx, raw) in strip_bom(text).lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -254,7 +255,7 @@ impl LockEdits {
             .iter()
             .flat_map(|(from, to)| [(from.as_str(), false), (to.as_str(), false)])
             .collect();
-        for coord in text.split_inclusive('\n').map(coordinates) {
+        for coord in strip_bom(text).split_inclusive('\n').map(coordinates) {
             if let Some(found) = present.get_mut(coord) {
                 *found = true;
             }
@@ -309,6 +310,8 @@ fn replace_lines<'a>(
     replacement: impl Fn(&str) -> Option<&'a str>,
 ) -> String {
     let mut out = String::with_capacity(text.len() + growth);
+    let (bom, text) = split_bom(text);
+    out.push_str(bom);
     for line in text.split_inclusive('\n') {
         let (body, eol) = split_eol(line);
         let (coords, tail) = entry_parts(body);
@@ -325,7 +328,8 @@ fn replace_lines<'a>(
 }
 
 fn rewrite_one(text: &str, from: &str, to: &str) -> Option<String> {
-    let lines = || text.split_inclusive('\n');
+    let (bom, body) = split_bom(text);
+    let lines = || body.split_inclusive('\n');
     if !lines().any(|line| coordinates(line) == from) {
         return None;
     }
@@ -348,6 +352,7 @@ fn rewrite_one(text: &str, from: &str, to: &str) -> Option<String> {
     confs.sort_unstable();
     confs.dedup();
     let mut out = String::with_capacity(text.len());
+    out.push_str(bom);
     for (i, line) in lines().enumerate() {
         if coordinates(line) == from {
             continue;
@@ -362,6 +367,10 @@ fn rewrite_one(text: &str, from: &str, to: &str) -> Option<String> {
         } else {
             out.push_str(line);
         }
+    }
+    // Dropping an unterminated last entry also removes its separator.
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.truncate(split_eol(&out).0.len());
     }
     Some(out)
 }
@@ -455,6 +464,43 @@ empty=annotationProcessor,testAnnotationProcessor
             rewrite_entry(SINGLE, "com.socketfixture", "victi", "1.10.0", "x"),
             None
         );
+    }
+
+    #[test]
+    fn rewrites_treat_only_one_leading_bom_as_encoding() {
+        let text = "\u{feff}  g:a:1=runtime\r\ng:b:1\n\u{feff}g:a:1=compile";
+        assert_eq!(parse(text).entries_of("g", "a").count(), 1);
+        let single = "\u{feff}  g:a:2=runtime\r\ng:b:1\n\u{feff}g:a:1=compile";
+        assert_eq!(
+            rewrite_entry(text, "g", "a", "1", "2").as_deref(),
+            Some(single)
+        );
+        let mut batch = LockEdits::default();
+        batch.add("g", "a", "1", "2");
+        batch.add("g", "b", "1", "2");
+        assert_eq!(batch.apply(text), Some(single.replace("g:b:1", "g:b:2")));
+        assert_eq!(batch.apply("\u{feff}\u{feff}g:a:1"), None);
+    }
+
+    #[test]
+    fn merges_keep_the_bom_and_the_absence_of_a_final_newline() {
+        let mut batch = LockEdits::default();
+        batch.add("g", "a", "1", "2");
+        batch.add("g", "b", "1", "2");
+        for (text, expected) in [
+            ("g:a:2=compile\ng:a:1=runtime", "g:a:2=compile,runtime"),
+            (
+                "\u{feff}g:a:1=runtime\ng:a:2=compile",
+                "\u{feff}g:a:2=compile,runtime",
+            ),
+            ("\u{feff}g:a:2\r\ng:b:1\r\ng:a:1", "\u{feff}g:a:2\r\ng:b:1"),
+        ] {
+            assert_eq!(
+                rewrite_entry(text, "g", "a", "1", "2").as_deref(),
+                Some(expected)
+            );
+            assert_eq!(batch.apply(text), Some(expected.replace("g:b:1", "g:b:2")));
+        }
     }
 
     #[test]
