@@ -39,6 +39,8 @@ impl Size {
 
 /// A rewrite may report one notice for the project or one per package.
 /// Package keys are the identifiers printed in each notice's detail.
+/// This assumes one installed copy to refresh per gem. Adding a cached
+/// archive would require a second notice for that package.
 #[derive(Debug, Clone)]
 pub enum NoticeScope {
     Project,
@@ -61,6 +63,8 @@ pub struct Expect {
     pub allowed_warnings: Vec<&'static str>,
     /// A notice that must cover its scope on a hosted scan and
     /// disappear on a rescan (e.g. one refresh per patched gem).
+    /// These fixtures have no dry-run scenario. A dry run would need
+    /// separate expectations for proposed changes.
     pub rewrite_notice: Option<(&'static str, NoticeScope)>,
     /// `lockfileOnlyPackages` on a rescan, when the first scan's install
     /// cleanup removes installed copies (vlt drops the patched store
