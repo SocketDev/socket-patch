@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::constants::npm_family::{
     BUN_LOCKB, PNP_MARKERS, RUSH_COMMON_LOCK_REL, RUSH_SUBSPACES_DIR,
 };
+use crate::formats::governing_locks::PYPI_REQUIREMENTS;
 use crate::patch::redirect::npmrc::NPMRC_REL;
 use crate::utils::python_lock::is_python_lock_name;
 
@@ -154,15 +155,20 @@ fn is_rush_subspace_file(rel: &str, basename: &str) -> bool {
 /// for. `user_patches` says whether npm is selected, so the files only the
 /// npm user-patch walk reads ([`user_patch_need`]) are fetched at all, and
 /// `gems` whether gem is, for the files only the gem rewriter is handed.
+/// `requirements` indicates a regular requirements.txt selected for PyPI.
 fn classify(
     rel: &str,
     root_files: &BTreeSet<&str>,
     (user_patches, gems): (bool, bool),
+    requirements: bool,
 ) -> Option<Need> {
     if rel == BUN_LOCKB {
         return Some(Need::Binary);
     }
-    if REDIRECT_CANDIDATE_FILES.contains(&rel) || EXTRA_TEXT_FILES.contains(&rel) {
+    if REDIRECT_CANDIDATE_FILES.contains(&rel)
+        || EXTRA_TEXT_FILES.contains(&rel)
+        || (requirements && requirements_candidate(rel))
+    {
         return Some(Need::Text);
     }
     if PNP_MARKERS.contains(&rel) || rel == "rush.json" {
@@ -193,8 +199,7 @@ fn classify(
     }
     if !rel.contains('/') {
         if rel == crate::utils::python_script::UV_TOML
-            && (root_files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS)
-                || root_files.iter().any(|file| is_python_lock_name(file)))
+            && (requirements || root_files.iter().any(|file| is_python_lock_name(file)))
         {
             return Some(Need::Text);
         }
@@ -385,13 +390,23 @@ fn requirements_candidate(rel: &str) -> bool {
                 .split('/')
                 .any(|part| EXCLUDED_ROOT_SEGMENTS.contains(&part));
     }
-    extension == "in"
-        || stem.starts_with("requirements-")
+    // A root-level .in may be a build template (Makefile.in, MANIFEST.in).
+    stem.starts_with("requirements-")
         || stem.starts_with("requirements.")
         || stem.ends_with("-requirements")
         || matches!(
             stem,
-            "base" | "common" | "dev" | "development" | "prod" | "production" | "test" | "testing"
+            "requirements"
+                | "flags"
+                | "constraints"
+                | "base"
+                | "common"
+                | "dev"
+                | "development"
+                | "prod"
+                | "production"
+                | "test"
+                | "testing"
         )
 }
 
@@ -542,13 +557,13 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     let wanted = (selected("npm"), selected("gem"));
     let mut needs: BTreeMap<String, Need> = BTreeMap::new();
     for (root, files) in &per_root {
-        let requirements =
-            selected("pypi") && files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS);
+        // A symlink is reported without content, so it cannot read includes.
+        let requirements = selected("pypi")
+            && files.contains(PYPI_REQUIREMENTS)
+            && blobs.get(&join_root(root, PYPI_REQUIREMENTS)) == Some(&false);
         for rel in files {
-            let need = match classify(rel, files, wanted) {
-                Some(need) => need,
-                None if requirements && requirements_candidate(rel) => Need::Text,
-                None => continue,
+            let Some(need) = classify(rel, files, wanted, requirements) else {
+                continue;
             };
             let full = join_root(root, rel);
             let slot = needs.entry(full).or_insert(need);
@@ -740,6 +755,58 @@ mod tests {
             },
         );
         assert!(!selected.fetch_text.iter().any(|s| s.ends_with("base.in")));
+    }
+
+    #[test]
+    fn requirements_includes_skip_unrelated_input_files() {
+        let entries = [
+            "requirements.txt",
+            "requirements.in",
+            "dev-requirements.in",
+            "requirements.test.in",
+            "flags.in",
+            "constraints.in",
+            "constraints.txt",
+            "requirements.d/extra.in",
+            "MANIFEST.in",
+            "Makefile.in",
+            "configure.in",
+            "input-23.in",
+        ]
+        .map(blob);
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(
+            selected.fetch_text,
+            [
+                "constraints.in",
+                "constraints.txt",
+                "dev-requirements.in",
+                "flags.in",
+                "requirements.d/extra.in",
+                "requirements.in",
+                "requirements.test.in",
+                "requirements.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn symlinked_requirements_do_not_request_includes_or_settings() {
+        let mut link = blob("app/requirements.txt");
+        link.mode = "120000".into();
+        let mut entries = vec![
+            link,
+            blob("app/uv.toml"),
+            blob("app/flags.in"),
+            blob("app/requirements/base.txt"),
+        ];
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(selected.symlinks, ["app/requirements.txt"]);
+        assert!(selected.fetch_text.is_empty(), "{:?}", selected.fetch_text);
+
+        entries.push(blob("app/uv.lock"));
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(selected.fetch_text, ["app/uv.lock", "app/uv.toml"]);
     }
 
     #[test]
