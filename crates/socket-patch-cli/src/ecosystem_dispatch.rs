@@ -99,16 +99,7 @@ pub async fn pypi_copies_still_patched_within<'a>(
     }
     let partitioned = HashMap::from([(Ecosystem::Pypi, pypi)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    if machine
-        && PythonCrawler::new()
-            .installs_into_a_shared_interpreter(options)
-            .await
-    {
-        let machine = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
+    if let Some(machine) = additional_rollback_scope(options, Ecosystem::Pypi, machine).await {
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &machine, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {
@@ -171,6 +162,44 @@ async fn purls_still_patched(
     patched
 }
 
+/// The copies reachable only with global rollback. Both the stale
+/// notice and prune must use the same eligibility rule.
+pub(crate) async fn additional_rollback_scope(
+    options: &CrawlerOptions,
+    ecosystem: Ecosystem,
+    enabled: bool,
+) -> Option<CrawlerOptions> {
+    if !enabled {
+        return None;
+    }
+    let reachable = match ecosystem {
+        Ecosystem::Cargo => cargo_registry_is_shadowed(options).await,
+        Ecosystem::Pypi => {
+            PythonCrawler::new()
+                .installs_into_a_shared_interpreter(options)
+                .await
+        }
+        _ => false,
+    };
+    reachable.then(|| CrawlerOptions {
+        cwd: options.cwd.clone(),
+        global: true,
+        global_prefix: None,
+    })
+}
+
+async fn cargo_registry_is_shadowed(options: &CrawlerOptions) -> bool {
+    let local = !options.global && options.global_prefix.is_none();
+    let cargo_project =
+        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
+    local
+        && cargo_project
+        && CargoCrawler::new()
+            .directory_source(&options.cwd)
+            .await
+            .is_some()
+}
+
 /// The copies of the Cargo `purls` [`find_all_packages_for_rollback`]
 /// locates (the roots rollback restores), plus, with `shadowed_registry`,
 /// the shared `$CARGO_HOME/registry/src` copies of a local Cargo project
@@ -186,22 +215,9 @@ pub async fn find_cargo_copies(
 ) -> HashMap<String, Vec<PathBuf>> {
     let partitioned = HashMap::from([(Ecosystem::Cargo, purls)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    let local = !options.global && options.global_prefix.is_none();
-    let cargo_project =
-        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
-    if shadowed_registry
-        && local
-        && cargo_project
-        && CargoCrawler::new()
-            .directory_source(&options.cwd)
-            .await
-            .is_some()
+    if let Some(registry) =
+        additional_rollback_scope(options, Ecosystem::Cargo, shadowed_registry).await
     {
-        let registry = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &registry, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {

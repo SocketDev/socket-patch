@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::FileType;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -2589,16 +2590,20 @@ fn reachable_pnpm_global_virtual_store_entries_sync(nm: &Path) -> Vec<StoreEntry
     let Some(links) = pnpm_global_virtual_store_of_sync(nm) else {
         return Vec::new();
     };
+    linked_store_entries(nm, &links)
+}
+
+fn linked_store_entries(nm: &Path, links: &Path) -> Vec<StoreEntry> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut entries: Vec<StoreEntry> = Vec::new();
-    let mut queue: VecDeque<PathBuf> = gvs_link_targets_sync(nm, &links).into();
+    let mut queue: VecDeque<PathBuf> = gvs_link_targets_sync(nm, links).into();
     while let Some(entry_nm) = queue.pop_front() {
         if !seen.insert(entry_nm.clone()) {
             continue;
         }
-        queue.extend(gvs_link_targets_sync(&entry_nm, &links));
+        queue.extend(gvs_link_targets_sync(&entry_nm, links));
         entries.push(StoreEntry {
-            advertised: gvs_entry_advertised(&entry_nm, &links),
+            advertised: gvs_entry_advertised(&entry_nm, links),
             node_modules: entry_nm,
         });
     }
@@ -3224,11 +3229,22 @@ impl ProbeFilter {
     }
 }
 
+/// Remember partial reads under both a node_modules and its scopes.
+/// The scope searches for nested installs run in parallel within a visit.
+fn resolver_listing(path: &Path, incomplete: &AtomicBool) -> Listing {
+    let listing = list_dir_sync(path);
+    if !listing.complete || listing.entries.iter().any(|e| e.file_type.is_none()) {
+        incomplete.store(true, Ordering::Relaxed);
+    }
+    listing
+}
+
 /// The read-only result of one `find_by_purls` resolver visit (see
 /// [`NpmCrawler::visit_resolver_dir`]). `matched` indexes the pending
 /// targets this dir holds a copy of, in target order — sparse, because
 /// every dir of a BFS level carries one of these at once.
 struct ResolverVisit {
+    incomplete: bool,
     /// The visited dir is a store entry's `node_modules`.
     store_entry: bool,
     /// Each matched target's index and the path of its copy: below the
@@ -3884,10 +3900,9 @@ impl NpmCrawler {
     ///
     /// EVERY matching physical copy of each target lands in `result`
     /// (keyed by the target's verbatim PURL, root-copy-first). Targets are
-    /// kept live across the whole walk — a duplicate copy can live at any
-    /// depth — so the traversal continues past the first match rather than
-    /// stopping. Targets for which NO copy was found anywhere are returned
-    /// (the pass-2 fallback re-probes them with the unfiltered store walk).
+    /// kept live across the whole walk. Skip the retry for unresolved
+    /// targets only after a complete non-store walk. Store discovery may
+    /// filter entries and does not report partial directory reads.
     /// `filter_store_entries` selects whether pnpm virtual-store entries are
     /// bounded by the still-unmatched-name filter (pass 1) or all probed
     /// (the pass-2 fallback) — see `find_by_purls`.
@@ -3914,6 +3929,7 @@ impl NpmCrawler {
         if pending.is_empty() {
             return pending;
         }
+        let mut retry_unresolved = false;
         // Each dir is tagged `true` when it is a store entry's
         // `node_modules` (see `StoreKind::classify`).
         let mut level: Vec<(PathBuf, bool)> = vec![(node_modules_path.to_path_buf(), false)];
@@ -3946,6 +3962,7 @@ impl NpmCrawler {
             }
             let mut next_level: Vec<(PathBuf, bool)> = Vec::new();
             for visit in visits {
+                retry_unresolved |= visit.incomplete;
                 for (index, pkg_path) in visit.matched {
                     let target = &pending[index];
                     let copies = result.entry(target.purl.clone()).or_default();
@@ -3990,6 +4007,8 @@ impl NpmCrawler {
                             let (probed, skipped): (Vec<StoreEntry>, Vec<StoreEntry>) = entries
                                 .into_iter()
                                 .partition(|entry| Self::store_entry_may_hold(entry, filter));
+                            // An empty store list can also mean a failed read.
+                            retry_unresolved = true;
                             next_level.extend(probed.into_iter().map(|e| (e.node_modules, true)));
                             // A skipped entry's own package can still
                             // carry a BUNDLED copy of a target that was
@@ -4009,7 +4028,9 @@ impl NpmCrawler {
             }
             level = next_level;
         }
-        // Only the targets with zero copies remain "pending" for pass 2.
+        if !retry_unresolved {
+            return Vec::new();
+        }
         pending.retain(|t| !result.contains_key(&t.purl));
         pending
     }
@@ -4038,7 +4059,8 @@ impl NpmCrawler {
         store_entry: bool,
         pending: &[Target],
     ) -> ResolverVisit {
-        let listing = list_dir_sync(&nm_path);
+        let incomplete = AtomicBool::new(false);
+        let listing = resolver_listing(&nm_path, &incomplete);
         let probe_filter = ProbeFilter::new(&listing);
         let mut matched: Vec<(usize, PathBuf)> = pending
             .iter()
@@ -4069,21 +4091,24 @@ impl NpmCrawler {
         // the alias, its real dir `node_modules/<alias>` (#852), so those
         // entries are searched for alias copies like an importer tree.
         if !store_entry || is_npm_linked_store_entry(&nm_path) {
-            let aliases = Self::alias_copies(&nm_path, &listing, pending, &matched);
+            let aliases = Self::alias_copies(&nm_path, &listing, pending, &matched, &incomplete);
             matched.extend(aliases);
         }
         let gvs_member = !store_entry && may_be_gvs_workspace_member(&listing);
-        let mut nested = Self::collect_nested_node_modules(&nm_path, listing, store_entry);
+        let mut nested =
+            Self::collect_nested_node_modules(&nm_path, listing, store_entry, &incomplete);
         if store_entry {
             nested.extend(own_package_nested_node_modules_sync(&nm_path));
         }
         if gvs_member {
-            let entries = reachable_pnpm_global_virtual_store_entries_sync(&nm_path);
-            if !entries.is_empty() {
-                nested.push(NestedNodeModules::StoreEntries(entries));
+            if let Some(links) = pnpm_global_virtual_store_of_sync(&nm_path) {
+                nested.push(NestedNodeModules::StoreEntries(linked_store_entries(
+                    &nm_path, &links,
+                )));
             }
         }
         ResolverVisit {
+            incomplete: incomplete.into_inner(),
             store_entry,
             matched,
             nested,
@@ -4112,6 +4137,7 @@ impl NpmCrawler {
         listing: &Listing,
         pending: &[Target],
         probed: &[(usize, PathBuf)],
+        incomplete: &AtomicBool,
     ) -> Vec<(usize, PathBuf)> {
         let mut by_identity: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (index, target) in pending.iter().enumerate() {
@@ -4132,7 +4158,7 @@ impl NpmCrawler {
         for entry in listing.entries.iter().filter(|e| is_package_dir(e)) {
             let entry_path = nm_path.join(&entry.name);
             if entry.name_str.starts_with('@') {
-                for scoped in list_dir_sync(&entry_path).entries {
+                for scoped in resolver_listing(&entry_path, incomplete).entries {
                     if is_package_dir(&scoped) {
                         candidates.push((
                             format!("{}/{}", entry.name_str, scoped.name_str),
@@ -4186,9 +4212,10 @@ impl NpmCrawler {
         nm_path: &Path,
         listing: Listing,
         store_entry: bool,
+        incomplete: &AtomicBool,
     ) -> Vec<NestedNodeModules> {
         let found: Vec<Vec<NestedNodeModules>> = par_map(listing.entries, |entry| {
-            Self::nested_node_modules_of(nm_path, entry, store_entry)
+            Self::nested_node_modules_of(nm_path, entry, store_entry, incomplete)
         });
         found.into_iter().flatten().collect()
     }
@@ -4201,6 +4228,7 @@ impl NpmCrawler {
         nm_path: &Path,
         entry: ListedEntry,
         store_entry: bool,
+        incomplete: &AtomicBool,
     ) -> Vec<NestedNodeModules> {
         let name_str = entry.name_str.as_str();
         if let Some(kind) = StoreKind::classify(name_str, entry.file_type, store_entry) {
@@ -4216,7 +4244,7 @@ impl NpmCrawler {
         let entry_path = nm_path.join(&entry.name);
 
         if name_str.starts_with('@') {
-            list_dir_sync(&entry_path)
+            resolver_listing(&entry_path, incomplete)
                 .entries
                 .into_iter()
                 .filter(|scoped| {
@@ -6021,6 +6049,47 @@ mod tests {
             version: version.to_string(),
             dir_key: dir_key.to_string(),
         }
+    }
+
+    #[test]
+    fn unresolved_targets_skip_a_retry_only_after_a_complete_non_store_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        let unresolved = || {
+            NpmCrawler::resolve_pending_targets(
+                crate::utils::repo_root::ReadScope::Workspace,
+                &nm,
+                vec![target_of("absent", "1.0.0")],
+                &mut HashMap::new(),
+                true,
+            )
+        };
+        assert_eq!(unresolved().len(), 1);
+        std::fs::create_dir_all(nm.join("host/node_modules")).unwrap();
+        assert!(unresolved().is_empty());
+        let scope = nm.join("@scope");
+        std::fs::create_dir_all(&scope).unwrap();
+        assert!(unresolved().is_empty());
+        // The scope disappears between the parent read and each of the
+        // independent reads for aliases and nested installs.
+        let listing = list_dir_sync(&nm);
+        std::fs::remove_dir(&scope).unwrap();
+        let incomplete = AtomicBool::new(false);
+        NpmCrawler::alias_copies(
+            &nm,
+            &listing,
+            &[target_of("absent", "1.0.0")],
+            &[],
+            &incomplete,
+        );
+        assert!(incomplete.swap(false, Ordering::Relaxed));
+        NpmCrawler::collect_nested_node_modules(&nm, listing, false, &incomplete);
+        assert!(incomplete.into_inner());
+
+        std::fs::create_dir_all(nm.join(".pnpm")).unwrap();
+        assert_eq!(unresolved().len(), 1);
+        std::fs::create_dir_all(nm.join(".pnpm/other@1.0.0/node_modules/other")).unwrap();
+        assert_eq!(unresolved().len(), 1);
     }
 
     /// A resolver visit records one entry per MATCH, not one probe slot

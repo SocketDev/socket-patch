@@ -701,6 +701,35 @@ fn a_stale_cargo_patch_whose_cache_copy_is_still_patched_names_rollback() {
     );
 }
 
+#[test]
+fn a_shadowed_patched_registry_copy_needs_a_global_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cargo_home = write_moved_cargo_project(root, Some(CRATE_AFTER));
+    std::fs::create_dir(root.join("vendor")).unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = 'vendored'\n[source.vendored]\ndirectory = 'vendor'\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_apply(
+        root,
+        &["--offline", "--check", "--json"],
+        &[("CARGO_HOME", cargo_home.as_str())],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let doc = parse_json_envelope(&stdout);
+    let event = event_for(&doc, CRATE_STALE);
+    assert_eq!(event["errorCode"], "patch_stale", "{event}");
+    assert!(
+        event["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 -g`")),
+        "{event}"
+    );
+}
+
 /// The old copy in the cache is pristine, or gone: prune removes the
 /// record, so prune is the remedy named.
 #[test]
