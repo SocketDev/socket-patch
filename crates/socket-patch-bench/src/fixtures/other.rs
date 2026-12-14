@@ -153,6 +153,8 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         "project/.bundle/config",
         "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
     )?;
+    // Model an install after the gem cache was pruned. The scan must
+    // check the installed file against its patch view in this case.
     let root = "project/vendor/bundle/ruby/3.3.0";
     let mut rng = Rng::new("gem-install");
     for g in &gems {
@@ -182,7 +184,8 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
             let purl = format!("pkg:gem/{}@{}", g.name, g.version);
             let (uuid, token) = grant(&purl);
             let leaf = format!("{}-{}.gem", g.name, g.version);
-            let url = format!("{PATCH_HOST}/patch/gem/{}/{}/{token}/{uuid}/{leaf}", g.name, g.version);
+            let artifact = format!("/patch/gem/{}/{}/{token}/{uuid}/{leaf}", g.name, g.version);
+            let url = format!("{PATCH_HOST}{artifact}");
             let index = format!("/patch-registry/gem/{token}/{uuid}/");
             // Bundler's project-local install is refreshed from the registry.
             // The lock pins the archive hash and the view checks the installed file.
@@ -190,6 +193,7 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
             let body = format!("# patched {}\n", g.name);
             let gem = gem_archive(g, &file, &body);
             let sha = hex::encode(sha2::Sha256::digest(&gem));
+            files.push((artifact, gem.clone(), "application/octet-stream"));
             files.push((format!("{index}gems/{leaf}"), gem, "application/octet-stream"));
             let path = format!("package/{file}");
             let mut patch = spec(
@@ -216,7 +220,12 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
     let mut f = fixture(gems.len(), patches, &["Gemfile", "Gemfile.lock"], &[]);
     f.expect.rewrite_notice = Some((
         "redirect_gem_install_refreshed",
-        NoticeScope::Packages(f.patches.iter().map(|p| p.purl.clone()).collect()),
+        NoticeScope::Packages(
+            gems.iter()
+                .filter(|g| g.patched)
+                .map(|g| g.name.clone())
+                .collect(),
+        ),
     ));
     f.files = files;
     Ok(f)

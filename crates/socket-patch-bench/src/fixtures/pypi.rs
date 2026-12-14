@@ -313,7 +313,7 @@ pub fn build_uv(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         NoticeScope::Packages(
             ds.iter()
                 .filter(|d| d.patched && !d.direct)
-                .map(|d| format!("{}=={}", d.name, d.version))
+                .map(|d| d.name.clone())
                 .collect(),
         ),
     ));

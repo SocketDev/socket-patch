@@ -284,7 +284,7 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
     }
     if let Some((code, scope)) = &e.rewrite_notice {
         let want = match scope {
-            _ if kind == Kind::Rescan => 0,
+            _ if kind != Kind::Hosted => 0,
             NoticeScope::Project => 1,
             NoticeScope::Packages(keys) => keys.len(),
         };
@@ -299,10 +299,10 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
             let mut missing: std::collections::BTreeSet<_> =
                 keys.iter().map(String::as_str).collect();
             for detail in notices {
-                if !detail
-                    .split_whitespace()
-                    .any(|word| missing.remove(word.trim_end_matches(':')))
-                {
+                // Accept a PURL, a quoted requirement, or the bare package name.
+                let mut names =
+                    detail.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'));
+                if !names.any(|word| missing.remove(word.trim_end_matches('.'))) {
                     return Err(format!(
                         "{code}: duplicate or unexpected package in {detail:?}"
                     ));
@@ -653,12 +653,17 @@ mod tests {
         let expect = Expect {
             rewrite_notice: Some((
                 "refresh",
-                NoticeScope::Packages(vec!["pkg:gem/a@1".into(), "pkg:gem/b@2".into()]),
+                NoticeScope::Packages(vec!["alpha".into(), "bravo".into()]),
             )),
             ..Expect::default()
         };
-        let a = json!({"code": "refresh", "detail": "pkg:gem/a@1: replaced the install"});
-        let b = json!({"code": "refresh", "detail": "pkg:gem/b@2: replaced the install"});
+        let a = json!({"code": "refresh", "detail": "pkg:gem/alpha@1: replaced the install"});
+        let b = json!({"code": "refresh", "detail": "pkg:gem/bravo@2: replaced the install"});
+        let quoted = json!({"warnings": [
+            {"code": "refresh", "detail": "override of `alpha==1`"},
+            {"code": "refresh", "detail": "override of 'bravo'."}
+        ]});
+        assert!(validate_warnings(&quoted, &expect, Kind::Hosted).is_ok());
         for v in [
             json!({"warnings": [a,b]}),
             json!({"redirect": {"warnings": [b,a]}}),

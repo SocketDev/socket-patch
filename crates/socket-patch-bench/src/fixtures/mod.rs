@@ -59,7 +59,7 @@ pub struct Expect {
     /// Warning codes a correct run may emit (`redirect.warnings[].code`,
     /// top-level `warnings[].code`). Any other code fails the run.
     pub allowed_warnings: Vec<&'static str>,
-    /// A notice that must cover its scope on the first scan and
+    /// A notice that must cover its scope on a hosted scan and
     /// disappear on a rescan (e.g. one refresh per patched gem).
     pub rewrite_notice: Option<(&'static str, NoticeScope)>,
     /// `lockfileOnlyPackages` on a rescan, when the first scan's install
@@ -373,7 +373,7 @@ mod tests {
             Size::scaled(20, 3, 1.0),
         )
         .unwrap();
-        assert_eq!(fixture.files.len(), 3);
+        assert_eq!(fixture.files.len(), 2 * fixture.patches.len());
         for patch in &fixture.patches {
             let registry = &patch.reference["registryOverride"];
             let index = registry["indexUrl"]
@@ -390,6 +390,15 @@ mod tests {
                 .iter()
                 .find(|(path, _, _)| *path == url)
                 .unwrap();
+            let artifact = patch.reference["artifacts"][0]["url"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(PATCH_HOST)
+                .unwrap();
+            assert!(fixture
+                .files
+                .iter()
+                .any(|(path, bytes, _)| path == artifact && bytes == gem));
             let digest = hex::encode(sha2::Sha256::digest(gem));
             assert_eq!(ids["gemChecksumSha256"], digest);
             assert_eq!(
