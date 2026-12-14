@@ -211,11 +211,20 @@ pub async fn restore_from_legacy_dir(
 /// ([`read_legacy_blob`]), in the order given: what
 /// [`restore_from_legacy_dir`] would copy, without writing anything.
 pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec<String> {
+    filter_legacy_blobs(hashes.into(), legacy_dir).await
+}
+
+/// As [`legacy_blobs_available`], reusing an owned list when a repair
+/// preview can pass it directly to the blocking reader.
+pub async fn filter_legacy_blobs(
+    hashes: std::borrow::Cow<'_, [String]>,
+    legacy_dir: &Path,
+) -> Vec<String> {
     if hashes.is_empty() || !legacy_dir_exists(legacy_dir).await {
         return Vec::new();
     }
     let dir = legacy_dir.to_path_buf();
-    let mut available = hashes.to_vec();
+    let mut available = hashes.into_owned();
     run_blocking(move || {
         available.retain(|hash| read_legacy_blob_sync(&dir, hash).is_some());
         available
