@@ -936,10 +936,10 @@ pub(crate) async fn nested_project_skips(
     let npm = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm);
     let patched = with_patches.iter().filter(|pkg| npm(&pkg.purl));
     let mut wanted: HashSet<_> = patched.clone().map(|pkg| PurlKey::new(&pkg.purl)).collect();
-    // A root lock entry settles the question without an installed path.
     if wanted.is_empty() {
         return Default::default();
     }
+    // A root lock entry settles the question without an installed path.
     for entry in locked.iter().filter(|e| e.ecosystem == "npm") {
         if wanted.remove(&PurlKey::new(&entry.purl)) && wanted.is_empty() {
             return Default::default();

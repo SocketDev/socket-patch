@@ -66,9 +66,9 @@ fn canonical_base(purl: &str) -> Cow<'_, str> {
     Cow::Owned(rebuild_canonical_base_purl(purl))
 }
 
-/// Whether [`canonical_base_purl`] would return `purl` unchanged: trimmed,
-/// no qualifiers, subpath or percent escapes, and a lowercase type whose
-/// names and versions keep their spelling.
+/// A true result guarantees [`canonical_base_purl`] keeps this spelling.
+/// Otherwise run the full normalization, which can still return the same
+/// text (for example, a mixed-case Composer branch).
 fn is_canonical_base(purl: &str) -> bool {
     // A byte scan: these are ASCII, and no multi-byte UTF-8 sequence
     // contains an ASCII byte. Matching chars costs a decode per char.
