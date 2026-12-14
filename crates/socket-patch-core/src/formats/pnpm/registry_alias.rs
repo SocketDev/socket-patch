@@ -46,7 +46,7 @@ use super::lines::{
     indent_of, next_block_ref, parse_key_line, section_bounds, split_lines, split_project_document,
     unquote_value, yaml_key, yaml_value,
 };
-use super::named_registries::{HostedOverride, Owned};
+use super::named_registries::{HostedOverride, Owned, ALIAS_KEY_PREFIX, ALIAS_PREFIX};
 use super::version::override_applies;
 use super::{lock_version_major, strip_pnpm_peer_suffix};
 use crate::utils::line_endings::LineEndings;
@@ -211,7 +211,7 @@ fn peer_rewriter(name: &str, from: &str, to: &str) -> impl Fn(&str) -> Option<St
 /// It is also the cheap test before a parse: a lock that names no route in
 /// its bytes holds none ([`holds_route`]).
 pub(crate) fn names_a_route(text: &str) -> bool {
-    text.match_indices("socket").any(|(at, _)| {
+    text.match_indices(ALIAS_PREFIX).any(|(at, _)| {
         let before = text[..at].chars().next_back();
         if !matches!(before, Some('@' | ' ' | '\'' | '"' | '(')) {
             return false;
@@ -240,7 +240,7 @@ pub(crate) fn holds_route(text: &str, owned: &Owned) -> bool {
 /// Every `packages:` key recognized by [`OverrideLock::aliased`] spells
 /// `name@socket…:version` literally, even inside quotes.
 pub(crate) fn may_key_route(text: &str) -> bool {
-    text.contains("@socket")
+    text.contains(ALIAS_KEY_PREFIX)
 }
 
 /// Positions stay valid while editing a block's lines in place. Borrow
@@ -1202,6 +1202,40 @@ mod tests {
         let scoped = "lockfileVersion: '9.0'\n\npackages:\n\n  '@socketsecurity/lib@1.0.0':\n    \
                       resolution: {integrity: sha512-A==}\n";
         assert!(!holds_route(scoped, &owned));
+    }
+
+    #[test]
+    fn every_alias_shape_recognized_in_packages_passes_the_text_gate() {
+        for alias in [
+            "socket-12345678",
+            "socket-abcdef0123456789abcdef0123456789",
+            "socket-patch-11111111-1111-4111-8111-111111111111",
+            "socket",
+            "socket-patch",
+            "socket-2",
+            "socket-patch-3",
+        ] {
+            let workspace = format!(
+                "namedRegistries:\n  {alias}: https://patch.test/patch/npm/~/11111111111141118111/\n"
+            );
+            let owned = if Owned::default().alias(alias) {
+                Owned::default()
+            } else {
+                Owned::of(Some(&workspace), &|origin| origin == fixtures::ORIGIN)
+            };
+            for key in [
+                format!("leaf@{alias}:1.0.0"),
+                format!("'@scope/leaf@{alias}:1.0.0'"),
+            ] {
+                let text = format!(
+                    "lockfileVersion: '9.0'\n\npackages:\n\n  {key}:\n    \
+                     resolution: {{integrity: sha512-A==}}\n\nsnapshots:\n"
+                );
+                let lock = OverrideLock::parse(&text, &owned).unwrap();
+                assert_eq!(lock.aliased().len(), 1, "{key}");
+                assert!(may_key_route(&text), "{key}");
+            }
+        }
     }
 
     #[test]
