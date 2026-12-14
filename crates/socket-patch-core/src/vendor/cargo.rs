@@ -133,21 +133,19 @@ async fn multi_version_warning(
     ))
 }
 
-/// Note code: a crate this run puts behind a path `[patch]` entry for the
-/// first time. Cargo compiles a path source as local code, without the
+/// A crate newly wired through a path `[patch]` entry. Cargo compiles
+/// a path source as local code, without the
 /// `--cap-lints allow` it passes for a registry crate (#2541).
 pub const LINTS_UNCAPPED: &str = "cargo_vendored_lints_uncapped";
 
-/// The [`LINTS_UNCAPPED`] note for `name@version`. Which crates it bites is
-/// not knowable without compiling them, so every newly wired crate gets it.
+/// Only a build reveals which crates are affected. Keep the advice
+/// conditional for previews and ejects that can still roll back.
 fn lints_uncapped_warning(name: &str, version: &str) -> VendorWarning {
     VendorWarning::new(
         LINTS_UNCAPPED,
         format!(
-            "cargo builds the vendored {name}@{version} as local code, without the \
-             `--cap-lints allow` it gives a registry crate: the crate's warnings are printed, \
-             `-D warnings` applies to it, and a lint its own source denies fails the build. \
-             Build the project once before you commit"
+            "When vendored, {name}@{version} builds without `--cap-lints allow`. Cargo shows warnings. \
+             `-D warnings` or denied lints can break the build. Build before committing."
         ),
     )
 }
@@ -779,9 +777,8 @@ pub async fn vendor_cargo_crate<'a>(
         if let Some(w) = multi_version_warning(project_root, name, version).await {
             dry_warnings.push(w);
         }
-        // A copy dir left behind with no `[patch]` entry on it (the user
-        // put the manifest back) is not wiring: the crate is still a
-        // registry source.
+        // A preserved copy or a detached lock entry alone does not give
+        // the crate a path in the manifest. Preview the new wiring too.
         if prior_manifest_path.is_none() && legacy_paths.is_empty() {
             dry_warnings.push(lints_uncapped_warning(name, version));
         }
@@ -1164,9 +1161,8 @@ pub async fn vendor_cargo_crate<'a>(
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
 
-    // The crate was a registry source until this run (a re-vendor over a
-    // `[patch]` path entry already built it as a path source; a copy dir
-    // left behind with no entry on it did not).
+    // The note follows the new manifest entry. A pre-existing path or a
+    // legacy path already exposed the crate to these lints.
     if ensured.prior_path.is_none() && legacy_paths.is_empty() {
         warnings.push(lints_uncapped_warning(name, version));
     }
@@ -2793,7 +2789,9 @@ mod tests {
             let details = noted(warnings);
             assert_eq!(details.len(), 1, "{warnings:?}");
             assert!(
-                details[0].contains("cfg-if@1.0.4") && details[0].contains("--cap-lints allow"),
+                details[0].starts_with("When vendored, cfg-if@1.0.4")
+                    && details[0].contains("--cap-lints allow")
+                    && details[0].contains("-D warnings"),
                 "{details:?}"
             );
         }
@@ -2818,27 +2816,33 @@ mod tests {
             );
         }
 
-        // The user puts the manifest and the lock back (the build broke on
-        // a lint) and the copy dir stays: the crate is a registry source
-        // again, so the next run that wires it says so again.
+        // A rollback with `--preserve-state` restores the registry source
+        // but keeps the copy. Both preview and re-vendor need a fresh note.
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        let manifest = tokio::fs::read(root.join("Cargo.toml")).await.unwrap();
-        let lock = tokio::fs::read(root.join("Cargo.lock")).await.unwrap();
-        let (result, _, _) =
+        let registry = lock_text(root).await;
+        let (result, entry, _) =
             expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
         assert!(result.success, "{:?}", result.error);
-        tokio::fs::write(root.join("Cargo.toml"), &manifest)
-            .await
-            .unwrap();
-        tokio::fs::write(root.join("Cargo.lock"), &lock)
-            .await
-            .unwrap();
+        let reverted = revert_cargo_vendor_opts(
+            &entry.unwrap(),
+            root,
+            RevertOpts {
+                dry_run: false,
+                keep_artifact: true,
+            },
+        )
+        .await;
+        assert!(reverted.success, "{:?}", reverted.error);
         assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
+        assert!(manifest_path(root).await.is_none());
+        assert_eq!(lock_text(root).await, registry);
         for dry_run in [true, false] {
             let (result, _, rewired) =
                 expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
             assert!(result.success, "{:?}", result.error);
+            assert_eq!(manifest_path(root).await.is_some(), !dry_run);
+            assert_eq!(lock_text(root).await == registry, dry_run);
             assert_eq!(
                 noted(&rewired).len(),
                 1,

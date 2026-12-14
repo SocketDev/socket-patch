@@ -281,6 +281,29 @@ impl Envelope {
         code: &str,
         message: &str,
     ) -> usize {
+        self.retract(since, action, code, message, true)
+    }
+
+    /// Vendor records its advisories without incrementing the skip counter.
+    /// Dropping them on rollback must leave unrelated counted skips intact.
+    pub(crate) fn retract_vendored(
+        &mut self,
+        since: usize,
+        action: PatchAction,
+        code: &str,
+        message: &str,
+    ) -> usize {
+        self.retract(since, action, code, message, false)
+    }
+
+    fn retract(
+        &mut self,
+        since: usize,
+        action: PatchAction,
+        code: &str,
+        message: &str,
+        advisories_counted: bool,
+    ) -> usize {
         let since = since.min(self.events.len());
         let retracted_purls: std::collections::HashSet<String> = self.events[since..]
             .iter()
@@ -294,7 +317,7 @@ impl Envelope {
                 || e.action != PatchAction::Skipped
                 || !e.purl.as_ref().is_some_and(|p| retracted_purls.contains(p));
             index += 1;
-            if !keep {
+            if !keep && advisories_counted {
                 summary.skipped = summary.skipped.saturating_sub(1);
             }
             keep

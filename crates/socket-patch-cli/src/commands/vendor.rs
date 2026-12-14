@@ -837,10 +837,20 @@ fn advisory_line(
         let krate = normalize_purl(purl);
         let krate = krate.strip_prefix("pkg:cargo/").unwrap_or(&krate);
         return Some(format!(
-            "Note: the vendored {krate} builds as local code too (see the note above)."
+            "Note: When vendored, {krate} also builds without `--cap-lints allow`."
         ));
     }
     format_advisory(warning.code, &warning.detail, verbose)
+}
+
+/// NuGet previews changes explicitly. In Cargo, a preserved copy can have
+/// a matching ledger record after rollback even though it needs new wiring.
+fn preview_can_reuse_ledger(ecosystem: &str, warnings: &[VendorWarning]) -> bool {
+    ecosystem != "nuget"
+        && !(ecosystem == "cargo"
+            && warnings
+                .iter()
+                .any(|w| w.code == vendor::cargo::LINTS_UNCAPPED))
 }
 
 /// The JSON half of [`record_warning`]: the uncounted advisory event,
@@ -2962,7 +2972,7 @@ async fn run_eject(
                               restored: the project is still hosted, exactly as before";
                 // Nothing the vendored apply did survives the rollback: a
                 // package it vendored is still hosted, not applied (#1005).
-                env.retract_applied(
+                env.retract_vendored(
                     events_start,
                     PatchAction::Skipped,
                     "eject_rolled_back",
@@ -5150,8 +5160,10 @@ pub(crate) async fn vendor_records_reusing(
                     // package the wet run writes.
                     let dry_previewed_in_sync = common.dry_run
                         && event.action == PatchAction::Verified
-                        && lookup_entry(&state.entries, candidate)
-                            .is_some_and(|e| e.uuid == record.uuid && e.ecosystem != "nuget");
+                        && lookup_entry(&state.entries, candidate).is_some_and(|e| {
+                            e.uuid == record.uuid
+                                && preview_can_reuse_ledger(&e.ecosystem, &warnings)
+                        });
                     if dry_previewed_in_sync {
                         dry_in_sync += 1;
                     }
@@ -5360,7 +5372,7 @@ pub(crate) async fn vendor_records_reusing(
                         leftovers.join("; ")
                     );
                 }
-                env.retract_applied(events_start, PatchAction::Failed, &refusal.code, &message);
+                env.retract_vendored(events_start, PatchAction::Failed, &refusal.code, &message);
                 if !common.json {
                     eprintln!("Error: {message}");
                 }
@@ -5396,7 +5408,7 @@ pub(crate) async fn vendor_records_reusing(
                             leftovers.join("; ")
                         );
                     }
-                    env.retract_applied(
+                    env.retract_vendored(
                         events_start,
                         PatchAction::Failed,
                         "vendor_commit_failed",
@@ -7280,23 +7292,33 @@ mod warning_counting_tests {
         let note = |name: &str| {
             VendorWarning::new(
                 vendor::cargo::LINTS_UNCAPPED,
-                format!("cargo builds the vendored {name} as local code, and so on"),
+                format!("When vendored, {name} builds without capped lints."),
             )
         };
 
+        let cfg_if = "pkg:cargo/cfg-if@1.0.4";
         let first = note("cfg-if@1.0.4");
+        assert!(!preview_can_reuse_ledger(
+            "cargo",
+            std::slice::from_ref(&first)
+        ));
+        assert!(preview_can_reuse_ledger("cargo", &[]));
+        assert!(!preview_can_reuse_ledger("nuget", &[]));
+        env.record(PatchEvent::new(PatchAction::Applied, cfg_if));
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/cfg-if@1.0.4", &first, false),
+            advisory_line(&env, cfg_if, &first, false),
             Some(format!("Note: {}", first.detail)),
         );
-        record_warning(&mut env, "pkg:cargo/cfg-if@1.0.4", &first, &common);
+        record_warning(&mut env, cfg_if, &first, &common);
 
+        let chrono = "pkg:cargo/chrono@0.4.19";
         let second = note("chrono@0.4.19");
+        env.record(PatchEvent::new(PatchAction::Applied, chrono));
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &second, false).as_deref(),
-            Some("Note: the vendored chrono@0.4.19 builds as local code too (see the note above)."),
+            advisory_line(&env, chrono, &second, false).as_deref(),
+            Some("Note: When vendored, chrono@0.4.19 also builds without `--cap-lints allow`."),
         );
-        record_warning(&mut env, "pkg:cargo/chrono@0.4.19", &second, &common);
+        record_warning(&mut env, chrono, &second, &common);
         let details: Vec<&str> = env
             .events
             .iter()
@@ -7306,9 +7328,49 @@ mod warning_counting_tests {
 
         let other = VendorWarning::new("vendor_fetched_missing", "fetched a missing blob");
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &other, false).as_deref(),
+            advisory_line(&env, chrono, &other, false).as_deref(),
             Some("Note: fetched a missing blob"),
         );
+
+        // Human notes appear before an eject can roll back. JSON keeps
+        // only the final outcome for each affected crate.
+        env.retract_vendored(0, PatchAction::Skipped, "eject_rolled_back", "undone");
+        assert_eq!(env.events.len(), 2);
+        assert!(env
+            .events
+            .iter()
+            .all(|e| e.error_code.as_deref() == Some("eject_rolled_back")));
+    }
+
+    #[test]
+    fn rolling_back_a_cargo_advisory_preserves_unrelated_skip_counts() {
+        for action in [PatchAction::Skipped, PatchAction::Failed] {
+            let mut env = Envelope::new(Command::Vendor);
+            let first = "pkg:cargo/already@1.0.0";
+            let second = "pkg:cargo/chrono@0.4.19";
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, first)
+                    .with_reason("already_vendored", "unchanged"),
+            );
+            env.record(PatchEvent::new(PatchAction::Applied, second));
+            for code in ["vendor_prebuilt_downloaded", vendor::cargo::LINTS_UNCAPPED] {
+                record_warning(
+                    &mut env,
+                    second,
+                    &VendorWarning::new(code, "note"),
+                    &quiet_common(),
+                );
+            }
+            assert_eq!(env.summary.skipped, 1);
+            assert_eq!(env.retract_vendored(0, action, "rolled_back", "undone"), 1);
+            assert_eq!(env.events.len(), 2);
+            assert_eq!(env.summary.applied, 0);
+            assert_eq!(
+                env.summary.skipped,
+                if action == PatchAction::Skipped { 2 } else { 1 }
+            );
+            assert_eq!(env.summary.failed, u32::from(action == PatchAction::Failed));
+        }
     }
 
     /// A vendor advisory (e.g. a SUCCESSFUL `vendor_prebuilt_downloaded`
