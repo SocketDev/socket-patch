@@ -1923,7 +1923,8 @@ pub async fn read_candidate_files_in(
     }
     // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
     // PEP 751 lock (#1603) also takes uv's settings from above the root
-    // when the root holds none; only a disk view has an above.
+    // when the root holds none. An in-memory project carries the files
+    // above it that its host handed in.
     if (uv_lane || pylock_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
@@ -1936,18 +1937,49 @@ pub async fn read_candidate_files_in(
             .disk_root_reading(std::iter::empty::<&std::path::Path>())
             .map(crate::utils::python_script::ancestor_uv_config_files)
             .unwrap_or_default();
-        if let Some(config) = view
-            .disk_root_reading(files.iter().map(|(_, path)| path))
-            .and_then(crate::utils::python_script::find_ancestor_uv_config)
-        {
+        let (config, unknown) = match view {
+            // The root's own `uv.toml` came without its text (a link, a
+            // file marked present): it governs, and as an advisory file
+            // it is left out, so nothing above is asked either.
+            ProjectView::Memory(project)
+                if project.contains(crate::utils::python_script::UV_TOML) =>
+            {
+                (None, None)
+            }
+            // A file above that came without its text may be the one uv
+            // applies, so the wiring is refused as it is under a settings
+            // file above the repository.
+            ProjectView::Memory(project) => match project.ancestor_uv_config() {
+                Ok(config) => (config, None),
+                Err(rel) => (
+                    None,
+                    Some(format!(
+                        "uv may apply the settings in {rel}, whose content this scan was not \
+                         given (a symbolic link, or a file passed without its text)"
+                    )),
+                ),
+            },
+            _ => {
+                let config = view
+                    .disk_root_reading(files.iter().map(|(_, path)| path))
+                    .and_then(crate::utils::python_script::find_ancestor_uv_config);
+                let outside = match config {
+                    Some(_) => None,
+                    None => view
+                        .disk_root_reading(std::iter::empty::<&std::path::Path>())
+                        .and_then(|root| {
+                            crate::utils::python_script::uv_config_above_repo(root, None)
+                        }),
+                };
+                (config, outside)
+            }
+        };
+        if let Some(config) = config {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_CONFIG_KEY.to_string(),
                 format!("{}\n{}", config.rel, config.text),
             );
-        } else if let Some(why) = view
-            .disk_root_reading(std::iter::empty::<&std::path::Path>())
-            .and_then(|root| crate::utils::python_script::uv_config_above_repo(root, None))
-        {
+        } else if let Some(why) = unknown {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_OUTSIDE_KEY.to_string(),
                 why,
@@ -2448,7 +2480,8 @@ async fn read_gradle_file(
 }
 
 /// The Bundler manifest/lock spellings among the candidate files.
-const GEM_MANIFEST_FILES: [&str; 4] = ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
+pub(crate) const GEM_MANIFEST_FILES: [&str; 4] =
+    ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
 
 /// Leave only the gem manifest pair bundler loads in the candidate set
 /// (see [`crate::formats::gem::manifest`]). The gem rewriter picks between
