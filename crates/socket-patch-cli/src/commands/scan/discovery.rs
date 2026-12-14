@@ -10,11 +10,13 @@ use socket_patch_core::api::types::{
     BatchPackagePatches, BatchPatchInfo, PatchResponse, PatchSearchResult,
 };
 use socket_patch_core::bazel::maven::HubJars;
-use socket_patch_core::crawlers::Ecosystem;
+use socket_patch_core::crawlers::{CrawledPackage, Ecosystem};
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::concurrent::{api_concurrency_for, ordered_concurrent};
-use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
+use socket_patch_core::utils::purl::{
+    canonical_purl, gem_platform_qualifier, purl_name_version, strip_purl_qualifiers,
+};
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::lock_inventory::{LockfileEntry, UnsupportedNpmLayout};
 use socket_patch_core::vendor::VendorState;
@@ -34,15 +36,14 @@ pub(super) struct UpdateInfo {
 /// Lockfile-only packages: dependencies the project's lockfile resolves
 /// that have no crawled (installed) counterpart.
 #[derive(Default)]
-pub(crate) struct LockfileSupplement {
-    pub(crate) packages: Vec<socket_patch_core::crawlers::types::CrawledPackage>,
+pub(crate) struct LockfileSupplement<'a> {
+    pub(crate) packages: Vec<CrawledPackage>,
     /// The lockfile-only packages' identities ([`PurlKey`]), keyed once so
     /// [`lockfile_only_contains`] is a single hash lookup.
     pub(crate) purls: HashSet<PurlKey>,
-    /// The FULL lockfile inventory the supplement was derived from (installed
-    /// packages included), kept so the hosted-wiring probes reuse it instead
-    /// of re-parsing every project lockfile. Empty for global scans.
-    pub(crate) entries: Vec<LockfileEntry>,
+    /// The project's full inventory, including installed packages, borrowed
+    /// from the scan context. Empty for global scans.
+    pub(crate) entries: &'a [LockfileEntry],
     /// The gems the Bundler lock resolves only as precompiled platform
     /// builds, as `pkg:gem/<name>@<version>`. `entries` leaves them out
     /// and the lock names them all the same: with `entries` they are what
@@ -84,12 +85,12 @@ pub(crate) struct LockfileSupplement {
 ///
 /// `hosted`: the run is a hosted scan. Its supplement also names the jars
 /// of [`hub_jars`], and what was not read of the hubs joins `unsupported`.
-pub(crate) async fn lockfile_supplement(
-    ctx: &crate::commands::context::ProjectContext<'_>,
-    crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
+pub(crate) async fn lockfile_supplement<'a>(
+    ctx: &'a crate::commands::context::ProjectContext<'_>,
+    crawled: &[CrawledPackage],
     only: Option<&[String]>,
     hosted: bool,
-) -> LockfileSupplement {
+) -> LockfileSupplement<'a> {
     let common = ctx.common;
     let mut out = LockfileSupplement::default();
     if common.is_global() {
@@ -97,7 +98,7 @@ pub(crate) async fn lockfile_supplement(
     }
     let locks = ctx.locks().await;
     out.unsupported = locks.unsupported.clone();
-    let entries = &locks.entries;
+    out.entries = &locks.entries;
     let platform_gems = ctx.gem_platform_only_purls().await;
     let HubJars {
         jars,
@@ -113,16 +114,16 @@ pub(crate) async fn lockfile_supplement(
         files: files.clone(),
     };
     out.stale_hub_pins = stale.into_iter().map(pin).collect();
-    if entries.is_empty() && platform_gems.is_empty() && jars.is_empty() {
+    if out.entries.is_empty() && platform_gems.is_empty() && jars.is_empty() {
         return out;
     }
-    let resolved = entries
+    let resolved = out
+        .entries
         .iter()
         .map(|entry| entry.purl.as_str())
         .chain(platform_gems.iter().map(String::as_str))
         .chain(jars.iter().map(String::as_str));
     (out.packages, out.purls) = lockfile_only_packages(resolved, crawled, only, &common.cwd);
-    out.entries = entries.clone();
     out.platform_gems = platform_gems;
     out
 }
@@ -150,13 +151,10 @@ pub(crate) async fn hub_jars(common: &GlobalArgs, hosted: bool) -> HubJars {
 /// keyed in, its every spelling would read as not installed.
 fn lockfile_only_packages<'a>(
     resolved: impl Iterator<Item = &'a str>,
-    crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
+    crawled: &[CrawledPackage],
     only: Option<&[String]>,
     cwd: &std::path::Path,
-) -> (
-    Vec<socket_patch_core::crawlers::types::CrawledPackage>,
-    HashSet<PurlKey>,
-) {
+) -> (Vec<CrawledPackage>, HashSet<PurlKey>) {
     let mut packages = Vec::new();
     let mut purls = HashSet::new();
     let crawled_keys: HashSet<PurlKey> = crawled.iter().map(|p| PurlKey::new(&p.purl)).collect();
@@ -193,25 +191,19 @@ pub(super) fn lockfile_only_contains(purls: &HashSet<PurlKey>, api_purl: &str) -
 
 /// A displayable crawl entry fabricated from a purl (decoded form). The
 /// path is a placeholder consumers degrade safely on.
-fn crawled_from_purl(
-    purl: &str,
-    cwd: &std::path::Path,
-) -> Option<socket_patch_core::crawlers::types::CrawledPackage> {
-    let decoded = normalize_purl(strip_purl_qualifiers(purl)).into_owned();
-    let rest = decoded.strip_prefix("pkg:")?;
-    let (_eco, rest) = rest.split_once('/')?;
-    let at = rest.rfind('@').filter(|&i| i > 0)?;
-    let (name_part, version) = (&rest[..at], &rest[at + 1..]);
+fn crawled_from_purl(purl: &str, cwd: &std::path::Path) -> Option<CrawledPackage> {
+    let decoded = canonical_purl(purl);
+    let (name_part, version) = purl_name_version(&decoded)?;
     let (namespace, name) = match name_part.rsplit_once('/') {
         Some((ns, n)) => (Some(ns.to_string()), n.to_string()),
         None => (None, name_part.to_string()),
     };
-    Some(socket_patch_core::crawlers::types::CrawledPackage {
+    Some(CrawledPackage {
         name,
         version: version.to_string(),
         namespace,
-        purl: decoded.clone(),
         path: cwd.join("node_modules").join(name_part),
+        purl: decoded,
     })
 }
 
@@ -220,7 +212,7 @@ fn crawled_from_purl(
 #[derive(Debug, Default)]
 pub(crate) struct LedgerSupplement {
     /// Ledger packages to discover (decoded purls, sorted).
-    pub(crate) packages: Vec<socket_patch_core::crawlers::types::CrawledPackage>,
+    pub(crate) packages: Vec<CrawledPackage>,
     /// Ledger keys whose lock provably no longer resolves through their
     /// committed artifact (the dependency was upgraded or removed), so they
     /// are not discoverable packages. `scan --prune` reverts them. Sorted.
@@ -245,7 +237,7 @@ pub(crate) struct LedgerSupplement {
 /// [`Discovery::vendor_entry_in_use`]: socket_patch_core::vex::discover::Discovery::vendor_entry_in_use
 pub(crate) async fn vendored_ledger_supplement(
     ctx: &crate::commands::context::ProjectContext<'_>,
-    crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
+    crawled: &[CrawledPackage],
     state: &std::io::Result<VendorState>,
 ) -> LedgerSupplement {
     let common = ctx.common;
@@ -281,6 +273,9 @@ pub(crate) async fn vendored_ledger_supplement(
             .map(|base| (base.clone(), base, None))
             .collect(),
     };
+    if candidates.is_empty() {
+        return out;
+    }
     // By release identity: a ledger `@3.0.2.0` is the crawled composer
     // `@3.0.2`, a ledger `Newtonsoft.Json` the crawled `newtonsoft.json` —
     // not a second package to supplement.
@@ -356,10 +351,29 @@ async fn vendored_purls_from_artifacts(common: &GlobalArgs) -> Vec<String> {
     out
 }
 
+/// Find the first installed copy of each requested release in traversal
+/// order. Only keep matches, and stop once every request is accounted for.
+fn installed_matches<'a>(
+    mut wanted: HashSet<PurlKey>,
+    packages: impl Iterator<Item = &'a CrawledPackage>,
+) -> HashMap<PurlKey, &'a CrawledPackage> {
+    let mut found = HashMap::with_capacity(wanted.len());
+    for pkg in packages {
+        if wanted.is_empty() {
+            break;
+        }
+        let key = PurlKey::new(&pkg.purl);
+        if wanted.remove(&key) {
+            found.insert(key, pkg);
+        }
+    }
+    found
+}
+
 pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
     api_client: &socket_patch_core::api::client::ApiClient,
     selected: &[PatchSearchResult],
-    crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
+    crawled: &[CrawledPackage],
     lockfile_only: &HashSet<PurlKey>,
     vendor: Option<&HashMap<String, socket_patch_core::vendor::VendorEntry>>,
     status: &mut crate::ui::StatusLine<W>,
@@ -370,27 +384,22 @@ pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
 
     let mut mismatched: HashSet<String> = HashSet::new();
     let mut views: HashMap<String, PatchResponse> = HashMap::new();
+    // A lockfile-only patch has no installed bytes to compare. Match the
+    // rest by release so encoded API names find their literal installs.
+    let key = |patch: &PatchSearchResult| PurlKey::new(strip_purl_qualifiers(&patch.purl));
+    let wanted = selected
+        .iter()
+        .filter(|p| !lockfile_only_contains(lockfile_only, strip_purl_qualifiers(&p.purl)))
+        .map(key)
+        .collect();
+    let installed = installed_matches(wanted, crawled.iter());
     // Per patch, what the loop below compares: `None` to skip it, else the
     // installed copy plus the ledger's embedded record (`None` = fetch the
     // view). Local and read-only, so it is computed up front.
-    let plan: Vec<
-        Option<(
-            &socket_patch_core::crawlers::types::CrawledPackage,
-            Option<&PatchRecord>,
-        )>,
-    > = selected
+    let plan: Vec<Option<(&CrawledPackage, Option<&PatchRecord>)>> = selected
         .iter()
         .map(|patch| {
-            // API purls come percent-encoded, crawler purls literal —
-            // PurlKey bridges the two spellings.
-            let base = strip_purl_qualifiers(&patch.purl);
-            // Lockfile-only packages have no installed bytes to compare
-            // — the vendor engine fetches them pristine (nothing to
-            // annotate).
-            if lockfile_only_contains(lockfile_only, base) {
-                return None;
-            }
-            let pkg = crawled.iter().find(|c| PurlKey::same(&c.purl, base))?;
+            let pkg = *installed.get(&key(patch))?;
             // A platform gem's patch says what that platform's gem holds:
             // the one copy installed here is another platform's for every
             // other build the lock names, and differs from them by design.
@@ -493,14 +502,57 @@ pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
     (mismatched, views)
 }
 
-/// The PURLs whose newest available patch UUID differs from the recorded one.
+/// A hosted pin may have superseded a vendor record filed under another
+/// spelling of its release. Remove only those vendor copies from the batch
+/// comparison, retaining the original manifest and every live pin. The
+/// by-package lookup has its own index over the full set of records.
+pub(super) fn exclude_shadowed_vendor_records(
+    merged: &mut PatchManifest,
+    manifest: Option<&PatchManifest>,
+    vendor: &VendorState,
+    hosted: &[(String, String)],
+) {
+    if hosted.is_empty() || vendor.entries.is_empty() {
+        return;
+    }
+    let pins: HashSet<_> = hosted.iter().map(|(key, _)| key).collect();
+    let releases: HashSet<_> = pins.iter().map(|key| PurlKey::new(key)).collect();
+    for key in vendor.entries.keys() {
+        if !pins.contains(key)
+            && !manifest.is_some_and(|m| m.patches.contains_key(key))
+            && releases.contains(&PurlKey::new(key))
+        {
+            merged.patches.remove(key);
+        }
+    }
+}
+
+/// Batch fallback for packages without a by-package offer. Report one
+/// update when the top candidate supersedes any recorded variant.
 pub(super) fn detect_updates(
     existing_manifest: Option<&PatchManifest>,
     packages: &[BatchPackagePatches],
 ) -> Vec<UpdateInfo> {
-    let Some(manifest) = existing_manifest else {
+    let Some(manifest) = existing_manifest.filter(|m| !m.patches.is_empty()) else {
         return Vec::new();
     };
+    // A live literal record can coexist with a stale manifest record in
+    // another spelling, including an encoded npm scope or a wheel qualifier.
+    // Index the spellings of this batch once, on the first non-stale literal
+    // or miss. A stale literal always wins without a lookup.
+    let by_release = std::cell::LazyCell::new(|| {
+        let mut index: HashMap<_, Vec<_>> = packages
+            .iter()
+            .filter(|p| !p.patches.is_empty())
+            .map(|p| (PurlKey::new(&p.purl), Vec::new()))
+            .collect();
+        for (purl, record) in &manifest.patches {
+            if let Some(twins) = index.get_mut(&PurlKey::new(purl)) {
+                twins.push((purl, record));
+            }
+        }
+        index
+    });
     let mut updates = Vec::new();
     for pkg in packages {
         // The candidate is the top-ranked patch — the one the apply path
@@ -514,49 +566,48 @@ pub(super) fn detect_updates(
         let Some(candidate) = pkg.patches.iter().min_by(|a, b| cmp_batch_infos(a, b)) else {
             continue;
         };
-        // Manifest keys are written verbatim from the *patch* purl, which
-        // the API serves percent-encoded (`pkg:npm/%40scope/...`) and, for
-        // artifact-pinned ecosystems, qualified (`?artifact_id=...`); the
-        // batch *package* purl is the crawler's literal spelling. Bridge
-        // both divergences like the lockfile-only partition does: exact hit
-        // first, then by [`PurlKey`] (a composer `@3.0.2.0` key is the
-        // crawler's `@3.0.2`, a NuGet `Newtonsoft.Json` key its lowercase
-        // global-cache spelling).
-        //
-        // Qualifier TWINS (e.g. a pypi wheel + sdist pair) all match the
-        // stripped form: any stale twin means an update, so prefer the
-        // first (sorted-key order, for stability) whose uuid differs.
-        let existing = manifest.patches.get(&pkg.purl).or_else(|| {
-            let want = PurlKey::new(&pkg.purl);
-            let mut twins: Vec<(&String, &socket_patch_core::manifest::schema::PatchRecord)> =
-                manifest
-                    .patches
-                    .iter()
-                    .filter(|(k, _)| PurlKey::new(k) == want)
-                    .collect();
-            twins.sort_by(|a, b| a.0.cmp(b.0));
+        // A different uuid is stale if it disappeared or the candidate
+        // genuinely supersedes it. Tier and uuid tiebreaks never count.
+        // Index multiple offers once, even for many recorded variants.
+        let offered = std::cell::LazyCell::new(|| {
+            let mut offers = HashMap::new();
+            for patch in &pkg.patches {
+                offers.entry(patch.uuid.as_str()).or_insert(patch);
+            }
+            offers
+        });
+        let stale = |record: &PatchRecord| {
+            record.uuid != candidate.uuid
+                && (pkg.patches.len() == 1
+                    || offered
+                        .get(record.uuid.as_str())
+                        .is_none_or(|p| batch_supersedes(candidate, p)))
+        };
+        // Prefer the stale literal, then the first stale spelling in
+        // lexical order so HashMap iteration never decides old_uuid.
+        let literal = manifest.patches.get(&pkg.purl);
+        let existing = literal.filter(|r| stale(r)).or_else(|| {
+            let twins = by_release.get(&PurlKey::new(&pkg.purl))?;
+            // Platform builds of one gem fix have distinct UUIDs. The
+            // batch carries no link to the underlying fix. Prefer the
+            // matching platform (including ruby) and leave comparisons
+            // across builds to the detailed offers.
+            let is_gem = Ecosystem::from_purl(&pkg.purl) == Some(Ecosystem::Gem);
+            let platform =
+                |purl: &str| gem_platform_qualifier(purl) == gem_platform_qualifier(&pkg.purl);
+            let matching_build = is_gem && twins.iter().any(|(p, _)| platform(p));
+            if is_gem && !matching_build && twins.iter().any(|(_, r)| r.uuid == candidate.uuid) {
+                return None;
+            }
             twins
                 .iter()
-                .find(|(_, v)| v.uuid != candidate.uuid)
-                .or_else(|| twins.first())
+                .filter(|(p, record)| (!matching_build || platform(p)) && stale(record))
+                .min_by_key(|(key, _)| *key)
                 .map(|(_, v)| *v)
         });
         let Some(existing) = existing else {
             continue;
         };
-        // (a) Same patch already recorded — never an update.
-        if candidate.uuid == existing.uuid {
-            continue;
-        }
-        // (b) "Outranks" includes the tier/uuid tiebreaks and the batch
-        // endpoint's missing (epoch-0) dates, so when the recorded patch is
-        // still offered, only report a candidate that genuinely supersedes
-        // it. If it is no longer offered, any different candidate is flagged.
-        if let Some(applied) = pkg.patches.iter().find(|p| p.uuid == existing.uuid) {
-            if !batch_supersedes(candidate, applied) {
-                continue;
-            }
-        }
         updates.push(UpdateInfo {
             purl: pkg.purl.clone(),
             old_uuid: existing.uuid.clone(),
@@ -909,7 +960,7 @@ pub(crate) async fn nested_project_skips(
     cwd: &std::path::Path,
     mode: &str,
     options: &socket_patch_core::crawlers::types::CrawlerOptions,
-    crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
+    crawled: &[CrawledPackage],
     locked: &[LockfileEntry],
     with_patches: &[BatchPackagePatches],
     also_scanned: &[std::path::PathBuf],
@@ -918,33 +969,27 @@ pub(crate) async fn nested_project_skips(
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    let locked: HashSet<PurlKey> = locked
-        .iter()
-        .filter(|e| e.ecosystem == "npm")
-        .map(|e| PurlKey::new(&e.purl))
-        .collect();
-    let npm = |purl: &str| {
-        matches!(
-            socket_patch_core::crawlers::Ecosystem::from_purl(purl),
-            Some(socket_patch_core::crawlers::Ecosystem::Npm)
-        )
-    };
-    let paths: HashMap<PurlKey, &std::path::Path> = crawled
-        .iter()
-        .filter(|p| npm(&p.purl))
-        .map(|p| (PurlKey::new(&p.purl), p.path.as_path()))
-        .collect();
+    let npm = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm);
+    let patched = with_patches.iter().filter(|pkg| npm(&pkg.purl));
+    let mut wanted: HashSet<_> = patched.clone().map(|pkg| PurlKey::new(&pkg.purl)).collect();
+    if wanted.is_empty() {
+        return Default::default();
+    }
+    // A root lock entry settles the question without an installed path.
+    for entry in locked.iter().filter(|e| e.ecosystem == "npm") {
+        if wanted.remove(&PurlKey::new(&entry.purl)) && wanted.is_empty() {
+            return Default::default();
+        }
+    }
+    // The path map for this check has always kept the last crawled copy.
+    let installed = installed_matches(wanted, crawled.iter().rev().filter(|p| npm(&p.purl)));
     // Candidate purl -> the nested project holding its crawled copy.
     let mut candidates: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for pkg in with_patches {
-        let key = PurlKey::new(&pkg.purl);
-        if !npm(&pkg.purl) || locked.contains(&key) {
-            continue;
-        }
-        let Some(path) = paths.get(&key) else {
+    for pkg in patched {
+        let Some(copy) = installed.get(&PurlKey::new(&pkg.purl)) else {
             continue;
         };
-        if let Some(project) = nested_npm_project(cwd, path).await {
+        if let Some(project) = nested_npm_project(cwd, &copy.path).await {
             candidates.insert(pkg.purl.clone(), project);
         }
     }
@@ -1112,8 +1157,38 @@ mod tests {
         }
     }
 
-    fn crawled_from(purl: &str) -> socket_patch_core::crawlers::types::CrawledPackage {
+    fn crawled_from(purl: &str) -> CrawledPackage {
         crawled_from_purl(purl, std::path::Path::new("/p")).unwrap()
+    }
+
+    #[test]
+    fn installed_matches_keep_the_first_copy_in_each_traversal_order() {
+        let copies = [
+            crawled_from("pkg:npm/@scope/tool@1.0"),
+            crawled_from("pkg:npm/@scope/tool@2.0"),
+            crawled_from("pkg:npm/@scope/tool@1.0"),
+        ];
+        let key = PurlKey::new("pkg:npm/%40scope/tool@1.0");
+        let wanted = HashSet::from([key.clone(), PurlKey::new("pkg:npm/missing@1.0")]);
+        let forward = installed_matches(wanted.clone(), copies.iter());
+        let reverse = installed_matches(wanted, copies.iter().rev());
+        assert_eq!(forward.len(), 1);
+        assert_eq!(reverse.len(), 1);
+        assert!(std::ptr::eq(forward[&key], &copies[0]));
+        assert!(std::ptr::eq(reverse[&key], &copies[2]));
+    }
+
+    #[test]
+    fn a_lock_only_scoped_package_keeps_its_decoded_name_and_path() {
+        let pkg = crawled_from("pkg:npm/%40scope/tool@2.0.0%2Bbuild?tag=alpha#src");
+        assert_eq!(pkg.purl, "pkg:npm/@scope/tool@2.0.0+build");
+        assert_eq!(pkg.namespace.as_deref(), Some("@scope"));
+        assert_eq!(pkg.name, "tool");
+        assert_eq!(pkg.version, "2.0.0+build");
+        assert_eq!(
+            pkg.path,
+            std::path::Path::new("/p/node_modules/@scope/tool")
+        );
     }
 
     /// An installed package whose lock spelling differs from the crawl's
@@ -1273,6 +1348,132 @@ mod tests {
             ("pkg:pypi/foo@1.0?artifact_id=foo-1.0.tar.gz", "uuid-new"),
         ]);
         assert!(detect_updates(Some(&m), &pkgs).is_empty());
+    }
+
+    #[test]
+    fn detect_updates_prefers_a_stale_exact_key_then_the_first_stale_spelling() {
+        let manifest = manifest_with(&[
+            ("pkg:pypi/Foo@1.0?artifact_id=wheel", "other-stale"),
+            ("pkg:pypi/foo@1.0", "exact-stale"),
+            ("pkg:pypi/bar@1.0?artifact_id=c", "last"),
+            ("pkg:pypi/bar@1.0?artifact_id=a", "current"),
+            ("pkg:pypi/bar@1.0?artifact_id=b", "first-stale"),
+        ]);
+        let packages = [
+            batch_with("pkg:pypi/bar@1.0", &["current"]),
+            batch_with("pkg:pypi/foo@1.0", &["current"]),
+        ];
+        let updates = detect_updates(Some(&manifest), &packages);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].purl, "pkg:pypi/bar@1.0");
+        assert_eq!(updates[0].old_uuid, "first-stale");
+        assert_eq!(updates[1].purl, "pkg:pypi/foo@1.0");
+        assert_eq!(updates[1].old_uuid, "exact-stale");
+    }
+
+    #[test]
+    fn detect_updates_current_hosted_pin_does_not_hide_a_stale_manifest_variant() {
+        let purl = "pkg:pypi/foo@1.0";
+        let manifest = manifest_with(&[("pkg:pypi/foo@1.0?artifact_id=wheel", "old")]);
+        let hosted = pins(&[(purl, "current")]);
+        let merged = merge_ledger_records_for_updates(Some(&manifest), None, &hosted);
+        let updates = detect_updates(merged.as_deref(), &[batch_with(purl, &["current"])]);
+        assert_eq!(
+            updates,
+            [UpdateInfo {
+                purl: purl.into(),
+                old_uuid: "old".into(),
+                new_uuid: "current".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn detect_updates_ignores_equal_ranked_twins_without_hiding_a_stale_one() {
+        let purl = "pkg:pypi/foo@1.0";
+        let packages = [batch_with(purl, &["current", "sibling"])];
+        let manifest = manifest_with(&[
+            (purl, "current"),
+            ("pkg:pypi/foo@1.0?artifact_id=a", "sibling"),
+        ]);
+        assert!(detect_updates(Some(&manifest), &packages).is_empty());
+        let manifest = manifest_with(&[
+            (purl, "current"),
+            ("pkg:pypi/foo@1.0?artifact_id=a", "sibling"),
+            ("pkg:pypi/foo@1.0?artifact_id=b", "old"),
+        ]);
+        let updates = detect_updates(Some(&manifest), &packages);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].old_uuid, "old");
+    }
+
+    #[test]
+    fn detect_updates_checks_manifest_spellings_beside_a_current_literal() {
+        for (bare, spelling) in [
+            ("pkg:npm/@scope/x@1.0", "pkg:npm/%40scope/x@1.0"),
+            ("pkg:composer/foo/bar@1.0.0", "pkg:composer/foo/bar@1.0.0.0"),
+        ] {
+            let manifest = manifest_with(&[(spelling, "old")]);
+            let hosted = pins(&[(bare, "current")]);
+            let merged = merge_ledger_records_for_updates(Some(&manifest), None, &hosted);
+            let updates = detect_updates(merged.as_deref(), &[batch_with(bare, &["current"])]);
+            assert_eq!(updates.len(), 1, "{bare}");
+            assert_eq!(updates[0].old_uuid, "old");
+        }
+    }
+
+    #[test]
+    fn detect_updates_does_not_infer_a_different_fix_from_a_gem_build_uuid() {
+        let bare = "pkg:gem/foo@1.0";
+        let build = "pkg:gem/foo@1.0?platform=arm64-darwin";
+        for source in [bare, "pkg:gem/foo@1.0?platform=ruby"] {
+            let manifest = manifest_with(&[(source, "current"), (build, "build")]);
+            let packages = [batch_with(bare, &["current"])];
+            assert!(detect_updates(Some(&manifest), &packages).is_empty());
+            let packages = [batch_with(bare, &["new"])];
+            let updates = detect_updates(Some(&manifest), &packages);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].old_uuid, "current");
+        }
+    }
+
+    #[test]
+    fn detect_updates_excludes_only_superseded_vendor_copies() {
+        let bare = "pkg:pypi/foo@1.0";
+        let wheel = "pkg:pypi/Foo@1.0?artifact_id=wheel";
+        let other = "pkg:pypi/foo@2.0";
+        let hosted = pins(&[(bare, "current")]);
+        let vendor = vendor_ledger_with(&[
+            (bare, "old-pin", true),
+            (wheel, "old-wheel", true),
+            (other, "other-release", true),
+        ]);
+        let manifest = manifest_with(&[(wheel, "manifest")]);
+        for existing in [None, Some(&manifest)] {
+            let mut merged = merge_ledger_records_for_updates(existing, Some(&vendor), &hosted)
+                .unwrap()
+                .into_owned();
+            let index =
+                socket_patch_core::rollout::stage::RecordedIndex::new(Some(&merged), &hosted);
+            exclude_shadowed_vendor_records(&mut merged, existing, &vendor, &hosted);
+            assert_eq!(merged.patches[bare].uuid, "current");
+            assert_eq!(merged.patches[other].uuid, "other-release");
+            assert_eq!(
+                index.uuids(wheel),
+                [if existing.is_some() {
+                    "manifest"
+                } else {
+                    "old-wheel"
+                }]
+            );
+            let updates = detect_updates(Some(&merged), &[batch_with(bare, &["current"])]);
+            if existing.is_some() {
+                assert_eq!(updates.len(), 1);
+                assert_eq!(updates[0].old_uuid, "manifest");
+            } else {
+                assert!(updates.is_empty(), "{updates:?}");
+            }
+        }
     }
 
     #[test]
@@ -1597,8 +1798,8 @@ mod tests {
 
     async fn supplement_in(
         root: &std::path::Path,
-        crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
-    ) -> Vec<socket_patch_core::crawlers::types::CrawledPackage> {
+        crawled: &[CrawledPackage],
+    ) -> Vec<CrawledPackage> {
         let args = GlobalArgs {
             cwd: root.to_path_buf(),
             ..GlobalArgs::default()
@@ -1941,7 +2142,7 @@ mod tests {
                 .join(format!(".socket/vendor/cargo/{VENDORED_UUID}")),
         )
         .unwrap();
-        let crawled = vec![socket_patch_core::crawlers::types::CrawledPackage {
+        let crawled = vec![CrawledPackage {
             name: "foo".to_string(),
             version: "1.0.0".to_string(),
             namespace: None,
@@ -2461,12 +2662,8 @@ mod tests {
         }
     }
 
-    fn crawled_pkg(
-        name: &str,
-        purl: &str,
-        path: std::path::PathBuf,
-    ) -> socket_patch_core::crawlers::types::CrawledPackage {
-        socket_patch_core::crawlers::types::CrawledPackage {
+    fn crawled_pkg(name: &str, purl: &str, path: std::path::PathBuf) -> CrawledPackage {
+        CrawledPackage {
             name: name.to_string(),
             version: "1.0.0".to_string(),
             namespace: None,
@@ -2680,7 +2877,7 @@ mod tests {
         let purl = "pkg:maven/org.apache.commons/commons-text@1.10.0";
         let crawled = vec![crawled_pkg("commons-text", purl, version_dir.clone())];
         let selected = vec![search_result("u-gradle", purl)];
-        let run = |crawled: Vec<socket_patch_core::crawlers::types::CrawledPackage>| {
+        let run = |crawled: Vec<CrawledPackage>| {
             let (client, selected) = (&client, &selected);
             async move {
                 preverify_vendor_baselines(

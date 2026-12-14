@@ -84,6 +84,7 @@ pub(crate) use self::npm::{
     npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
     NpmLockEntry, NpmLockNode, NpmLockSection,
 };
+pub use self::npm_family::npm_bundled_purls_in;
 #[cfg(test)]
 pub(crate) use self::npm_family::{inventory_npm_lock, inventory_npm_trees};
 pub(crate) use self::pypi::pipfile_lock_entries;

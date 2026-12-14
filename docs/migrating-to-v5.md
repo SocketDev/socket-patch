@@ -168,15 +168,18 @@ v5 distributes standalone binaries, Cargo crates, and npm packages. The RubyGems
 CLI distribution and the `socket-patch-hook` / `socket-patch-bundler` helpers are
 no longer published. Python and Ruby projects remain supported.
 
-The PyPI distribution of the CLI stopped at 4.0.0 and returns with 5.2.1:
-5.0.0, 5.1.0 and 5.2.0 have no wheels. From 5.2.1,
-`pip install --upgrade socket-patch` (or `pipx upgrade socket-patch`,
-`uv tool upgrade socket-patch`) moves a 4.x install to v5, so read this guide
-before a job that installs `socket-patch` from PyPI without a version pin picks
-it up. The wheels carry the same binary as every other channel and no longer
-offer the `hook` extra.
+The PyPI distribution of the CLI stopped at 4.0.0 and is not published with
+every v5 release: 5.0.0, 5.1.0 and 5.2.0 have no wheels, and
+`pip install socket-patch` installs 4.0.0 until a v5 release publishes them.
+From then on `pip install --upgrade socket-patch` (or `pipx upgrade socket-patch`,
+`uv tool upgrade socket-patch`) moves a 4.x install to v5, so pin the version
+in a job that installs `socket-patch` from PyPI, or read this guide before the
+job picks v5 up. v5 wheels carry the same binary as every other channel and
+do not offer the `hook` extra.
 
-Remove a gem-installed CLI with `gem uninstall socket-patch`. Install through a
+Remove the old CLI with the manager that installed it (`pip uninstall socket-patch`,
+`pipx uninstall socket-patch`, `uv tool uninstall socket-patch`, or
+`gem uninstall socket-patch`). Install through a
 [supported channel](../README.md#installation), update CI bootstrap commands, and
 run `socket-patch --version` to check which binary your shell finds.
 

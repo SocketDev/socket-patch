@@ -286,3 +286,124 @@ async fn a_syncing_scan_prunes_the_record_without_asking_for_it() {
     assert!(stale_warnings(&v).is_empty(), "{v}");
     assert!(read_manifest(tmp.path())["patches"][STALE].is_null());
 }
+
+const BUNDLED: &str = "pkg:npm/left-pad@1.3.0";
+const BUNDLED_UUID: &str = "26100000-0000-4000-8000-000000000001";
+
+/// The lock npm 10.9.9 writes when the devDependency `host` ships
+/// `left-pad@1.3.0` in its own tarball (`bundledDependencies`) and the
+/// project itself uses `left-pad@1.2.0`. `with_host` is the lock before
+/// the project drops `host`.
+fn write_bundling_lock(root: &std::path::Path, with_host: bool) {
+    let mut packages = serde_json::json!({
+        "": {
+            "name": "app", "version": "1.0.0",
+            "dependencies": { "left-pad": "1.2.0" }
+        },
+        "node_modules/left-pad": {
+            "version": "1.2.0",
+            "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.2.0.tgz",
+            "license": "WTFPL"
+        }
+    });
+    if with_host {
+        packages[""]["devDependencies"] = serde_json::json!({ "host": "file:host-1.0.0.tgz" });
+        packages["node_modules/host"] = serde_json::json!({
+            "version": "1.0.0",
+            "resolved": "file:host-1.0.0.tgz",
+            "integrity": "sha512-q2kd8tM04zuXebB9bH8BF7YDulJA4nZNI9Ri7ydnoLok+oZTh/r/PKznDAC9U2J4kqPiYDzrHY5VeJNbbdTbPg==",
+            "bundleDependencies": ["left-pad"],
+            "dev": true,
+            "dependencies": { "left-pad": "1.3.0" }
+        });
+        packages["node_modules/host/node_modules/left-pad"] = serde_json::json!({
+            "version": "1.3.0",
+            "dev": true,
+            "inBundle": true,
+            "license": "WTFPL"
+        });
+    }
+    std::fs::write(
+        root.join("package.json"),
+        serde_json::to_vec_pretty(&packages[""]).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package-lock.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// That project after `npm ci --omit=dev` (`left-pad@1.2.0` installed,
+/// `host` and the copy it bundles left out), with a manifest record for
+/// the bundled copy.
+fn bundling_project() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundling_lock(tmp.path(), true);
+    write_npm_package(tmp.path(), "left-pad", "1.2.0", b"before\n");
+    seed_manifest(tmp.path(), &[(BUNDLED, BUNDLED_UUID)]);
+    tmp
+}
+
+/// #2610: `package-lock.json` names the copy a dependency bundles, so the
+/// record for it is not stale after a production install, whatever
+/// version of the package the project itself installs: the scan names no
+/// stale patch and no prune, on stderr or in the envelope.
+#[tokio::test]
+async fn a_scan_keeps_quiet_about_a_copy_a_dependency_bundles() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = bundling_project();
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        !stderr.contains("stale") && !stderr.contains("scan --prune"),
+        "package-lock.json resolves the bundled left-pad@1.3.0; {stderr}"
+    );
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert!(stale_warnings(&v).is_empty(), "{v}");
+}
+
+/// #2610: such a record is what patches the bundled copy on the next full
+/// install, so a pruning scan keeps it, wet and dry. Once the lock no
+/// longer names the copy (the project dropped `host`), nothing uses the
+/// version and the prune removes the record.
+#[tokio::test]
+async fn a_pruning_scan_keeps_a_record_of_a_copy_a_dependency_bundles() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = bundling_project();
+
+    for flags in [
+        &["--prune", "--dry-run"][..],
+        &["--prune"],
+        &["--sync", "--yes"],
+    ] {
+        let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), flags);
+        assert_eq!(code, 0, "{flags:?}: {stdout}\n{stderr}");
+        assert!(!stdout.contains("GC"), "{flags:?}: {stdout}");
+        assert!(!stderr.contains("stale"), "{flags:?}: {stderr}");
+        assert!(
+            read_manifest(tmp.path())["patches"][BUNDLED].is_object(),
+            "{flags:?}: package-lock.json resolves the bundled left-pad@1.3.0"
+        );
+    }
+
+    write_bundling_lock(tmp.path(), false);
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("GC: pruned 1 manifest entry"), "{stdout}");
+    assert!(read_manifest(tmp.path())["patches"][BUNDLED].is_null());
+}

@@ -1,10 +1,9 @@
 //! Hosted-mode (`scan --mode hosted`) end-to-end tests against **production**.
 //!
-//! Every other hosted-mode capstone in this repo (`e2e_redirect_*_build.rs`)
-//! points the CLI at a wiremock stand-in for `patch.socket.dev`. This suite is
-//! the opposite: it contacts the **real** Socket production endpoints and the
-//! **real** upstream registries, with **no mocking anywhere**, and proves the
-//! full hosted loop for each ecosystem and package manager:
+//! The install proofs (`--ignored`) contact the **real** Socket production
+//! endpoints and upstream registries. A separate offline regression covers
+//! a withdrawn package reference alongside a working transitive patch.
+//! Each live proof exercises the full hosted loop for its package manager.
 //!
 //!   1. install a pinned, known-vulnerable dependency with a real package
 //!      manager, from its real upstream registry;
@@ -27,9 +26,8 @@
 //! # Required production patches
 //!
 //! These tests are pinned to specific patches that must stay published and
-//! **free-tier** on `patches-api.socket.dev`. If Socket unpublishes one, the
-//! `preflight_required_patches_are_published` test fails first and names it,
-//! rather than letting a downstream leg fail with a confusing symptom.
+//! **free-tier** on `patches-api.socket.dev`. The
+//! `preflight_required_patches_are_published` test names unavailable patches.
 //!
 //! | Ecosystem | PURL | Patch UUID | Advisory |
 //! |-----------|------|------------|----------|
@@ -93,6 +91,8 @@ mod rollback_json;
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/gem_preflight.rs"]
+mod gem_preflight;
 use common::{binary, hermetic};
 
 #[path = "common/patch_view.rs"]
@@ -149,23 +149,15 @@ const PYPI_UUIDS: &[&str] = &[
     "e828efa5-5c6d-43f3-9909-03f5ac232b98",
 ];
 
-/// The gem pin is deliberately UNQUALIFIED. Production publishes the purl as
-/// `pkg:gem/activestorage@6.0.3?platform=ruby`, but nothing client-side
-/// strips qualifiers — the SERVER normalizes both spellings to the same
-/// patch set (verified live against `/patch/by-package`), so this pins the
-/// bare spelling the CLI's own crawler synthesizes.
+/// Use the bare purl the crawler produces. The public catalog also
+/// accepts the equivalent platform-qualified Ruby purl.
 const GEM_PURL: &str = "pkg:gem/activestorage@6.0.3";
 const GEM_NAME: &str = "activestorage";
 const GEM_VERSION: &str = "6.0.3";
-/// Acceptable patch UUIDs for [`GEM_PURL`] — an any-of set, mirroring
-/// [`PYPI_UUIDS`]: patch selection is ranked by `api::ranking` (merged
-/// patches first, newest first) and scan always auto-selects the top
-/// candidate, so pinning a single UUID would red the required check whenever
-/// production publishes a newer or merged 6.0.3 patch. The gem leg parses
-/// the UUID actually WIRED into the rewritten
-/// Gemfile, asserts it is one of these, and content-verifies against that
-/// exact patch's `/patch/view` manifest. When production publishes another
-/// acceptable 6.0.3 patch, verify it and append its UUID here.
+/// Scan ranks free patches by severity, advisory count and publication
+/// date. Read the direct gem's UUID from the Gemfile and verify its files
+/// against that patch's `/patch/view` manifest. Keep these approved UUIDs
+/// aligned with the vendored proof's `GEM_PATCHES`.
 const GEM_UUIDS: &[&str] = &[
     // GHSA-m42x-37p3-fv5w / CVE-2020-8162 (s3_service.rb), from the
     // 2026-08-18 catalog republish.
@@ -180,21 +172,15 @@ const GEM_UUIDS: &[&str] = &[
     // GHSA-xr9x-r78c-5hrm / CVE-2026-66066 (image_processing_transformer.rb +
     // NEW lib/active_storage/vips.rb backporting the libvips
     // unfuzzed-operations hardening), published 2026-08-21T19:07Z — the fifth
-    // advisory; selected until the 2026-09-04 merged patch below.
+    // advisory.
     "9c2b4925-b413-4a3a-bb3a-9990440fb446",
     // GHSA-f3w6-w445-fwh9 / CVE-2026-122006 (analyzer/image_analyzer.rb +
     // engine.rb, NEW image_magick.rb and image_magick/policy.xml), published
     // 2026-11-06T20:56Z. Next in the ranking after the pick below.
     "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831 (image_processing_transformer.rb +
-    // engine.rb + active_storage.rb), published 2026-11-26T01:43Z; the
-    // redirect wires this one now. It is a republish of the second advisory's
-    // patch: production withdrew that patch (6c4141c5-…, superseded) at the
-    // same minute, and with it the merged patch 01019627-… that contained it
-    // (three advisories in one artifact, the pick since 2026-09-04). Neither
-    // can be wired any more, so both are gone from this set; until production
-    // publishes a merged patch again the pick covers one advisory.
-    "146ef6aa-f43e-42aa-9891-0983435220e2",
+    // GHSA-w749-p3v6-hccq / CVE-2022-21831, republished 2026-12-14.
+    // Updates image_processing_transformer.rb, engine.rb and active_storage.rb.
+    "6646553e-aa76-4140-9a03-3a74897d1bc6",
 ];
 
 /// Header the patch service injects into patched npm / PyPI source files.
@@ -671,9 +657,8 @@ fn gem_lock_checksum(lock: &str, name: &str, version: &str) -> Option<String> {
 /// grant token is itself UUID-shaped, so this takes the SECOND path segment
 /// rather than scanning for "something UUID-like".
 ///
-/// Production also publishes patches for `activestorage`'s own dependencies
-/// (`actionpack`, `activesupport`), each of which gets a line of its own
-/// with the same option, in any order. Only the line that declares
+/// A transitive gem may have its own patch source, even when the direct
+/// gem could not be redirected. Only the line that declares
 /// `gem "<name>"` counts: reading the first Socket source would attribute a
 /// transitive gem's patch to `name`.
 fn wired_gem_registry_uuid(gemfile: &str, name: &str) -> Option<String> {
@@ -698,8 +683,8 @@ fn wired_gem_registry_uuid_reads_the_named_gems_declaration() {
     };
     let transitive_first = format!(
         "source \"https://rubygems.org\"\n{}\n{}{}",
-        wired("g2", "u-activestorage", "activestorage"),
         wired("g1", "u-actionpack", "actionpack"),
+        wired("g2", "u-activestorage", "activestorage"),
         wired("g3", "u-activesupport", "activesupport"),
     );
     assert_eq!(
@@ -722,6 +707,180 @@ fn wired_gem_registry_uuid_reads_the_named_gems_declaration() {
     assert_eq!(
         wired_gem_registry_uuid(&wired("g", "u", "activestorage-x"), "activestorage"),
         None
+    );
+}
+
+/// The catalog lists the direct patch but its reference was withdrawn.
+/// A successful scan of its transitive dependency must not pass this proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_dependency() {
+    let direct = "pkg:gem/activestorage@6.0.3";
+    check_withdrawn_gem(direct, direct).await;
+    check_withdrawn_gem(direct, &format!("{direct}?platform=ruby")).await;
+}
+
+#[tokio::test]
+async fn gem_preflight_rejects_mixed_pure_ruby_catalog_groups() {
+    use serde_json::json;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let proxy = MockServer::start().await;
+    let purl = "pkg:gem/activestorage@6.0.3";
+    let bare = "11111111-1111-4111-8111-111111111111";
+    let ruby = "22222222-2222-4222-8222-222222222222";
+    let patch = |name: &str, uuid: &str| {
+        json!({
+            "purl": name, "uuid": uuid, "tier": "free", "vulnerabilities": {},
+            "publishedAt": "2026-01-01T00:00:00Z", "description": "", "license": "MIT",
+            "cveIds": [], "ghsaIds": [], "title": "gem fixture"
+        })
+    };
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": [patch(purl, bare), patch(&format!("{purl}?platform=ruby"), ruby)],
+            "canAccessPaidPatches": false
+        })))
+        .mount(&proxy)
+        .await;
+    let err = gem_preflight::check(&proxy.uri(), purl, &[bare, ruby])
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("mixes bare and Ruby-qualified offers"),
+        "{err}"
+    );
+}
+
+async fn check_withdrawn_gem(direct: &str, record: &str) {
+    use serde_json::json;
+    use wiremock::matchers::{method, path, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let proxy = MockServer::start().await;
+    let dependency = "pkg:gem/activesupport@6.0.3";
+    let withdrawn = "33333333-3333-4333-8333-333333333333";
+    let available = "22222222-2222-4222-8222-222222222222";
+    let older = "11111111-1111-4111-8111-111111111111";
+    let mut packages = Vec::new();
+    for (name, purl, uuid) in [
+        ("activestorage", direct, withdrawn),
+        ("activesupport", dependency, available),
+    ] {
+        // The batch group echoes the requested bare purl. Individual
+        // patch records can use either spelling of the pure Ruby build.
+        let patch_purl = if purl == direct { record } else { purl };
+        let patch = json!({
+            "purl": patch_purl, "uuid": uuid, "tier": "free", "vulnerabilities": {},
+            "publishedAt": "2026-01-01T00:00:00Z", "description": "", "license": "MIT",
+            "cveIds": [], "ghsaIds": [], "title": "gem fixture"
+        });
+        let mut patches = vec![patch];
+        if purl == direct {
+            // The older patch wins on response order and the UUID tiebreak.
+            // Only the publication date puts the withdrawn patch first.
+            let mut previous = patches[0].clone();
+            previous["uuid"] = json!(older);
+            previous["publishedAt"] = json!("2025-01-01T00:00:00Z");
+            patches.insert(0, previous);
+        }
+        if purl == direct {
+            // A newer native build must not displace the pure Ruby patch.
+            let mut native = patches[0].clone();
+            native["uuid"] = json!("44444444-4444-4444-8444-444444444444");
+            native["purl"] = json!(format!("{direct}?platform=x86_64-linux"));
+            native["publishedAt"] = json!("2026-02-01T00:00:00Z");
+            patches.push(native);
+        }
+        packages.push(json!({"purl": purl, "patches": patches}));
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^/patch/by-package/.*{name}.*$")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "patches": patches, "canAccessPaidPatches": false
+            })))
+            .mount(&proxy)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/patch/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": packages, "canAccessPaidPatches": false
+        })))
+        .mount(&proxy)
+        .await;
+    let grant = |name: &str, purl: &str, uuid: &str| {
+        let archive = format!("{}/{name}-6.0.3.gem", proxy.uri());
+        json!({
+            "status": "reused", "purl": purl, "url": archive,
+            "artifacts": [{"kind": "tarball", "url": archive, "integrity": {"sha256": "a".repeat(64)}}],
+            "registryOverride": {
+                "kind": "rubygems-compact-index",
+                "indexUrl": format!("https://{PATCH_HOST}/patch-registry/gem/g/{uuid}/"),
+                "identifiers": {"name": name, "version": "6.0.3", "gemChecksumSha256": "a".repeat(64)}
+            }
+        })
+    };
+    Mock::given(method("POST"))
+        .and(path("/patch/package"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": {
+            withdrawn: {"status": "withdrawn"},
+            older: grant("activestorage", record, older),
+            available: grant("activesupport", dependency, available)
+        }})))
+        .mount(&proxy)
+        .await;
+
+    let err = gem_preflight::check(&proxy.uri(), direct, &[older, withdrawn])
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains(direct)
+            && err.contains(withdrawn)
+            && err.contains("package reference is withdrawn"),
+        "{err}"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("Gemfile"),
+        "source \"https://rubygems.org\"\ngem \"activestorage\", \"6.0.3\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("Gemfile.lock"),
+        "\
+GEM
+  remote: https://rubygems.org/
+  specs:
+    activestorage (6.0.3)
+      activesupport (= 6.0.3)
+    activesupport (6.0.3)
+
+PLATFORMS
+  ruby
+
+DEPENDENCIES
+  activestorage (= 6.0.3)
+
+BUNDLED WITH
+   2.6.9\n",
+    )
+    .unwrap();
+    let env = scan_hosted(dir, &["--proxy-url", &proxy.uri()]);
+    assert_redirected(&env, "Gemfile.lock");
+    let gemfile = read(&dir.join("Gemfile"));
+    assert_eq!(
+        wired_gem_registry_uuid(&gemfile, "activesupport").as_deref(),
+        Some(available)
+    );
+    assert_eq!(wired_gem_registry_uuid(&gemfile, "activestorage"), None);
+    assert!(
+        env["events"].as_array().unwrap().iter().any(|event| {
+            event["purl"] == record
+                && event["uuid"] == withdrawn
+                && event["action"] == "skipped"
+                && event["errorCode"] == "withdrawn"
+        }),
+        "{env}"
     );
 }
 
@@ -771,11 +930,9 @@ fn urlencode(s: &str) -> String {
 // Preflight — the catalog canary
 // ===========================================================================
 
-/// Verify every patch this suite depends on is still published and free-tier.
-///
-/// This runs first (alphabetically it sorts under `preflight_`) so that a
-/// withdrawn patch produces one clear failure naming the PURL, instead of N
-/// confusing downstream failures that look like CLI regressions.
+/// Check each fixture for an accepted free patch in the catalog. Only
+/// Bundler also checks the package reference of the top-ranked free patch.
+/// That reference can be withdrawn while the catalog still lists it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
 async fn preflight_required_patches_are_published() {
@@ -789,6 +946,12 @@ async fn preflight_required_patches_are_published() {
 
     let mut failures: Vec<String> = Vec::new();
     for (purl, expected) in &required {
+        if *purl == GEM_PURL {
+            if let Err(error) = gem_preflight::check(PROXY, purl, expected).await {
+                failures.push(error);
+            }
+            continue;
+        }
         match published_uuids(purl).await {
             Err(e) => failures.push(format!("{purl}: production probe failed: {e}")),
             Ok(found) if found.is_empty() => failures.push(format!(
@@ -828,8 +991,7 @@ async fn preflight_required_patches_are_published() {
 ///
 /// This asserts only that the signal EXISTS (every patch names >= 1
 /// advisory), never how many. Production published its first merged patch on
-/// 2026-09-04 (the activestorage 6.0.3 artifact covering three advisories,
-/// see [`GEM_UUIDS`]); a count of >= 2 is expected, not a regression, and
+/// 2026-09-04. A count of two or more is expected for a merged patch and
 /// must never fail this test.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
@@ -2149,9 +2311,8 @@ async fn gem_bundler_hosted_install_proof() {
     let env = [
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_path.as_str()),
-        // mimemagic (pulled via activestorage → marcel) builds against the
-        // system shared-mime-info DB, which no workflow installs — use the
-        // gem's bundled placeholder instead of depending on a host package.
+        // ActiveStorage pulls in mimemagic through marcel. Use its bundled
+        // placeholder on hosts without the shared-mime-info database.
         ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
 

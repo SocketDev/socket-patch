@@ -41,6 +41,13 @@ not prevent this proof. Per-release coverage lives in the
 
 ### RubyGems artifact validation
 
+The [hosted proof](hosted-production-e2e.md#bundler) and this fixture pin
+`activestorage` 6.0.3. A fresh Bundler install must resolve the vendored
+directory. The test checks that the selected patch's marker file differs
+from upstream and carries the patch header. For GHSA-w749-p3v6-hccq that
+file is `lib/active_storage/transformers/image_processing_transformer.rb`.
+Reverting must restore the original Gemfile and lockfile byte for byte.
+
 A vendored Bundler path source needs the server's valid stub gemspec. The CLI downloads and validates it with the archive. Missing or invalid server stubs fail closed; there is no local gem build fallback.
 
 ## Running

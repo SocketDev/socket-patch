@@ -21,6 +21,12 @@ target/perf/socket-patch-bench compare --base /tmp/base/socket-patch --head targ
 `run` and `compare` print a markdown table; `--out DIR` also writes
 `results.json` (every sample, request counts and verdicts) and `summary.md`.
 
+Use a base and head at v5.2.0 or later for the full set of scenarios.
+The Bundler and uv notices first appeared in v5.1.0, and the Maven
+repository filter appeared in v5.2.0. A base that lacks these features
+is marked invalid for the affected scenarios. Those rows have no timing
+comparison, even when the head validates.
+
 ## What is measured
 
 Each scenario is one project and one `scan` invocation:
@@ -69,7 +75,10 @@ sample:
 - hosted runs: every patch is pinned (`redirect.redirected` before v5, the
   hosted `applied` events since), `rewrittenFiles` is
   exactly the expected set, nothing is skipped, every warning code is one
-  the scenario expects, and each reported file really changed on disk;
+  the scenario expects, and each reported file really changed on disk.
+  Maven must report one repository filter per project, Bundler one refresh
+  per patched gem and uv one override advisory per transitive pin. Each
+  required notice must disappear on rescan.
 - dry runs: nothing on disk changed;
 - rescans: nothing is rewritten and every patch is classified `already`;
 - the CLI made no request the mock does not serve, and the same requests
@@ -96,8 +105,8 @@ CLI spawns nothing.
 
 ## The CI gate
 
-`.github/workflows/bench.yml` runs `compare` on every pull request that
-touches Rust code. It builds the PR's base commit and the PR head with the
+`.github/workflows/bench.yml`, when enabled, runs `compare` on pull requests
+that touch Rust code. It builds the PR's base commit and the PR head with the
 same profile, on the same runner, and interleaves their runs (base, head,
 head, base, ...): runner-to-runner variance is larger than most regressions,
 so only same-machine pairs are compared.
@@ -145,3 +154,10 @@ the patches the mock serves and an `Expect` describing what a correct scan
 reports. Run it with `-v` until it validates; the error names the first
 mismatch. The record/replay harness in `scripts/perf/` complements this for
 measuring against real API traffic.
+
+Use `allowed_warnings` for optional codes and `rewrite_notice` for a required
+hosted-scan notice. The latter should occur once per project or once per
+distinct package subject. Package checks match the full gem PURL or the
+uv requirement including its version. The Bundler fixture has one installed
+copy per gem and a pruned cache. Adding a second copy or a dry-run scenario
+would require its own notice expectations.
