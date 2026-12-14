@@ -1990,7 +1990,7 @@ struct Crawled {
     options: socket_patch_core::crawlers::CrawlerOptions,
     scope: Option<Vec<String>>,
     packages: Vec<socket_patch_core::crawlers::CrawledPackage>,
-    skipped_bundle_config_path: Option<String>,
+    notes: crate::ecosystem_dispatch::CrawlNotes,
     npm: Option<crate::ecosystem_dispatch::NpmCrawlSnapshot>,
     /// What the project patches itself, read with the crawl: the scan
     /// takes it instead of reading the project's files again.
@@ -2092,7 +2092,7 @@ async fn ahead(
             let mut common = args.common.clone();
             common.cwd = dir.clone();
             let options = common.crawler_options();
-            let (packages, _, skipped_bundle_config_path, npm) =
+            let (packages, _, notes, npm) =
                 crawl_ecosystems_with_npm(&options, scope.as_deref()).await;
             let ctx = crate::commands::context::ProjectContext::new(&common);
             let lockfile_only = lockfile_supplement(
@@ -2111,6 +2111,12 @@ async fn ahead(
                 .chain(&lockfile_only.packages)
                 .chain(&ledger.packages)
                 .map(|package| &package.purl)
+                // Never prefetch an unscoped registry. A child scan can
+                // still ask for a crate its own vendor ledger wires.
+                .filter(|purl| {
+                    notes.lockless_cargo.is_none()
+                        || Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo)
+                })
                 .filter(|purl| asks(purl))
                 .filter(|purl| {
                     args.common.allow_patch_conflicts || user_patches.conflicts(purl).is_empty()
@@ -2122,7 +2128,7 @@ async fn ahead(
                 options,
                 scope: scope.clone(),
                 packages,
-                skipped_bundle_config_path,
+                notes,
                 npm,
                 user_patches: Some(user_patches),
             };
@@ -2612,13 +2618,13 @@ async fn scan_project(
     // A run over several project directories crawled this one ahead of
     // its turn (`ahead`): that crawl stands in for this one when it was
     // made the same way.
-    let (mut all_crawled, skipped_bundle_config_path, npm_crawl, npm_roots) =
+    let (mut all_crawled, notes, npm_crawl, npm_roots) =
         match ahead.filter(|crawled| crawled.is_for(&crawler_options, crawl_scope)) {
             Some(crawled) => {
                 let roots = crawled.npm.as_ref().map(|npm| npm.roots().to_vec());
                 (
                     crawled.packages,
-                    crawled.skipped_bundle_config_path,
+                    crawled.notes,
                     crawled.npm.filter(|_| keep_npm),
                     roots,
                 )
@@ -2663,23 +2669,20 @@ async fn scan_project(
     // (#2577). They leave the crawl here, as if the cache were empty, and
     // one warning says so. The purls stay in the prune universe: the copies
     // are on disk, and an agent record for one must outlive this run.
-    let lockless_why = if (hosted || vendor) && args.common.ecosystem_selected(Ecosystem::Cargo) {
-        socket_patch_core::crawlers::CargoCrawler::new()
-            .lockless_project(&crawler_options)
-            .await
-    } else {
-        None
-    };
-    let lockless_cargo: Option<Vec<String>> = lockless_why.map(|_| {
-        let is_cargo = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Cargo);
-        let left_out: Vec<String> = all_crawled
-            .iter()
-            .filter(|pkg| is_cargo(&pkg.purl))
-            .map(|pkg| pkg.purl.clone())
-            .collect();
-        all_crawled.retain(|pkg| !is_cargo(&pkg.purl));
-        left_out
-    });
+    let lockless_why = notes
+        .lockless_cargo
+        .filter(|_| (hosted || vendor) && args.common.ecosystem_selected(Ecosystem::Cargo));
+    let mut omitted_cargo = Vec::new();
+    if lockless_why.is_some() {
+        all_crawled.retain(|pkg| {
+            if Ecosystem::from_purl(&pkg.purl) == Some(Ecosystem::Cargo) {
+                omitted_cargo.push(pkg.purl.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
 
     // Lockfile supplement: dependencies the project's lockfile resolves
     // that have NO installed copy (fresh clone, partial install). They join
@@ -2695,6 +2698,33 @@ async fn scan_project(
     // Counted once: #604 adds the API's spellings of lockfile-only PyPI pins
     // to `lockfile_only.purls` after the batch query.
     let lockfile_only_count = lockfile_only.purls.len();
+    let first_supplement = all_crawled.len();
+    all_crawled.extend(lockfile_only.packages);
+    // The vendor ledger, loaded ONCE for the supplement, the key set below,
+    // and update detection. Failure policies differ on purpose: the
+    // supplement falls back to the committed artifacts (fail-closed for the
+    // prune), the key set degrades to empty (fail-open).
+    let vendor_state = &ctx.loaded().await.vendor;
+    let ledger_supplement = vendored_ledger_supplement(&ctx, &all_crawled, vendor_state).await;
+    let cached_crates = omitted_cargo.len();
+    for pkg in ledger_supplement.packages {
+        // With no lock the ledger alone cannot establish that Cargo uses
+        // this crate. Keep an unwired entry for cleanup, without selecting
+        // it for an API lookup or a new [patch] entry.
+        if lockless_why.is_some()
+            && Ecosystem::from_purl(&pkg.purl) == Some(Ecosystem::Cargo)
+            && !socket_patch_core::vendor::cargo::socket_wiring_present(
+                &args.common.cwd,
+                &pkg.name,
+                &pkg.version,
+            )
+            .await
+        {
+            omitted_cargo.push(pkg.purl);
+        } else {
+            all_crawled.push(pkg);
+        }
+    }
     // Unsupported layouts and malformed binary Bun locks, kept on empty
     // scans too: an unreadable graph is not evidence of no dependencies.
     let mut layout_refusals = unsupported_layout_warnings(&lockfile_only.unsupported);
@@ -2705,13 +2735,14 @@ async fn scan_project(
         }
         layout_refusals.push((render::PROJECTS_NOT_SCANNED.to_string(), detail));
     }
-    // Whether the Cargo crates were left out for a missing lock: an empty
-    // crawl then points at that warning, not at an install.
-    let cargo_left_out = lockless_cargo.is_some();
-    if let (Some(why), Some(left_out)) = (lockless_why, &lockless_cargo) {
+    if let Some(why) = lockless_why {
         layout_refusals.push((
             render::CARGO_NO_LOCKFILE.to_string(),
-            render::cargo_no_lockfile_detail(why, left_out.len()),
+            render::cargo_no_lockfile_detail(
+                why,
+                cached_crates,
+                omitted_cargo.len() - cached_crates,
+            ),
         ));
     }
     // Where the warnings of the search for project directories below go
@@ -2732,7 +2763,7 @@ async fn scan_project(
     // A committed `.bundle/config` whose BUNDLE_PATH resolves outside the
     // project, refused by the crawler's containment guard: surface it on
     // the same run-level channel as the layout refusals.
-    if let Some(value) = skipped_bundle_config_path {
+    if let Some(value) = notes.skipped_bundle_config_path {
         if args.common.ecosystem_selected(Ecosystem::Gem) {
             let (code, detail) = config_path_ignored_warning(&value);
             layout_refusals.push((code.to_string(), detail));
@@ -2748,15 +2779,6 @@ async fn scan_project(
             layout_refusals.push((code.to_string(), detail));
         }
     }
-    let first_supplement = all_crawled.len();
-    all_crawled.extend(lockfile_only.packages);
-    // The vendor ledger, loaded ONCE for the supplement, the key set below,
-    // and update detection. Failure policies differ on purpose: the
-    // supplement falls back to the committed artifacts (fail-closed for the
-    // prune), the key set degrades to empty (fail-open).
-    let vendor_state = &ctx.loaded().await.vendor;
-    let ledger_supplement = vendored_ledger_supplement(&ctx, &all_crawled, vendor_state).await;
-    all_crawled.extend(ledger_supplement.packages);
     // Supplements have placeholder paths. Only path globs and nested
     // project policy need to distinguish them from installed copies.
     let supplement_purls = if !path_scope.is_empty() || policy.judges_nested_roots() {
@@ -2821,7 +2843,7 @@ async fn scan_project(
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
-        .chain(lockless_cargo.into_iter().flatten())
+        .chain(omitted_cargo)
         .chain(lock_resolved)
         .collect();
 
@@ -3267,7 +3289,12 @@ async fn scan_project(
             policy.print_warnings(args.common.silent);
             // Hosted mode already printed its own prune-ignored warning.
             if prune && !hosted && unwired_vendored.is_empty() {
-                eprintln!("{}", render::PRUNE_SKIPPED_EMPTY);
+                let detail = if lockless_why.is_some() {
+                    render::PRUNE_SKIPPED_CARGO
+                } else {
+                    render::PRUNE_SKIPPED_EMPTY
+                };
+                eprintln!("{detail}");
             }
         }
         // The manifest half of the GC is skipped on an empty crawl, but
@@ -3383,6 +3410,14 @@ async fn scan_project(
             emit_scan(&env);
             return code;
         } else if !args.common.silent {
+            // A damaged Cargo.lock is itself a marker. Also check the
+            // manifests for an empty npm or Python install beside it.
+            let cargo_left_out = lockless_why.is_some()
+                && crate::commands::projects_below::lock_markers(&args.common.cwd)
+                    .iter()
+                    .all(|name| name == "Cargo.lock")
+                && crate::commands::projects_below::manifest_markers(&args.common.cwd)
+                    .all(|name| name == "Cargo.toml");
             // A project the policy skipped as a whole is not an empty one,
             // and neither is one whose every package the consent gate held.
             if user_patch_withheld > 0 {
@@ -3409,8 +3444,9 @@ async fn scan_project(
                 // Nothing was crawled at all, yet the Python on PATH holds
                 // packages the project does not declare: say that they
                 // were left out, not that nothing is installed.
-                let undeclared = if scanned_purls.is_empty()
-                    && args.paths.is_empty()
+                let undeclared = if scanned_purls.iter().all(|purl| {
+                    lockless_why.is_some() && Ecosystem::from_purl(purl) == Some(Ecosystem::Cargo)
+                }) && args.paths.is_empty()
                     && !args.common.is_global()
                     && args.common.ecosystem_selected(Ecosystem::Pypi)
                 {

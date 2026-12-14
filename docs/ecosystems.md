@@ -4141,22 +4141,29 @@ patch that copy, and `vex` doesn't attest it (#506). A user-authored `[patch]` o
 lets apply try it. That case, a git dependency and a `path` dependency are reported as
 `package_not_installed`. A run where no targeted patch matched exits 1.
 
-Hosted and vendored mode need a `Cargo.lock`. Without one nothing says which crate
-versions the project builds, and the cache holds what every project on the machine
-built: a patch for a crate another project left there would move this project to that
-release, or wire in a crate it never builds. So a hosted or vendored `scan` (a
-scan given no `--mode` included, when it resolves to one of them) leaves the cached
-crates out and warns once (`cargo_no_lockfile`), and `get` refuses the crate
-(`redirect_cargo_no_lockfile`, `cargo_no_lockfile`). Run `cargo generate-lockfile` and
-run the command again. Agent mode is unchanged.
+Hosted and vendored mode need a readable `Cargo.lock` to choose a new crate version.
+The registry cache can contain releases that other projects built. Picking one
+could change this project's build or add a crate it never uses. Without a usable
+lock, a hosted or vendored `scan` skips cached crates and warns once
+(`cargo_no_lockfile`), including when it selects the mode automatically. Run
+`cargo generate-lockfile` if the lock is missing. Restore or repair a broken lock
+before retrying. If the warning names an unreadable `Cargo.toml`, repair the
+manifest first. Agent mode is unchanged.
 
-A library that keeps `Cargo.lock` out of version control has none on a fresh clone.
-A crate it already vendors stays in sync there, and can be checked, updated and
-reverted, so vendored mode needs the lock only to take a new crate. A hosted pin
-already in `Cargo.toml` stays as it is, and hosted mode does nothing more with it
-until the lock exists. The one exception: if the cargo config has lost the pin's
-`[registries.socket-patch-<uuid>]` block, `get` puts it back, because cargo cannot
-load the manifest without it and `cargo generate-lockfile` would fail.
+A library that omits `Cargo.lock` from version control can still check, update
+and revert a crate it already vendors through a Socket `[patch]` entry in
+`Cargo.toml` or the project's legacy Cargo config. A copy or vendor ledger record
+without that entry does not qualify. A lockless scan warns and leaves such records
+alone. Vendoring a new crate without a lock, or any crate with
+a broken lock, fails with `cargo_no_lockfile`.
+
+Without a lock, hosted mode leaves a pin in place but cannot check whether
+another dependency also builds an unpatched copy. An explicit `get` reports
+`redirect_cargo_no_lockfile` and neither confirms nor updates the pin. If
+the registry definition is missing, Cargo cannot load the manifest to generate
+the lock. Run `get <uuid> --mode hosted` for that same patch to restore its
+`[registries.socket-patch-<uuid>]` block, or restore the matching Cargo config
+entry from the project. A different patch cannot restore that registry.
 
 ## Cargo: vendored wiring in Cargo.toml
 

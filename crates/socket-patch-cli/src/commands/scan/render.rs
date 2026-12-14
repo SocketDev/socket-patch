@@ -456,49 +456,59 @@ pub(super) const PRUNE_SKIPPED_EMPTY: &str = "Warning: --prune skipped: no insta
      were found, and pruning every manifest entry is too destructive to do implicitly; run \
      `socket-patch repair` to clean up .socket/ explicitly.";
 
-/// Warning code: a hosted or vendored scan of a Cargo project with no
-/// `Cargo.lock` left every crate of cargo's registry cache out (#2577).
-pub(super) const CARGO_NO_LOCKFILE: &str = "cargo_no_lockfile";
+/// Unscoped cache entries do not establish which crates can be pruned.
+pub(super) const PRUNE_SKIPPED_CARGO: &str = "Warning: --prune skipped because no packages \
+    could be checked. Cargo.lock is needed to identify the project's crates.";
 
-/// The [`CARGO_NO_LOCKFILE`] detail. `left_out` counts the cached crates
-/// the scan dropped: none on a machine that never built the project. Only
-/// those are left out (a crate the project already vendors is still found
-/// through the vendor ledger), and a lock that is there but unreadable
-/// needs repairing before `cargo generate-lockfile` can help. A manifest
-/// that cannot be read may be a workspace member's (the lock is the
-/// root's), so that detail does not call the directory a project with no
-/// lock.
+pub(super) const CARGO_NO_LOCKFILE: &str = socket_patch_core::vendor::cargo::NO_LOCKFILE;
+
+/// A crate ignored in the cache can still be selected through a verified
+/// Socket patch entry. Avoid claiming the whole crate was skipped.
 pub(super) fn cargo_no_lockfile_detail(
     why: socket_patch_core::crawlers::LocklessCargo,
-    left_out: usize,
+    cached: usize,
+    unwired: usize,
 ) -> String {
     use socket_patch_core::crawlers::LocklessCargo;
-    let cache = match left_out {
+    let cache = match cached {
         0 => String::new(),
-        1 => " The 1 crate in cargo's registry cache may be another project's and was left \
-              out of this scan."
+        1 => " The 1 crate in cargo's registry cache may belong to another project, \
+              so the scan ignored that cache entry."
             .to_string(),
         n => format!(
-            " The {n} crates in cargo's registry cache may be other projects' and were left \
-             out of this scan."
+            " The {n} crates in cargo's registry cache may belong to other projects, \
+             so the scan ignored those cache entries."
         ),
     };
-    match why {
-        LocklessCargo::NoLock => format!(
-            "this Cargo project has no Cargo.lock, so nothing says which crate versions it \
-             builds.{cache} Run `cargo generate-lockfile` and scan again"
+    let ledger = match unwired {
+        0 => String::new(),
+        1 => " One vendor ledger entry had no matching Socket [patch] entry and was left alone."
+            .to_string(),
+        n => format!(
+            " {n} vendor ledger entries had no matching Socket [patch] entry and were left alone."
         ),
-        LocklessCargo::UnreadableLock => format!(
-            "this Cargo project's Cargo.lock cannot be read as a lockfile, so nothing says \
-             which crate versions it builds.{cache} Repair Cargo.lock, or delete it and run \
-             `cargo generate-lockfile`, then scan again"
+    };
+    let (reason, remedy) = match why {
+        LocklessCargo::NoLock => (
+            "This Cargo project has no Cargo.lock",
+            "If a pinned registry is undefined, restore its config entry or run \
+             `get <uuid> --mode hosted` for that same patch. Run `cargo generate-lockfile`",
         ),
-        LocklessCargo::UnreadableManifest => format!(
-            "the Cargo.toml here cannot be read as a manifest, and no Cargo.lock beside it \
-             says which crate versions the project builds.{cache} Repair Cargo.toml and scan \
-             again"
+        LocklessCargo::UnreadableLock => (
+            "This project's Cargo.lock cannot be read as a lockfile",
+            "Restore or repair Cargo.lock",
         ),
-    }
+        // The manifest could be a workspace member's, whose lock is at the root.
+        LocklessCargo::UnreadableManifest => (
+            "The Cargo.toml here cannot be read as a manifest and there is no usable \
+             Cargo.lock beside it",
+            "Repair Cargo.toml",
+        ),
+    };
+    format!(
+        "{reason}, so the scan cannot tell which crate versions the project builds.\
+         {cache}{ledger} Any existing hosted pins were not checked. {remedy} and scan again"
+    )
 }
 
 /// The `vendor_ledger_entry_unwired` warning: vendored entries whose

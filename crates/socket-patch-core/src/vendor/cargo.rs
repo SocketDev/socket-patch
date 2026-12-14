@@ -298,12 +298,12 @@ pub(super) async fn cargo_service_copy(
     Ok(())
 }
 
-/// Everything [`vendor_cargo_crate`] decides before its dry-run branch: the
+/// What [`vendor_cargo_crate`] decides before it looks at the patch files: the
 /// coordinate guards, every read-only pre-flight refusal (an in-tree `cargo
 /// vendor` copy, the locked version and its single source, the root
-/// manifest, user-authored `[patch]` entries), the Socket wiring already in
-/// place, and the no-op of an empty patch. With [`cargo_wet_preflight`] it is
-/// every refusal the crate raises before it first asks the patch service, so
+/// manifest, user-authored `[patch]` entries) and the Socket wiring already
+/// in place. With [`cargo_wet_preflight`] it covers every refusal the crate
+/// raises before it first asks the patch service, so
 /// the download plan evaluates the same two functions ahead of the vendor
 /// loop ([`service_preflight`]).
 struct CargoPrelude {
@@ -320,16 +320,32 @@ struct CargoPrelude {
     points_here: bool,
 }
 
-/// The spelling the workspace-root manifest's dependency tables give crate
-/// `name` when it is another ([`manifest_dependency_spelling`]). `None`
-/// when the manifest is unreadable or spells it `name` or not at all; the
-/// prelude's own manifest checks refuse an unreadable one.
-async fn root_manifest_spelling(project_root: &Path, name: &str) -> Option<String> {
+/// The project's spelling of this crate. A transitive crate may have no
+/// declaration in the root manifest. When the lock is gone, only an
+/// existing Socket patch path for this version can supply its spelling.
+async fn crate_spelling(project_root: &Path, name: &str, version: &str) -> Option<String> {
+    if let Some(spelling) = cargo_lock::locked_spelling(project_root, name, version).await {
+        return Some(spelling);
+    }
     let text = cargo_manifest::read_manifest(project_root).await.ok()?;
     let doc = MANIFEST_MEMO
         .parse(text.as_bytes(), || cargo_manifest::parse_manifest(&text))
         .ok()?;
-    manifest_dependency_spelling(&doc, name)
+    let wired = |doc: &toml_edit::DocumentMut| {
+        cargo_manifest::crates_io_patch_entries(doc)
+            .into_iter()
+            .find(|entry| {
+                entry.source == "crates-io"
+                    && cargo_names_match(&entry.name, name)
+                    && cargo_manifest::entry_wires(entry, &entry.name, version)
+            })
+            .map(|entry| entry.name)
+    };
+    if let Some(spelling) = manifest_dependency_spelling(&doc, name).or_else(|| wired(&doc)) {
+        return Some(spelling);
+    }
+    let config = cargo_config::project_config(project_root).await?;
+    wired(&config)
 }
 
 async fn cargo_prelude(
@@ -365,10 +381,7 @@ async fn cargo_prelude(
     // (`lazy_static`), the one cargo and the registry use. Without a lock
     // entry, the root manifest's dependency on the crate spells it: a
     // `[patch]` entry under another spelling is one cargo rejects.
-    let mut spelled = cargo_lock::locked_spelling(project_root, name, version).await;
-    if spelled.is_none() {
-        spelled = root_manifest_spelling(project_root, name).await;
-    }
+    let spelled = crate_spelling(project_root, name, version).await;
     let name = spelled.as_deref().unwrap_or(name);
     if !is_safe_single_segment(name) {
         return Err(refused(
@@ -404,9 +417,9 @@ async fn cargo_prelude(
     }
     // (b) The lock must resolve this exact version, or the `[patch]` would be
     // unused and an unlocked build would silently re-lock.
-    if let Some(locked) = cargo_lock::read_locked_versions(project_root).await {
-        match locked.get(name) {
-            Some(versions) if versions.contains(version) => {}
+    let has_lock = match cargo_lock::checked_locked_versions(project_root).await {
+        Ok(locked) => match locked.get(name) {
+            Some(versions) if versions.contains(version) => true,
             Some(versions) => {
                 let mut sorted: Vec<&str> = versions.iter().map(String::as_str).collect();
                 sorted.sort_unstable();
@@ -424,8 +437,16 @@ async fn cargo_prelude(
                     format!("`{name}` is not present in Cargo.lock (patch targets {version})"),
                 ));
             }
+        },
+        Err(LockEditError::NoLockfile) => false,
+        // A broken lock would fail the lock edit even when the crate is wired.
+        Err(_) => {
+            return Err(refused(
+                NO_LOCKFILE,
+                "this project's Cargo.lock cannot be read as a lockfile. Restore or repair Cargo.lock before vendoring",
+            ));
         }
-    }
+    };
     // (b2) The lock must resolve name+version from a SINGLE entry. A second
     // same-name+version entry (registry + a git fork — a legal,
     // cargo-generated shape) means consumers' `dependencies` arrays
@@ -540,16 +561,7 @@ async fn cargo_prelude(
     // config) was decided earlier and stays vendorable: a library that
     // keeps its lock out of version control has none on a fresh clone. A
     // copy dir left behind with nothing pointing at it is not wiring.
-    //
-    // A lock that is there but cannot be read says as little, and the wet
-    // run would only fail on it after the download and the manifest edit.
-    // One with no `[[package]]` entries is no lock either (cargo writes an
-    // entry for the project itself).
-    //
-    // The leftover copy dir is told apart only in the wording: an earlier
-    // Socket run vendored it here, so it is not "another project's copy".
-    let wired_before = prior_manifest_path.is_some() || !legacy_paths.is_empty();
-    if !wired_before {
+    if !has_lock && prior_manifest_path.is_none() && legacy_paths.is_empty() {
         let whose = if prior_socket_copy {
             format!(
                 "the copy of {name} {version} under .socket/vendor has no `[patch]` entry \
@@ -561,53 +573,19 @@ async fn cargo_prelude(
                  cache"
             )
         };
-        let probe = match cargo_lock::probe_lock_entry(project_root, name, version).await {
-            cargo_lock::LockEntryProbe::EntryMissing
-                if cargo_lock::read_locked_versions(project_root)
-                    .await
-                    .is_none() =>
-            {
-                cargo_lock::LockEntryProbe::Unreadable
-            }
-            probe => probe,
-        };
-        match probe {
-            cargo_lock::LockEntryProbe::NoLockfile => {
-                return Err(refused(
-                    NO_LOCKFILE,
-                    format!(
-                        "this project has no Cargo.lock, so nothing says which version of \
-                         {name} it builds ({whose}); run `cargo generate-lockfile`, then run \
-                         this again"
-                    ),
-                ));
-            }
-            cargo_lock::LockEntryProbe::Unreadable => {
-                return Err(refused(
-                    NO_LOCKFILE,
-                    format!(
-                        "this project's Cargo.lock cannot be read as a lockfile, so nothing \
-                         says which version of {name} it builds; repair Cargo.lock (or delete \
-                         it and run `cargo generate-lockfile`), then run this again"
-                    ),
-                ));
-            }
-            _ => {}
-        }
+        return Err(refused(
+            NO_LOCKFILE,
+            format!(
+                "this project has no Cargo.lock, so nothing says which version of {name} it \
+                     builds ({whose}). Run `cargo generate-lockfile`, then run this again"
+            ),
+        ));
     }
 
     // Wiring (manifest or legacy config) already points at THIS copy.
     let points_here = prior_manifest_path.as_deref() == Some(copy_rel.as_str())
         || legacy_paths.contains(&copy_rel);
 
-    // A patch with no files is meaningless: no-op success, nothing wired.
-    if record.files.is_empty() {
-        return Err(done(
-            synthesized_result(purl, &copy_dir, Vec::new(), true, None),
-            None,
-            Vec::new(),
-        ));
-    }
     Ok(CargoPrelude {
         name: name.to_string(),
         version: version.to_string(),
@@ -702,13 +680,14 @@ pub async fn preflight_refusal(
     project_root: &Path,
     record: &PatchRecord,
 ) -> Option<(&'static str, String)> {
-    if let Err(VendorOutcome::Refused { code, detail }) =
-        cargo_prelude(purl, project_root, record).await
-    {
-        return Some((code, detail));
-    }
-    let (name, version) = parse_cargo_purl(purl)?;
-    let (name, version) = (name.as_ref(), version.as_ref());
+    // Use the lock or manifest spelling even when the caller has not
+    // fetched the patch files yet. The lock editor matches names exactly.
+    let prelude = match cargo_prelude(purl, project_root, record).await {
+        Ok(prelude) => prelude,
+        Err(VendorOutcome::Refused { code, detail }) => return Some((code, detail)),
+        Err(_) => return None,
+    };
+    let (name, version) = (prelude.name.as_str(), prelude.version.as_str());
     if hosted_redirect_residue(project_root, name, version)
         .await
         .is_some()
@@ -739,6 +718,9 @@ pub(crate) async fn service_preflight(
     project_root: &Path,
     record: &PatchRecord,
 ) -> Option<crate::api::client::PlannedDownload> {
+    if record.files.is_empty() {
+        return None;
+    }
     let prelude = cargo_prelude(purl, project_root, record).await.ok()?;
     let lock_probe =
         cargo_wet_preflight(project_root, &prelude.name, &prelude.version, &record.uuid)
@@ -802,6 +784,15 @@ pub async fn vendor_cargo_crate<'a>(
         Err(outcome) => return outcome,
     };
     let (name, version) = (name.as_str(), version.as_str());
+
+    // A patch with no files is meaningless: no-op success, nothing wired.
+    if record.files.is_empty() {
+        return done(
+            synthesized_result(purl, &copy_dir, Vec::new(), true, None),
+            None,
+            Vec::new(),
+        );
+    }
 
     if dry_run {
         let hosted_live = hosted_redirect_residue(project_root, name, version)
@@ -1524,8 +1515,8 @@ async fn unwind_manifest(
     }
 }
 
-/// Refusal code: a crate this project does not vendor yet, in a project
-/// with no `Cargo.lock` to say which version of it the project builds.
+/// The lock is unreadable or the project has no lock and no existing
+/// Socket wiring for this crate and version.
 pub const NO_LOCKFILE: &str = "cargo_no_lockfile";
 
 /// The refusal code for a project directory whose Cargo.toml is not the
@@ -1771,7 +1762,7 @@ async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
 /// `name` may be a hosted purl's folded crate name (`lazy-static`): the
 /// wiring is keyed and pathed by the lock's spelling (`lazy_static`).
 pub async fn socket_wiring_present(project_root: &Path, name: &str, version: &str) -> bool {
-    let spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    let spelled = crate_spelling(project_root, name, version).await;
     let name = spelled.as_deref().unwrap_or(name);
     socket_patch_paths(project_root, name)
         .await
@@ -2938,6 +2929,15 @@ mod tests {
         let new_rel = format!(".socket/vendor/cargo/{UUID2}/cfg-if-1.0.4");
         assert_eq!(manifest_path(root).await.as_deref(), Some(new_rel.as_str()));
         assert!(root.join(&new_rel).join("src/lib.rs").exists());
+
+        // Existing wiring exempts a missing lock, but a corrupt one would
+        // fail the lock edit and must be refused before the download.
+        std::fs::create_dir(root.join("Cargo.lock")).unwrap();
+        expect_refused(
+            run_vendor(PURL, root, &blobs, &pristine, &update, false).await,
+            NO_LOCKFILE,
+        );
+        assert_eq!(manifest_path(root).await.as_deref(), Some(new_rel.as_str()));
     }
 
     /// A failed FRESH vendor unwinds the whole `<uuid>/` dir with
@@ -3196,9 +3196,45 @@ mod tests {
         assert!(!stage.exists());
     }
 
+    /// A corrupt lock now refuses before any download. To exercise the
+    /// detach unwind, change a valid re-resolved lock during the download.
+    async fn fail_detach_during_download(
+        root: &Path,
+        blobs: &Path,
+        pristine: &Path,
+        record: &PatchRecord,
+    ) {
+        let lock = root.join("Cargo.lock");
+        std::fs::write(&lock, lock_body()).unwrap();
+        let server = wiremock::MockServer::start().await;
+        let bytes = flip_service_crate();
+        crate::vendor::test_support::mount_granted(
+            &server,
+            &record.uuid,
+            "cfg-if-1.0.4.crate",
+            &bytes,
+        )
+        .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                std::fs::write(&lock, "not = [toml").unwrap();
+                wiremock::ResponseTemplate::new(200).set_body_bytes(bytes.clone())
+            })
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (result, entry, _) = flip_run(root, blobs, pristine, record, &server.uri()).await;
+        assert!(!result.success && entry.is_none());
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("failed to detach the Cargo.lock"));
+    }
+
     /// AUDIT B1 (same destroy class, fresh path): when the pre-existing
-    /// manifest [patch] entry already points at THIS copy (wiring out of sync only
-    /// because the lock went corrupt post-vendor), a detach failure's unwind
+    /// manifest [patch] entry already points at THIS copy, a detach failure's unwind
     /// restores that entry — so the uuid dir it points at must survive, or
     /// the restored entry dangles and every build breaks.
     #[tokio::test]
@@ -3206,16 +3242,7 @@ mod tests {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
         expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
-        // The lock went corrupt post-vendor (the preflight cross-check
-        // deliberately skips an unparseable lock).
-        tokio::fs::write(root.join("Cargo.lock"), "not = = toml [[[")
-            .await
-            .unwrap();
-
-        let (result, entry, _warnings) =
-            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
-        assert!(!result.success);
-        assert!(entry.is_none());
+        fail_detach_during_download(root, &blobs, &pristine, &record).await;
         // The restored prior entry still points at a live copy.
         assert_eq!(
             manifest_path(root).await.as_deref(),
@@ -3455,9 +3482,15 @@ mod tests {
     /// (#2577), so this is a patch update in a project whose lock is gone.
     #[tokio::test]
     async fn a_folded_purl_without_a_lock_takes_the_manifests_spelling() {
-        for dependency in [
-            "lazy_static = \"1\"",
-            "lazy = { package = \"lazy_static\", version = \"1\" }",
+        for (dependency, legacy) in [
+            ("lazy_static = \"1\"", false),
+            (
+                "lazy = { package = \"lazy_static\", version = \"1\" }",
+                false,
+            ),
+            // The root only declares the parent of this transitive crate.
+            ("parent = \"1\"", false),
+            ("parent = \"1\"", true),
         ] {
             let (dir, blobs, pristine, record) = fixture().await;
             let root = dir.path();
@@ -3481,6 +3514,18 @@ mod tests {
             tokio::fs::remove_file(root.join("Cargo.lock"))
                 .await
                 .unwrap();
+
+            if legacy {
+                let path = format!(".socket/vendor/cargo/{UUID}/lazy_static-1.0.4");
+                cargo_manifest::drop_patch_entries(root, "lazy_static", "1.0.4", false)
+                    .await
+                    .unwrap();
+                cargo_config::ensure_patch_entry(root, "lazy_static", &path, false)
+                    .await
+                    .unwrap();
+            }
+            assert!(socket_wiring_present(root, "lazy-static", "1.0.4").await);
+            assert!(!socket_wiring_present(root, "lazy-static", "1.0.3").await);
 
             let mut update = record.clone();
             update.uuid = UUID2.into();
@@ -3837,8 +3882,7 @@ mod tests {
         assert_eq!(entry.lock, None);
     }
 
-    /// When the lock-detach step fails mid-re-vendor (here: the lock went
-    /// corrupt, which the pre-flight cross-check deliberately skips), the
+    /// When the lock-detach step fails mid-re-vendor, the
     /// unwind must put the PRIOR socket-owned manifest [patch] entry back — dropping
     /// it would destroy the first vendor's live wiring.
     #[tokio::test]
@@ -3847,16 +3891,9 @@ mod tests {
         let root = dir.path();
         expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
 
-        tokio::fs::write(root.join("Cargo.lock"), "not = = toml [[[")
-            .await
-            .unwrap();
-
         let mut record2 = record.clone();
         record2.uuid = UUID2.into();
-        let (result, entry, _warnings) =
-            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record2, false).await);
-        assert!(!result.success);
-        assert!(entry.is_none());
+        fail_detach_during_download(root, &blobs, &pristine, &record2).await;
         // The prior entry is restored, not dropped; the new uuid dir is gone.
         assert_eq!(
             manifest_path(root).await.as_deref(),
@@ -4037,7 +4074,32 @@ mod tests {
         assert_eq!(preflight_refusal(PURL, dir.path(), &record).await, None);
 
         type Shape = fn(&Path) -> PathBuf;
-        let shapes: [(&str, &str, Shape); 8] = [
+        let shapes: [(&str, &str, Shape); 12] = [
+            (NO_LOCKFILE, PURL, |root| {
+                std::fs::write(root.join("Cargo.lock"), "not = [toml").unwrap();
+                root.to_path_buf()
+            }),
+            (NO_LOCKFILE, PURL, |root| {
+                std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+                root.to_path_buf()
+            }),
+            // The purl's folded `cfg-if` must reach the lock editor and the
+            // refusal detail as the lock spells it, including before a view.
+            ("vendor_source_unsupported", PURL, |root| {
+                let lock = lock_body()
+                    .replace("cfg-if", "cfg_if")
+                    .replace(SOURCE, "git+https://example.com/fork/cfg_if#abc123");
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+            (LOCK_UNTAGGABLE, PURL, |root| {
+                let lock = lock_body().replace("cfg-if", "cfg_if").replace(
+                    "dependencies = [",
+                    "replace = \"cfg_if 1.0.4\"\ndependencies = [",
+                );
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
             (
                 "locked_version_mismatch",
                 "pkg:cargo/cfg-if@9.9.9",
@@ -4106,6 +4168,10 @@ mod tests {
             let project = shape(dir.path());
             let early = preflight_refusal(purl, &project, &record).await;
             assert_eq!(early.as_ref().map(|(code, _)| *code), Some(want), "{purl}");
+            assert!(
+                service_preflight(purl, &project, &record).await.is_none(),
+                "{want}"
+            );
             for dry_run in [true, false] {
                 let VendorOutcome::Refused { code, detail } =
                     run_vendor(purl, &project, &blobs, &pristine, &record, dry_run).await

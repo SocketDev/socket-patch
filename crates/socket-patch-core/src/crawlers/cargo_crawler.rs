@@ -7,7 +7,6 @@ use crate::formats::cargo::manifest::package_name_version;
 use crate::formats::cargo::source_replacement::{
     self, config_layer_paths, ConfigLayer, CratesIoSource,
 };
-use crate::formats::cargo::CargoLock;
 use crate::patch::path_safety;
 use crate::utils::fs::{is_dir, is_dir_sync, run_blocking};
 use crate::utils::purl::{cargo_names_match, fold_cargo_name};
@@ -24,13 +23,13 @@ mod oracle;
 pub struct CargoCrawler;
 
 /// Why a Cargo project has no lock the crawl can scope to
-/// ([`CargoCrawler::lockless_project`]).
+/// ([`CargoCrawler::crawl_all_with_discovery`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocklessCargo {
     /// There is no `Cargo.lock`.
     NoLock,
     /// A `Cargo.lock` is there and cannot be read as one (unreadable, not
-    /// a regular file, or not TOML).
+    /// a regular file, invalid TOML or missing the package array).
     UnreadableLock,
     /// No lock scopes the crawl, and the `Cargo.toml` cannot be read as a
     /// manifest either, so nothing says whether this is a project root or
@@ -82,7 +81,7 @@ impl CargoCrawler {
 
     /// The crates a local Cargo project's build takes from the shared
     /// registry cache: one per registry-sourced `Cargo.lock` entry
-    /// ([`lock_scope`]), the crates [`Self::crawl_all`] looks up there.
+    /// ([`registry_lock_scope`]), the crates [`Self::crawl_all`] looks up there.
     /// `None` when the cache is not scoped to a lock (a global run, a
     /// `cargo vendor` directory source, no readable `Cargo.lock`).
     ///
@@ -98,50 +97,12 @@ impl CargoCrawler {
         let project_registry = source_roots(options).await.1;
         Some(LockedRegistryCrates(
             registry_lock_scope(options, project_registry)
-                .await?
+                .await
+                .0?
                 .into_iter()
                 .map(|(name, version)| (fold_cargo_name(&name).into_owned(), version))
                 .collect(),
         ))
-    }
-
-    /// Why `options` names a local Cargo project that builds from the
-    /// shared registry cache with no `Cargo.lock` to say which of the
-    /// cache's crates it builds: the lock is missing, or it is there and
-    /// cannot be read as one. [`Self::crawl_all`] then reports every cached
-    /// crate, most of them left there by other projects (#2577). `None`
-    /// for every other directory. A workspace member is not such a
-    /// project: its lock is the workspace root's, and hosted and vendored
-    /// mode send that run to the root. A `Cargo.toml` that cannot be read
-    /// as a manifest still marks a Cargo project, one that cannot be told
-    /// from a member.
-    pub async fn lockless_project(&self, options: &CrawlerOptions) -> Option<LocklessCargo> {
-        if !source_roots(options).await.1 || lock_scope(&options.cwd).await.is_some() {
-            return None;
-        }
-        // No `Cargo.toml` at all: the unreadable `Cargo.lock` is what made
-        // this a Cargo project.
-        match crate::utils::fs::read_regular_to_string(&options.cwd.join("Cargo.toml")).await {
-            Ok(text) => {
-                let Ok(doc) = crate::vendor::cargo_manifest::parse_manifest(&text) else {
-                    return Some(LocklessCargo::UnreadableManifest);
-                };
-                if crate::vendor::cargo::workspace_root_refusal(&options.cwd, &doc, "")
-                    .await
-                    .is_some()
-                {
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Some(LocklessCargo::UnreadableManifest),
-        }
-        Some(
-            match tokio::fs::symlink_metadata(options.cwd.join("Cargo.lock")).await {
-                Ok(_) => LocklessCargo::UnreadableLock,
-                Err(_) => LocklessCargo::NoLock,
-            },
-        )
     }
 
     /// Crawl all discovered crate source directories and return every
@@ -150,7 +111,7 @@ impl CargoCrawler {
     /// A `vendor/` tree, a `--global-prefix` and the global registry cache
     /// are walked. The registry cache of a local project with a
     /// `Cargo.lock` is only looked up for the registry packages the lock
-    /// resolves ([`lock_scope`], [`locate_crates`]), so a crate another
+    /// resolves ([`registry_lock_scope`], [`locate_crates`]), so a crate another
     /// project left in `$CARGO_HOME/registry/src` is never crawled, and
     /// the crawl no longer reads every cached crate's `Cargo.toml`.
     ///
@@ -161,13 +122,26 @@ impl CargoCrawler {
     /// the manifests in parallel on the walk pool measured no faster and
     /// cost the pool's thread start-up in system time.)
     pub async fn crawl_all(&self, options: &CrawlerOptions) -> Vec<CrawledPackage> {
-        let (src_paths, project_registry) = source_roots(options).await;
-        if src_paths.is_empty() {
-            return Vec::new();
-        }
-        let scope = registry_lock_scope(options, project_registry).await;
+        self.crawl_all_with_discovery(options).await.0
+    }
 
-        run_blocking(move || {
+    /// Also report a project registry crawl without a usable lock. Keep
+    /// this with the packages so a later lock change cannot turn unscoped
+    /// cache results into a list of the project's dependencies (#2577).
+    pub async fn crawl_all_with_discovery(
+        &self,
+        options: &CrawlerOptions,
+    ) -> (Vec<CrawledPackage>, Option<LocklessCargo>) {
+        let (src_paths, project_registry) = source_roots(options).await;
+        let (scope, lockless) = registry_lock_scope(options, project_registry).await;
+        let lockless = match lockless {
+            Some(why) => lockless_project(&options.cwd, why).await,
+            None => None,
+        };
+        if src_paths.is_empty() {
+            return (Vec::new(), lockless);
+        }
+        let packages = run_blocking(move || {
             let mut packages = Vec::new();
             let mut seen = HashSet::new();
             for src_path in &src_paths {
@@ -178,7 +152,8 @@ impl CargoCrawler {
             }
             packages
         })
-        .await
+        .await;
+        (packages, lockless)
     }
 
     /// Find specific packages by PURL inside a single crate source directory.
@@ -409,7 +384,7 @@ impl LockedRegistryCrates {
 
 /// [`CargoCrawler::get_crate_source_paths`], and whether those roots are
 /// the shared registry cache of a local Cargo project (the roots
-/// [`lock_scope`] narrows).
+/// [`registry_lock_scope`] narrows).
 async fn source_roots(options: &CrawlerOptions) -> (Vec<PathBuf>, bool) {
     if options.global || options.global_prefix.is_some() {
         if let Some(ref custom) = options.global_prefix {
@@ -534,41 +509,48 @@ async fn crates_io_source(scope: crate::utils::repo_root::ReadScope, cwd: &Path)
     run_blocking(move || resolve_for(scope, &cwd, cargo_home.as_deref())).await
 }
 
-/// The registry crates `options`' build takes from the shared registry
-/// cache when its roots are that cache for a local project
-/// (`project_registry`, from [`source_roots`]): the one scope
-/// [`CargoCrawler::crawl_all`] walks and
-/// [`CargoCrawler::locked_registry_crates`] reports.
+/// A member gets its existing workspace-root refusal. An unreadable
+/// manifest cannot establish that exception. A missing manifest can
+/// still accompany an unusable lock that identified a Cargo project.
+async fn lockless_project(root: &Path, why: LocklessCargo) -> Option<LocklessCargo> {
+    let text = match crate::utils::fs::read_regular_to_string(&root.join("Cargo.toml")).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(why),
+        Err(_) => return Some(LocklessCargo::UnreadableManifest),
+    };
+    let Ok(doc) = crate::vendor::cargo_manifest::parse_manifest(&text) else {
+        return Some(LocklessCargo::UnreadableManifest);
+    };
+    crate::vendor::cargo::workspace_root_refusal(root, &doc, "")
+        .await
+        .is_none()
+        .then_some(why)
+}
+
+/// Registry packages for both the crawl and `locked_registry_crates`.
+/// Keep the ordinary crawl's distinction between an unscoped cache and
+/// an empty scope, even when neither lock can guide a redirect.
 async fn registry_lock_scope(
     options: &CrawlerOptions,
     project_registry: bool,
-) -> Option<Vec<(String, String)>> {
-    if project_registry {
-        lock_scope(&options.cwd).await
-    } else {
-        None
+) -> (Option<Vec<(String, String)>>, Option<LocklessCargo>) {
+    use crate::vendor::cargo_lock::{project_packages, LockEditError};
+    if !project_registry {
+        return (None, None);
     }
-}
-
-/// The `(name, version)` of every registry-sourced `[[package]]` in
-/// `<cwd>/Cargo.lock` (`LockedPackage::is_from_registry`) that no
-/// `[replace]` swaps out, in lock order.
-/// `None` when there is no readable lock or it is not TOML: the crawl then
-/// keeps walking the whole cache.
-async fn lock_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
-    let text = crate::utils::fs::read_regular_to_string(&cwd.join("Cargo.lock"))
-        .await
-        .ok()?;
-    let lock = CargoLock::parse(&text).ok()?;
-    Some(
-        lock.packages()
-            .iter()
-            // A `[replace]`d entry keeps its registry `source`, but cargo
-            // builds the replacement it names, never this registry copy.
-            .filter(|p| p.is_from_registry() && p.replace.is_none())
-            .map(|p| (p.name.clone(), p.version.clone()))
-            .collect(),
-    )
+    let packages = match project_packages(&options.cwd).await {
+        Ok(Some(packages)) => packages,
+        Ok(None) => return (Some(Vec::new()), Some(LocklessCargo::UnreadableLock)),
+        Err(LockEditError::NoLockfile) => return (None, Some(LocklessCargo::NoLock)),
+        Err(_) => return (None, Some(LocklessCargo::UnreadableLock)),
+    };
+    let scope = packages
+        .iter()
+        // Cargo builds the replacement, never the registry copy.
+        .filter(|p| p.is_from_registry() && p.replace.is_none())
+        .map(|p| (p.name.clone(), p.version.clone()))
+        .collect();
+    (Some(scope), None)
 }
 
 /// Look up each `locked` crate in registry index directory `src_path`
@@ -1507,7 +1489,7 @@ version = "fake"
             let lockless = |dir: &Path| {
                 let options = local(dir);
                 let crawler = &crawler;
-                async move { crawler.lockless_project(&options).await }
+                async move { crawler.crawl_all_with_discovery(&options).await.1 }
             };
             assert_eq!(lockless(root).await, Some(LocklessCargo::NoLock));
             // The crawl such a project gets: every cached crate.
@@ -1516,7 +1498,7 @@ version = "fake"
                 global: true,
                 ..local(root)
             };
-            assert_eq!(crawler.lockless_project(&global).await, None);
+            assert_eq!(crawler.crawl_all_with_discovery(&global).await.1, None);
 
             // A lock that is not TOML scopes nothing either, with or
             // without a manifest beside it.
@@ -1526,11 +1508,15 @@ version = "fake"
             assert_eq!(lockless(root).await, Some(LocklessCargo::UnreadableLock));
             assert_eq!(crawler.crawl_all(&local(root)).await.len(), 5);
             write(&root.join("Cargo.toml"), manifest);
-            // A lock with no `[[package]]` entries is TOML: it scopes the
-            // crawl to nothing, so no cached crate is reported for it.
+            // TOML without `[[package]]` keeps the empty scope of the
+            // agent crawl. Hosted and vendored scans need repair guidance.
             for empty in ["", "version = 4\n"] {
                 write(&root.join("Cargo.lock"), empty);
-                assert_eq!(lockless(root).await, None, "{empty:?}");
+                assert_eq!(
+                    lockless(root).await,
+                    Some(LocklessCargo::UnreadableLock),
+                    "{empty:?}"
+                );
                 assert!(
                     crawler.crawl_all(&local(root)).await.is_empty(),
                     "{empty:?}"
@@ -1542,6 +1528,13 @@ version = "fake"
             );
             assert_eq!(lockless(root).await, None);
             std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("missing", root.join("Cargo.lock")).unwrap();
+                assert_eq!(lockless(root).await, Some(LocklessCargo::UnreadableLock));
+                std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+            }
 
             // A `cargo vendor` project builds from its directory source.
             write(
@@ -1572,6 +1565,14 @@ version = "fake"
                 &lock(&[("serde", "1.0.200", Some(CRATES_IO))]),
             );
             assert_eq!(lockless(root).await, None);
+
+            // With both files unreadable we cannot establish that this
+            // directory is the workspace root. Repair the manifest first.
+            write(&root.join("Cargo.lock"), "not = [toml");
+            assert_eq!(
+                lockless(root).await,
+                Some(LocklessCargo::UnreadableManifest)
+            );
 
             // A workspace member has no lock of its own by design.
             let workspace = tempfile::tempdir().unwrap();

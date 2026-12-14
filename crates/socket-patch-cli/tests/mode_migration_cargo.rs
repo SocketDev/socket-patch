@@ -1667,6 +1667,58 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
     );
     untouched("human scan", &said);
 
+    // An empty lock and an unreadable manifest call for different
+    // repairs. Neither gives a reason to look up the cached crate.
+    let manifest = std::fs::read(proj.join("Cargo.toml")).unwrap();
+    std::fs::write(proj.join("Cargo.lock"), "version = 4\n").unwrap();
+    for (file, advice) in [
+        ("Cargo.lock", "repair Cargo.lock"),
+        ("Cargo.toml", "Repair Cargo.toml"),
+    ] {
+        if file == "Cargo.toml" {
+            std::fs::remove_file(proj.join("Cargo.lock")).unwrap();
+            std::fs::write(proj.join(file), [0xff, 0xfe]).unwrap();
+        }
+        let before = project_snapshot(&proj);
+        let mut args = vec!["scan", "--mode", "vendored", "--yes", "--json"];
+        args.extend(api);
+        let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+        assert_eq!(code, 0, "{file}: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains(advice) && !stdout.contains("cargo generate-lockfile"),
+            "{file}: {stdout}"
+        );
+        assert_eq!(project_snapshot(&proj), before, "{file}: {stdout}");
+    }
+    std::fs::write(proj.join("Cargo.toml"), manifest).unwrap();
+    assert!(batch_requests_naming(&server, DEP).await.is_empty());
+
+    // The multi-directory scan batches its lookups before each project
+    // runs. That batch must exclude the unscoped registry cache too.
+    let sibling = proj.join("other");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("package.json"), "{}").unwrap();
+    let mut args = vec!["scan", "--mode", "hosted", "--yes", ".", "other"];
+    args.extend(api);
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        batch_requests_naming(&server, DEP).await.is_empty(),
+        "{stdout}\n{stderr}"
+    );
+    std::fs::remove_dir_all(&sibling).unwrap();
+    untouched("multi-directory scan", &stdout);
+
+    let mut args = vec!["scan", "--mode", "vendored", "--yes", "--prune"];
+    args.extend(api);
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("--prune skipped") && !stderr.contains("no installed packages"),
+        "{stderr}"
+    );
+    untouched("prune", &stdout);
+
     // `get` names the crate itself, so the backends answer.
     // The hosted refusal is a warning; the vendored one fails the crate.
     for (mode, want, exit) in [
@@ -1700,62 +1752,53 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
     )
     .unwrap();
     std::fs::write(proj.join("local-dep/src/lib.rs"), "pub fn user_fork() {}\n").unwrap();
-    let overridden = format!("{manifest}\n[patch.crates-io]\n{DEP} = {{ path = \"local-dep\" }}\n");
-    std::fs::write(proj.join("Cargo.toml"), &overridden).unwrap();
-    // The consent gate answers first and fails the run; with the conflict
-    // accepted, the rewriter still refuses to replace the override, as a
-    // warning.
-    for (flags, want, exit) in [
-        (&[][..], "user_patch_conflict", 1),
+    let config = proj.join(".cargo/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for (target, table) in [
+        (proj.join("Cargo.toml"), "[patch.crates-io]"),
         (
-            &["--allow-patch-conflicts"][..],
-            "redirect_cargo_dep_overridden",
-            0,
+            config.clone(),
+            "[patch.\"https://github.com/rust-lang/crates.io-index\"]",
         ),
     ] {
-        let mut args = vec!["get", UUID_H, "--mode", "hosted", "--json", "--yes"];
-        args.extend(flags);
-        args.extend(api);
-        let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
-        assert!(
-            stdout.contains(want),
-            "get over a user override, {flags:?} (exit {code}): {stdout}\n{stderr}"
-        );
-        assert_eq!(code, exit, "{flags:?}: {stdout}\n{stderr}");
-        assert_eq!(read(&proj, "Cargo.toml"), overridden, "{stdout}");
-        assert!(!proj.join(".cargo/config.toml").exists(), "{stdout}");
+        let original = std::fs::read_to_string(&target).unwrap_or_default();
+        let overridden = format!("{original}\n{table}\n{DEP} = {{ path = \"local-dep\" }}\n");
+        std::fs::write(&target, overridden).unwrap();
+        let before = project_snapshot(&proj);
+        // Even after consent, the rewriter must keep the user's override.
+        for (flags, want, exit) in [
+            (&[][..], "user_patch_conflict", 1),
+            (
+                &["--allow-patch-conflicts"][..],
+                "redirect_cargo_dep_overridden",
+                0,
+            ),
+        ] {
+            let mut args = vec!["get", UUID_H, "--mode", "hosted", "--json", "--yes"];
+            args.extend(flags);
+            args.extend(api);
+            let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+            assert_eq!(code, exit, "{table} {flags:?}: {stdout}\n{stderr}");
+            let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+            if flags.is_empty() {
+                assert_eq!(env["error"]["code"], want, "{table}: {stdout}");
+            } else {
+                assert_eq!(
+                    warning_codes(&env),
+                    ["user_patch_override", want],
+                    "{table}: {stdout}"
+                );
+                assert_eq!(hosted_pinned(&env), 0, "{table}: {stdout}");
+                assert_eq!(env["summary"]["applied"], 0, "{table}: {stdout}");
+            }
+            assert_eq!(project_snapshot(&proj), before, "{table}: {stdout}");
+        }
+        if target == config {
+            std::fs::remove_file(&config).unwrap();
+        } else {
+            std::fs::write(&target, &manifest).unwrap();
+        }
     }
-    std::fs::write(proj.join("Cargo.toml"), &manifest).unwrap();
-
-    // The same override in the project's cargo config, under the index-URL
-    // spelling (cargo merges `[patch]` from the config chain): the manifest
-    // says nothing, and the redirect is still refused over the override
-    // rather than for the missing lock.
-    let config = format!(
-        "[patch.\"https://github.com/rust-lang/crates.io-index\"]\n\
-         {DEP} = {{ path = \"local-dep\" }}\n"
-    );
-    std::fs::create_dir_all(proj.join(".cargo")).unwrap();
-    std::fs::write(proj.join(".cargo/config.toml"), &config).unwrap();
-    let mut args = vec![
-        "get",
-        UUID_H,
-        "--mode",
-        "hosted",
-        "--json",
-        "--yes",
-        "--allow-patch-conflicts",
-    ];
-    args.extend(api);
-    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
-    assert!(
-        stdout.contains("redirect_cargo_dep_overridden")
-            && !stdout.contains("redirect_cargo_no_lockfile"),
-        "get over a config override (exit {code}): {stdout}\n{stderr}"
-    );
-    assert_eq!(code, 0, "{stdout}\n{stderr}");
-    assert_eq!(read(&proj, "Cargo.toml"), manifest, "{stdout}");
-    assert_eq!(read(&proj, ".cargo/config.toml"), config, "{stdout}");
     std::fs::remove_dir_all(proj.join(".cargo")).unwrap();
     std::fs::remove_dir_all(proj.join("local-dep")).unwrap();
 
@@ -1770,6 +1813,83 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
         "locked: {stdout}"
     );
     assert_eq!(batch_requests_naming(&server, DEP).await.len(), 1);
+}
+
+/// A missing Cargo lock does not explain the empty npm install beside it.
+#[tokio::test]
+async fn lockless_empty_cache_keeps_the_install_hint_for_other_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    for mixed in [false, true] {
+        if mixed {
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"dependencies":{"example":"1"}}"#,
+            )
+            .unwrap();
+        }
+        for (lock, advice) in [
+            (None, "cargo generate-lockfile"),
+            (Some("version = 4\n"), "repair Cargo.lock"),
+        ] {
+            if let Some(text) = lock {
+                std::fs::write(root.join("Cargo.lock"), text).unwrap();
+            }
+            let (code, out, err) = run_socket(
+                root,
+                &[
+                    "scan",
+                    "--mode",
+                    "hosted",
+                    "--yes",
+                    "--api-url",
+                    &server.uri(),
+                    "--org",
+                    ORG,
+                    "--api-token",
+                    "fake",
+                ],
+                &home,
+            );
+            assert_eq!(code, 0, "{out}\n{err}");
+            let said = format!("{out}\n{err}");
+            assert!(said.contains(advice), "{said}");
+            assert_eq!(said.contains("install first"), mixed, "{said}");
+        }
+        std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+    }
+}
+
+/// A manifest record still reaches the backend without a cached crate.
+#[test]
+fn lockless_vendor_refuses_an_uncached_crate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("cargo-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let purl = "pkg:cargo/cfg-if@1.0.4";
+    stage_patch(root, purl, b"before", b"after");
+    let (code, out, err) = run_socket(root, &["vendor", "--json", "--offline"], &home);
+    assert_eq!(code, 1, "{out}\n{err}");
+    let env: serde_json::Value = serde_json::from_str(&out).expect("json envelope");
+    let event = &env["events"][0];
+    assert_eq!(event["purl"], purl, "{out}");
+    assert_eq!(event["action"], "failed", "{out}");
+    assert_eq!(event["errorCode"], "cargo_no_lockfile", "{out}");
+    assert!(!vendor_ledger_claims(root, purl));
 }
 
 // ── #2577: wiring a project already has keeps working without a lock ────────
@@ -1839,6 +1959,21 @@ async fn existing_wiring_survives_a_missing_lock() {
     );
     same("second scan", &stdout);
 
+    // Restoring the original manifest left the ledger and copy behind
+    // without any corresponding patch entry. Do not silently rewire it.
+    std::fs::write(proj.join("Cargo.toml"), &pristine["Cargo.toml"]).unwrap();
+    let before = project_snapshot(&proj);
+    let requests = batch_requests_naming(&server, DEP).await.len();
+    let (code, stdout, stderr) = scan("vendored");
+    assert_eq!(code, 0, "unwired ledger entry: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("no matching") && stdout.contains("cargo_no_lockfile"),
+        "{stdout}"
+    );
+    assert_eq!(batch_requests_naming(&server, DEP).await.len(), requests);
+    assert_eq!(project_snapshot(&proj), before);
+    std::fs::write(proj.join("Cargo.toml"), &vendored["Cargo.toml"]).unwrap();
+
     for args in [
         vec!["vendor", "--json", "--offline"],
         vec!["vendor", "--check", "--json"],
@@ -1899,6 +2034,11 @@ async fn existing_wiring_survives_a_missing_lock() {
         warning_codes(&env).iter().any(|c| c == "cargo_no_lockfile"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains("existing hosted pins were not checked"),
+        "{stdout}"
+    );
+    assert_eq!(hosted_pinned(&env), 0, "{stdout}");
     assert_eq!(
         (read(&proj, "Cargo.toml"), read(&proj, ".cargo/config.toml")),
         pinned,
@@ -1912,6 +2052,7 @@ async fn existing_wiring_survives_a_missing_lock() {
     let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
     assert_eq!(code, 0, "get, pinned, no lock: {stdout}\n{stderr}");
     let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+    assert_eq!(hosted_pinned(&env), 0, "{stdout}");
     assert_eq!(
         warning_codes(&env),
         vec!["redirect_cargo_no_lockfile".to_string()],

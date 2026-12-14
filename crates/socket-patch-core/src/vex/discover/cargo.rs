@@ -3846,10 +3846,9 @@ mod tests {
                 vec![DIAG_REF_UNATTRIBUTABLE],
                 "{with_lock}"
             );
-            // With NO lock the pin is `rewrite_cargo`'s own `LockCommit::Absent`
-            // output (a library that gitignores Cargo.lock): live wiring for a
-            // ledger record whose version satisfies the requirement. A lock
-            // resolving crates.io positively says otherwise.
+            // An existing pin outlives a missing lock when the ledger
+            // version satisfies the declaration. A lock that resolves
+            // the crate through crates.io contradicts that pin.
             assert_eq!(
                 out.hosted_claim("pkg:cargo/serde@1.0.1", UUID_A),
                 Some(!with_lock),
