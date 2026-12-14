@@ -323,6 +323,35 @@ fn repair_copies_legacy_blobs_into_the_cache() {
     assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
 }
 
+#[test]
+fn repair_recovers_a_corrupt_original_and_still_reports_the_missing_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(tmp.path());
+    let original = git_sha256(MM_BEFORE);
+    stage_blob(tmp.path(), &original, MM_LOCAL);
+    write_legacy_blob(tmp.path(), &original, MM_BEFORE);
+    let cached = tmp.path().join(".socket/blobs").join(&original);
+
+    for dry_run in [true, false] {
+        let mut args = vec!["repair", "--offline", "--json"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (code, stdout, stderr) = run_with_env(tmp.path(), &args, &[]);
+        assert_eq!(code, 1, "{stdout}\n{stderr}");
+        let envelope = parse_json_envelope(&stdout);
+        let failures: Vec<_> = events(&envelope)
+            .iter()
+            .filter(|event| event["action"] == "failed")
+            .collect();
+        assert_eq!(failures.len(), 1, "{stdout}");
+        assert_eq!(failures[0]["errorCode"], "offline_missing_sources");
+        assert_eq!(failures[0]["details"]["hash"], git_sha256(MM_AFTER));
+        let expected = if dry_run { MM_LOCAL } else { MM_BEFORE };
+        assert_eq!(std::fs::read(&cached).unwrap(), expected);
+    }
+}
+
 /// The second patch for [`PURL`]: what a newer patch writes over the
 /// first one's output.
 const NEWER: &[u8] = b"patched content, second patch\n";

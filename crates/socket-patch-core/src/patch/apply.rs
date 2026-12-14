@@ -696,12 +696,47 @@ pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
+    VariantSelector::default().select(pkg_path, variants).await
+}
+
+/// Select records for several releases in one read-only pass. This can
+/// reuse complete site-packages listings, so start a new pass after any
+/// change to the installed tree.
+#[derive(Default)]
+pub struct VariantSelector {
+    listings: crate::patch::conda_copy::MetadataListings,
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants`] within this pass.
+    pub async fn select(
+        &mut self,
+        pkg_path: &Path,
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        let matched = matching_variants(&mut self.listings, pkg_path, variants).await;
+        own_platform_alone(pkg_path, variants, matched).await
+    }
+}
+
+/// Match the files in one copy before choosing its preferred platform.
+async fn matching_variants(
+    listings: &mut crate::patch::conda_copy::MetadataListings,
+    pkg_path: &Path,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         let release = variants.iter().map(|(key, _)| *key);
-        if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
-            .await
-            .is_some()
+        if crate::patch::pypi_wheel::anothers_record_in(
+            Some(listings),
+            pkg_path,
+            key,
+            release,
+            files,
+        )
+        .await
+        .is_some()
         {
             continue;
         }
@@ -715,7 +750,7 @@ pub async fn select_installed_variants(
             matched.push(idx);
         }
     }
-    own_platform_alone(pkg_path, variants, matched).await
+    matched
 }
 
 /// Of the variants `matched` to the gem copy at `pkg_path`, the one written
@@ -757,22 +792,46 @@ pub async fn select_installed_variants_any(
     pkg_paths: &[std::path::PathBuf],
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
-    use crate::crawlers::types::Ecosystem;
-    // Gem and PyPI copies are selected one by one: a gem's takes its own
-    // platform's record alone, and a PyPI copy is asked which artifact of
-    // the release it came from.
-    if variants.iter().any(|(key, _)| {
-        matches!(
-            Ecosystem::from_purl(key),
-            Some(Ecosystem::Gem | Ecosystem::Pypi)
-        )
-    }) {
-        let mut matched = std::collections::BTreeSet::new();
-        for pkg_path in pkg_paths {
-            matched.extend(select_installed_variants(pkg_path, variants).await);
+    VariantSelector::default()
+        .select_any(pkg_paths, variants)
+        .await
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants_any`] within this pass.
+    pub async fn select_any(
+        &mut self,
+        pkg_paths: &[PathBuf],
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        use crate::crawlers::types::Ecosystem;
+        // Gem and PyPI copies are selected one by one: a gem's takes its own
+        // platform's record alone, and a PyPI copy is asked which artifact of
+        // the release it came from.
+        if variants.iter().any(|(key, _)| {
+            matches!(
+                Ecosystem::from_purl(key),
+                Some(Ecosystem::Gem | Ecosystem::Pypi)
+            )
+        }) {
+            if let [path] = pkg_paths {
+                return self.select(path, variants).await;
+            }
+            let mut matched = std::collections::BTreeSet::new();
+            for pkg_path in pkg_paths {
+                matched.extend(self.select(pkg_path, variants).await);
+            }
+            return matched.into_iter().collect();
         }
-        return matched.into_iter().collect();
+        matching_variants_any_copy(pkg_paths, variants).await
     }
+}
+
+/// For variants without per-copy selection rules, the first matching copy is enough.
+async fn matching_variants_any_copy(
+    pkg_paths: &[PathBuf],
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         for pkg_path in pkg_paths {

@@ -13,7 +13,7 @@ use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::operations::{read_manifest, write_manifest};
 use socket_patch_core::manifest::records::{build_patch_record, files_for_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{is_valid_blob_hash, select_installed_variants_any};
+use socket_patch_core::patch::apply::{is_valid_blob_hash, VariantSelector};
 use socket_patch_core::patch::apply_lock::{LockError, LockGuard};
 use socket_patch_core::utils::concurrent::{api_concurrency_for, ordered_concurrent};
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
@@ -21,7 +21,7 @@ use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::refusals::{
     vendor_refusals, LedgerLoad, RefusalScope, VendorRefusal, VendorRefusals,
 };
-use socket_patch_core::vendor::{load_state, lookup_entry, VendorEntry, VendorState};
+use socket_patch_core::vendor::{entry_lookup, load_state, VendorEntry, VendorState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -555,6 +555,7 @@ pub(crate) async fn filter_to_installed_releases(
         },
     ));
 
+    let mut selector = VariantSelector::default();
     for (base, variants) in multi {
         // Any variant's resolved paths work — they all map to the same
         // installed package directories.
@@ -625,7 +626,7 @@ pub(crate) async fn filter_to_installed_releases(
         // Keep every variant present on disk. PyPI/RubyGems install one
         // distribution per env (≤1 match); Maven classifier jars coexist
         // so several may match.
-        let matched = select_installed_variants_any(&pkg_paths, &refs).await;
+        let matched = selector.select_any(&pkg_paths, &refs).await;
         if matched.is_empty() {
             // Installed, but no variant matches the on-disk bytes. Fall
             // back to broad rather than silently dropping a package the
@@ -2000,9 +2001,9 @@ pub(crate) async fn warn_on_vendored_uuid_drift(
     if vendor_state.entries.is_empty() {
         return;
     }
+    let lookup = entry_lookup(&vendor_state.entries);
     for (purl, uuid) in recorded {
-        let entry = lookup_entry(&vendor_state.entries, purl);
-        if let Some(entry) = entry.filter(|e| &e.uuid != uuid) {
+        if let Some(entry) = lookup(purl).filter(|e| &e.uuid != uuid) {
             let w = format!(
                 "{purl} is vendored at patch {} but the manifest now records {uuid}; \
                  run `socket-patch vendor` to refresh the committed artifact",
