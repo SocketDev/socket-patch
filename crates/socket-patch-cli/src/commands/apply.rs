@@ -4355,7 +4355,7 @@ async fn apply_patches_inner(
         }
     }
 
-    if !args.common.offline && partitioned.contains_key(&Ecosystem::Gem) {
+    let original_failures = if !args.common.offline && partitioned.contains_key(&Ecosystem::Gem) {
         let mut originals = HashSet::new();
         for (base, variants) in &variant_qualified_groups {
             if variants.len() < 2
@@ -4395,8 +4395,10 @@ async fn apply_patches_inner(
         }
         staged
             .stage_gem_originals(&args.common, client, originals)
-            .await?;
-    }
+            .await?
+    } else {
+        HashMap::new()
+    };
 
     // Apply patches
     let sources = staged.as_patch_sources();
@@ -4786,7 +4788,8 @@ async fn apply_patches_inner(
                                 Some((key.as_str(), &record.files))
                             }),
                         )
-                        .await;
+                        .await
+                        .map(|record| record.with_original_failures(&original_failures));
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),

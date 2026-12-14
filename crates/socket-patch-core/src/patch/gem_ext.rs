@@ -7110,30 +7110,7 @@ impl OwnBuildApply<'_> {
         }
         let mut applied = self.plain(files, self.dry_run || protected).await;
         if let Some(ruby) = self.ruby_record.filter(|_| protected) {
-            let reason = if ruby.ambiguous {
-                Some("The source records do not identify one set of installed changes")
-            } else if !ruby
-                .missing_before_blobs(
-                    self.pkg_path,
-                    self.package_key,
-                    files,
-                    self.sources.blobs_path,
-                    UndoFor::Apply,
-                )
-                .await
-                .is_empty()
-            {
-                Some("An original blob needed to undo the source build is missing. Run `socket-patch apply` online or use `socket-patch repair`")
-            } else if applied.result.success {
-                Some("The source patch's build could not be undone safely")
-            } else {
-                None
-            };
-            if let Some(why) = reason {
-                let name = gem_name_of(&copy.full_name);
-                let detail = format!(
-                    "{why}. Save any local changes before reinstalling with `bundle pristine {name}` or `gem pristine {name}`"
-                );
+            if let Some(detail) = self.undo_refusal(ruby, files, applied.result.success).await {
                 if let Some(error) = applied.result.error.as_mut() {
                     error.push_str(". ");
                     error.push_str(&detail);
@@ -7187,6 +7164,60 @@ impl OwnBuildApply<'_> {
         applied
     }
 
+    /// Explain a source build kept in place. Reinstalling the gem cannot
+    /// repair a damaged cache entry or a failed download.
+    async fn undo_refusal(
+        &self,
+        ruby: RubyRecord<'_>,
+        files: &HashMap<String, PatchFileInfo>,
+        otherwise_applies: bool,
+    ) -> Option<String> {
+        let reinstall = |why: &str| {
+            let name = gem_name_of(&self.copy.full_name);
+            format!(
+                "{why}. Save any local changes before reinstalling with `bundle pristine {name}` or `gem pristine {name}`"
+            )
+        };
+        if ruby.ambiguous {
+            return Some(reinstall(
+                "The source records do not identify one set of installed changes",
+            ));
+        }
+        let blobs = self.sources.blobs_path;
+        let mut needed = ruby
+            .missing_before_blobs(
+                self.pkg_path,
+                self.package_key,
+                files,
+                blobs,
+                UndoFor::Apply,
+            )
+            .await;
+        needed.sort_unstable();
+        if let Some(failures) = ruby.original_failures {
+            for hash in &needed {
+                if let Some(reason) = failures.get(hash) {
+                    return Some(format!(
+                        "The original blob {hash} {reason}. Use `socket-patch repair` for damaged cached blobs"
+                    ));
+                }
+            }
+        }
+        for hash in &needed {
+            if tokio::fs::symlink_metadata(blobs.join(hash)).await.is_ok() {
+                return Some(format!(
+                    "The original blob {hash} is damaged or unreadable. Run `socket-patch repair`"
+                ));
+            }
+        }
+        if !needed.is_empty() {
+            return Some(reinstall(
+                "An original blob needed to undo the source build is missing. Run `socket-patch apply` online. For damaged cached blobs use `socket-patch repair`",
+            ));
+        }
+        otherwise_applies.then(|| reinstall("The source patch's build could not be undone safely"))
+    }
+
     /// The first step of [`Self::apply`] on a copy that holds a build made
     /// for the ruby gem's record: undo that record there, when the record
     /// `files` then applies. Return the completed result, or `None` when
@@ -7204,7 +7235,12 @@ impl OwnBuildApply<'_> {
         )
         .await?;
         if !self.every_blob_is_whole(files).await {
-            return None;
+            return Some(refusal(
+                self.package_key,
+                self.pkg_path,
+                UNSUPPORTED_CODE,
+                "A patched blob for the platform gem is missing or damaged. Run `socket-patch repair`".to_owned(),
+            ));
         }
         let mut rest = files.clone();
         rest.retain(|key, _| !undo.rewritten.contains(key));
@@ -7265,6 +7301,7 @@ impl OwnBuildApply<'_> {
 pub struct RubyRecord<'a> {
     pub key: &'a str,
     pub files: &'a HashMap<String, PatchFileInfo>,
+    original_failures: Option<&'a HashMap<String, &'static str>>,
     // The marker identifies the build, but no one record accounts for
     // all its installed changes. Select the platform and keep the build.
     ambiguous: bool,
@@ -7275,6 +7312,7 @@ impl<'a> RubyRecord<'a> {
         Self {
             key,
             files,
+            original_failures: None,
             ambiguous: false,
         }
     }
@@ -7399,7 +7437,15 @@ impl<'a> RubyRecord<'a> {
         Some(record)
     }
 
+    /// Pass along the CLI's per-hash staging failures. Only the affected
+    /// copy needs to report one, and only if it still needs that original.
+    pub fn with_original_failures(mut self, failures: &'a HashMap<String, &'static str>) -> Self {
+        self.original_failures = Some(failures);
+        self
+    }
+
     /// Missing originals that undoing this particular build will read.
+    /// Apply can also replace a damaged original in its temporary overlay.
     /// Original files, added inputs and identical shared fixes need no blob.
     pub async fn missing_before_blobs(
         self,
@@ -7427,11 +7473,14 @@ impl<'a> RubyRecord<'a> {
                 continue;
             }
             let probe = verify_file_rollback(pkg_path, file, entry, blobs_path).await;
-            if probe.status == VerifyRollbackStatus::MissingBlob
-                && probe
-                    .current_hash
-                    .as_deref()
-                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&entry.after_hash))
+            if probe
+                .current_hash
+                .as_deref()
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&entry.after_hash))
+                && (probe.status == VerifyRollbackStatus::MissingBlob
+                    || (toward == UndoFor::Apply
+                        && probe.status == VerifyRollbackStatus::Ready
+                        && !blob_is_whole(blobs_path, &entry.before_hash).await))
             {
                 hashes.push(entry.before_hash.clone());
             }
@@ -12431,6 +12480,49 @@ mod tests {
         let again = apply_beside(&copy, &record, Some(&ruby), &blobs, false).await;
         assert!(again.result.success, "{:?}", again.result.error);
         assert!(again.result.files_patched.is_empty());
+    }
+
+    #[tokio::test]
+    async fn damaged_blobs_keep_the_source_build_and_call_for_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (own, _) = own_build_record(&blobs);
+        let mut ruby = ruby_build_record(&blobs);
+        let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        let original = ruby_only_file(&copy, &blobs, true);
+        let before = original.before_hash.clone();
+        ruby.insert("lib/a.rb".to_owned(), original);
+        let source = RubyRecord::new(RUBY_PURL, &ruby);
+        for (hash, kind) in [
+            (&before, "original blob"),
+            (&own[GRAFTED].after_hash, "platform"),
+        ] {
+            let path = blobs.join(hash);
+            let good = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"damaged").unwrap();
+            let needed = source
+                .missing_before_blobs(&copy.gem_dir, OWN_PURL, &own, &blobs, UndoFor::Apply)
+                .await;
+            if hash == &before {
+                assert_eq!(needed, [before.clone()]);
+            } else {
+                assert!(needed.is_empty());
+            }
+            for dry_run in [true, false] {
+                let applied = apply_beside(&copy, &own, Some(&ruby), &blobs, dry_run).await;
+                assert!(!applied.result.success);
+                let error = applied.result.error.unwrap();
+                assert!(error.contains(kind), "{error}");
+                assert!(error.contains("socket-patch repair"), "{error}");
+                assert!(!error.contains("pristine"), "{error}");
+                assert_build_kept(&copy);
+                assert_eq!(
+                    std::fs::read(copy.gem_dir.join("lib/a.rb")).unwrap(),
+                    b"rb, patched"
+                );
+            }
+            std::fs::write(path, good).unwrap();
+        }
     }
 
     /// Nothing is undone unless the build is the ruby gem's record's and

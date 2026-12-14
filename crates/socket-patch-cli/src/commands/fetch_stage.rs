@@ -52,14 +52,15 @@ impl StagedSources {
 
     /// A platform patch can also undo a source build. Keep its original
     /// blobs in the same temporary overlay as downloads for ordinary apply.
+    /// Only copies that still need a failed hash report the failure.
     pub(crate) async fn stage_gem_originals(
         &mut self,
         common: &GlobalArgs,
         client: &RunApiClient,
         hashes: HashSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<HashMap<String, &'static str>, String> {
         if hashes.is_empty() || common.offline {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         if !hashes
             .iter()
@@ -71,9 +72,12 @@ impl StagedSources {
             let socket_dir = common.socket_dir();
             // The ordinary patch sources are already staged. If there is
             // nowhere to put optional originals, the affected copy reports
-            // the missing blob at undo time and other patches still run.
+            // the staging failure at undo time and other patches still run.
             let Ok((stage, blobs)) = stage_overlay(&socket_dir).await else {
-                return Ok(());
+                return Ok(hashes
+                    .into_iter()
+                    .map(|hash| (hash, "could not be staged in a temporary directory"))
+                    .collect());
             };
             let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
             if legacy_dir_exists(&legacy_dir).await {
@@ -84,10 +88,30 @@ impl StagedSources {
         }
         let client = common.api_client(client).await;
         let hashes: Vec<_> = hashes.into_iter().collect();
-        // Undo verifies every blob before writing. If a download fails,
-        // the affected copy keeps its build and reports the refusal.
-        fetch_blobs_replacing(&hashes, &self.blobs, client, None).await;
-        Ok(())
+        // Replacing a damaged mirror entry by rename leaves its hardlinked
+        // checkout file untouched. Never pass transport errors through to
+        // the user: they can contain a URL, credentials or a response body.
+        let fetched = fetch_blobs_replacing(&hashes, &self.blobs, client, None).await;
+        Ok(fetched
+            .results
+            .into_iter()
+            .filter(|result| !result.success)
+            .map(|result| {
+                let reason = match result.error.as_deref() {
+                    Some("Blob not found on server") => {
+                        "download failed (not found on the patch service)"
+                    }
+                    Some(e) if e.starts_with("Content hash mismatch:") => {
+                        "download failed (content hash mismatch)"
+                    }
+                    Some(e) if e.starts_with("Failed to write blob to disk:") => {
+                        "download failed (could not write the temporary file)"
+                    }
+                    _ => "download failed",
+                };
+                (result.hash, reason)
+            })
+            .collect())
     }
 
     /// Whether the run has no source for the blob `hash`: a write that

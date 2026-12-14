@@ -3169,6 +3169,12 @@ async fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
         "{stdout} {stderr}"
     );
     assert!(stdout.contains("original blob"), "{stdout}");
+    if mock.received_requests().await.unwrap().is_empty() {
+        assert!(stdout.contains("could not be staged"), "{stdout}");
+    } else {
+        assert!(stdout.contains("download failed"), "{stdout}");
+    }
+    assert!(!stdout.contains("apply` online"), "{stdout}");
     assert_tree(&proj.join("vendor"), &built, "the preview changed no files");
 }
 
@@ -3178,7 +3184,7 @@ async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_nee
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    for command in ["apply", "rollback"] {
+    for (command, damaged) in [("apply", false), ("apply", true), ("rollback", false)] {
         let mock = MockServer::start().await;
         let hash = git_sha256(LIB_RB.as_bytes());
         Mock::given(method("GET"))
@@ -3210,7 +3216,11 @@ async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_nee
         manifest["patches"][PURL] = sibling;
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let original = proj.join(".socket/blobs").join(&hash);
-        std::fs::remove_file(&original).unwrap();
+        if damaged {
+            std::fs::write(&original, b"damaged").unwrap();
+        } else {
+            std::fs::remove_file(&original).unwrap();
+        }
         let built = walk_files(&proj.join("vendor"));
         let uri = mock.uri();
         for preview in [true, false] {
@@ -3230,7 +3240,9 @@ async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_nee
                     "preview leaves the source build alone",
                 );
             }
-            if preview || command == "apply" {
+            if damaged {
+                assert_eq!(std::fs::read(&original).unwrap(), b"damaged");
+            } else if preview || command == "apply" {
                 assert!(!original.exists(), "the download is staged");
             }
         }
@@ -3243,6 +3255,71 @@ async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_nee
         assert!(requests
             .iter()
             .all(|r| !r.headers.contains_key("authorization")));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_original_download_preserves_the_gem_and_reports_the_attempt() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (status, cause) in [
+        (404, "not found"),
+        (200, "hash mismatch"),
+        (400, "download failed"),
+    ] {
+        let mock = MockServer::start().await;
+        let uri = mock.uri();
+        let hash = git_sha256(LIB_RB.as_bytes());
+        Mock::given(method("GET"))
+            .and(path(format!("/patch/blob/{hash}")))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string(format!(r#"{{"error":"private-response from {uri}"}}"#)),
+            )
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let extra = [("lib/sp_native.rb", Some(LIB_RB), "# patched\n")];
+        let (_tmp, proj, _gem, ruby, _) =
+            precompiled_copy_under_both_records(&extra, "failed download");
+        let original = proj.join(".socket/blobs").join(&hash);
+        if status == 200 {
+            std::fs::write(&original, b"damaged").unwrap();
+        } else {
+            std::fs::remove_file(&original).unwrap();
+        }
+        let built = walk_files(&proj.join("vendor"));
+        for preview in [true, false] {
+            let mut args = vec!["apply", "--json", "--proxy-url", uri.as_str()];
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_ne!(code, 0, "{stdout} {stderr}");
+            for message in [
+                "original blob",
+                &hash,
+                "download failed",
+                cause,
+                "socket-patch repair",
+            ] {
+                assert!(stdout.contains(message), "{status}: {stdout} {stderr}");
+            }
+            for message in ["apply` online", "pristine", &uri, "private-response"] {
+                assert!(
+                    !stdout.contains(message) && !stderr.contains(message),
+                    "{status}: {stdout} {stderr}"
+                );
+            }
+            if status == 200 {
+                assert_eq!(std::fs::read(&original).unwrap(), b"damaged");
+            } else {
+                assert!(!original.exists());
+            }
+            assert_tree(&proj.join("vendor"), &built, "the build was preserved");
+        }
     }
 }
 
