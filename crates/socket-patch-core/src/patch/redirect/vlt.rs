@@ -19,7 +19,7 @@ use crate::vendor::vlt_lock_text::{
     entry_line_key, entry_text, has_brotli_flag, installs_outside_registry, is_brotli_artifact,
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
     parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
-    split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan,
+    split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan, NODE_FLAG_BROTLI,
 };
 
 /// The ledger kind of a hosted vlt node splice.
@@ -365,6 +365,8 @@ fn instance_line<'a>(lock: &HostedLock<'a>, id: &str, name: &str) -> Option<(usi
 /// parsed lock. Checking the spliced line alone would miss shadowed keys.
 struct PinCheck<'a> {
     dep: &'a DepOverride,
+    name: &'a str,
+    brotli: bool,
     instances: Vec<&'a IndexedNode>,
     sha512: &'a str,
     splices: Vec<Splice>,
@@ -383,7 +385,13 @@ impl<'a> PinCheck<'a> {
     fn matches(&self, nodes: &Map<String, Value>) -> bool {
         self.ids().all(|id| {
             nodes.get(id).and_then(Value::as_array).is_some_and(|t| {
-                t.get(2).and_then(Value::as_str) == Some(self.sha512)
+                // A later key spelled with JSON escapes can shadow even a
+                // well-formed literal line. Check the effective identity and
+                // flags, as well as the artifact, before confirming the pin.
+                matches!(t.first().and_then(Value::as_u64), Some(flags @ 0..=7)
+                    if (flags & NODE_FLAG_BROTLI != 0) == self.brotli)
+                    && t.get(1).and_then(Value::as_str) == Some(self.name)
+                    && t.get(2).and_then(Value::as_str) == Some(self.sha512)
                     && t.get(3).and_then(Value::as_str) == Some(self.dep.artifact_url.as_str())
             })
         })
@@ -488,7 +496,7 @@ fn unsupported_key(id: &str) -> RewriteWarning {
 fn plan_dep<'a>(
     lock: &'a HostedLock<'_>,
     dep: &'a DepOverride,
-    name: &str,
+    name: &'a str,
     result: &mut RewriteResult,
     checks: &mut Vec<PinCheck<'a>>,
 ) {
@@ -596,6 +604,8 @@ fn plan_dep<'a>(
     splices.sort_unstable_by_key(|s| s.line);
     checks.push(PinCheck {
         dep,
+        name,
+        brotli,
         instances: defaults,
         sha512,
         splices,
@@ -1314,6 +1324,41 @@ mod tests {
         assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
+    }
+
+    #[test]
+    fn an_effective_vlt_pin_must_match_the_package_and_flags() {
+        let deps = [dep("left-pad", "1.3.0", Some(SHA))];
+        let pinned = format!(r#""{ID}": [0,"left-pad","{SHA}","{URL}"]"#);
+        for first in [registry_entry(), pinned] {
+            for damaged in [
+                r#"false,"left-pad""#,
+                r#"8,"left-pad""#,
+                r#"4,"left-pad""#,
+                r#"0,"other""#,
+                "0,null",
+            ] {
+                let shadow = format!(r#""~npm~left\u002dpad@1.3.0": [{damaged},"{SHA}","{URL}"]"#);
+                let result = rewrite(&lock_with(&[&first, &shadow]), &deps);
+                assert_eq!(
+                    codes(&result),
+                    ["redirect_vlt_unsupported_lock_key"],
+                    "{damaged}"
+                );
+                assert!(result.files.is_empty() && result.edits.is_empty());
+                assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+                assert!(result.confirmed_vlt_uuids.is_empty());
+            }
+        }
+        // JSON string escapes and valid optional/dev flags do not change
+        // the requested package or its compression format.
+        let valid = lock_with(&[
+            &format!(r#""{ID}": [0,"left-pad","{SHA}","{URL}"]"#),
+            &format!(r#""~npm~left\u002dpad@1.3.0": [3,"left\u002dpad","{SHA}","{URL}"]"#),
+        ]);
+        let result = rewrite(&valid, &deps);
+        assert!(result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.warnings.is_empty() && result.files.is_empty() && result.edits.is_empty());
     }
 
     #[test]
