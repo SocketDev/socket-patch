@@ -468,7 +468,7 @@ impl NpmLockBackend for PnpmBackend {
         };
         // Read before the lock is edited: the tarball this run replaces.
         let leaf = tgz_rel_leaf(ctx.name, ctx.version);
-        let replaced = overridden_tarball_uuid(lock.lines(), &effective_key, &leaf);
+        let replaced = lock.overridden_tarball_uuid(effective_key, &leaf);
         let (lock_changed, lock_warning) = lock
             .edit(&ctx, &mut wiring, directory_spec.as_deref(), &overrides)
             .map_err(|e| format!("{PNPM_LOCK} surgery failed: {e}"))?;
@@ -503,7 +503,7 @@ impl NpmLockBackend for PnpmBackend {
         // manifest is read then.
         let (root_moved, members) = match to.replaces_a_patch() {
             true => {
-                let importers = importers_of(Some(lock.lines()), dialect, ctx.name);
+                let importers = lock.importers_of(ctx.name);
                 (
                     move_saved_lines(&mut pkg, ".", &to),
                     move_member_saved_lines(project_root, &importers, &to).await?,
@@ -664,6 +664,42 @@ enum ProjectLock {
 }
 
 impl ProjectLock {
+    /// [`overridden_tarball_uuid`] for this lock: the `overrides:` section
+    /// of a line-based lock, the graph's override settings of a v13 one.
+    fn overridden_tarball_uuid(&self, key: &str, leaf: &str) -> Option<String> {
+        match self {
+            Self::V9(lines) => overridden_tarball_uuid(lines, key, leaf),
+            Self::Legacy(lock) => overridden_tarball_uuid(&lock.lines, key, leaf),
+            Self::V13(graph) => graph
+                .overrides()
+                .find(|(entry, _)| *entry == key)
+                .and_then(|(_, value)| parse_vendor_path(value))
+                .filter(|parts| parts.eco == "npm" && parts.leaf == leaf)
+                .map(|parts| parts.uuid),
+        }
+    }
+
+    /// [`importers_of`] for this lock: a v13 graph lists each project's
+    /// declarations by group.
+    fn importers_of(&self, name: &str) -> Vec<String> {
+        match self {
+            Self::V9(lines) => importers_of(Some(lines), PnpmDialect::Modern, name),
+            Self::Legacy(_) => importers_of(None, PnpmDialect::Legacy, name),
+            Self::V13(graph) => {
+                let mut importers = vec![".".to_string()];
+                for (project, importer) in graph.declarations() {
+                    let declares = MANIFEST_DEP_MAPS
+                        .iter()
+                        .any(|group| !importer[*group][name].is_null());
+                    if project != "." && declares && !importers.iter().any(|have| have == project) {
+                        importers.push(project.to_string());
+                    }
+                }
+                importers
+            }
+        }
+    }
+
     fn render(&self) -> String {
         match self {
             Self::V13(graph) => graph.render(),
@@ -5116,7 +5152,7 @@ fn set_dependency(doc: &mut Value, map: &str, dep: &str, value: &str) {
 fn importers_of(lines: Option<&[String]>, dialect: PnpmDialect, name: &str) -> Vec<String> {
     let mut importers = vec![".".to_string()];
     let section = lines
-        .filter(|_| dialect == PnpmDialect::V9)
+        .filter(|_| dialect != PnpmDialect::Legacy)
         .and_then(|lines| Some((lines, section_bounds(lines, "importers")?)));
     if let Some((lines, (start, end))) = section {
         let mut i = start + 1;
@@ -5260,7 +5296,7 @@ impl PnpmDialect {
         dep: &str,
     ) -> Option<Option<String>> {
         let recorded = match self {
-            Self::V9 => {
+            Self::Modern => {
                 let key = format!("{importer}|{dep}");
                 entry
                     .wiring
