@@ -430,7 +430,14 @@ fn parse_package_json_identity(content: &str) -> std::io::Result<Option<(String,
     // npm and Node both tolerate a leading UTF-8 BOM in package.json
     // (Windows-authored packages ship them), but serde_json rejects it —
     // a BOM'd install would be invisible to scan and unpatchable.
-    let pkg: PackageJsonPartial = serde_json::from_str(crate::formats::text::strip_bom(content))?;
+    let pkg: PackageJsonPartial =
+        match serde_json::from_str(crate::formats::text::strip_bom(content)) {
+            Ok(pkg) => pkg,
+            // Only an unfinished document could become valid by appending
+            // more bytes. A bad identity or syntax is a complete miss.
+            Err(e) if e.is_eof() => return Err(e.into()),
+            Err(_) => return Ok(None),
+        };
     Ok(pkg
         .name
         .zip(pkg.version)
@@ -3249,12 +3256,12 @@ impl ProbeFilter {
     }
 }
 
-/// An absent optional file or directory is a normal miss. Other failures
-/// leave the walk incomplete even if every directory listing succeeded.
+/// An absent optional path or a non-directory along it is a normal miss.
+/// Other failures leave the walk incomplete even if every listing succeeded.
 fn resolver_probe<T>(result: std::io::Result<T>, incomplete: &AtomicBool) -> Option<T> {
     result
         .inspect_err(|e| {
-            if !not_there(e) {
+            if !not_there(e) && e.kind() != std::io::ErrorKind::NotADirectory {
                 incomplete.store(true, Ordering::Relaxed);
             }
         })
@@ -4004,8 +4011,9 @@ impl NpmCrawler {
             // Store and importer visits have different link policies, so
             // retain both modes; each resolution pass gets its own set.
             level.retain(|(path, store_entry)| {
-                let canonical = resolver_probe(std::fs::canonicalize(path), &incomplete)
-                    .unwrap_or_else(|| path.clone());
+                // A missing dedup key loses no read. The visit itself
+                // records any actual listing or package failure.
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
                 visited.insert((canonical, *store_entry))
             });
             let mut visits: Vec<ResolverVisit> = par_map(level, |(nm_path, store_entry)| {
@@ -6375,7 +6383,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_manifest_parse_keeps_the_retry_but_missing_fields_are_still_a_miss() {
+    fn a_truncated_manifest_retries_but_an_invalid_identity_is_a_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let nm = tmp.path().join("node_modules");
         std::fs::create_dir_all(nm.join("widget")).unwrap();
@@ -6384,10 +6392,30 @@ mod tests {
             NpmCrawler::visit_resolver_dir(nm.clone(), false, &[target_of("widget", "1.0.0")])
                 .incomplete
         };
-        std::fs::write(&manifest, r#"{"name":"widget"}"#).unwrap();
-        assert!(!incomplete());
-        std::fs::write(&manifest, r#"{"name":"widget","#).unwrap();
-        assert!(incomplete(), "the file was cut off during a rewrite");
+        for invalid in [
+            r#"{"name":"widget"}"#,
+            r#"{"name":"widget","version":1}"#,
+            r#"{"name":"widget","name":"widget","version":"1.0.0"}"#,
+            "not json",
+        ] {
+            std::fs::write(&manifest, invalid).unwrap();
+            assert!(!incomplete(), "invalid identity: {invalid}");
+        }
+        for partial in ["", r#"{"name":"widget","#] {
+            std::fs::write(&manifest, partial).unwrap();
+            assert!(incomplete(), "document cut off during a rewrite: {partial}");
+        }
+    }
+
+    #[test]
+    fn a_regular_file_in_place_of_a_package_is_a_complete_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        std::fs::create_dir(&nm).unwrap();
+        std::fs::write(nm.join("widget"), b"not a directory").unwrap();
+        let visit = NpmCrawler::visit_resolver_dir(nm, false, &[target_of("widget", "1.0.0")]);
+        assert!(visit.matched.is_empty());
+        assert!(!visit.incomplete);
     }
 
     #[test]
