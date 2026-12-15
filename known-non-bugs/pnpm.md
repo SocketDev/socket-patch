@@ -129,3 +129,4 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - `rush purge` in a Rush subspace repo can leave `common/temp/<subspace>/node_modules` in place, so a warm `rush install` after a hosted scan keeps upstream bytes in that subspace (pnpm 10.34.10); a fresh checkout installs the patched bytes. Rush behavior, not socket-patch (2026-12-14).
 - `vex` in a Rush repo (no root package.json) refuses with `product_undetected` and names `--product`; documented detection, remedy works (2026-12-14).
 - Code check (2026-12-14): vendored only carries an `onlyBuiltDependencies` entry the user already has; neither mode writes or suggests it unprompted, so pnpm 13's removal of the setting doesn't bite through socket-patch.
+- Vendored `--revert` over a Prettier-formatted lock writes the restored entry in pnpm's one-line spelling; it installs fine and pnpm writes that spelling itself (cosmetic, run 69).
