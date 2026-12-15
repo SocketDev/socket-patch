@@ -83,3 +83,6 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - Mixing mocks: re-sourcing an env that points `SOCKET_PATCH_SERVER_URL` at another port makes `rollback` say "No patches in this project" for a hosted pin on the first port (expected; 2026-12-07).
 - 2026-12-13: hosted refuses a legacy npm name containing `!` (e.g. `pad!x`) with "not a plain npm name" and leaves it unpatched; deliberate fail-closed refusal (vendored and agent patch it).
 - 2026-12-13: `socket-patch setup` exits with "removed in v5.0"; documented.
+- 2026-12-15: hosted + optionalDependency: a plain `vlt install` / `--frozen-lockfile` keeps the pristine optional copy (1.3.8 and 1.10.0). The scan warning says so and names `vlt ci`, which works; vex refuses the pristine copy. Documented.
+- 2026-12-15: a `vlt-lock.json` outside vlt's one-node-per-line layout (Prettier, minified) is refused, as documented (CLI_CONTRACT `redirect_vlt_lock_unsupported`). Only the remedy text is wrong: #2889.
+- 2026-12-15: an idempotent hosted re-scan prints "Patched N packages / Saved about …" while it changes nothing (cosmetic; lock and store untouched).
