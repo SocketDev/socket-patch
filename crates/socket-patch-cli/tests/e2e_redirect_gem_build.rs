@@ -8805,6 +8805,19 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         assert_eq!(code, 0, "{what}: {env}\n{stderr}");
         env
     };
+    // Whichever project is scanned first: the nested one leaves both
+    // gems to the root before the root Gemfile names a patch source.
+    let nested_env = scan(&nested, "nested scan before the root's");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        LOADS_ROOT,
+        "a nested scan before the root's adds no line: {nested_env}"
+    );
+    assert_eq!(
+        warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem").len(),
+        2,
+        "{nested_env}"
+    );
     let env = scan(&mono, "root scan");
     let root_gemfile = std::fs::read_to_string(mono.join("Gemfile")).unwrap();
     let vuln_url = format!("{api}/patch-registry/gem/{TOKEN}/{VULN_GEN2}/");
