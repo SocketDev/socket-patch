@@ -158,6 +158,10 @@ pub(crate) async fn inherited_source_keys_traced(
         )],
         ..NugetConfig::default()
     }));
+    // The real parents: the default `--cwd .` has one lexical parent, the
+    // empty path, which names the project's own config and never a
+    // parent's (#2859).
+    let project_root = &crate::utils::relpath::absolute_lexically(project_root);
     let bound = crate::utils::repo_root::ReadBoundary::upward(
         crate::utils::repo_root::ReadScope::Workspace,
         project_root,
@@ -632,6 +636,39 @@ mod tests {
         assert!(got.mapped);
         assert_eq!(got.keys, ["nuget.org", "corp"]);
         assert_eq!(got.outside, None);
+    }
+
+    /// #2859: a relative project root still inherits from its real
+    /// parents. The default `--cwd .` has one lexical parent, the empty
+    /// path, so the project's own config was read as a parent's and the
+    /// real parents were never reached.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn inherited_sources_are_read_above_a_relative_root() {
+        use super::inherited_source_keys;
+        let source = |key: &str| {
+            format!(
+                "<configuration><packageSources><add key=\"{key}\" value=\"https://{key}/\" /></packageSources></configuration>"
+            )
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let project = repo.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("nuget.config"), source("team")).unwrap();
+        // The project's own config is not one it inherits.
+        std::fs::write(project.join("nuget.config"), source("own")).unwrap();
+        let absolute = inherited_source_keys(&project).await;
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&project).unwrap();
+        let dot = inherited_source_keys(std::path::Path::new(".")).await;
+        std::env::set_current_dir(&repo).unwrap();
+        let named = inherited_source_keys(std::path::Path::new("app")).await;
+        std::env::set_current_dir(prev).unwrap();
+        assert_eq!(absolute, ["nuget.org", "team"]);
+        assert_eq!(dot, absolute, "the default `--cwd .`");
+        assert_eq!(named, absolute, "`--cwd app` from the repository root");
     }
 
     /// A parent config above the repository root is never read: its
