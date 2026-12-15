@@ -8955,9 +8955,19 @@ fn plan_gem_redirect(
         ));
     } else {
         // Genuinely undeclared (a transitive dependency): one added line.
+        if decls.non_code_tail {
+            return Err(refuse(
+                "redirect_gem_unrecognized_declaration",
+                format!(
+                    "an added declaration for {name} at the end of {gemfile_name} would be \
+                     outside Ruby code. Move any `__END__` data to a separate file or close \
+                     the unfinished comment or literal, then retry"
+                ),
+            ));
+        }
         prior_url = None;
         let line = declarations::added_line(name, &dep.version, index_url);
-        gf = declarations::append_line(&gf, &line);
+        gf = declarations::append_line(&gf, &line, &decls);
         gemfile_changed = true;
         staged.edits.push(FileEdit {
             path: gemfile_name.into(),
@@ -25954,6 +25964,44 @@ source = { registry = "https://pypi.org/simple" }
             let (again, relocked, r) = gem_redirect(&out, &locked, gem_override("rack", "2.2.3"));
             assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
             assert_eq!((again, relocked), (out, locked));
+        }
+    }
+
+    #[test]
+    fn gemfile_transitive_line_must_land_in_ruby_code() {
+        let lock = gem_lock_resolving(
+            &[
+                ("rack", "2.2.3", &[]),
+                ("sinatra", "2.1.0", &["rack (~> 2.2)"]),
+            ],
+            &["sinatra"],
+        );
+        let base = "source 'https://rubygems.org'\n\ngem 'sinatra'\n";
+        for tail in [
+            "__END__\nnotes\n",
+            "__END__\r\n",
+            "=begin\nnotes\n",
+            "msg = '",
+        ] {
+            let gemfile = format!("{base}{tail}");
+            let (after, locked, r) = gem_redirect(&gemfile, &lock, gem_override("rack", "2.2.3"));
+            assert_eq!(after, gemfile);
+            assert_eq!(locked, lock);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{tail:?}");
+            assert!(
+                r.warnings
+                    .iter()
+                    .any(|w| w.detail.contains("outside Ruby code")),
+                "{:?}",
+                r.warnings
+            );
+        }
+        for tail in ["=begin\n__END__\n=end\n", "msg = '__END__'\n", "# __END__"] {
+            let gemfile = format!("{base}{tail}");
+            let (after, locked, r) = gem_redirect(&gemfile, &lock, gem_override("rack", "2.2.3"));
+            assert_eq!(warning_codes(&r), ["redirect_gem_no_checksums_section"]);
+            assert!(after.contains("gem \"rack\""), "{tail:?}");
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{locked}");
         }
     }
 
