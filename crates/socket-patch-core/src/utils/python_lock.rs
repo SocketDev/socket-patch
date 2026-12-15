@@ -5,6 +5,8 @@ use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Tab
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::utils::digest::{sha256_hex, sha256_prefixed};
 
+pub(crate) mod pnpm;
+
 #[derive(Clone, Copy, Debug)]
 pub enum ArtifactSource<'a> {
     Url(&'a str),
@@ -1041,6 +1043,9 @@ pub(crate) fn plan_python_lock_rewrite(
     if pep751 && (package.contains_key("vcs") || package.contains_key("directory")) {
         return Ok(None);
     }
+    if pep751 && pnpm::is_pnpm(document) {
+        pnpm::check(document, package, &name, version, artifact)?;
+    }
     // uv 0.2.18–0.2.22 write an entry's `sdist` before its inline
     // `dependencies`, 0.2.23–0.2.34 after them. The rewrite drops the sdist,
     // so the unwind can put it back only where another registry entry shows
@@ -1131,6 +1136,31 @@ pub(crate) struct PythonLockSession {
 }
 
 impl PythonLockSession {
+    pub(crate) fn is_pnpm(&self) -> bool {
+        self.document.as_ref().is_ok_and(|doc| pnpm::is_pnpm(doc))
+    }
+
+    /// Stage the input and wheel as one edit. The regular lock pass
+    /// handles transitives and reports any unsupported or absent wheel.
+    pub(crate) fn rewrite_pnpm_requirement(
+        &mut self,
+        text: &str,
+        name: &str,
+        version: &str,
+        url: &str,
+        location: &str,
+        sha256: &str,
+    ) -> Result<Option<String>, String> {
+        let artifact = ArtifactSource::Url(url);
+        let document = self.document.as_mut().map_err(|error| error.clone())?;
+        let Ok(Some(plan)) = plan_python_lock_rewrite(document, name, version, artifact) else {
+            return Ok(None);
+        };
+        pnpm::change_requirement(document, name, version, Some(location))?;
+        apply_python_lock_plan(document, plan, version, artifact, sha256);
+        Ok(Some(preserve_line_endings(text, document.to_string())))
+    }
+
     pub(crate) fn new(text: &str) -> Self {
         Self {
             document: text
@@ -1238,12 +1268,17 @@ fn apply_python_lock_plan(
         legacy_strings,
         legacy_artifact_tables,
     } = plan;
+    let pnpm = pep751 && pnpm::is_pnpm(document);
     let package = document
         .get_mut(collection)
         .and_then(Item::as_array_of_tables_mut)
         .and_then(|packages| packages.get_mut(index))
         .expect("planned package index exists");
     let location = artifact.location();
+    if pnpm {
+        pnpm::repoint(package, &location, sha256);
+        return;
+    }
     let filename = artifact_filename(&location);
     let wheel = filename.ends_with(".whl");
     for key in ["sdist", "wheel", "wheels", "archive"] {
