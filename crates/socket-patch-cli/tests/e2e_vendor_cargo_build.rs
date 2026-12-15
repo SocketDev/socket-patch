@@ -212,6 +212,7 @@ fn run_socket(cwd: &Path, args: &[&str], cargo_home: &Path) -> (i32, String, Str
     hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Venv]);
     cmd.current_dir(cwd);
     cmd.env("CARGO_HOME", cargo_home);
+    cargo_e2e_matrix::isolate_build_dirs(&mut cmd);
     let _fixture = prebuilt_common::prepare_command(
         &mut cmd,
         cwd,
@@ -933,7 +934,7 @@ fn cargo_vendor_reports_applied_event() {
 /// building the patched crate.
 #[test]
 fn cargo_rollback_after_agent_to_vendored_restores_shared_cache() {
-    agent_to_vendored_rollback_restores_shared_cache(false);
+    agent_to_vendored_rollback_restores_shared_cache(false, false);
 }
 
 /// #336 behind a `cargo vendor` dir: the project crawl then searches only
@@ -941,10 +942,16 @@ fn cargo_rollback_after_agent_to_vendored_restores_shared_cache() {
 /// record, so it must still find and restore the patched cache copy.
 #[test]
 fn cargo_rollback_after_agent_to_vendored_restores_cache_behind_cargo_vendor_dir() {
-    agent_to_vendored_rollback_restores_shared_cache(true);
+    agent_to_vendored_rollback_restores_shared_cache(true, false);
 }
 
-fn agent_to_vendored_rollback_restores_shared_cache(cargo_vendor_dir: bool) {
+#[test]
+fn cargo_rollback_detached_vendor_restores_shared_cache() {
+    agent_to_vendored_rollback_restores_shared_cache(false, true);
+    agent_to_vendored_rollback_restores_shared_cache(true, true);
+}
+
+fn agent_to_vendored_rollback_restores_shared_cache(cargo_vendor_dir: bool, detached: bool) {
     if !cargo_e2e_matrix::cargo_available("e2e_vendor_cargo_build (agent-then-vendor)") {
         return;
     }
@@ -977,15 +984,55 @@ fn agent_to_vendored_rollback_restores_shared_cache(cargo_vendor_dir: bool) {
         "apply must patch the cache copy"
     );
 
-    let (code, stdout, stderr) = run_socket(
-        &proj,
-        &["vendor", "--json", "--offline", "--cwd", cwd],
-        &cargo_home,
-    );
-    assert_eq!(
-        code, 0,
-        "vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    if detached {
+        use socket_patch_core::vendor::{cargo_lock, cargo_manifest, cargo_tag};
+        let rel = format!(".socket/vendor/cargo/{UUID}/{DEP}-{version}");
+        let copy = proj.join(&rel);
+        std::fs::create_dir_all(copy.join("src")).unwrap();
+        for file in ["Cargo.toml", "src/lib.rs"] {
+            std::fs::copy(crate_dir.join(file), copy.join(file)).unwrap();
+        }
+        let lock = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            cargo_tag::tag_copy_manifest(&copy, &version, UUID)
+                .await
+                .unwrap();
+            cargo_manifest::ensure_patch_entry(&proj, DEP, &version, UUID, &rel, &[], false)
+                .await
+                .unwrap();
+            cargo_lock::detach_lock_entry(&proj, DEP, &version, UUID, false)
+                .await
+                .unwrap()
+        });
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(proj.join(".socket/manifest.json")).unwrap())
+                .unwrap();
+        let state = serde_json::json!({
+            "version": 1,
+            "entries": { purl.clone(): {
+                "basePurl": purl, "ecosystem": "cargo", "uuid": UUID,
+                "record": manifest["patches"][&purl], "detached": true,
+                "artifact": {"path": rel, "sha256": ""},
+                "lock": lock,
+                "wiring": [{"file":"Cargo.toml","kind":"cargo_patch_entry","action":"added","key":socket_key(UUID),"new":rel}]
+            }}
+        });
+        std::fs::write(
+            proj.join(".socket/vendor/state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        strip_manifest(&proj);
+    } else {
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &["vendor", "--json", "--offline", "--cwd", cwd],
+            &cargo_home,
+        );
+        assert_eq!(
+            code, 0,
+            "vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
     if cargo_vendor_dir {
         // A wired (but empty) directory source: the project crawl then
         // searches only `vendor/` (#338).
@@ -1016,13 +1063,16 @@ fn agent_to_vendored_rollback_restores_shared_cache(cargo_vendor_dir: bool) {
         orig,
         "rollback must restore the shared registry-cache copy: {env}"
     );
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(proj.join(".socket/manifest.json")).unwrap())
-            .unwrap();
-    assert!(
-        manifest["patches"].get(&purl).is_none(),
-        "a fully rolled-back entry leaves the manifest: {manifest}"
-    );
+    if !detached || proj.join(".socket/manifest.json").exists() {
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(proj.join(".socket/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            manifest["patches"].get(&purl).is_none(),
+            "a fully rolled-back entry leaves the manifest: {manifest}"
+        );
+    }
     let ledger =
         std::fs::read_to_string(proj.join(".socket/vendor/state.json")).unwrap_or_default();
     assert!(

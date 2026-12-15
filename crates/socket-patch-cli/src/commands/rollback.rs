@@ -1,10 +1,10 @@
 use clap::Args;
-use socket_patch_core::api::blob_fetcher::{fetch_blobs_by_hash, format_fetch_result};
+use socket_patch_core::api::blob_fetcher::{
+    fetch_blobs_by_hash, format_fetch_result, get_missing_before_blobs,
+};
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::cleanup_blobs::ArtifactReferences;
-use socket_patch_core::manifest::operations::{
-    get_before_hash_blobs, manifest_exists, read_manifest, write_manifest,
-};
+use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{select_installed_variants, VariantSelector};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
@@ -896,18 +896,6 @@ fn find_patches_to_rollback(manifest: &PatchManifest, target: Option<&Target>) -
         .collect()
 }
 
-async fn get_missing_before_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
-    let before_blobs = get_before_hash_blobs(manifest);
-    let mut missing = HashSet::new();
-    for hash in before_blobs {
-        let blob_path = blobs_path.join(&hash);
-        if tokio::fs::metadata(&blob_path).await.is_err() {
-            missing.insert(hash);
-        }
-    }
-    missing
-}
-
 fn verify_rollback_status_str(status: &VerifyRollbackStatus) -> &'static str {
     match status {
         VerifyRollbackStatus::Ready => "ready",
@@ -1312,7 +1300,7 @@ async fn run_vendored_leg(
                 key,
                 "lockfile wiring drifted; vendored state left untouched".to_string(),
             )),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => out.kept.push((
+            VendorRevertStep::Kept(cause) => out.kept.push((
                 key,
                 format!(
                     "{}; vendored state kept — {}",
@@ -3763,6 +3751,8 @@ pub(crate) async fn rollback_patches_inner(
         .collect();
     not_installed.sort();
 
+    use socket_patch_core::patch::apply::is_valid_blob_hash;
+
     // `--dry-run`: verification needs real blob content for an accurate
     // preview, but the preview must not leave new files in the committable
     // `.socket/blobs` (a wet run's sweep would have removed them) — so stage
@@ -3795,8 +3785,10 @@ pub(crate) async fn rollback_patches_inner(
         let beside = beside.map(|(_, patch)| patch);
         for patch in gate_manifest.patches.values().chain(beside) {
             for info in patch.files.values() {
-                if info.before_hash.is_empty() {
-                    continue; // created-by-patch marker: no blob to read
+                // Neither a created-file sentinel nor an invalid hash
+                // names a blob. The gate below reports needed bad hashes.
+                if !is_valid_blob_hash(&info.before_hash) {
+                    continue;
                 }
                 let src = blobs_path.join(&info.before_hash);
                 let dst = staged_path.join(&info.before_hash);
@@ -3813,6 +3805,63 @@ pub(crate) async fn rollback_patches_inner(
     } else {
         None
     };
+
+    // A narrowed-out source record can still have files to restore on
+    // a selected platform copy. Probe only the files its undo would read.
+    // Feed those files to the ordinary offline gate and download planner.
+    let mut gate_manifest = std::borrow::Cow::<PatchManifest>::Borrowed(&gate_manifest);
+    for target in &rollback_targets {
+        use socket_patch_core::patch::gem_ext::{RubyRecord, UndoFor};
+        let key = &target.purl;
+        if Ecosystem::from_purl(key) != Some(Ecosystem::Gem) {
+            continue;
+        }
+        let base = strip_purl_qualifiers(key);
+        // Attribute the build against the same manifest as the rollback
+        // below. Only then check whether that record was selected.
+        let records = manifest
+            .patches
+            .iter()
+            .filter(|(other, _)| strip_purl_qualifiers(other) == base)
+            .map(|(other, record)| (other.as_str(), &record.files));
+        if let Some(ruby) = RubyRecord::for_graft(&target.dir, key, records)
+            .await
+            .filter(|ruby| filtered_manifest.patches.contains_key(ruby.key))
+        {
+            let missing = ruby
+                .missing_before_blobs(
+                    &target.dir,
+                    key,
+                    &filtered_manifest.patches[key].files,
+                    &blobs_path,
+                    UndoFor::Rollback,
+                )
+                .await;
+            if !missing.is_empty() {
+                let source = &filtered_manifest.patches[ruby.key];
+                let gated = gate_manifest
+                    .to_mut()
+                    .patches
+                    .entry(ruby.key.to_owned())
+                    .or_insert_with(|| {
+                        let mut record = source.clone();
+                        record.files.clear();
+                        record
+                    });
+                gated.files.extend(
+                    source
+                        .files
+                        .iter()
+                        .filter(|(_, info)| missing.contains(&info.before_hash))
+                        .map(|(file, info)| (file.clone(), info.clone())),
+                );
+                let paths = all_packages_multi.entry(ruby.key.to_owned()).or_default();
+                if !paths.contains(&target.dir) {
+                    paths.push(target.dir.clone());
+                }
+            }
+        }
+    }
 
     // Of the absent blobs, keep only those an installed file would actually
     // READ: the engine restores from a before-blob only when the on-disk
@@ -3891,6 +3940,35 @@ pub(crate) async fn rollback_patches_inner(
             }
         }
     }
+    // A malformed name cannot be fetched, even online. Only report the
+    // packages that need these specific blobs and stop before downloading.
+    if missing_blobs.iter().any(|hash| !is_valid_blob_hash(hash)) {
+        if !common.json {
+            eprintln!(
+                "Error: invalid beforeHash. Restore the patch manifest before retrying rollback."
+            );
+        }
+        missing_blobs.retain(|hash| !is_valid_blob_hash(hash));
+        let mut results = missing_blob_abort_results(
+            &gate_manifest,
+            &missing_blobs,
+            &all_packages,
+            |hash| {
+                format!("Invalid beforeHash {hash:?} (expected 64 hex characters). Restore the patch manifest before retrying rollback.")
+            },
+        );
+        results.retain(|result| blob_gated_purls.contains(result.package_key.as_str()));
+        return Ok(RollbackOutcome {
+            success: false,
+            results,
+            vendored_skipped,
+            not_installed,
+            narrowed_out: Vec::new(),
+            aborted: true,
+            warnings: Vec::new(),
+            superseded: Vec::new(),
+        });
+    }
     if !missing_blobs.is_empty() {
         // Only the packages that genuinely need a missing blob enter the
         // synthesized abort envelope — a gated sibling file that happens to
@@ -3955,7 +4033,9 @@ pub(crate) async fn rollback_patches_inner(
         // abort the run over a blob nothing will read.
         let mut still_missing: HashSet<String> = HashSet::new();
         for hash in &missing_blobs {
-            if tokio::fs::metadata(blobs_path.join(hash)).await.is_err() {
+            if !is_valid_blob_hash(hash)
+                || tokio::fs::metadata(blobs_path.join(hash)).await.is_err()
+            {
                 still_missing.insert(hash.clone());
             }
         }
@@ -4084,24 +4164,32 @@ pub(crate) async fn rollback_patches_inner(
                         // rollback of the platform record alone leaves the
                         // other record's patch on the copy.
                         let base = strip_purl_qualifiers(purl);
-                        let ruby_record = gem_ext::RubyRecord::beside(
+                        let ruby_record = gem_ext::RubyRecord::for_graft(
+                            pkg_path,
                             purl,
-                            filtered_manifest
+                            manifest
                                 .patches
                                 .iter()
                                 .filter(|(key, _)| strip_purl_qualifiers(key) == base)
                                 .map(|(key, record)| (key.as_str(), &record.files)),
-                        );
-                        gem_ext::rollback_gem_patch(
-                            common.read_scope(),
-                            purl,
-                            pkg_path,
-                            &patch.files,
-                            &blobs_path,
-                            common.dry_run,
-                            ruby_record,
                         )
-                        .await
+                        .await;
+                        if ruby_record
+                            .is_some_and(|ruby| !filtered_manifest.patches.contains_key(ruby.key))
+                        {
+                            gem_ext::protected_ruby_build(purl, pkg_path)
+                        } else {
+                            gem_ext::rollback_gem_patch(
+                                common.read_scope(),
+                                purl,
+                                pkg_path,
+                                &patch.files,
+                                &blobs_path,
+                                common.dry_run,
+                                ruby_record,
+                            )
+                            .await
+                        }
                     } else {
                         rollback_package_patch(
                             common.read_scope(),
@@ -5629,14 +5717,18 @@ mod tests {
     /// exclude a cargo PURL: a missing cargo before-blob is a real problem.
     #[tokio::test]
     async fn gate_manifest_keeps_cargo_before_blobs_in_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let cargo_before = compute_git_sha256_from_bytes(b"cargo");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:cargo/serde@1.0.0".to_string(),
-            record_with_file("uuid-cargo", "src/lib.rs", "cargo_before"),
+            record_with_file("uuid-cargo", "src/lib.rs", &cargo_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5650,7 +5742,7 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the cargo one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
@@ -5659,10 +5751,7 @@ mod tests {
         let attempted: HashSet<&str> = manifest.patches.keys().map(String::as_str).collect();
         let gate = before_blob_gate_manifest(&manifest, &attempted, &common);
         let gate_missing = get_missing_before_blobs(&gate, blobs).await;
-        assert!(
-            gate_missing.contains("cargo_before"),
-            "gate must keep cargo before-blobs (in-place rollback), got {gate_missing:?}"
-        );
+        assert_eq!(gate_missing, HashSet::from([cargo_before]));
         // And the cargo PURL must not be classified as a redirect.
         assert!(!is_local_go("pkg:cargo/serde@1.0.0", &common));
     }
@@ -5674,14 +5763,18 @@ mod tests {
     /// an offline local-go rollback.
     #[tokio::test]
     async fn gate_manifest_excludes_local_go_before_blobs_from_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let go_before = compute_git_sha256_from_bytes(b"go");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:golang/github.com%2Fpkg%2Ferrors@0.9.1".to_string(),
-            record_with_file("uuid-go", "errors.go", "go_before"),
+            record_with_file("uuid-go", "errors.go", &go_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5695,14 +5788,14 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the go one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
         // Full manifest: the go before-blob shows up as missing, which an
         // unfiltered gate would spuriously abort on.
         let full_missing = get_missing_before_blobs(&manifest, blobs).await;
-        assert!(full_missing.contains("go_before"));
+        assert_eq!(full_missing, HashSet::from([go_before]));
 
         // Gate manifest: the local-go PURL is excluded, so its before-blob is
         // not counted as missing. With the npm blob present, the gate reports

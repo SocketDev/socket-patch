@@ -3,15 +3,17 @@ use std::path::Path;
 
 use crate::manifest::schema::PatchManifest;
 
-/// Get only afterHash blobs referenced by a manifest.
-/// Used for apply operations -- we only need the patched file content, not the original.
-/// This saves disk space since beforeHash blobs are not needed for applying patches.
+/// Collect content references for the blob cache. An empty `afterHash`
+/// names no blob. Each backend decides whether it supports deletions.
+/// Leave nonempty names for the cache to validate, including malformed ones.
 pub fn get_after_hash_blobs(manifest: &PatchManifest) -> HashSet<String> {
     let mut blobs = HashSet::new();
 
     for record in manifest.patches.values() {
         for file_info in record.files.values() {
-            blobs.insert(file_info.after_hash.clone());
+            if !file_info.after_hash.is_empty() {
+                blobs.insert(file_info.after_hash.clone());
+            }
         }
     }
 

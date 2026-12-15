@@ -239,9 +239,15 @@ pub async fn read_regular_to_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     asyncify(move || read_regular_to_bytes_sync(&path)).await
 }
 
-/// Captured bytes as text, failing like `read_to_string` on invalid UTF-8.
+/// Reuse the byte buffer and report invalid text like `read_to_string`,
+/// including its message (also used by the in-memory project view).
 fn utf8(bytes: Vec<u8>) -> std::io::Result<String> {
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// `remove_file` for a file the vendored run may have captured (a
@@ -269,7 +275,7 @@ pub async fn file_exists(path: &Path) -> bool {
 /// Run one blocking filesystem operation on tokio's blocking pool — the
 /// same shape as tokio's internal `asyncify`, including its mapping of a
 /// panicked/cancelled task to an `io::Error`.
-async fn asyncify<T, F>(f: F) -> std::io::Result<T>
+pub(crate) async fn asyncify<T, F>(f: F) -> std::io::Result<T>
 where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,
@@ -296,16 +302,7 @@ pub async fn is_symlink(path: &Path) -> bool {
 /// Every other error keeps its kind (`NotFound`, `PermissionDenied`,
 /// `InvalidData` from the UTF-8 decode) so callers can classify it.
 pub fn read_regular_to_string_sync(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    if let Some(captured) = super::group_commit::read(path) {
-        return captured.and_then(utf8);
-    }
-
-    let (mut file, metadata) = open_regular_file_sync(path)?;
-    let mut content = String::with_capacity(metadata.len() as usize);
-    file.read_to_string(&mut content)?;
-    Ok(content)
+    read_regular_to_bytes_sync(path).and_then(utf8)
 }
 
 /// Raw-bytes twin of [`read_regular_to_string_sync`] for BINARY project
@@ -323,9 +320,20 @@ pub fn read_regular_to_bytes_sync(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 
     let (mut file, metadata) = open_regular_file_sync(path)?;
-    let mut content = Vec::with_capacity(metadata.len() as usize);
+    let mut content = file_buffer(metadata.len())?;
     file.read_to_end(&mut content)?;
     Ok(content)
+}
+
+// A file length need not fit in this process's address space. Keep a
+// failed reservation on the read-error path even inside a blocking task.
+fn file_buffer(len: u64) -> std::io::Result<Vec<u8>> {
+    let len = usize::try_from(len).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    Ok(bytes)
 }
 
 /// The one regular-file guard: `O_NONBLOCK` open on Unix, then the
@@ -1926,9 +1934,11 @@ mod tests {
         assert_eq!(read_regular_to_string_sync(&file).unwrap(), "packages:\n");
         let invalid = tmp.path().join("bad.txt");
         std::fs::write(&invalid, b"\xff\xfe").unwrap();
+        let err = read_regular_to_string_sync(&invalid).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(
-            read_regular_to_string_sync(&invalid).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
+            err.to_string(),
+            std::fs::read_to_string(&invalid).unwrap_err().to_string()
         );
         #[cfg(unix)]
         {
@@ -1960,6 +1970,17 @@ mod tests {
                 let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
                 panic!("the sync reader wedged in open(2) on a FIFO");
             }
+        }
+    }
+
+    #[test]
+    fn an_unrepresentable_file_length_is_a_read_error() {
+        // Too large for a Vec on this target, without creating a large file.
+        for len in [isize::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(
+                file_buffer(len).unwrap_err().kind(),
+                std::io::ErrorKind::OutOfMemory
+            );
         }
     }
 

@@ -120,7 +120,7 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
         upstream
     );
     // NuGet's record of the bytes it extracted the global copy from.
-    let global = f.store.join("nuget/fx.alpha/1.0.0");
+    let global = f.store.join("nuget").join("fx.alpha").join("1.0.0");
     std::fs::write(
         global.join(".nupkg.metadata"),
         r#"{"version":2,"contentHash":"UPSTREAM=="}"#,
@@ -133,10 +133,21 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
             && !stdout.contains("missing or stale"),
         "the run says what was stale: {stdout}"
     );
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("invalid vendor JSON: {err}\n{stdout}\n{stderr}"));
     assert!(
-        stdout.contains("vendor_nuget_stale_global_package")
-            && stdout.contains(&global.display().to_string()),
-        "the run names the copy a restore still takes: {stdout}"
+        envelope["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing vendor events\n{stdout}\n{stderr}"))
+            .iter()
+            .any(|warning| {
+                warning["errorCode"] == "vendor_nuget_stale_global_package"
+                    && warning["reason"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains(&global.display().to_string()))
+            }),
+        "expected the stale package warning to name {}\n{stdout}\n{stderr}",
+        global.display()
     );
     assert_eq!(std::fs::read_to_string(f.root.join(LOCK)).unwrap(), pinned);
     let (code, out) = check(&f);

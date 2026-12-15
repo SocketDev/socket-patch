@@ -193,10 +193,6 @@ pub const LOCKFILE_VERSION_CHECKED_FROM: VltVersion = VltVersion::rc(15);
 /// `vlt ci` installs optional dependencies from the lock of an
 /// optional-only project.
 pub const OPTIONAL_ONLY_CI_FROM: VltVersion = VltVersion::release(1, 0, 5);
-/// A plain `vlt install` keeps the installed upstream copy of an optional
-/// dependency whose spec moved to a vendored `file:` dir (only `vlt ci`
-/// links the vendored copy).
-pub const VENDORED_OPTIONAL_INSTALL_KEPT_FROM: VltVersion = VltVersion::zero(30);
 /// `vlt install --force` exists.
 pub const INSTALL_FORCE_FROM: VltVersion = VltVersion::rc(28);
 /// `registries.npm` is required by install commands.
@@ -252,10 +248,10 @@ pub fn warm_cache_reverifies(v: VltVersion) -> bool {
     (VltVersion::rc(27)..=VltVersion::release(1, 0, 2)).contains(&v)
 }
 
-/// After a hosted→vendored takeover that kept the hosted store copy, a
-/// plain `vlt install` already links the vendored dir.
-pub fn takeover_install_relinks(v: VltVersion) -> bool {
-    v <= VltVersion::zero(29)
+/// A warm `vlt install` keeps the old optional link when moving to or
+/// from a vendored directory.
+pub fn keeps_optional_link(v: VltVersion) -> bool {
+    (VltVersion::zero(30)..VltVersion::release(1, 4, 0)).contains(&v)
 }
 
 /// A plain `vlt install` re-extracts a stale installed copy.

@@ -18,7 +18,7 @@ vlt project, and the caveats users meet, are in
 | C | 1.0.0-rc.15 … 1.0.0-rc.32 | `1` | `~` / `+` + `_x` escapes (`~npm~name@ver`), `peer.N` | absent |
 | D | 1.0.0-rc.33 … 1.0.7 | `1` | as C | the registry URL |
 | E | 1.0.8 … 1.1.1 | `1` | as C, `peer.<16 hex>` | the registry URL |
-| F | 1.2.0 … 1.3.8 | `1` | as E; the global store (`store-linker`) | the registry URL |
+| F | 1.2.0 … 1.10.0 | `1` | as E; the global store (`store-linker`) | the registry URL |
 
 On every release that writes slot [3], it is omitted when the project
 configures `registry` and the node's tarball URL starts with it (vlt's
@@ -68,8 +68,9 @@ asserted and each named test or row exists.
   requests and pushes to main, nightly, and `workflow_dispatch` with
   `versions` / `shapes` / `modes`). A path-filtered workflow cannot be a
   required check. Jobs: `build` (the capstones and the CLI, once per OS);
-  `install-proof` (every capstone on 31 Linux, 11 macOS and 15 Windows
-  releases, the Node floors 22.22.0 / 22.13.0 / 22.7.0 / 22.0.0 with the
+  `install-proof` and `install-proof-macos` (every capstone on 33 Linux,
+  11 macOS and 15 Windows releases, the Node floors
+  22.22.0 / 22.13.0 / 22.7.0 / 22.0.0 with the
   collation golden, and the store linkers auto / hardlink / copy / unpack / a `/dev/shm`
   cache root; a cell `ci.yml`'s `e2e` rows run identically is left to them,
   see `scripts/ci-vlt-proof-suites.py`, except on dispatch); `native` (the backtest against production, artifacts
@@ -79,6 +80,8 @@ asserted and each named test or row exists.
   intermittently loses `patch.socket.dev` for minutes while the service is up);
   `lock-diff` (the same cell's `vlt-lock.json` must be byte-identical on Linux,
   macOS and Windows); `matrix-coverage` (every era × suite × OS).
+  Only the Linux matrix pins 1.3.8 and 1.4.0. The macOS install proofs
+  run outside pull requests.
 - **Nightly:** `canary` runs every capstone on `vlt@latest` on 3 OS (only the
   exact-version pin is relaxed), fails when npm lists a vlt release that the
   Releases table below neither supports nor excludes, and, once a release
@@ -200,6 +203,7 @@ toolchain problem a failure, and so does `CI=true` with `_JS` unset.
 | supported | `1.0.0-rc.22`, `1.0.0-rc.23`, `1.0.0-rc.24`, `1.0.0-rc.25`, `1.0.0-rc.26`, `1.0.0-rc.27`, `1.0.0-rc.28`, `1.0.0-rc.29`, `1.0.0-rc.30`, `1.0.0-rc.31`, `1.0.0-rc.32`, `1.0.0-rc.33`, `1.0.0-rc.34` |
 | supported | `1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7`, `1.0.8`, `1.0.9`, `1.0.10`, `1.1.0`, `1.1.1`, `1.2.0` |
 | supported | `1.3.0`, `1.3.1`, `1.3.2`, `1.3.3`, `1.3.4`, `1.3.5`, `1.3.6`, `1.3.7`, `1.3.8` |
+| supported | `1.4.0`, `1.5.0`, `1.6.0`, `1.6.1`, `1.6.2`, `1.6.3`, `1.6.4`, `1.7.0`, `1.8.0`, `1.8.1`, `1.8.2`, `1.9.0`, `1.10.0` |
 | excluded (broken install) | `0.0.0-0` |
 | excluded (Deno-compiled wrappers) | `0.0.0-2`, `0.0.0-3`, `0.0.0-4`, `0.0.0-5`, `0.0.0-6`, `0.0.0-7`, `0.0.0-8`, `0.0.0-9`, `0.0.0-10` |
 | excluded (`vlt install` exits 13 on Node 24 after "Done") | `0.0.0-22` |
@@ -210,7 +214,19 @@ toolchain problem a failure, and so does `CI=true` with `_JS` unset.
 through 1.2.0 was run through all five capstones on macOS during SP-9;
 1.3.0 … 1.3.8 were run through them on Linux, and the nightly canary ran
 1.3.x `vlt@latest` through them on Linux, macOS and Windows (the CI matrix
-samples them per OS).
+samples them per OS). On macOS arm64 with Node 24.23.0, every release from
+1.3.8 through 1.10.0 passed the production backtest for direct and mixed
+optional dependencies in all three modes, both takeover directions and
+vendored optional-only installs. All five capstones also passed on vlt 1.3.8,
+1.4.0 and 1.10.0 on that platform. For 1.5.0 through 1.9.0, the local evidence
+consists of the production backtest and two hosted legs,
+`optional_dependency_heal` and `then_vendored_optional_takeover`.
+
+After a hosted-to-vendored takeover, a plain install kept the optional link
+on 1.3.8 and relinked it on every tested release from 1.4.0 through 1.10.0.
+A change to the hosted URL and integrity alone left the installed optional
+copy in place on all those releases. The full capstones also checked
+relinking after vendoring and revert.
 
 ## Leg inventory
 
@@ -291,7 +307,8 @@ store-linker knob, `unset` when not given), `cache_root` and `upgrade`
 | an optional-only project: lock-driven installs install nothing | `0.0.0-30 … 1.0.4` | — | — | — | — |
 | an optional-only project installs from the lock again | `>= 1.0.5` | — | — | — | — |
 | after a hosted→vendored takeover a plain `vlt install` already links the vendored dir | `<= 0.0.0-29` | — | — | — | — |
-| a plain `vlt install` keeps an installed optional dependency whose spec moved to a vendored `file:` directory (the upstream copy stays linked until `vlt ci`); vendored mode says so with `vendor_vlt_reinstall_required`, which `optional_warm_reinstall` pins; the same holds in reverse after `vendor --revert` (the link to the removed vendored directory stays until `vlt ci`), and the revert repeats the advisory | `>= 0.0.0-30` | — | — | — | — |
+| a plain `vlt install` keeps an installed optional dependency whose spec moved to a vendored `file:` directory (the upstream copy stays linked until `vlt ci`); vendored mode says so with `vendor_vlt_reinstall_required`, which `optional_warm_reinstall` pins; the same holds in reverse after `vendor --revert` (the link to the removed vendored directory stays until `vlt ci`), and the revert repeats the advisory | `0.0.0-30 … 1.3.8` | — | — | — | — |
+| a plain `vlt install` relinks optional dependencies after vendoring, hosted-to-vendored takeover, and revert | `>= 1.4.0` | — | — | — | — |
 | lockless `file:` directory dependencies fail to resolve | `0.0.0-31 … 1.0.0-rc.5` | — | — | — | — |
 | a re-save (`vlt install <new>`) drops slot [3] of default-registry nodes (the hosted URL; the patched integrity stays, so `vlt ci` fails `EINTEGRITY` until a rescan re-pins, and rollback reports drift) | `1.0.0-rc.6 … 1.0.0-rc.17` | — | — | — | — |
 | a warm cache re-fetches a changed tarball and fails its integrity (no stale-bytes hazard) | `1.0.0-rc.27 … 1.0.2` | — | — | — | — |

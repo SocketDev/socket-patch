@@ -746,7 +746,7 @@ async fn matching_variants(
         {
             continue;
         }
-        if variant_installed_at(pkg_path, key, files).await {
+        if variant_installed_at(pkg_path, key, files, variants).await {
             matched.push(idx);
         }
     }
@@ -835,7 +835,7 @@ async fn matching_variants_any_copy(
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         for pkg_path in pkg_paths {
-            if variant_installed_at(pkg_path, key, files).await {
+            if variant_installed_at(pkg_path, key, files, variants).await {
                 matched.push(idx);
                 break;
             }
@@ -857,7 +857,9 @@ async fn variant_installed_at(
     pkg_path: &Path,
     key: &str,
     files: &HashMap<String, PatchFileInfo>,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> bool {
+    use crate::crawlers::types::Ecosystem;
     use crate::patch::jvm_jar::{self, RecordShape};
     if let RecordShape::Members { jar_leaf } = jvm_jar::classify(key, files) {
         for dir in jvm_jar::jar_copies(pkg_path, &jar_leaf) {
@@ -892,6 +894,22 @@ async fn variant_installed_at(
     for (dir, copy_files) in crate::crawlers::gradle_cache::installed_copies(pkg_path, &single) {
         for (name, info) in &copy_files {
             let verify = verify_file_patch(&dir, name, info).await;
+            if verify.status == VerifyStatus::HashMismatch
+                && variants.len() > 1
+                && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+            {
+                if let Some(ruby) = crate::patch::gem_ext::RubyRecord::for_graft(
+                    pkg_path,
+                    key,
+                    variants.iter().copied(),
+                )
+                .await
+                {
+                    if ruby.matches_graft(pkg_path, key, files, &verify).await {
+                        return true;
+                    }
+                }
+            }
             // `UnreadableMode` is a file whose content matches: the
             // variant is the installed one, and applying it reports the
             // mode.
@@ -3067,14 +3085,20 @@ async fn read_blob(blobs_path: &Path, hash: &str) -> Result<Vec<u8>, String> {
 /// `InvalidInput`; every other error keeps its kind (`NotFound` for a
 /// missing blob). Shared with rollback's before-blob read.
 pub(crate) async fn read_blob_entry(blob_path: &Path) -> std::io::Result<Vec<u8>> {
-    let meta = tokio::fs::symlink_metadata(blob_path).await?;
+    let path = blob_path.to_path_buf();
+    crate::utils::fs::asyncify(move || read_blob_entry_sync(&path)).await
+}
+
+/// Keep the entry check and the regular-file read on the same worker.
+pub(crate) fn read_blob_entry_sync(blob_path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(blob_path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", blob_path.display()),
         ));
     }
-    read_regular_to_bytes(blob_path).await
+    crate::utils::fs::read_regular_to_bytes_sync(blob_path)
 }
 
 #[cfg(all(test, unix))]

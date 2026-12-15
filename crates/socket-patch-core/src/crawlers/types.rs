@@ -620,7 +620,6 @@ mod purl_type_tests {
     /// only on a file outside this list, so a PR that migrates one of
     /// these can't turn `main` red. Drop the entry when you migrate it.
     const PENDING_INLINE_PREFIXES: &[&str] = &[
-        "cli/src/commands/agent_download.rs",
         "cli/src/commands/get.rs",
         "cli/src/commands/hosted_unwind.rs",
         "cli/src/commands/rollback.rs",
