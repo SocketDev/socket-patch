@@ -1169,7 +1169,12 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 
 /// The precompiled platform builds Bundler loads of each gem of `purls`
 /// from the gem homes `homes` (the ones Bundler installs the project's
-/// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
+/// gems into): `<home>/gems/<name>-<version>-<platform>`. With them, the
+/// platform builds archived in Bundler's cache dir `app_cache`
+/// (`<name>-<version>-<platform>.gem`; #2879): `bundle cache` archives the
+/// build Bundler installed, and every later install, a fresh checkout's
+/// included, takes that archive in preference to fetching, so the build is
+/// the project's whether or not this machine has it installed. Element `i`
 /// answers `purls[i]`, in name order.
 ///
 /// These are the project's builds of a gem its lock names as the
@@ -1200,6 +1205,7 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 pub(crate) async fn held_platform_builds(
     cwd: &Path,
     homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
+    app_cache: &Path,
     purls: &[String],
 ) -> Vec<Vec<GemBuild>> {
     use socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform;
@@ -1244,6 +1250,15 @@ pub(crate) async fn held_platform_builds(
                     .filter(|build| loaded.contains(&home.gems_dir.join(&build.leaf))),
             );
         }
+    }
+    let archived = crawler.find_platform_archives(app_cache, purls).await;
+    for ((held, archived), _) in held
+        .iter_mut()
+        .zip(archived)
+        .zip(&forced)
+        .filter(|(_, forced)| !**forced)
+    {
+        held.extend(archived);
     }
     for builds in &mut held {
         builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
@@ -1846,7 +1861,9 @@ async fn project_builds(
         global_prefix: common.global_prefix.clone(),
     };
     let homes = RubyCrawler::new().bundler_install_homes(&options).await;
-    let held = held_platform_builds(&common.cwd, &homes, &alone).await;
+    let app_cache =
+        socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
+    let held = held_platform_builds(&common.cwd, &homes, &app_cache, &alone).await;
     for (purl, held) in alone.iter().zip(held) {
         if let Some(builds) = named.get_mut(purl) {
             builds.extend(held);

@@ -1346,6 +1346,44 @@ impl RubyCrawler {
         .await
     }
 
+    /// The precompiled platform builds of each gem of `purls` archived in
+    /// `cache_dir` (`<cache_dir>/<name>-<version>-<platform>.gem`, each a
+    /// file), in name order: element `i` answers `purls[i]`. The
+    /// ruby-platform archive (`<name>-<version>.gem`) is never one of them.
+    ///
+    /// The archives of [`Self::find_platform_builds`]' copies, where
+    /// `cache_dir` is Bundler's cache dir: `bundle cache` archives the
+    /// build Bundler installed for a lock entry that names the
+    /// ruby-platform gem alone, under a name the lock never states, and
+    /// every later install takes that archive in preference to fetching.
+    pub async fn find_platform_archives(
+        &self,
+        cache_dir: &Path,
+        purls: &[String],
+    ) -> Vec<Vec<crate::formats::gem::GemBuild>> {
+        let cache_dir = cache_dir.to_path_buf();
+        let purls = purls.to_vec();
+        run_blocking(move || {
+            let mut names: Option<Vec<String>> = None;
+            purls
+                .iter()
+                .map(|purl| {
+                    let listed = super::listing::names_memoized(&cache_dir, &mut names);
+                    let leaves: Vec<String> = listed
+                        .iter()
+                        .filter_map(|file| file.strip_suffix(".gem"))
+                        .map(str::to_string)
+                        .collect();
+                    platform_builds_among(&leaves, purl)
+                        .into_iter()
+                        .filter(|build| cache_dir.join(format!("{}.gem", build.leaf)).is_file())
+                        .collect()
+                })
+                .collect()
+        })
+        .await
+    }
+
     /// [`Self::find_by_purls`] for each of `purls` ON ITS OWN — element `i`
     /// is what `find_by_purls(gem_path, &[purls[i]])` returns for that PURL
     /// — as one blocking-pool task that lists `gem_path` at most once for
@@ -6851,6 +6889,54 @@ mod tests {
             [both.clone(), both.clone(), Vec::new(), Vec::new()]
         );
         assert_eq!(found[0][0].platform.as_deref(), Some("arm64-darwin"));
+    }
+
+    /// The platform archives of a gem version in a cache dir are the
+    /// `<name>-<version>-<platform>.gem` files: not the ruby-platform
+    /// archive, another version's or another gem's, a directory of that
+    /// name, or a file that is not a `.gem`.
+    #[tokio::test]
+    async fn find_platform_archives_lists_the_platform_gem_files_of_a_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("vendor").join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for file in [
+            "foo-1.0.gem",
+            "foo-1.0-x86_64-linux-gnu.gem",
+            "foo-1.0-arm64-darwin.gem",
+            "foo-1.0-java.gem.tmp",
+            "foo-1.0-2.0.gem",
+            "foo-1.1-x86_64-linux-gnu.gem",
+            "foobar-1.0-x86_64-linux-gnu.gem",
+        ] {
+            std::fs::write(cache.join(file), b"gem").unwrap();
+        }
+        std::fs::create_dir(cache.join("foo-1.0-aarch64-linux-gnu.gem")).unwrap();
+        let purls = [
+            "pkg:gem/foo@1.0".to_string(),
+            "pkg:gem/bar@1.0".to_string(),
+            "pkg:npm/foo@1.0".to_string(),
+        ];
+        let crawler = RubyCrawler::new();
+        let found = crawler.find_platform_archives(&cache, &purls).await;
+        let leaves: Vec<Vec<&str>> = found
+            .iter()
+            .map(|builds| builds.iter().map(|b| b.leaf.as_str()).collect())
+            .collect();
+        assert_eq!(
+            leaves,
+            [
+                vec!["foo-1.0-arm64-darwin", "foo-1.0-x86_64-linux-gnu"],
+                Vec::new(),
+                Vec::new()
+            ]
+        );
+        assert_eq!(found[0][1].platform.as_deref(), Some("x86_64-linux-gnu"));
+        // No cache dir: nothing.
+        let none = crawler
+            .find_platform_archives(&tmp.path().join("absent"), &purls[..1])
+            .await;
+        assert_eq!(none, [Vec::new()]);
     }
 
     /// A dir that merely starts with `<name>-<version>-` is not a platform

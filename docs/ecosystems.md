@@ -5797,8 +5797,16 @@ rubygems.org lists. When no sha256 can be had for it, the copy is left as it is 
 warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
 config or `BUNDLE_FORCE_RUBY_PLATFORM`, or as `force_ruby_platform: true` on the gem's own
 unconditional `Gemfile` declaration) loads the ruby gem, and its platform copies are then left
-alone. Where the option is conditional or cannot be read, both copies are checked. A `vendor/cache` archive of a platform gem the
-lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
+alone. Where the option is conditional or cannot be read, both copies are checked.
+
+The same goes for the archive of that platform gem in `vendor/cache`
+(`vendor/cache/nokogiri-1.18.10-x86_64-linux-gnu.gem`, what `bundle cache` leaves there). Every
+other checkout installs from it, so the scan replaces it with the patched platform gem and
+lists it with the files to commit, whether or not the gem is installed on this machine, and
+`rollback` and `remove` put the upstream archive back. When the run leaves the archive as it
+is, it warns and names it. `bundle cache` does not refresh an archive that is already there:
+delete the file the warning names first, then run `bundle cache`. An archive of a platform gem
+the patch registry lists no sha256 for is left alone, with no warning of its own.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

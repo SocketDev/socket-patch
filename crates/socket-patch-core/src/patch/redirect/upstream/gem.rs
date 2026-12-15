@@ -999,6 +999,7 @@ pub(crate) async fn restore(
                         .filter(|id| id.platform.is_some())
                         .map(GemId::token),
                 );
+                builds.extend(cached_platform_tokens(view.root(), &pin.purl, &name, &named).await);
             }
             for build in builds {
                 if let Some(warning) = stale_cache_warning(
@@ -1058,6 +1059,42 @@ fn lock_checksum(lock: &str, name: &str, token: &str) -> Option<String> {
     })
 }
 
+/// The tokens (`<version>-<platform>`) of the precompiled platform builds
+/// of a gem archived in Bundler's cache dir, for a gem whose restored lock
+/// names it as the ruby-platform gem alone (`named`: the builds the lock
+/// names). Bundler installs the machine's platform gem for such an entry,
+/// `bundle cache` archives it under a name the lock never states, and
+/// every later install takes that archive in preference to fetching: a
+/// patched one left there after an unwind is as stale as the archive of a
+/// build the lock names (#2879). None for a gem Bundler certainly installs
+/// as its ruby-platform gem
+/// ([`gems_forced_to_ruby_platform`](crate::crawlers::ruby_crawler::gems_forced_to_ruby_platform)):
+/// a platform archive is then not one Bundler takes for it.
+async fn cached_platform_tokens(
+    root: &std::path::Path,
+    purl: &str,
+    name: &str,
+    named: &[GemId],
+) -> Vec<String> {
+    use crate::crawlers::ruby_crawler::{bundler_app_cache_dir, gems_forced_to_ruby_platform};
+    if !matches!(named, [only] if only.platform.is_none()) {
+        return Vec::new();
+    }
+    let version = &named[0].version;
+    if gems_forced_to_ruby_platform(root, &[name.to_string()]).await == [true] {
+        return Vec::new();
+    }
+    let base = crate::utils::purl::strip_purl_qualifiers(purl).to_string();
+    let cache_dir = bundler_app_cache_dir(root).await;
+    crate::crawlers::RubyCrawler::new()
+        .find_platform_archives(&cache_dir, &[base])
+        .await
+        .into_iter()
+        .flatten()
+        .filter_map(|build| Some(format!("{version}-{}", build.platform?)))
+        .collect()
+}
+
 /// A restored gem whose `<name>-<token>.gem` (`token`: `<version>`, or
 /// `<version>-<platform>` for a platform build) still sits in Bundler's
 /// cache dir (`cache_path`, default `vendor/cache`) and is not proven to
@@ -1090,11 +1127,15 @@ async fn stale_cache_warning(
         // The registry is asked only about a gem that is its own: one the
         // lock resolves from another gem server is not named to it, and
         // its answer for a gem of that name would be another gem's (#2230).
-        None if lock.is_some_and(|l| !rubygems_locked(l, name, token)) => Err(
-            "the lock pins no CHECKSUMS sha256 for it and resolves it from a gem server \
-             other than the gem registry"
-                .to_string(),
-        ),
+        // (A platform build the lock does not name is installed for its
+        // ruby-platform entry, from that entry's source: `entry_token`.)
+        None if lock.is_some_and(|l| !rubygems_locked(l, name, entry_token(l, name, token))) => {
+            Err(
+                "the lock pins no CHECKSUMS sha256 for it and resolves it from a gem server \
+                 other than the gem registry"
+                    .to_string(),
+            )
+        }
         None => client.rubygems_sha256(name, token).await,
     };
     let fix = "delete it, then run `bundle cache` to cache the upstream gem in its place \
@@ -1158,6 +1199,7 @@ pub(super) async fn unwound_stale_cache(
                 .filter(|id| id.platform.is_some())
                 .map(GemId::token),
         );
+        tokens.extend(cached_platform_tokens(root, purl, &name, &named).await);
     }
     // A gem none of whose builds the lock pins a sha256 for or resolves
     // from rubygems.org is not judged. One that is has its ruby-platform
@@ -3552,6 +3594,54 @@ mod tests {
             }),
             "{hits:?}"
         );
+    }
+
+    /// #2879: a lock that names a gem as its ruby-platform gem alone.
+    /// Bundler installs the machine's platform gem for that entry and
+    /// `bundle cache` archives it, so its archive is judged too, against
+    /// what the ruby entry's registry lists for the build (here offline:
+    /// named as unchecked, and not as a gem of another gem server). Not
+    /// under the gem's own `force_ruby_platform: true`: Bundler then never
+    /// takes a platform archive for it.
+    #[tokio::test]
+    async fn unwind_names_a_cached_platform_archive_of_a_ruby_only_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("Gemfile.lock"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.18.10)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  nokogiri (= 1.18.10)\n\n\
+             BUNDLED WITH\n   2.6.9\n",
+        )
+        .unwrap();
+        let gemfile = |tail: &str| {
+            let text =
+                format!("source \"https://rubygems.org\"\ngem \"nokogiri\", \"1.18.10\"{tail}\n");
+            std::fs::write(tmp.path().join("Gemfile"), text).unwrap();
+        };
+        gemfile("");
+        let cache = tmp.path().join("vendor").join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let archive = cache.join("nokogiri-1.18.10-x86_64-linux-gnu.gem");
+        std::fs::write(&archive, b"patched gem").unwrap();
+        // Another version's archive is not this entry's.
+        std::fs::write(
+            cache.join("nokogiri-1.18.9-x86_64-linux-gnu.gem"),
+            b"patched gem",
+        )
+        .unwrap();
+        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].0, STALE_CACHE);
+        assert!(
+            hits[0].1.contains(&format!("{},", archive.display()))
+                && hits[0].1.contains("could not be checked")
+                && !hits[0].1.contains("other than the gem registry"),
+            "{hits:?}"
+        );
+
+        gemfile(", force_ruby_platform: true");
+        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
+        assert!(hits.is_empty(), "{hits:?}");
     }
 
     /// #1594: an upstream archive, or none at all, is healthy.
