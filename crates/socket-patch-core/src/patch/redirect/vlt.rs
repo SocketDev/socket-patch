@@ -8,7 +8,7 @@
 //! commas and re-lays flags and trailing slots on later saves, so the
 //! revert ([`revert_vlt_slots`]) works slot by slot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -443,19 +443,25 @@ fn invalid_grants<'a>(npm: &'a [(&'a DepOverride, String)]) -> HashMap<ReleaseGr
 }
 
 /// Read only the requested tuples from an already sniffed lock with node
-/// lines re-rendered. Borrow the other values as raw JSON. As in a full
+/// lines re-rendered. Borrow unescaped node keys and raw values. As in a full
 /// parse, the last `nodes` object and the last duplicate key win.
 fn parse_nodes_of<'a>(
     text: &str,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Option<Map<String, Value>> {
+    use std::borrow::Cow;
+
     use serde_json::value::RawValue;
 
+    #[derive(serde::Deserialize, Eq, Hash, PartialEq)]
+    struct NodeKey<'a>(#[serde(borrow)] Cow<'a, str>);
+
     let lock: HashMap<String, &RawValue> = serde_json::from_str(text).ok()?;
-    let nodes: HashMap<String, &RawValue> = serde_json::from_str(lock.get("nodes")?.get()).ok()?;
+    let nodes: HashMap<NodeKey<'_>, &RawValue> =
+        serde_json::from_str(lock.get("nodes")?.get()).ok()?;
     let mut selected = Map::new();
     for id in ids {
-        if let Some(raw) = nodes.get(id) {
+        if let Some(raw) = nodes.get(&NodeKey(Cow::Borrowed(id))) {
             selected.insert(id.to_string(), serde_json::from_str(raw.get()).ok()?);
         }
     }
@@ -692,15 +698,6 @@ fn apply_pins(lock: &HostedLock<'_>, checks: Vec<PinCheck<'_>>, result: &mut Rew
     if checks.is_empty() {
         return;
     }
-    let select = |refused: &BTreeSet<String>| {
-        let mut winners = HashMap::new();
-        for (index, check) in checks.iter().enumerate() {
-            if !refused.contains(&check.dep.patch_uuid) {
-                winners.insert(check.first_id(), index);
-            }
-        }
-        winners
-    };
     let render = |winners: &HashMap<&str, usize>| {
         let mut output = None;
         for &index in winners.values() {
@@ -714,11 +711,15 @@ fn apply_pins(lock: &HostedLock<'_>, checks: Vec<PinCheck<'_>>, result: &mut Rew
     let mut last: Vec<_> = (0..checks.len()).rev().collect();
     let mut warnings = Vec::new();
     let (winners, rendered) = loop {
-        let winners = select(&result.refused_vlt_uuids);
+        last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
+        // The remaining checks run newest first. Keep the first eligible pin per release.
+        let mut winners = HashMap::with_capacity(last.len().min(lock.index.registry.len()));
+        for &i in &last {
+            winners.entry(checks[i].first_id()).or_insert(i);
+        }
         if winners.is_empty() {
             break (winners, None);
         }
-        last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
         let rendered = render(&winners);
         // With no edits the parsed lock already has the winning values,
         // including any shadowed keys. A failed reparse must still refuse.
@@ -1200,6 +1201,9 @@ mod tests {
             r#"{"lockfileVersion": 1, "options": {"x": [1.5, -2, null, true, {"y": "z"}]}, "nodes": {"a": [0, "a"]}, "edges": {"e": "f"}}"#,
             r#"{"nodes": {"a": [0, "old"]}, "nodes": {"a": [0, "new"]}}"#,
             r#"{"nodes": {"a": [0, "first"], "a": [0, "last"]}}"#,
+            r#"{"nodes": {"a": [0, "first"], "\u0061": [0, "last"]}}"#,
+            r#"{"nodes": {"\u0062": [0, "first"], "b": [0, "last"]}}"#,
+            r#"{"nodes": {"\u0061": 1, "\u0062": 2, "\u0063": 3}}"#,
             r#"{"nodes": {"a": [0, "a"]}, "nodes": []}"#,
             r#"{"nodes": [], "nodes": {"b": [0, "b"]}}"#,
             r#"{"nodes": {"a": [0, "a"]}}"#,
