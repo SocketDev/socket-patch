@@ -345,7 +345,12 @@ async fn a_cwd_that_starts_with_dotdot_reads_the_same_install() {
     );
 
     // The three spellings: where the command runs, its `--cwd`, its env.
-    let spellings: [(&std::path::Path, &[&str], &[(&str, &str)]); 3] = [
+    type Spelling<'a> = (
+        &'a std::path::Path,
+        &'a [&'static str],
+        &'a [(&'a str, &'a str)],
+    );
+    let spellings: [Spelling; 3] = [
         (&scripts, &["--cwd", ".."], &[]),
         (&sibling, &["--cwd", "../app"], &[]),
         (&scripts, &[], &[("SOCKET_CWD", "..")]),

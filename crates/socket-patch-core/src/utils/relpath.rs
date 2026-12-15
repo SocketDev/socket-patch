@@ -173,9 +173,15 @@ pub(crate) fn absolute_lexically(path: &Path) -> PathBuf {
 /// ends: under `--cwd ..` or `--cwd ../app` each starts with `..`,
 /// which [`normalize_lexically`] refuses, and under `--cwd .` the
 /// directory folds to the empty path, which every path starts with.
+/// `None` as well when `dir` cannot be made absolute (the working
+/// directory is gone): the spellings alone decide nothing.
 pub(crate) fn relative_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let dir = absolute_lexically(dir);
+    if !dir.is_absolute() {
+        return None;
+    }
     absolute_lexically(path)
-        .strip_prefix(absolute_lexically(dir))
+        .strip_prefix(dir)
         .ok()
         .map(Path::to_path_buf)
 }

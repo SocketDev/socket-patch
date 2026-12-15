@@ -845,17 +845,27 @@ fn spelled_with_dotdot(dir: &Path) -> PathBuf {
 }
 
 /// `scan --cwd ..` from a subdirectory of a reactor reads the same
-/// modules as any other spelling of the directory.
+/// modules as any other spelling of the directory, and each module's
+/// local parent: the module takes the victim's version from the root
+/// pom's management, through the default `relativePath`.
 #[cfg(unix)]
 #[test]
 fn a_cwd_that_starts_with_dotdot_models_the_same_modules() {
     let f = Fixture::new();
-    f.app("<packaging>pom</packaging><modules><module>a</module></modules>")
-        .cache(A, "1.0", &[]);
+    f.app(&format!(
+        "<packaging>pom</packaging><modules><module>a</module></modules>{}",
+        managed(&[x(A, "1.0")])
+    ))
+    .cache(A, "1.0", &[]);
     write(
         &f.cwd,
         "a/pom.xml",
-        &pom("com.example", "a", "1", &deps(&[x(A, "1.0")])),
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+             <artifactId>app</artifactId><version>1</version></parent>\
+             <artifactId>a</artifactId>{}</project>",
+            deps(&[dep(G, A, None, "")])
+        ),
     );
     let spelled = spelled_with_dotdot(&f.cwd);
     assert!(spelled.join("a/pom.xml").is_file(), "{}", spelled.display());
