@@ -1532,6 +1532,8 @@ pnpm install --frozen-lockfile
   directory below the patch UUID keeps pnpm from installing the crate as
   a separate project, even when the workspace includes every Cargo project.
   pnpm cannot resolve a separate hosted registry for each patched crate.
+  Hosted mode also skips Cargo if it finds a `pnpm-workspace.yaml` but
+  cannot read it to check whether the Cargo installer is enabled.
 - Python uses the selected public PyPI wheel in pnpm's `pylock.toml`.
   Hosted mode replaces the URL and SHA-256 while retaining the filename,
   environments and tags. For a project installed from `requirements.txt`,

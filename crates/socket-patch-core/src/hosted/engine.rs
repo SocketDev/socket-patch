@@ -1783,17 +1783,16 @@ pub async fn read_candidate_files_in(
         }
     }
 
+    // pnpm can install Cargo.lock before a generated Cargo config exists.
+    let cargo = candidates.iter().any(|c| c.dep.ecosystem == "cargo");
+    if cargo && !out.files.contains_key(PNPM_WORKSPACE_REL) {
+        out.read(view, unreadable, PNPM_WORKSPACE_REL).await;
+    }
     // Cargo workspace members (and in-root path dependencies) declare
     // dependencies of their own: a member's direct `cfg-if = "1"` must be
     // pinned alongside the root's, or the redirected lock entry is
     // unsatisfiable. Keyed `<dir>/Cargo.toml` for the cargo rewriter.
-    let cargo = candidates.iter().any(|c| c.dep.ecosystem == "cargo");
     if out.files.contains_key("Cargo.toml") && cargo {
-        // A clean checkout may not have pnpm's generated Cargo config
-        // yet. The workspace setting is already enough to identify it.
-        if !out.files.contains_key(PNPM_WORKSPACE_REL) {
-            out.read(view, unreadable, PNPM_WORKSPACE_REL).await;
-        }
         for rel in crate::utils::cargo_workspace::member_manifests_in(view).await {
             out.read(view, unreadable, &rel).await;
         }
@@ -4189,10 +4188,16 @@ async fn rewrite_once(
     } else {
         OuterYarnMirror::default()
     };
-    let cargo_outer = if rewrite_overrides.iter().any(|o| o.ecosystem == "cargo") {
-        (options.cargo_outer)()
-    } else {
+    let cargo_outer = if !rewrite_overrides.iter().any(|o| o.ecosystem == "cargo") {
         CratesIoSource::Registry
+    } else if !files.contains_key(PNPM_WORKSPACE_REL)
+        && view.exists_no_follow(PNPM_WORKSPACE_REL).await
+    {
+        // An unreadable workspace may enable the pnpm installer. Apply
+        // the same Cargo-only refusal as for an unreadable ancestor.
+        CratesIoSource::Directory(crate::formats::pnpm::cargo::DIRECTORY.into())
+    } else {
+        (options.cargo_outer)()
     };
     // Asked only when there is a pom to pin: a single one, or a reactor's.
     let maven_selection = (rewrite_overrides.iter().any(|o| o.ecosystem == "maven")

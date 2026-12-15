@@ -550,7 +550,7 @@ fn resolve_for(
             Some(CratesIoSource::Directory(under_given(dir)))
         }
         // A clean pnpm workspace can have no Cargo config at all yet.
-        _ if crate::utils::pnpm_workspace::cargo_enabled_at(&folded) => None,
+        _ if crate::utils::pnpm_workspace::cargo_may_be_enabled_at(&folded) => None,
         CratesIoSource::LocalRegistry(dir) => Some(CratesIoSource::LocalRegistry(under_given(dir))),
         other => Some(other),
     }

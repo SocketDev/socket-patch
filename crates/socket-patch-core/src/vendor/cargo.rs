@@ -255,7 +255,7 @@ async fn copy_location(root: &Path, base: &str, leaf: &str) -> Result<String, Ve
     let nested = format!("{base}/.pnpm/{leaf}");
     let ordinary = format!("{base}/{leaf}");
     crate::utils::fs::run_blocking(move || {
-        let enabled = crate::utils::pnpm_workspace::cargo_enabled_at(&project);
+        let enabled = crate::utils::pnpm_workspace::cargo_may_be_enabled_at(&project);
         // Keep the established path when pnpm is disabled after vendoring.
         if !enabled && !parent.exists() {
             return Ok(ordinary);

@@ -366,6 +366,45 @@ async fn parity_pnpm_cargo_keeps_the_registry_when_pnpm_owns_the_sources() {
 }
 
 #[tokio::test]
+async fn an_unreadable_pnpm_workspace_cannot_opt_cargo_into_a_patch_registry() {
+    use socket_patch_cli::hosted_memory::{InputFile, PresentKind};
+
+    let dir = fixtures_root().join("redirect/cargo/cargo/basic");
+    let server = MockServer::start().await;
+    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    let files = fixture_files(&dir.join("input"));
+    let mut opts = options(false);
+    opts.ecosystems = Some(vec!["cargo".into()]);
+    let input = build_input(&files, &[], opts);
+    let control = run_engine(&server, input.clone()).await;
+    assert_eq!(control.projects[0].redirected.len(), 1);
+    for entry in [
+        InputFile::Symlink,
+        InputFile::Present(PresentKind::Oversize),
+        InputFile::Present(PresentKind::BinarySkipped),
+        InputFile::Binary(vec![0xff]),
+    ] {
+        let mut project = input.clone();
+        project
+            .files
+            .insert("pnpm-workspace.yaml".into(), entry.clone());
+        let output = run_engine(&server, project).await;
+        let result = &output.projects[0];
+        assert!(result.redirected.is_empty(), "{entry:?}");
+        assert!(engine_changed(&output).is_empty(), "{entry:?}");
+        assert!(
+            sorted_redirect(&result.redirect)["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["code"] == "redirect_cargo_pnpm_registry"),
+            "{entry:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn nested_cargo_respects_the_nearest_pnpm_installer_before_the_first_install() {
     let dir = fixtures_root().join("redirect/cargo/cargo/basic");
     let server = MockServer::start().await;
