@@ -819,15 +819,17 @@ async fn managed_or_local_site_packages(
         results.extend(matches);
     }
 
-    // 5. With no usable saved interpreter, PDM takes the first of
-    // `./.venv`, `./venv`, `./env`, then a venv it keeps for the project
-    // under `venv.location` (#2310). A PDM project with none of them is a
-    // PEP 582 project (PDM 1.x's default): its packages live in
-    // `__pypackages__/<X.Y>/lib`.
+    // 5. With no usable saved interpreter and `python.use_venv` on, PDM
+    // takes the first of `./.venv`, `./venv`, `./env`, then a venv it keeps
+    // for the project under `venv.location` (#2310). A PDM project with
+    // none of them, or with `use_venv` off, is a PEP 582 project (PDM
+    // 1.x's default): its packages live in `__pypackages__/<X.Y>/lib`.
     if results.is_empty() && pdm_drives_project(cwd).await {
-        results = find_site_packages_under(&cwd.join("env"), "site-packages").await;
-        if results.is_empty() {
-            results = pdm_location_venv_site_packages(cwd, var).await;
+        if pdm_uses_venv(cwd, var).await {
+            results = find_site_packages_under(&cwd.join("env"), "site-packages").await;
+            if results.is_empty() {
+                results = pdm_location_venv_site_packages(cwd, var).await;
+            }
         }
         if results.is_empty() {
             results = pdm_pep582_dirs(cwd).await;
@@ -1051,13 +1053,14 @@ async fn pdm_drives_project(cwd: &Path) -> bool {
     cwd.join(".pdm-python").is_file() || is_pdm_project(cwd).await
 }
 
-/// The `site-packages` of the venvs PDM keeps for the project at `cwd`
-/// under `venv.location` (its default, `<PDM data dir>/venvs`, or the one
-/// the user or site config sets). PDM names each
-/// `<dir name>-<hash>-<ident>`, the hash being the first eight characters
-/// of the URL-safe base64 of the MD5 of the project path (PDM's
-/// `get_venv_prefix`), so a venv of another project with the same
-/// directory name is not taken.
+/// The `site-packages` of the venv PDM keeps for the project at `cwd`
+/// under `venv.location` (the user or site config's, else
+/// `<PDM data dir>/venvs`). PDM names each `<dir name>-<hash>-<ident>`,
+/// the hash being the first eight characters of the URL-safe base64 of the
+/// MD5 of the project path (PDM's `get_venv_prefix`), so a venv of another
+/// project with the same directory name is not taken. PDM uses one of
+/// them: with several (a venv per Python the project was installed with),
+/// the most recently created is taken, as the one an upgrade left in use.
 async fn pdm_location_venv_site_packages(
     cwd: &Path,
     var: &impl Fn(&str) -> Option<String>,
@@ -1076,28 +1079,25 @@ async fn pdm_location_venv_site_packages(
             pdm_setting_from_files(site_files, "venv", "location").await
         }
     };
-    let locations: Vec<PathBuf> = match configured
+    let location = match configured
         .as_ref()
         .and_then(toml_edit::Item::as_str)
         .filter(|v| !v.is_empty())
     {
-        Some(configured) => vec![cwd.join(expand_home(configured, var))],
-        None => pdm_dir_candidates(
-            home.as_deref(),
-            var,
-            "XDG_DATA_HOME",
-            &Path::new(".local").join("share"),
-        )
-        .into_iter()
-        .map(|dir| dir.join("venvs"))
-        .collect(),
+        Some(configured) => cwd.join(expand_home(configured, var)),
+        None => match pdm_user_data_dir(home.as_deref(), var) {
+            Some(dir) => dir.join("venvs"),
+            None => return Vec::new(),
+        },
     };
-    // PDM hashes the project path as it holds it, unresolved; this run may
-    // have been given the same directory through a symlink, or resolved.
-    let mut roots = vec![cwd.to_path_buf()];
+    // PDM hashes the project path as it holds it: absolute, unresolved.
+    // This run may have been given the same directory through a symlink,
+    // or resolved, so the resolved spelling is tried too (off Windows,
+    // where resolving yields a `\\?\` path PDM never hashes).
+    let mut roots: Vec<PathBuf> = std::path::absolute(cwd).into_iter().collect();
     if !cfg!(windows) {
         if let Ok(real) = tokio::fs::canonicalize(cwd).await {
-            if real != cwd {
+            if !roots.contains(&real) {
                 roots.push(real);
             }
         }
@@ -1106,28 +1106,56 @@ async fn pdm_location_venv_site_packages(
         .iter()
         .filter_map(|root| pdm_venv_prefix(root))
         .collect();
-    let mut results = Vec::new();
-    for location in &locations {
-        let mut names: Vec<String> = crate::utils::fs::list_dir_entries(location)
+    let mut newest: Option<(std::time::SystemTime, Vec<PathBuf>)> = None;
+    for entry in crate::utils::fs::list_dir_entries(&location).await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let venv = location.join(&name);
+        let sites = find_site_packages_under(&venv, "site-packages").await;
+        if sites.is_empty() {
+            continue;
+        }
+        let created = tokio::fs::metadata(venv.join("pyvenv.cfg"))
             .await
-            .into_iter()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| prefixes.iter().any(|prefix| name.starts_with(prefix)))
-            .collect();
-        names.sort();
-        for name in names {
-            for site in find_site_packages_under(&location.join(name), "site-packages").await {
-                if !results.contains(&site) {
-                    results.push(site);
-                }
-            }
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(at, _)| created > *at) {
+            newest = Some((created, sites));
         }
     }
-    results
+    newest.map(|(_, sites)| sites).unwrap_or_default()
 }
 
-/// PDM's venv name prefix for a project at `root`: `<dir name>-<hash>-`,
-/// with the hash of `root` as PDM spells it (`as_posix`: forward slashes).
+/// PDM's data dir, as platformdirs' `user_data_dir("pdm")` resolves it:
+/// one directory, `$XDG_DATA_HOME/pdm` (else `~/.local/share/pdm`) on
+/// Linux and the BSDs, `~/Library/Application Support/pdm` on macOS (which
+/// ignores XDG), `%LOCALAPPDATA%\pdm\pdm` on Windows.
+fn pdm_user_data_dir(
+    home: Option<&Path>,
+    var: &impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return var("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| PathBuf::from(local).join("pdm").join("pdm"));
+    }
+    if cfg!(target_os = "macos") {
+        return home.map(|h| h.join("Library").join("Application Support").join("pdm"));
+    }
+    match var("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(xdg) => Some(xdg.join("pdm")),
+        None => home.map(|h| h.join(".local").join("share").join("pdm")),
+    }
+}
+
+/// PDM's venv name prefix for a project at `root` (absolute):
+/// `<dir name>-<hash>-`, with the hash of `root` as PDM spells it
+/// (`as_posix`: forward slashes).
 fn pdm_venv_prefix(root: &Path) -> Option<String> {
     use base64::Engine as _;
     use md5::Digest as _;
@@ -1138,20 +1166,16 @@ fn pdm_venv_prefix(root: &Path) -> Option<String> {
     Some(format!("{name}-{}-", &hash[..8]))
 }
 
-/// Whether PDM is pointed at a base interpreter (not a venv or conda env)
-/// for `cwd`: `PDM_PYTHON`, or the saved one unless
-/// `PDM_IGNORE_SAVED_PYTHON`. PDM then installs into that interpreter
-/// (`pdm use /usr/bin/python3`), which the interpreter on PATH may be.
-async fn pdm_names_base_interpreter(cwd: &Path, var: &impl Fn(&str) -> Option<String>) -> bool {
-    if let Some(python) = var("PDM_PYTHON").filter(|v| !v.trim().is_empty()) {
-        return env_root_of_interpreter(&cwd.join(python.trim())).is_none();
-    }
-    if pdm_env_flag(var, "PDM_IGNORE_SAVED_PYTHON") {
-        return false;
-    }
-    pdm_saved_interpreter(cwd)
-        .await
-        .is_some_and(|python| python.is_file() && env_root_of_interpreter(&python).is_none())
+/// Whether PDM's own files mark `cwd` as a project PDM installs
+/// (`pdm.lock`, `.pdm-python`, `.pdm.toml` or `pdm.toml`, and no tool lock
+/// ahead of `pdm.lock`; see [`pdm_drives_project`]). A `[tool.pdm]` table
+/// alone does not: pdm-backend reads it (`[tool.pdm.version]`) for
+/// libraries pip installs.
+async fn pdm_owns_project_env(cwd: &Path) -> bool {
+    [".pdm-python", "pdm.lock", ".pdm.toml", "pdm.toml"]
+        .iter()
+        .any(|file| cwd.join(file).is_file())
+        && pdm_drives_project(cwd).await
 }
 
 /// PEP 582 package dirs: `__pypackages__/<X.Y>/lib`.
@@ -3773,11 +3797,12 @@ async fn local_sites_with(
         return (Vec::new(), false);
     }
     // A project PDM installs goes into a venv PDM picks or creates, or
-    // `__pypackages__`; with none of them yet nothing is installed for it,
-    // and its lock-only packages come from `pdm.lock`. The interpreter on
-    // PATH is its env only when PDM is pointed at a base interpreter
-    // (#2310).
-    if pdm_drives_project(cwd).await && !pdm_names_base_interpreter(cwd, var).await {
+    // `__pypackages__` (also with a base interpreter saved or in
+    // `PDM_PYTHON`, which only picks the Python a venv is made from); with
+    // none of them yet nothing is installed for it, and its lock-only
+    // packages come from `pdm.lock`. The interpreter on PATH is never its
+    // env (#2310).
+    if pdm_owns_project_env(cwd).await {
         return (Vec::new(), false);
     }
     // A project only pixi installs has its packages in pixi's own
@@ -7867,7 +7892,7 @@ G=
             ("HOME", home.clone()),
             ("PDM_IGNORE_SAVED_PYTHON", "1".into()),
         ]);
-        let (_, saved) = fake_venv_root(&tmp.path().join("gone"));
+        let (saved, _) = fake_venv_root(&tmp.path().join("gone"));
         std::fs::write(
             project.join(".pdm-python"),
             saved.to_string_lossy().as_ref(),
@@ -7881,29 +7906,49 @@ G=
         assert_eq!(local_sites_with(&project, &var).await, (Vec::new(), false));
     }
 
-    /// `pdm use` with a base interpreter: PDM installs into it, so the
-    /// interpreter fallback stays (it is not decided here which one PATH
-    /// gives; only that the PDM rule does not end the search).
+    /// A base interpreter in `PDM_PYTHON` or `.pdm-python` only picks the
+    /// Python PDM makes a venv from (or uses `__pypackages__` with), so a
+    /// fresh checkout pointed at the OS Python still reads nothing.
     #[tokio::test]
-    async fn pdm_names_a_base_interpreter_only_for_a_non_env_python() {
+    async fn pdm_base_interpreter_does_not_bring_back_the_path_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let project = pdm_project_fixture(tmp.path());
         let base = tmp.path().join("usr").join("bin").join("python3");
         std::fs::create_dir_all(base.parent().unwrap()).unwrap();
         std::fs::write(&base, "").unwrap();
+        let home = tmp.path().join("home").to_string_lossy().into_owned();
+        let via_env = env_of(&[
+            ("HOME", home.clone()),
+            ("PDM_PYTHON", base.to_string_lossy().into_owned()),
+        ]);
+        assert_eq!(
+            local_sites_with(&project, &via_env).await,
+            (Vec::new(), false)
+        );
         std::fs::write(project.join(".pdm-python"), base.to_string_lossy().as_ref()).unwrap();
-        assert!(pdm_names_base_interpreter(&project, &no_env).await);
-        let ignored = env_of(&[("PDM_IGNORE_SAVED_PYTHON", "1".into())]);
-        assert!(!pdm_names_base_interpreter(&project, &ignored).await);
-        let (venv_python, _) = fake_venv_root(&tmp.path().join("v"));
+        let var = env_of(&[("HOME", home)]);
+        assert_eq!(local_sites_with(&project, &var).await, (Vec::new(), false));
+    }
+
+    /// pdm-backend reads `[tool.pdm]` (`[tool.pdm.version]`) for libraries
+    /// pip installs; with none of PDM's own files the project is not one
+    /// PDM installs, and keeps the interpreter fallback.
+    #[tokio::test]
+    async fn pdm_backend_metadata_alone_does_not_own_the_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("lib");
+        std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
-            project.join(".pdm-python"),
-            venv_python.to_string_lossy().as_ref(),
+            project.join("pyproject.toml"),
+            "[project]\nname = \"lib\"\ndynamic = [\"version\"]\n\n\
+             [build-system]\nrequires = [\"pdm-backend\"]\nbuild-backend = \"pdm.backend\"\n\n\
+             [tool.pdm.version]\nsource = \"scm\"\n",
         )
         .unwrap();
-        assert!(!pdm_names_base_interpreter(&project, &no_env).await);
-        let override_base = env_of(&[("PDM_PYTHON", base.to_string_lossy().into_owned())]);
-        assert!(pdm_names_base_interpreter(&project, &override_base).await);
+        assert!(pdm_drives_project(&project).await);
+        assert!(!pdm_owns_project_env(&project).await);
+        std::fs::write(project.join("pdm.lock"), "[metadata]\n").unwrap();
+        assert!(pdm_owns_project_env(&project).await);
     }
 
     /// PDM's venv prefix for a project path: `<name>-<first 8 of
@@ -7916,6 +7961,27 @@ G=
         );
     }
 
+    /// Point PDM's user config at a `venv.location` under `tmp`; returns
+    /// the location and the environment that selects it.
+    fn pdm_location_env(
+        tmp: &Path,
+        extra: &[(&str, String)],
+    ) -> (PathBuf, impl Fn(&str) -> Option<String>) {
+        let location = tmp.canonicalize().unwrap().join("pdm-venvs");
+        let config = tmp.join("pdm-config.toml");
+        std::fs::write(
+            &config,
+            format!("[venv]\nlocation = {:?}\n", location.to_string_lossy()),
+        )
+        .unwrap();
+        let mut pairs = vec![
+            ("PDM_CONFIG_FILE", config.to_string_lossy().into_owned()),
+            ("PDM_IGNORE_SAVED_PYTHON", "1".to_string()),
+        ];
+        pairs.extend(extra.iter().cloned());
+        (location, env_of(&pairs))
+    }
+
     /// #2310: with no usable saved interpreter, PDM takes `./env`, then a
     /// venv it keeps for the project under `venv.location`; another
     /// project's venv of the same directory name is not taken.
@@ -7923,17 +7989,7 @@ G=
     async fn pdm_without_a_saved_interpreter_reads_its_own_venvs() {
         let tmp = tempfile::tempdir().unwrap();
         let project = pdm_project_fixture(tmp.path());
-        let location = tmp.path().canonicalize().unwrap().join("pdm-venvs");
-        let config = tmp.path().join("pdm-config.toml");
-        std::fs::write(
-            &config,
-            format!("[venv]\nlocation = {:?}\n", location.to_string_lossy()),
-        )
-        .unwrap();
-        let var = env_of(&[
-            ("PDM_CONFIG_FILE", config.to_string_lossy().into_owned()),
-            ("PDM_IGNORE_SAVED_PYTHON", "1".into()),
-        ]);
+        let (location, var) = pdm_location_env(tmp.path(), &[]);
         let prefix = pdm_venv_prefix(&project).unwrap();
         let own = fake_venv(&location, &format!("{prefix}3.12"));
         fake_venv(&location, "app-AAAAAAAA-3.12");
@@ -7947,24 +8003,85 @@ G=
         );
     }
 
-    /// The default `venv.location` is `<PDM data dir>/venvs`.
+    /// PDM uses one venv of the project: of several (one per Python it was
+    /// installed with), the most recently created.
+    #[tokio::test]
+    async fn pdm_takes_the_newest_of_its_venvs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = pdm_project_fixture(tmp.path());
+        let (location, var) = pdm_location_env(tmp.path(), &[]);
+        let prefix = pdm_venv_prefix(&project).unwrap();
+        let now = std::time::SystemTime::now();
+        let mut newest = None;
+        for (ident, age) in [("3.11", 3600), ("3.13", 60), ("3.12", 1800)] {
+            let site = fake_venv(&location, &format!("{prefix}{ident}"));
+            let cfg = location.join(format!("{prefix}{ident}")).join("pyvenv.cfg");
+            std::fs::write(&cfg, "home = /usr/bin\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&cfg)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+            if ident == "3.13" {
+                newest = Some(site);
+            }
+        }
+        assert_eq!(
+            local_sites_with(&project, &var).await,
+            (vec![newest.unwrap()], false)
+        );
+    }
+
+    /// With `python.use_venv` off PDM installs into `__pypackages__`, so a
+    /// leftover venv under `venv.location` (or `./env`) is not read.
+    #[tokio::test]
+    async fn pdm_without_use_venv_reads_pypackages_over_its_venvs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = pdm_project_fixture(tmp.path());
+        let (location, var) = pdm_location_env(tmp.path(), &[("PDM_USE_VENV", "0".to_string())]);
+        let prefix = pdm_venv_prefix(&project).unwrap();
+        fake_venv(&location, &format!("{prefix}3.11"));
+        fake_venv(&project, "env");
+        let lib = project.join("__pypackages__").join("3.11").join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert_eq!(local_sites_with(&project, &var).await, (vec![lib], false));
+    }
+
+    /// The default `venv.location` is `venvs` in PDM's one data dir, as
+    /// platformdirs resolves it.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn pdm_default_venv_location_is_in_the_data_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let project = pdm_project_fixture(tmp.path());
-        let data = tmp.path().canonicalize().unwrap().join("data");
-        let home = tmp.path().join("home");
+        let real = tmp.path().canonicalize().unwrap();
+        let home = real.join("home");
+        let xdg = real.join("xdg");
         let var = env_of(&[
             ("HOME", home.to_string_lossy().into_owned()),
-            ("XDG_DATA_HOME", data.to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME", xdg.to_string_lossy().into_owned()),
             (
                 "XDG_CONFIG_HOME",
-                tmp.path().join("cfg").to_string_lossy().into_owned(),
+                real.join("cfg").to_string_lossy().into_owned(),
             ),
         ]);
+        let (used, unused) = if cfg!(target_os = "macos") {
+            (
+                home.join("Library").join("Application Support").join("pdm"),
+                xdg.join("pdm"),
+            )
+        } else {
+            (
+                xdg.join("pdm"),
+                home.join(".local").join("share").join("pdm"),
+            )
+        };
+        assert_eq!(pdm_user_data_dir(Some(&home), &var), Some(used.clone()));
         let prefix = pdm_venv_prefix(&project).unwrap();
-        let own = fake_venv(&data.join("pdm").join("venvs"), &format!("{prefix}3.11"));
+        fake_venv(&unused.join("venvs"), &format!("{prefix}3.10"));
+        assert_eq!(local_sites_with(&project, &var).await, (Vec::new(), false));
+        let own = fake_venv(&used.join("venvs"), &format!("{prefix}3.11"));
         assert_eq!(local_sites_with(&project, &var).await, (vec![own], false));
     }
 
