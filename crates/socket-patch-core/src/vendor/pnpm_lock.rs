@@ -409,7 +409,7 @@ impl NpmLockBackend for PnpmBackend {
             .rsplit('/')
             .next()
             .unwrap_or_default();
-        let importers = lock_importers(Some(lock.lines()), dialect);
+        let importers = importers_of(Some(lock.lines()), dialect, ctx.name);
         let pkg_changed = pkg_changed | move_saved_lines(&mut pkg, ".", dialect, &leaf, uuid);
         let members =
             move_member_saved_lines(project_root, &importers, dialect, &leaf, uuid).await?;
@@ -1168,7 +1168,12 @@ pub(super) async fn revert_pnpm_dialect(
     // naming a deleted tarball, so it refuses, before the dry-run return
     // and before any write. Under `keep_artifact` nothing is deleted and
     // such a line stays as it is.
-    let importers = lock_importers(lock_lines.as_deref(), dialect);
+    let name = super::npm_common::parse_npm_purl(&entry.base_purl).map(|(name, _)| name);
+    let importers = importers_of(
+        lock_lines.as_deref(),
+        dialect,
+        name.as_deref().unwrap_or_default(),
+    );
     let saved = SavedLineRestores::plan(project_root, &importers, dialect, entry).await;
     if !keep_artifact && !saved.stranded.is_empty() {
         let detail = format!(
@@ -4572,12 +4577,14 @@ impl ImporterManifest {
         }
     }
 
-    /// Whether the file is reached through a symlinked directory or is a
-    /// link itself. Such a manifest is read but never written: the link's
-    /// target may lie outside the project.
+    /// Whether a workspace member's file is reached through a symlinked
+    /// directory or is a link itself. Such a manifest is read but never
+    /// written: the link's target may lie outside the project. The root's
+    /// is the file the override is written to already.
     fn linked(&self, project_root: &Path) -> bool {
-        crate::utils::containment::linked_level(project_root, &project_root.join(self.rel()))
-            .is_some()
+        self.importer != "."
+            && crate::utils::containment::linked_level(project_root, &project_root.join(self.rel()))
+                .is_some()
     }
 
     /// The dependency lines that install from a vendored npm tarball of
@@ -4635,9 +4642,12 @@ fn set_dependency(doc: &mut Value, map: &str, dep: &str, value: &str) {
     }
 }
 
-/// The importer keys of a lock's project document, the root first. A
-/// legacy lock holds the root only (its workspace shape is refused).
-fn lock_importers(lines: Option<&[String]>, dialect: PnpmDialect) -> Vec<String> {
+/// The importers whose `package.json` can hold a saved line for the
+/// package `name`: the root, then each importer of the lock's project
+/// document that lists `name` among its own dependencies (pnpm saves the
+/// line where the dependency is declared). A legacy lock holds the root
+/// only (its workspace shape is refused).
+fn importers_of(lines: Option<&[String]>, dialect: PnpmDialect, name: &str) -> Vec<String> {
     let mut importers = vec![".".to_string()];
     let section = lines
         .filter(|_| dialect == PnpmDialect::V9)
@@ -4646,7 +4656,10 @@ fn lock_importers(lines: Option<&[String]>, dialect: PnpmDialect) -> Vec<String>
         let mut i = start + 1;
         while let Some(importer) = next_block(lines, i, end) {
             i = importer.end;
-            if importer.key != "." {
+            if importer.key != "."
+                && dep_entries(lines, importer.header + 1, importer.end, 6)
+                    .any(|entry| entry.dep == name)
+            {
                 importers.push(importer.key);
             }
         }
