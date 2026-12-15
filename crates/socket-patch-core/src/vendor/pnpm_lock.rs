@@ -387,6 +387,9 @@ impl NpmLockBackend for PnpmBackend {
         } else {
             apply_pkg_override(&mut pkg, &effective_key, &spec, &mut wiring)?
         };
+        // Read before the lock is edited: the tarball this run replaces.
+        let leaf = tgz_rel_leaf(ctx.name, ctx.version);
+        let replaced = overridden_tarball_uuid(lock.lines(), &effective_key, &leaf);
         let (lock_changed, lock_warning) = lock
             .edit(&ctx, &mut wiring)
             .map_err(|e| format!("{PNPM_LOCK} surgery failed: {e}"))?;
@@ -402,17 +405,19 @@ impl NpmLockBackend for PnpmBackend {
         // one replaces moves with the lock's importer entry it mirrors
         // ([`ImporterManifest`]): the replaced uuid's directory is swept
         // once the new wiring is recorded.
-        let leaf = tgz_rel_leaf(ctx.name, ctx.version);
-        let uuid = cx
-            .coords
-            .uuid_dir_rel
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
+        let to = SavedLineMove {
+            leaf: &leaf,
+            uuid: cx
+                .coords
+                .uuid_dir_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or_default(),
+            replaced,
+        };
         let importers = importers_of(Some(lock.lines()), dialect, ctx.name);
-        let pkg_changed = pkg_changed | move_saved_lines(&mut pkg, ".", dialect, &leaf, uuid);
-        let members =
-            move_member_saved_lines(project_root, &importers, dialect, &leaf, uuid).await?;
+        let pkg_changed = pkg_changed | move_saved_lines(&mut pkg, ".", &to);
+        let members = move_member_saved_lines(project_root, &importers, &to).await?;
 
         // Only modern locks mirror overrides into pnpm-workspace.yaml.
         // Legacy pnpm reads package.json alone; creating a workspace changes
@@ -1169,11 +1174,22 @@ pub(super) async fn revert_pnpm_dialect(
     // and before any write. Under `keep_artifact` nothing is deleted and
     // such a line stays as it is.
     let name = super::npm_common::parse_npm_purl(&entry.base_purl).map(|(name, _)| name);
-    let importers = importers_of(
+    let mut importers = importers_of(
         lock_lines.as_deref(),
         dialect,
         name.as_deref().unwrap_or_default(),
     );
+    // The importers the entry wired as well: the lock may be gone, and its
+    // absence only warns.
+    for rec in &entry.wiring {
+        let wired = (rec.file == PNPM_LOCK && rec.kind == KIND_LOCK_IMPORTER_DEP)
+            .then(|| rec.key.as_deref()?.rsplit_once('|'))
+            .flatten();
+        if let Some((importer, _)) = wired.filter(|(i, _)| !importers.iter().any(|have| have == i))
+        {
+            importers.push(importer.to_string());
+        }
+    }
     let saved = SavedLineRestores::plan(project_root, &importers, dialect, entry).await;
     if !keep_artifact && !saved.stranded.is_empty() {
         let detail = format!(
@@ -4622,8 +4638,12 @@ fn saved_lines(doc: &Value, importer: &str) -> Vec<SavedLine> {
             };
             // Root-anchored from the importer's directory, as the lock's
             // importer `specifier:` is; else the machine-absolute spelling.
+            // A relative path that does not reach the root's store names
+            // another one (a member's own `.socket/vendor`, a sibling
+            // checkout's) and is never claimed.
             let (artifact, absolute) = match parse_vendor_path_from(base, value) {
                 Some(parts) => (Some(parts), false),
+                None if parse_vendor_path(value).is_some() => (None, false),
                 None => (parse_vendor_path_or_machine_absolute(value), true),
             };
             if let Some(artifact) = artifact.filter(|parts| parts.eco == "npm") {
@@ -4700,16 +4720,22 @@ impl SavedLineRestores {
         entry: &VendorEntry,
     ) -> Self {
         let mut plan = Self::default();
+        let artifact = parse_vendor_path(&entry.artifact.path);
         for importer in importers {
             let Some(manifest) = ImporterManifest::read(project_root, importer).await else {
                 continue;
             };
-            // The entry's uuid binds a line to its tarball in either
-            // spelling.
+            // The entry's uuid and its tarball's name bind a line to the
+            // artifact in either spelling.
             let lines: Vec<SavedLine> = manifest
                 .saved_lines()
                 .into_iter()
-                .filter(|line| line.artifact.uuid.eq_ignore_ascii_case(&entry.uuid))
+                .filter(|line| {
+                    line.artifact.uuid.eq_ignore_ascii_case(&entry.uuid)
+                        && artifact
+                            .as_ref()
+                            .is_some_and(|a| a.leaf == line.artifact.leaf)
+                })
                 .collect();
             if lines.is_empty() {
                 continue;
@@ -4748,8 +4774,10 @@ impl SavedLineRestores {
 
 impl PnpmDialect {
     /// The specifier the lock held for `dep` of `importer` (under `map`)
-    /// before `entry` was vendored, which is the range the importer's
-    /// `package.json` declared then. `None` when no record holds one.
+    /// before `entry` was vendored: the range the importer's `package.json`
+    /// declared then, or the target of an override of the user's that
+    /// applied to it, which is what `pnpm update` saves there with no
+    /// vendoring at all. `None` when no record holds one.
     fn recorded_specifier(
         self,
         entry: &VendorEntry,
@@ -4787,27 +4815,51 @@ pub(super) struct ManifestWrite {
     original: Vec<u8>,
 }
 
+/// What a re-vendor moves saved lines by: the release's tarball name, the
+/// uuid of the patch being wired, and the uuid of the patch it replaces.
+struct SavedLineMove<'a> {
+    leaf: &'a str,
+    uuid: &'a str,
+    /// The uuid the lock's `overrides:` entry named for the release until
+    /// this run ([`overridden_tarball_uuid`]).
+    replaced: Option<String>,
+}
+
+/// The uuid of the vendored tarball of a release (`leaf`) that the lock's
+/// `overrides:` entry `key` names. Read before a re-vendor edits the
+/// entry, it is the patch being replaced; the entry is root-relative, so
+/// that tarball is in this project's store.
+fn overridden_tarball_uuid(lines: &[String], key: &str, leaf: &str) -> Option<String> {
+    let (start, end) = section_bounds(lines, "overrides")?;
+    let value = lines[start + 1..end].iter().find_map(|line| {
+        parse_key_line(line, 2)
+            .filter(|(entry, _, _)| *entry == key)
+            .map(|(_, _, value)| value)
+    })?;
+    parse_vendor_path(unquote_value(value))
+        .filter(|parts| parts.eco == "npm" && parts.leaf == leaf)
+        .map(|parts| parts.uuid)
+}
+
 /// Move the dependency lines of the parsed manifest `doc` of `importer`
-/// that install from a vendored tarball of this release (`leaf`) under
-/// another patch's uuid onto `uuid`, the patch being wired: the same move
-/// the lock's importer `specifier:` they mirror gets, by the same
-/// ownership rule (a machine-absolute path is this project's only under a
-/// legacy lock, see [`parse_vendor_path_or_machine_absolute`]). The
-/// spelling pnpm saved is kept; only the uuid level changes. Returns
-/// whether a line moved.
-fn move_saved_lines(
-    doc: &mut Value,
-    importer: &str,
-    dialect: PnpmDialect,
-    leaf: &str,
-    uuid: &str,
-) -> bool {
+/// that install from a vendored tarball of this release under another
+/// patch's uuid onto the patch being wired: the same move the lock's
+/// importer `specifier:` they mirror gets. A line anchored at this
+/// project's root is in its store; a machine-absolute one is taken as this
+/// project's only when it names the very tarball the lock's override named
+/// until this run. The spelling pnpm saved is kept; only the uuid level
+/// changes. Returns whether a line moved.
+fn move_saved_lines(doc: &mut Value, importer: &str, to: &SavedLineMove<'_>) -> bool {
     let mut moved = false;
     for line in saved_lines(doc, importer) {
         let stale = &line.artifact.uuid;
-        if line.artifact.leaf != leaf
-            || stale.eq_ignore_ascii_case(uuid)
-            || (line.absolute && dialect == PnpmDialect::V9)
+        let replaced = to
+            .replaced
+            .as_deref()
+            .is_some_and(|replaced| replaced.eq_ignore_ascii_case(stale));
+        if line.artifact.leaf != to.leaf
+            || stale.eq_ignore_ascii_case(to.uuid)
+            || (line.absolute && !replaced)
         {
             continue;
         }
@@ -4817,8 +4869,9 @@ fn move_saved_lines(
             continue;
         };
         let value = format!(
-            "{}{uuid}{}",
+            "{}{}{}",
             &line.value[..at],
+            to.uuid,
             &line.value[at + stale.len()..]
         );
         set_dependency(doc, line.map, &line.dep, &value);
@@ -4833,16 +4886,14 @@ fn move_saved_lines(
 async fn move_member_saved_lines(
     project_root: &Path,
     importers: &[String],
-    dialect: PnpmDialect,
-    leaf: &str,
-    uuid: &str,
+    to: &SavedLineMove<'_>,
 ) -> Result<Vec<ManifestWrite>, String> {
     let mut writes = Vec::new();
     for importer in importers.iter().filter(|importer| *importer != ".") {
         let Some(mut manifest) = ImporterManifest::read(project_root, importer).await else {
             continue;
         };
-        if !move_saved_lines(&mut manifest.doc, importer, dialect, leaf, uuid) {
+        if !move_saved_lines(&mut manifest.doc, importer, to) {
             continue;
         }
         let rel = manifest.rel();
@@ -13386,21 +13437,25 @@ snapshots:
     }
 
     /// A newer patch of the release replaces the tarball the saved lines
-    /// name. They move to the new one with the lock, in the root and in a
-    /// member, and the undo of the newer patch still has the ranges.
+    /// name. They move to the new one with the lock: in the root, in a
+    /// member, and in the absolute spelling (the path names the tarball the
+    /// lock's override named until this run). The undo of the newer patch
+    /// still has the ranges.
     #[tokio::test]
     async fn a_newer_patch_moves_the_saved_dependency_lines_to_its_tarball() {
-        for workspace in [false, true] {
+        let cases = [
+            ("root", PACKAGE_JSON, "1.3.0", ""),
+            ("member", P7_MEMBER, "^1.3.0", "../../"),
+            ("absolute", PACKAGE_JSON, "1.3.0", "/home/ci/checkout/"),
+        ];
+        for (case, manifest, declared, prefix) in cases {
+            let workspace = manifest == P7_MEMBER;
             let mut fx = match workspace {
                 false => fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await,
                 true => p7_fixture().await,
             };
-            let (manifest, declared, up) = match workspace {
-                false => (PACKAGE_JSON, "1.3.0", ""),
-                true => (P7_MEMBER, "^1.3.0", "../../"),
-            };
             let prev = vendored(&fx).await;
-            let old = format!("file:{up}{}", fx.rel_tgz());
+            let old = format!("file:{prefix}{}", fx.rel_tgz());
             save_tarball_path(&fx, manifest, declared, &old).await;
 
             fx.record.uuid = NEWER_UUID.to_string();
@@ -13409,38 +13464,66 @@ snapshots:
             let text = fx.read(manifest).await;
             assert!(
                 text.contains(&format!("\"left-pad\": \"{new}\"")) && !text.contains(UUID),
-                "workspace={workspace}: the line names the newer tarball:\n{text}"
+                "{case}: the line names the newer tarball:\n{text}"
             );
             assert!(
                 !fx.read(PNPM_LOCK).await.contains(UUID),
-                "workspace={workspace}: the lock moved with it"
+                "{case}: the lock moved with it"
             );
 
             // A re-run finds the project in sync.
             let (rerun, none, _) = expect_done(fx.vendor(false).await);
-            assert!(rerun.success && none.is_none(), "workspace={workspace}");
+            assert!(rerun.success && none.is_none(), "{case}");
             assert_eq!(fx.read(manifest).await, text);
 
             crate::vendor::state::carry_forward_wiring(&prev, &mut entry);
             let outcome = revert_pnpm(&entry, fx.root(), false).await;
-            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(outcome.success, "{case}: {:?}", outcome.error);
             let (pkg, lock) = match workspace {
                 false => (P1_BEFORE_PKG, P1_BEFORE_LOCK),
                 true => (P7_BEFORE_PKG, P7_BEFORE_LOCK),
             };
-            assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "workspace={workspace}");
-            assert_eq!(fx.read(PNPM_LOCK).await, lock, "workspace={workspace}");
+            assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "{case}");
+            assert_eq!(fx.read(PNPM_LOCK).await, lock, "{case}");
             if workspace {
                 assert_eq!(fx.read(P7_MEMBER).await, P7_MEMBER_PKG);
             }
         }
     }
 
+    /// The lock is gone when the revert runs (deleted, to be regenerated),
+    /// which only warns. The member the entry wired is still read, and its
+    /// saved line goes back before the artifact does.
+    #[tokio::test]
+    async fn revert_restores_a_members_saved_line_when_the_lock_is_gone() {
+        let fx = p7_fixture().await;
+        let entry = vendored(&fx).await;
+        let spec = format!("file:../../{}", fx.rel_tgz());
+        save_tarball_path(&fx, P7_MEMBER, "^1.3.0", &spec).await;
+        tokio::fs::remove_file(fx.root().join(PNPM_LOCK))
+            .await
+            .unwrap();
+
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "vendor_lockfile_missing"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert_eq!(fx.read(P7_MEMBER).await, P7_MEMBER_PKG);
+        assert!(!fx.root().join(".socket/vendor").exists());
+    }
+
     /// A line that names a tarball of another release of the package,
-    /// another project's vendor store, or (under a 9.0 lock, whose
-    /// ownership rule takes no absolute path) an absolute path under
-    /// another patch's uuid is not this entry's: neither the vendor run
-    /// nor the revert touches it.
+    /// another project's vendor store (a sibling checkout's, or the
+    /// member's own under this entry's very uuid), or an absolute path
+    /// under a uuid the lock never named is not this entry's: neither the
+    /// vendor run nor the revert touches it, and the revert is not refused
+    /// over it.
     #[tokio::test]
     async fn a_dependency_line_of_another_tarball_is_left_alone() {
         let fx = p7_fixture().await;
@@ -13454,7 +13537,9 @@ snapshots:
             &format!(
                 "\"left-pad\": \"^1.3.0\",\n    \"left-pad-old\": \"{other_release}\",\n    \
                  \"left-pad-elsewhere\": \"{other_store}\",\n    \
-                 \"left-pad-absolute\": \"{other_patch}\""
+                 \"left-pad-absolute\": \"{other_patch}\",\n    \
+                 \"left-pad-own-store\": \"file:{}\"",
+                fx.rel_tgz()
             ),
         );
         tokio::fs::write(fx.root().join(P7_MEMBER), &member)
