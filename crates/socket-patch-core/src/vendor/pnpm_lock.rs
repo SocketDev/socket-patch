@@ -68,7 +68,10 @@ use super::npm_common::{
 };
 use super::npm_dir::splice_manifest;
 use super::parse_memo::ParseMemo;
-use super::path::parse_vendor_path;
+use super::path::{
+    parse_vendor_path, parse_vendor_path_from, parse_vendor_path_or_machine_absolute,
+    recognize_vendor_path_anywhere, VendorPathParts,
+};
 use super::pnpm_build_approvals as build_approvals;
 use super::pnpm_lock_legacy::swap_block_sorted;
 use super::revert::{self, KeepPolicy};
@@ -395,6 +398,22 @@ impl NpmLockBackend for PnpmBackend {
             ));
         }
 
+        // A dependency line pnpm saved for the tarball of the patch this
+        // one replaces moves with the lock's importer entry it mirrors
+        // ([`ImporterManifest`]): the replaced uuid's directory is swept
+        // once the new wiring is recorded.
+        let leaf = tgz_rel_leaf(ctx.name, ctx.version);
+        let uuid = cx
+            .coords
+            .uuid_dir_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        let importers = lock_importers(Some(lock.lines()), dialect);
+        let pkg_changed = pkg_changed | move_saved_lines(&mut pkg, ".", dialect, &leaf, uuid);
+        let members =
+            move_member_saved_lines(project_root, &importers, dialect, &leaf, uuid).await?;
+
         // Only modern locks mirror overrides into pnpm-workspace.yaml.
         // Legacy pnpm reads package.json alone; creating a workspace changes
         // its mode. So does a project with no workspace file (or one with no
@@ -433,7 +452,7 @@ impl NpmLockBackend for PnpmBackend {
             }
         }
 
-        if !pkg_changed && !lock_changed && ws_edit.new_text.is_none() {
+        if !pkg_changed && !lock_changed && ws_edit.new_text.is_none() && members.is_empty() {
             // Everything already carries this uuid + the packed integrity:
             // the project is in sync.
             return Ok(None);
@@ -463,6 +482,7 @@ impl NpmLockBackend for PnpmBackend {
             ws_out.as_deref().map(str::as_bytes),
             ws_was.as_deref().map(str::as_bytes),
             ws_edit.created_file,
+            &members,
             lock_changed.then_some(lock_eol.restore(&lock_out).as_bytes()),
         )
         .await?;
@@ -1142,6 +1162,27 @@ pub(super) async fn revert_pnpm_dialect(
         lock_prefix = prefix.to_string();
         lock_lines = Some(split_lines(project));
     }
+    // The dependency lines pnpm saved for this entry's tarball in each
+    // importer's package.json, with the specifier to put back
+    // ([`ImporterManifest`]). One with nothing to put back would be left
+    // naming a deleted tarball, so it refuses, before the dry-run return
+    // and before any write. Under `keep_artifact` nothing is deleted and
+    // such a line stays as it is.
+    let importers = lock_importers(lock_lines.as_deref(), dialect);
+    let saved = SavedLineRestores::plan(project_root, &importers, dialect, entry).await;
+    if !keep_artifact && !saved.stranded.is_empty() {
+        let detail = format!(
+            "refusing to revert {uuid_dir_rel}: {}; deleting the artifact would make every \
+             subsequent `pnpm install` fail; nothing was reverted — set that dependency \
+             back to its registry range in {PACKAGE_JSON}, then re-run `vendor --revert`",
+            saved.stranded.join("; ")
+        );
+        let mut outcome = RevertOutcome::failed(detail.clone());
+        outcome
+            .warnings
+            .push(VendorWarning::new(revert::STILL_WIRED_CODE, detail));
+        return outcome;
+    }
     if dry_run {
         return RevertOutcome::ok();
     }
@@ -1181,7 +1222,11 @@ pub(super) async fn revert_pnpm_dialect(
     // The parsed manifest and the bytes it was read from, which the
     // restore is spliced into.
     let mut pkg_state: Option<(Value, Vec<u8>)> = None;
-    if touches_pkg {
+    let (root_saved, member_saved): (Vec<_>, Vec<_>) = saved
+        .restores
+        .into_iter()
+        .partition(|(manifest, _)| manifest.importer == ".");
+    if touches_pkg || !root_saved.is_empty() {
         match read_regular_to_bytes(&project_root.join(PACKAGE_JSON)).await {
             Ok(bytes) => match parse_json_manifest(&bytes) {
                 Ok(doc) if doc.is_object() => pkg_state = Some((doc, bytes)),
@@ -1336,6 +1381,15 @@ pub(super) async fn revert_pnpm_dialect(
         }
     }
 
+    // The dependency lines pnpm saved go back to the specifier the lock
+    // held before vendoring, the root's in the document the override left.
+    if let Some((doc, _)) = pkg_state.as_mut() {
+        for (map, dep, specifier) in root_saved.iter().flat_map(|(_, lines)| lines) {
+            set_dependency(doc, map, dep, specifier);
+            pkg_dirty = true;
+        }
+    }
+
     // Every surface is computed before the first write: a manifest that
     // cannot be edited in place fails here, with nothing reverted yet.
     let pkg_out = match &pkg_state {
@@ -1345,6 +1399,17 @@ pub(super) async fn revert_pnpm_dialect(
         },
         _ => None,
     };
+    let mut member_out: Vec<(String, Vec<u8>)> = Vec::new();
+    for (mut manifest, lines) in member_saved {
+        for (map, dep, specifier) in &lines {
+            manifest.set(map, dep, specifier);
+        }
+        let rel = manifest.rel();
+        match splice_manifest(&rel, &manifest.bytes, &manifest.doc) {
+            Ok(out) => member_out.push((rel, out)),
+            Err(why) => return RevertOutcome::failed(format!("{why}; nothing was reverted")),
+        }
+    }
 
     // Reverse write order: lock first, package.json second.
     if lock_dirty {
@@ -1366,6 +1431,11 @@ pub(super) async fn revert_pnpm_dialect(
             atomic_write_bytes_preserving_mode(&project_root.join(PACKAGE_JSON), &bytes).await
         {
             return RevertOutcome::failed(format!("cannot write {PACKAGE_JSON}: {e}"));
+        }
+    }
+    for (rel, bytes) in member_out {
+        if let Err(e) = atomic_write_bytes_preserving_mode(&project_root.join(&rel), &bytes).await {
+            return RevertOutcome::failed(format!("cannot write {rel}: {e}"));
         }
     }
 
@@ -4433,20 +4503,331 @@ async fn restore_importer_refs(
 /// The `package.json` of the workspace importer `importer` (a lock key: a
 /// directory relative to the lock). Only one inside the project is read.
 async fn importer_manifest(project_root: &Path, importer: &str) -> Option<Value> {
-    let dir = match importer {
-        "." => project_root.to_path_buf(),
-        _ => {
-            let inside = importer.split('/').all(|segment| {
-                !matches!(segment, "" | "." | "..") && !segment.contains(['\\', ':'])
-            });
-            if !inside {
-                return None;
+    Some(ImporterManifest::read(project_root, importer).await?.doc)
+}
+
+// ─────────────── dependency lines that name the artifact ───────────────
+
+/// The `package.json` maps pnpm installs an importer's dependencies from.
+const MANIFEST_DEP_MAPS: [&str; 3] = ["dependencies", "devDependencies", "optionalDependencies"];
+
+/// An importer's `package.json`, held to restore or move the dependency
+/// lines that install from a vendored tarball by its path.
+///
+/// Vendoring wires a package through an override and leaves every
+/// importer's own dependency line alone. pnpm 8 to 10 do not: `pnpm
+/// update` saves the specifier it resolved, and for an overridden direct
+/// dependency that is the override's target. The line then reads
+/// `file:.socket/vendor/npm/<uuid>/<leaf>` (re-relativized for a workspace
+/// member, machine-absolute on pnpm 8), as the lock's importer
+/// `specifier:` does, and pnpm installs through it. An undo or a newer
+/// patch that deleted that uuid's directory around the line left every
+/// later `pnpm install` failing on the missing tarball (#2756).
+struct ImporterManifest {
+    /// The lock's importer key: `.` for the root, else its directory.
+    importer: String,
+    bytes: Vec<u8>,
+    doc: Value,
+}
+
+/// One dependency line of an [`ImporterManifest`] that installs from a
+/// vendored npm tarball of this project.
+struct SavedLine {
+    map: &'static str,
+    dep: String,
+    value: String,
+    artifact: VendorPathParts,
+}
+
+impl ImporterManifest {
+    /// Read the manifest of `importer`. Only one inside the project that
+    /// parses is returned: an absent or unreadable one names nothing.
+    async fn read(project_root: &Path, importer: &str) -> Option<Self> {
+        let dir = match importer {
+            "." => project_root.to_path_buf(),
+            _ => {
+                let inside = importer.split('/').all(|segment| {
+                    !matches!(segment, "" | "." | "..") && !segment.contains(['\\', ':'])
+                });
+                if !inside {
+                    return None;
+                }
+                project_root.join(importer)
             }
-            project_root.join(importer)
+        };
+        let bytes = read_regular_to_bytes(&dir.join(PACKAGE_JSON)).await.ok()?;
+        let doc = parse_json_manifest(&bytes).ok()?;
+        Some(Self {
+            importer: importer.to_string(),
+            bytes,
+            doc,
+        })
+    }
+
+    /// The file's path relative to the project root, `/`-separated.
+    fn rel(&self) -> String {
+        match self.importer.as_str() {
+            "." => PACKAGE_JSON.to_string(),
+            dir => format!("{dir}/{PACKAGE_JSON}"),
         }
+    }
+
+    /// Whether the file is reached through a symlinked directory or is a
+    /// link itself. Such a manifest is read but never written: the link's
+    /// target may lie outside the project.
+    fn linked(&self, project_root: &Path) -> bool {
+        crate::utils::containment::linked_level(project_root, &project_root.join(self.rel()))
+            .is_some()
+    }
+
+    /// The dependency lines that install from a vendored npm tarball of
+    /// this project, in file order.
+    fn saved_lines(&self, dialect: PnpmDialect) -> Vec<SavedLine> {
+        saved_lines(&self.doc, &self.importer, dialect)
+    }
+
+    /// Set the value of `dep` under `map`; both exist (they were read from
+    /// this document).
+    fn set(&mut self, map: &str, dep: &str, value: &str) {
+        set_dependency(&mut self.doc, map, dep, value);
+    }
+}
+
+/// [`ImporterManifest::saved_lines`] over the parsed manifest `doc` of
+/// `importer`.
+fn saved_lines(doc: &Value, importer: &str, dialect: PnpmDialect) -> Vec<SavedLine> {
+    let base = match importer {
+        "." => "",
+        dir => dir,
     };
-    let bytes = read_regular_to_bytes(&dir.join(PACKAGE_JSON)).await.ok()?;
-    parse_json_manifest(&bytes).ok()
+    let mut found = Vec::new();
+    for map in MANIFEST_DEP_MAPS {
+        let Some(deps) = doc.get(map).and_then(Value::as_object) else {
+            continue;
+        };
+        for (dep, value) in deps {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            // The lock's own ownership parse: root-anchored from the
+            // importer's directory, or for pnpm <= 8 the machine-absolute
+            // spelling that pnpm saves.
+            let artifact = match dialect {
+                PnpmDialect::V9 => parse_vendor_path_from(base, value),
+                PnpmDialect::Legacy => parse_vendor_path_or_machine_absolute(value),
+            };
+            if let Some(artifact) = artifact.filter(|parts| parts.eco == "npm") {
+                found.push(SavedLine {
+                    map,
+                    dep: dep.clone(),
+                    value: value.to_string(),
+                    artifact,
+                });
+            }
+        }
+    }
+    found
+}
+
+fn set_dependency(doc: &mut Value, map: &str, dep: &str, value: &str) {
+    if let Some(slot) = doc.get_mut(map).and_then(|deps| deps.get_mut(dep)) {
+        *slot = Value::String(value.to_string());
+    }
+}
+
+/// The importer keys of a lock's project document, the root first. A
+/// legacy lock holds the root only (its workspace shape is refused).
+fn lock_importers(lines: Option<&[String]>, dialect: PnpmDialect) -> Vec<String> {
+    let mut importers = vec![".".to_string()];
+    let section = lines
+        .filter(|_| dialect == PnpmDialect::V9)
+        .and_then(|lines| Some((lines, section_bounds(lines, "importers")?)));
+    if let Some((lines, (start, end))) = section {
+        let mut i = start + 1;
+        while let Some(importer) = next_block(lines, i, end) {
+            i = importer.end;
+            if importer.key != "." {
+                importers.push(importer.key);
+            }
+        }
+    }
+    importers
+}
+
+/// What a revert of `entry` does about the dependency lines that install
+/// from its tarball ([`ImporterManifest`]).
+#[derive(Default)]
+struct SavedLineRestores {
+    /// Each manifest with a line to put back, and for each line its map,
+    /// its key and the specifier the lock held before vendoring.
+    restores: Vec<(ImporterManifest, Vec<(&'static str, String, String)>)>,
+    /// The lines with nothing to put back, as a refusal names them.
+    stranded: Vec<String>,
+}
+
+impl SavedLineRestores {
+    /// Read the manifest of each of `importers` for the lines that install
+    /// from `entry`'s tarball, and pair each with the specifier `entry`
+    /// recorded for that importer's dependency.
+    async fn plan(
+        project_root: &Path,
+        importers: &[String],
+        dialect: PnpmDialect,
+        entry: &VendorEntry,
+    ) -> Self {
+        let mut plan = Self::default();
+        for importer in importers {
+            let Some(manifest) = ImporterManifest::read(project_root, importer).await else {
+                continue;
+            };
+            let lines: Vec<SavedLine> = manifest
+                .saved_lines(dialect)
+                .into_iter()
+                .filter(|line| line.artifact.uuid.eq_ignore_ascii_case(&entry.uuid))
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let rel = manifest.rel();
+            let linked = manifest.linked(project_root);
+            let mut restores = Vec::new();
+            for line in lines {
+                let recorded = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
+                match recorded.filter(|_| !linked) {
+                    Some(specifier) => restores.push((line.map, line.dep, specifier)),
+                    None => plan.stranded.push(format!(
+                        "{rel} installs {} from the vendored tarball (`{}`: `{}`, a path                          `pnpm update` saves there), and {}",
+                        line.dep,
+                        line.map,
+                        line.value,
+                        match linked {
+                            true => "the file is reached through a symlink, which is not \
+                                     written through",
+                            false => "the vendor ledger records no specifier to put back \
+                                      for it",
+                        }
+                    )),
+                }
+            }
+            if !restores.is_empty() {
+                plan.restores.push((manifest, restores));
+            }
+        }
+        plan
+    }
+}
+
+impl PnpmDialect {
+    /// The specifier the lock held for `dep` of `importer` (under `map`)
+    /// before `entry` was vendored, which is the range the importer's
+    /// `package.json` declared then. `None` when no record holds one.
+    fn recorded_specifier(
+        self,
+        entry: &VendorEntry,
+        importer: &str,
+        map: &str,
+        dep: &str,
+    ) -> Option<String> {
+        let recorded = match self {
+            Self::V9 => {
+                let key = format!("{importer}|{dep}");
+                entry
+                    .wiring
+                    .iter()
+                    .filter(|rec| rec.file == PNPM_LOCK && rec.kind == KIND_LOCK_IMPORTER_DEP)
+                    .find(|rec| rec.key.as_deref() == Some(key.as_str()))
+                    .and_then(|rec| rec.original.as_ref()?.get("specifier")?.as_str())
+                    .map(str::to_string)
+            }
+            Self::Legacy => super::pnpm_lock_legacy::recorded_root_specifier(entry, map, dep),
+        }?;
+        // The record holds the lock's YAML spelling of the value. A
+        // specifier that is itself a vendored path is not a pre-vendor one.
+        let specifier = unquote_value(recorded.trim());
+        (!specifier.is_empty() && recognize_vendor_path_anywhere(specifier).is_none())
+            .then(|| specifier.to_string())
+    }
+}
+
+/// A workspace member's `package.json` a vendor run rewrites, with the
+/// bytes it replaces.
+pub(super) struct ManifestWrite {
+    /// Path relative to the project root.
+    rel: String,
+    new: Vec<u8>,
+    original: Vec<u8>,
+}
+
+/// Move the dependency lines of the parsed manifest `doc` of `importer`
+/// that install from a vendored tarball of this release (`leaf`) under
+/// another patch's uuid onto `uuid`, the patch being wired: the same move
+/// the lock's importer `specifier:` they mirror gets. The spelling pnpm
+/// saved (relative to the importer, or absolute) is kept; only the uuid
+/// level changes. Returns whether a line moved.
+fn move_saved_lines(
+    doc: &mut Value,
+    importer: &str,
+    dialect: PnpmDialect,
+    leaf: &str,
+    uuid: &str,
+) -> bool {
+    let mut moved = false;
+    for line in saved_lines(doc, importer, dialect) {
+        let stale = &line.artifact.uuid;
+        if line.artifact.leaf != leaf || stale.eq_ignore_ascii_case(uuid) {
+            continue;
+        }
+        // The uuid level is the last occurrence: the leaf below it is the
+        // release's own tarball name.
+        let Some(at) = line.value.rfind(stale.as_str()) else {
+            continue;
+        };
+        let value = format!(
+            "{}{uuid}{}",
+            &line.value[..at],
+            &line.value[at + stale.len()..]
+        );
+        set_dependency(doc, line.map, &line.dep, &value);
+        moved = true;
+    }
+    moved
+}
+
+/// [`move_saved_lines`] over the workspace members among `importers`: the
+/// rewritten manifests, to be committed with the lock. `Err` when one
+/// cannot be edited in place, before anything is written.
+async fn move_member_saved_lines(
+    project_root: &Path,
+    importers: &[String],
+    dialect: PnpmDialect,
+    leaf: &str,
+    uuid: &str,
+) -> Result<Vec<ManifestWrite>, String> {
+    let mut writes = Vec::new();
+    for importer in importers.iter().filter(|importer| *importer != ".") {
+        let Some(mut manifest) = ImporterManifest::read(project_root, importer).await else {
+            continue;
+        };
+        if !move_saved_lines(&mut manifest.doc, importer, dialect, leaf, uuid) {
+            continue;
+        }
+        let rel = manifest.rel();
+        if manifest.linked(project_root) {
+            return Err(format!(
+                "{rel} installs the package from the tarball of the patch being replaced (a \
+                 path `pnpm update` saves there) and is reached through a symlink, which is \
+                 not written through; set that dependency back to its registry range and \
+                 re-run"
+            ));
+        }
+        let new = splice_manifest(&rel, &manifest.bytes, &manifest.doc)?;
+        writes.push(ManifestWrite {
+            rel,
+            new,
+            original: manifest.bytes,
+        });
+    }
+    Ok(writes)
 }
 
 pub(super) fn drifted(detail: impl Into<String>) -> VendorWarning {
@@ -4463,9 +4844,12 @@ pub(super) fn removed(detail: impl Into<String>) -> VendorWarning {
 // ────────────────────────── surfaces commit + unwind ──────────────────────
 
 /// Write the override surfaces FIRST (package.json, then pnpm-workspace.yaml),
-/// the lock LAST; a lock failure unwinds both override surfaces so the P3
-/// desync (an override with no matching lock entry, which pnpm silently
-/// unpatches or rejects as a config mismatch) is never left on disk.
+/// then the workspace members' manifests whose saved dependency line moved
+/// (`members`, see [`move_saved_lines`]), the lock LAST; a failure unwinds
+/// what was written so the P3 desync (an override with no matching lock
+/// entry, which pnpm silently unpatches or rejects as a config mismatch) is
+/// never left on disk.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn commit_surfaces(
     project_root: &Path,
     new_pkg: Option<&[u8]>,
@@ -4473,6 +4857,7 @@ pub(super) async fn commit_surfaces(
     new_ws: Option<&[u8]>,
     original_ws: Option<&[u8]>,
     ws_created: bool,
+    members: &[ManifestWrite],
     new_lock: Option<&[u8]>,
 ) -> Result<(), String> {
     if let Some(bytes) = new_pkg {
@@ -4490,6 +4875,32 @@ pub(super) async fn commit_surfaces(
             ));
         }
     }
+    // Restores every surface written so far, a member's manifest included.
+    let unwind = |written: usize| async move {
+        unwind_override_surfaces(
+            project_root,
+            new_pkg,
+            original_pkg,
+            new_ws.is_some(),
+            original_ws,
+            ws_created,
+        )
+        .await;
+        for member in &members[..written] {
+            let path = project_root.join(&member.rel);
+            let _ = atomic_write_bytes_preserving_mode(&path, &member.original).await;
+        }
+    };
+    for (written, member) in members.iter().enumerate() {
+        let path = project_root.join(&member.rel);
+        if let Err(e) = atomic_write_bytes_preserving_mode(&path, &member.new).await {
+            unwind(written).await;
+            return Err(format!(
+                "cannot write {}: {e} (override surfaces restored to their original state)",
+                member.rel
+            ));
+        }
+    }
     if let Some(bytes) = new_lock {
         if let Err(e) =
             atomic_write_bytes_preserving_mode(&project_root.join(PNPM_LOCK), bytes).await
@@ -4497,15 +4908,7 @@ pub(super) async fn commit_surfaces(
             // Best effort: a lock write failing usually means the restores
             // fail identically loudly, but we still try so the override
             // surfaces do not outlive the lock they depend on.
-            unwind_override_surfaces(
-                project_root,
-                new_pkg,
-                original_pkg,
-                new_ws.is_some(),
-                original_ws,
-                ws_created,
-            )
-            .await;
+            unwind(members.len()).await;
             return Err(format!(
                 "cannot write {PNPM_LOCK}: {e} (override surfaces restored to their original state)"
             ));
@@ -5718,6 +6121,7 @@ snapshots:
             Some(b"overrides:\n  x: y\n"),
             None,
             true, // ws created from scratch → unwind deletes it
+            &[],
             Some(b"lock bytes"),
         )
         .await
@@ -10514,6 +10918,7 @@ snapshots:
             Some(b"packages:\n  - '.'\n"),
             None,
             true,
+            &[],
             Some(b"lock bytes"),
         )
         .await
@@ -10556,6 +10961,7 @@ snapshots:
             Some(b"packages:\n  - 'packages/*'\noverrides:\n  k: v\n"),
             Some(original_ws.as_bytes()),
             false, // edited, not created
+            &[],
             Some(b"lock bytes"),
         )
         .await

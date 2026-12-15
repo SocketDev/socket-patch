@@ -939,6 +939,31 @@ fn revert_value_line(
     )));
 }
 
+/// The specifier the lock held for the root's `dep` under `section`
+/// before `entry` was vendored: a v6.0 root dep pair's, or the v5.4
+/// `specifiers:` line's. `None` when no record holds one.
+pub(super) fn recorded_root_specifier(
+    entry: &VendorEntry,
+    section: &str,
+    dep: &str,
+) -> Option<String> {
+    let pair_key = format!("{section}|{dep}");
+    entry
+        .wiring
+        .iter()
+        .filter(|rec| rec.file == PNPM_LOCK)
+        .find_map(|rec| {
+            let original = rec.original.as_ref()?;
+            let key = rec.key.as_deref()?;
+            match rec.kind.as_str() {
+                KIND_LOCK_ROOT_DEP_PAIR if key == pair_key => original.get("specifier")?.as_str(),
+                KIND_LOCK_SPECIFIER if key == dep => original.as_str(),
+                _ => None,
+            }
+            .map(str::to_string)
+        })
+}
+
 /// Restore a v6.0 root dep's `specifier:`/`version:` pair.
 fn revert_root_dep_pair(
     lines: &mut [String],
