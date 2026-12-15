@@ -427,6 +427,12 @@ impl UserPatchIndex {
         if refused {
             if let Some(root) = view.disk_root_reading([&rel]) {
                 read = read_regular_to_string(&root.join(&rel)).await;
+                // The boundary also refuses a dangling link to a missing
+                // destination outside the checkout. The manager cannot
+                // read settings there. Other I/O errors still fail closed.
+                if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    return None;
+                }
             }
         }
         match read {
@@ -2456,6 +2462,26 @@ mod tests {
             !index.conflicts("pkg:npm/left-pad@1.3.0").is_empty(),
             "{index:?}"
         );
+        assert!(
+            index.conflicts("pkg:npm/other@1.0.0").is_empty(),
+            "{index:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_external_settings_do_not_claim_every_package() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&repo, "package.json", "{}");
+        std::os::unix::fs::symlink(
+            outer.path().join("missing"),
+            repo.join("pnpm-workspace.yaml"),
+        )
+        .unwrap();
+        let view = ProjectView::Disk(&repo);
+        let index = UserPatchIndex::npm_family_in(&view, &[]).await;
         assert!(
             index.conflicts("pkg:npm/other@1.0.0").is_empty(),
             "{index:?}"
