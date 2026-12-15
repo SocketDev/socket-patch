@@ -1127,42 +1127,25 @@ async fn uv_project_environment_site_packages(
     (!found.is_empty()).then_some(found)
 }
 
-/// The uv workspace above `cwd` (see
-/// [`crate::utils::uv_workspace::uv_membership`]), unless another manager
-/// records or locks `cwd` itself: then that manager's rules decide, as for
-/// a project of its own.
-async fn uv_membership_of(cwd: &Path) -> Option<crate::utils::uv_workspace::UvMembership> {
-    if claimed_by_non_uv_manager(cwd).await {
-        return None;
-    }
-    crate::utils::uv_workspace::uv_membership(cwd).await
-}
-
-/// The env of a uv workspace member at `cwd`: `uv sync` / `uv run` from a
-/// member install into the workspace root's environment, never one beside
-/// the member. That is `UV_PROJECT_ENVIRONMENT` taken against the root
-/// (when set, uv uses nothing else), else an activated `VIRTUAL_ENV` (as
-/// for a uv project of its own), else `<root>/.venv`. `Some` with no dirs
-/// means nothing is synced yet; `None` means `cwd` is not a member, and the
-/// usual probes decide.
+/// The env of a uv workspace member at `cwd` (a directory the nearest
+/// `[tool.uv.workspace]` above lists; see
+/// [`crate::utils::uv_workspace::governing_uv_workspace`]). `uv sync` /
+/// `uv run` from a member install into the workspace root's environment,
+/// never one beside the member, whatever lock or manager file the member
+/// holds: `UV_PROJECT_ENVIRONMENT` taken against the root, else
+/// `<root>/.venv`. An activated `VIRTUAL_ENV` that is neither is ignored,
+/// as uv ignores it (with a warning) for project commands. `Some` with no
+/// dirs means nothing is synced yet; `None` means `cwd` is not a member,
+/// and the usual probes decide.
 async fn uv_workspace_member_site_packages(
     cwd: &Path,
     var: &impl Fn(&str) -> Option<String>,
 ) -> Option<Vec<PathBuf>> {
-    let crate::utils::uv_workspace::UvMembership::Member(root) = uv_membership_of(cwd).await?
-    else {
-        return None;
-    };
-    if let Some(env) = var("UV_PROJECT_ENVIRONMENT").filter(|v| !v.trim().is_empty()) {
-        return Some(find_site_packages_under(&root.join(env), "site-packages").await);
-    }
-    if let Some(prefix) = var("VIRTUAL_ENV").filter(|v| !v.is_empty()) {
-        let found = find_site_packages_under(Path::new(&prefix), "site-packages").await;
-        if !found.is_empty() {
-            return Some(found);
-        }
-    }
-    Some(find_site_packages_under(&root.join(".venv"), "site-packages").await)
+    let root = crate::utils::uv_workspace::governing_uv_workspace(cwd).await?;
+    let env = var("UV_PROJECT_ENVIRONMENT")
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(|| root.join(".venv"), |env| root.join(env));
+    Some(find_site_packages_under(&env, "site-packages").await)
 }
 
 /// Whether a manager other than uv records or locks the project at `cwd`:
@@ -3705,10 +3688,11 @@ async fn local_sites_with(
         return (Vec::new(), false);
     }
     // The same for a uv workspace member, whose env and lock are the
-    // workspace root's (#2308), and for a directory that may be one of a
-    // workspace above the repository: its env is not knowable from here,
-    // and the interpreter on PATH is not it.
-    if uv_membership_of(cwd).await.is_some() {
+    // workspace root's (#2308).
+    if crate::utils::uv_workspace::governing_uv_workspace(cwd)
+        .await
+        .is_some()
+    {
         return (Vec::new(), false);
     }
     if poetry_owns_project_env(cwd, var).await {
@@ -5975,21 +5959,46 @@ mod tests {
             (Vec::new(), false)
         );
 
-        // An activated venv is read, as for a uv project of its own.
+        // An activated venv that is not the workspace env is ignored, as
+        // uv ignores it for project commands; one that is, is that env.
         let other = tempfile::tempdir().unwrap();
-        let activated_site = fake_venv(other.path(), "venv");
+        fake_venv(other.path(), "venv");
         let activated = env_of(&[(
             "VIRTUAL_ENV",
             other.path().join("venv").to_string_lossy().into_owned(),
         )]);
         assert_eq!(
             local_sites_with(&member, &activated).await,
-            (vec![activated_site], false)
+            (vec![workspace_site.clone()], false)
+        );
+        let member_venv = env_of(&[(
+            "VIRTUAL_ENV",
+            member.join(".venv").to_string_lossy().into_owned(),
+        )]);
+        assert_eq!(
+            local_sites_with(&member, &member_venv).await,
+            (vec![workspace_site.clone()], false)
+        );
+
+        // A lock or manager file left in the member does not take it out
+        // of the workspace: uv still installs it into the root's env.
+        std::fs::write(member.join("poetry.lock"), "").unwrap();
+        std::fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = \"lib\"\nversion = \"0.1.0\"\n\n\
+             [tool.pdm.version]\nsource = \"scm\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            local_sites_with(&member, &no_env).await,
+            (vec![workspace_site], false)
         );
     }
 
-    /// A directory the workspace does not list, or one another manager
-    /// claims, is read as a project of its own.
+    /// A directory the workspace does not list is read as a project of its
+    /// own, and one with no env of its own keeps the interpreter fallback
+    /// (a `pyproject.toml` above that declares no workspace changes
+    /// nothing).
     #[tokio::test]
     async fn a_directory_the_uv_workspace_does_not_govern_keeps_its_own_env() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6001,19 +6010,20 @@ mod tests {
         let own = fake_venv(&tool, ".venv");
         assert_eq!(local_sites_with(&tool, &no_env).await, (vec![own], false));
 
-        // A member Poetry locks is Poetry's (its in-project env here).
-        let member = root.join("packages").join("lib");
-        std::fs::write(member.join("poetry.lock"), "").unwrap();
+        let plain = tmp.path().canonicalize().unwrap().join("plain");
+        let lib = plain.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(
-            member.join("poetry.toml"),
-            "[virtualenvs]\nin-project = true\n",
+            plain.join("pyproject.toml"),
+            "[tool.ruff]\nline-length = 100\n",
         )
         .unwrap();
-        let poetry_site = fake_venv(&member, ".venv");
+        std::fs::write(lib.join("pyproject.toml"), "[project]\nname = \"lib\"\n").unwrap();
         assert_eq!(
-            local_sites_with(&member, &no_env).await.0,
-            vec![poetry_site]
+            crate::utils::uv_workspace::governing_uv_workspace(&lib).await,
+            None
         );
+        assert_eq!(uv_workspace_member_site_packages(&lib, &no_env).await, None);
     }
 
     /// #525: uv syncs a project into `UV_PROJECT_ENVIRONMENT` (absolute, or
