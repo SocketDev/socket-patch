@@ -137,13 +137,30 @@ impl<R: Read + Seek> Jar<R> {
     pub(crate) fn open(mut reader: R, archive_len: u64) -> Result<Self, JarError> {
         let (start, end) = admit(&mut reader, archive_len)?;
         let floor = Arc::new(AtomicU64::new(start));
-        let veiled = Veiled {
+        let mut veiled = Veiled {
             inner: reader,
             floor: Arc::clone(&floor),
             end: (end < archive_len).then_some(end),
         };
-        let zip = zip::ZipArchive::new(veiled)
-            .map_err(|e| JarError::Unreadable(format!("not a readable zip archive ({e})")))?;
+        let open = |reader| {
+            zip::ZipArchive::new(reader)
+                .map_err(|e| JarError::Unreadable(format!("not a readable zip archive ({e})")))
+        };
+        let checked = check_directory_names(&mut veiled, start, end);
+        let mut zip = open(veiled)?;
+        let directory = zip.central_directory_start();
+        if directory == start {
+            checked?;
+        } else {
+            // A malformed directory can make the reader fall back to an
+            // earlier end record. Check the directory it actually chose.
+            let mut reader = zip.into_inner();
+            check_directory_names(&mut reader, directory, end)?;
+            zip = open(reader)?;
+            if zip.central_directory_start() != directory {
+                return Err(JarError::Unreadable("the jar directory changed".to_owned()));
+            }
+        }
         // The directory is parsed: the members are read from the real bytes.
         floor.store(0, Ordering::Relaxed);
         if zip.len() > MAX_ENTRIES {
@@ -556,6 +573,57 @@ const END64: &[u8; 4] = b"PK\x06\x06";
 const LOCATOR: &[u8; 4] = b"PK\x06\x07";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 
+/// The JVM uses the name in the central header. The zip reader can replace
+/// it with a Unicode Path field even in its raw index, merging entries
+/// before we can inspect them. Check the directory in one buffered pass,
+/// including duplicate names, without visiting any local headers.
+fn check_directory_names<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<(), JarError> {
+    let unread = |e| JarError::Unreadable(format!("cannot read the jar directory ({e})"));
+    reader.seek(SeekFrom::Start(start)).map_err(unread)?;
+    let mut input = std::io::BufReader::new(reader.take(end.saturating_sub(start)));
+    let mut fields = Vec::new();
+    let mut left = MAX_CENTRAL_DIRECTORY_BYTES;
+    for _ in 0..MAX_ENTRIES {
+        let mut header = [0; 46];
+        input.read_exact(&mut header[..4]).map_err(unread)?;
+        if !header.starts_with(CENTRAL) {
+            break;
+        }
+        input.read_exact(&mut header[4..]).map_err(unread)?;
+        let name = le(&header[28..30]) as usize;
+        let extra = le(&header[30..32]) as usize;
+        let comment = le(&header[32..34]) as usize;
+        let len = name + extra + comment;
+        left = left
+            .checked_sub((header.len() + len) as u64)
+            .ok_or_else(|| {
+                JarError::TooLarge("its central directory exceeds the byte limit".to_owned())
+            })?;
+        fields.resize(len, 0);
+        input.read_exact(&mut fields).map_err(unread)?;
+        let mut rest = &fields[name..name + extra];
+        while rest.len() >= 4 {
+            let id = le(&rest[..2]);
+            let size = le(&rest[2..4]) as usize;
+            let Some(value) = rest.get(4..4 + size) else {
+                break;
+            };
+            // One version byte and four CRC bytes precede the UTF-8 name.
+            if id == 0x7075 && value.get(5..) != Some(&fields[..name]) {
+                return Err(JarError::Unreadable(
+                    "a Unicode Path field disagrees with the jar member name".to_owned(),
+                ));
+            }
+            rest = &rest[4 + size..];
+        }
+    }
+    Ok(())
+}
+
 fn le(bytes: &[u8]) -> u64 {
     bytes
         .iter()
@@ -700,18 +768,23 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(u64, u64), JarErro
             Some(_) => {}
             // An empty archive: nothing of a directory is read.
             None if total == 0 => directory = Some(at),
-            // zip32: the first central header forwards from the offset.
+            // zip 9.9 first tries the directory ending at this record.
+            // With a launcher prepended, the declared offset alone can
+            // land inside a stored member, even inside another jar.
             None if offset < at => {
-                scan(
-                    reader,
-                    CENTRAL,
-                    (offset.max(bottom), at),
-                    false,
-                    |_, header| {
+                let from = offset.max(bottom);
+                if let Some(start) = at.checked_sub(size).filter(|&start| start >= from) {
+                    if read_at::<_, 4>(reader, start, at).map_err(unread)?.as_ref() == Some(CENTRAL)
+                    {
+                        directory = Some(start);
+                    }
+                }
+                if directory.is_none() {
+                    scan(reader, CENTRAL, (from, at), false, |_, header| {
                         directory = Some(header);
                         Ok(true)
-                    },
-                )?;
+                    })?;
+                }
                 if directory.is_some() {
                     within(on_disk.max(total), size)?;
                 }
@@ -1311,6 +1384,51 @@ mod tests {
             check(&bytes).unwrap_err().to_string(),
             "it holds more than 64 alternative end records"
         );
+    }
+
+    #[test]
+    fn a_launcher_prefix_keeps_nested_jars_below_the_outer_directory() {
+        let nested = jar(&[("inner/A.class", b"class")]);
+        let names: Vec<_> = (0..=MAX_RECORDS_PASSED_OVER)
+            .map(|i| format!("BOOT-INF/lib/lib{i}.jar"))
+            .collect();
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), nested.as_slice()))
+            .collect();
+        let outer = jar(&members);
+        // A launcher is prepended after the archive is written. The
+        // directory offset is relative to the start of the embedded jar.
+        let mut executable = vec![b' '; outer.len()];
+        executable.extend_from_slice(&outer);
+        assert_eq!(
+            Digests::of_bytes(&executable).unwrap(),
+            Digests::of_bytes(&outer).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_unicode_path_alias_cannot_replace_a_header_name() {
+        use std::io::{Cursor, Write as _};
+
+        for (path, agrees) in [("alias.txt", false), ("note.txt", true)] {
+            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let mut options = zip::write::FullFileOptions::default();
+            // Info-ZIP Unicode Path version 1 and the CRC32 of "note.txt".
+            let mut field = vec![1];
+            field.extend_from_slice(&0xbf47_b85cu32.to_le_bytes());
+            field.extend_from_slice(path.as_bytes());
+            options.add_extra_field(0x7075, field, false).unwrap();
+            writer.start_file("note.txt", options).unwrap();
+            writer.write_all(b"notes").unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            assert_eq!(archive.index_for_name_raw(path.as_bytes()), Some(0));
+            let member = crate::utils::zip_entry::by_exact_name(&mut archive, path);
+            assert_eq!(member.is_ok(), agrees);
+            assert_eq!(Jar::of_bytes(&bytes).is_ok(), agrees);
+        }
     }
 
     /// The preflight refuses a real archive of 200,001 entries before the

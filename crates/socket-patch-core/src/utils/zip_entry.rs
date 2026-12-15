@@ -26,20 +26,36 @@
 //! decoding agrees on ASCII bytes, and none turns another byte into an
 //! ASCII character.
 
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read};
 
 use zip::read::ZipFile;
 
 /// Open a member by the exact bytes of its name and decompress its contents.
 /// In zip 9.9, `by_name` can fall back to a decoded CP437 alias, while
 /// `by_name_raw` also returns the compressed stream.
-pub(crate) fn by_exact_name<'a, R: Read + Seek>(
-    archive: &'a mut zip::ZipArchive<R>,
+pub(crate) fn by_exact_name<'a, 'b>(
+    archive: &'a mut zip::ZipArchive<Cursor<&'b [u8]>>,
     name: &str,
-) -> zip::result::ZipResult<ZipFile<'a, R>> {
+) -> zip::result::ZipResult<ZipFile<'a, Cursor<&'b [u8]>>> {
+    use zip::result::ZipError::FileNotFound;
+
     let index = archive
         .index_for_name_raw(name.as_bytes())
-        .ok_or(zip::result::ZipError::FileNotFound)?;
+        .ok_or(FileNotFound)?;
+    // The raw index can still contain an Info-ZIP Unicode Path alias.
+    // Confirm the original bytes in the central header. Cloning shares
+    // both the parsed metadata and the borrowed archive bytes.
+    let at = usize::try_from(archive.by_index_data(index)?.central_header_start())
+        .map_err(|_| FileNotFound)?;
+    let bytes = archive.clone().into_inner().into_inner();
+    let header = bytes
+        .get(at..)
+        .filter(|h| h.len() >= 46)
+        .ok_or(FileNotFound)?;
+    let len = usize::from(u16::from_le_bytes([header[28], header[29]]));
+    if header.get(46..46 + len) != Some(name.as_bytes()) {
+        return Err(FileNotFound);
+    }
     archive.by_index(index)
 }
 
