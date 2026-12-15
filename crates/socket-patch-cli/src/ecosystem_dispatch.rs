@@ -2018,6 +2018,13 @@ where
     Box::pin(make())
 }
 
+/// Evidence collected alongside the packages. In particular, a batch
+/// lookup must know if the Cargo cache was scoped to this project's lock.
+pub(crate) struct CrawlNotes {
+    pub skipped_bundle_config_path: Option<String>,
+    pub lockless_cargo: Option<socket_patch_core::crawlers::LocklessCargo>,
+}
+
 /// Crawl the ecosystems and return all packages, per-ecosystem counts and
 /// the gem crawl's refused config-sourced `BUNDLE_PATH`
 /// (`BundleStoreDiscovery::skipped_config_path`, local mode only) —
@@ -2043,9 +2050,8 @@ pub async fn crawl_ecosystems(
     HashMap<Ecosystem, usize>,
     Option<String>,
 ) {
-    let (packages, counts, skipped_config_path, _) =
-        crawl_every_ecosystem(options, only, true).await;
-    (packages, counts, skipped_config_path)
+    let (packages, counts, notes, _) = crawl_every_ecosystem(options, only, true).await;
+    (packages, counts, notes.skipped_bundle_config_path)
 }
 
 /// [`crawl_ecosystems`] for resolving a package the user named
@@ -2061,9 +2067,8 @@ pub async fn crawl_ecosystems_for_name(
     HashMap<Ecosystem, usize>,
     Option<String>,
 ) {
-    let (packages, counts, skipped_config_path, _) =
-        crawl_every_ecosystem(options, only, false).await;
-    (packages, counts, skipped_config_path)
+    let (packages, counts, notes, _) = crawl_every_ecosystem(options, only, false).await;
+    (packages, counts, notes.skipped_bundle_config_path)
 }
 
 /// [`crawl_ecosystems`], also handing back the `node_modules` roots the
@@ -2077,13 +2082,12 @@ pub(crate) async fn crawl_ecosystems_with_npm_roots(
 ) -> (
     Vec<CrawledPackage>,
     HashMap<Ecosystem, usize>,
-    Option<String>,
+    CrawlNotes,
     Option<Vec<PathBuf>>,
 ) {
-    let (packages, counts, skipped_config_path, npm_roots) =
-        crawl_every_ecosystem(options, only, true).await;
+    let (packages, counts, notes, npm_roots) = crawl_every_ecosystem(options, only, true).await;
     let npm_roots = counts.contains_key(&Ecosystem::Npm).then_some(npm_roots);
-    (packages, counts, skipped_config_path, npm_roots)
+    (packages, counts, notes, npm_roots)
 }
 
 /// [`crawl_ecosystems`], also handing back the npm half of the crawl as
@@ -2098,10 +2102,9 @@ pub async fn crawl_all_ecosystems_with_npm(
     Option<String>,
     NpmCrawlSnapshot,
 ) {
-    let (packages, counts, skipped_config_path, snapshot) =
-        crawl_ecosystems_with_npm(options, None).await;
+    let (packages, counts, notes, snapshot) = crawl_ecosystems_with_npm(options, None).await;
     let snapshot = snapshot.expect("a crawl of every ecosystem crawls npm");
-    (packages, counts, skipped_config_path, snapshot)
+    (packages, counts, notes.skipped_bundle_config_path, snapshot)
 }
 
 /// [`crawl_ecosystems`], also handing back the npm half of the crawl as an
@@ -2113,11 +2116,10 @@ pub async fn crawl_ecosystems_with_npm(
 ) -> (
     Vec<CrawledPackage>,
     HashMap<Ecosystem, usize>,
-    Option<String>,
+    CrawlNotes,
     Option<NpmCrawlSnapshot>,
 ) {
-    let (packages, counts, skipped_config_path, npm_roots) =
-        crawl_every_ecosystem(options, only, true).await;
+    let (packages, counts, notes, npm_roots) = crawl_every_ecosystem(options, only, true).await;
     let snapshot = counts
         .get(&Ecosystem::Npm)
         .map(|&npm_count| NpmCrawlSnapshot {
@@ -2127,7 +2129,7 @@ pub async fn crawl_ecosystems_with_npm(
             roots: npm_roots,
             packages: packages[..npm_count].to_vec(),
         });
-    (packages, counts, skipped_config_path, snapshot)
+    (packages, counts, notes, snapshot)
 }
 
 /// Whether a crawl limited to `only` visits `eco` (`None`: every one).
@@ -2260,7 +2262,7 @@ async fn crawl_every_ecosystem(
 ) -> (
     Vec<CrawledPackage>,
     HashMap<Ecosystem, usize>,
-    Option<String>,
+    CrawlNotes,
     Vec<PathBuf>,
 ) {
     // The nine crawlers are independent (none prints, none mutates shared
@@ -2295,7 +2297,11 @@ async fn crawl_every_ecosystem(
                 )
                 .await,
                 crawl!(Ecosystem::Pypi, crawl_pypi(options, pypi_declared_only)).await,
-                crawl!(Ecosystem::Cargo, CargoCrawler.crawl_all(options)).await,
+                crawl!(
+                    Ecosystem::Cargo,
+                    CargoCrawler.crawl_all_with_discovery(options)
+                )
+                .await,
                 crawl!(
                     Ecosystem::Gem,
                     RubyCrawler.crawl_all_with_discovery(options)
@@ -2314,7 +2320,10 @@ async fn crawl_every_ecosystem(
                     NpmCrawler::for_options(options).crawl_all_with_roots(options)
                 ),
                 crawl!(Ecosystem::Pypi, crawl_pypi(options, pypi_declared_only)),
-                crawl!(Ecosystem::Cargo, CargoCrawler.crawl_all(options)),
+                crawl!(
+                    Ecosystem::Cargo,
+                    CargoCrawler.crawl_all_with_discovery(options)
+                ),
                 crawl!(
                     Ecosystem::Gem,
                     RubyCrawler.crawl_all_with_discovery(options)
@@ -2329,6 +2338,10 @@ async fn crawl_every_ecosystem(
     let (npm, npm_roots) = match npm {
         Some((packages, roots)) => (Some(packages), roots),
         None => (None, Vec::new()),
+    };
+    let (cargo, lockless_cargo) = match cargo {
+        Some((packages, lockless)) => (Some(packages), lockless),
+        None => (None, None),
     };
     let (gems, gem_discovery) = match gems {
         Some((packages, discovery)) => (Some(packages), discovery),
@@ -2355,8 +2368,11 @@ async fn crawl_every_ecosystem(
         all_packages.extend(pkgs);
     }
 
-    let skipped_config_path = gem_discovery.and_then(|d| d.skipped_config_path);
-    (all_packages, counts, skipped_config_path, npm_roots)
+    let notes = CrawlNotes {
+        skipped_bundle_config_path: gem_discovery.and_then(|d| d.skipped_config_path),
+        lockless_cargo,
+    };
+    (all_packages, counts, notes, npm_roots)
 }
 
 #[cfg(test)]

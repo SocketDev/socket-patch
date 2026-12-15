@@ -1131,6 +1131,546 @@
     ],
     "live_claims": []
   },
+  "pnpm-registry-overrides/v13-directory-dependency": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-directory-dependency/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-directory-dependency/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/local@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": [],
+    "unpatched_copies": [
+      {
+        "purl": "pkg:npm/local@1.0.0",
+        "file": "pnpm-lock.yaml",
+        "key": "local@file:local",
+        "how": "installs it from the user's file: directory \"local\", which no Socket wiring reaches"
+      }
+    ]
+  },
+  "pnpm-registry-overrides/v13-directory-dependency/project/local": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/expected/packages/a": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/expected/packages/b": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "packages/b/pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "packages/a/pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "packages/a/pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/project/packages/a": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-member-locks/project/packages/b": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-optional-peer": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-optional-peer/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/opt-peers@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/other@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-optional-peer/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/opt-peers@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/other@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-optional-peer/project/packages/a": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-optional-peer/project/packages/b": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peer-variants": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peer-variants/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-user@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peer-variants/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-user@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peer-variants/project/packages/a": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peer-variants/project/packages/b": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peers-both": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peers-both/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-of-peer@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-user@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-peers-both/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-of-peer@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/peer-user@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-several": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-several/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/@scope/direct@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/native@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/old@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-several/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/@scope/direct@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/native@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/old@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-user-registry": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-user-registry/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-user-registry/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-workspace-importers": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-workspace-importers/expected": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-workspace-importers/project": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/host@1.1.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/leaf@1.0.0",
+        "file": "pnpm-lock.yaml"
+      },
+      {
+        "purl": "pkg:npm/mid@1.0.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-workspace-importers/project/packages/a": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
+  "pnpm-registry-overrides/v13-workspace-importers/project/packages/b": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [],
+    "live_claims": []
+  },
   "pnpm-registry-overrides/workspace-importers": {
     "refs": [],
     "diagnostics": [],
