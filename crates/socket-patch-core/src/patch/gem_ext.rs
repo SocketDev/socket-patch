@@ -161,7 +161,7 @@
 //! archive it was written for: every file of it is required, and one the
 //! copy lacks is the usual missing file. When the manifest holds a record
 //! for the copy's own platform that matches it, that record alone is the
-//! copy's, for every reader ([`own_platform_record`]).
+//! copy's, for every reader ([`own_platform_records`]).
 //!
 //! The one thing that cannot be done here is rebuild a jar. A
 //! ruby-platform record that changes a JVM build input
@@ -5352,33 +5352,52 @@ async fn files_as_installed(
     (out, absent)
 }
 
-/// The platform of the gem copy at `pkg_path` when it is a platform gem's
-/// (`arm64-darwin`, `x86_64-linux-gnu`, `java`), as its dir name and
-/// gemspec text say. `None` for a `ruby`-platform copy and for a dir that
-/// is no RubyGems install.
-async fn copy_platform(pkg_path: &Path) -> Option<String> {
+/// What the gemspec of the gem copy at `pkg_path` says of it
+/// ([`SpecFacts`]): its platform when it is a platform gem's
+/// (`arm64-darwin`, `x86_64-linux-gnu`, `java`; none for a
+/// `ruby`-platform copy) and the release it names. `None` for a dir that
+/// is no RubyGems install, or whose gemspec cannot be read.
+async fn copy_facts(pkg_path: &Path) -> Option<SpecFacts> {
     let copy = GemCopy::of(pkg_path)?;
     let spec_text = crate::utils::fs::read_regular_to_string(&copy.spec_path)
         .await
         .ok()?;
-    SpecFacts::of(&spec_text, &copy.full_name).platform
+    Some(SpecFacts::of(&spec_text, &copy.full_name))
 }
 
-/// Of the manifest records `keys` (the purls of one gem version), the one
-/// written for the platform of the gem copy at `pkg_path` itself: the
-/// record that is the copy's own. `None`: the copy is the `ruby`
-/// platform's, it is no RubyGems install, or no record names its platform.
+/// Of the manifest records `keys` (the purls of one gem version), the
+/// ones written for the build the gem copy at `pkg_path` is, by its own
+/// gemspec: the records that are the copy's own. For a platform gem's
+/// copy that is the record that names its platform (the first one, when
+/// two spell it). For a `ruby`-platform copy it is every ruby-platform
+/// record: `?platform=ruby`, and an unqualified purl a manifest may hold
+/// beside it. Empty: the dir is no RubyGems install, its gemspec does not
+/// say which release it is, or no record is for the copy's build.
 ///
 /// Every reader that picks records for a copy asks this (`apply`,
-/// `apply --check`, `vex`, `rollback`): when the copy's own record matches
-/// it, that record alone is the copy's, and the ruby-platform record of
-/// the same version is not applied to it or judged on it.
-pub async fn own_platform_record<'k>(
+/// `apply --check`, `vex`, `rollback`): when a record of the copy's own
+/// matches it, no record of another build of the same version is applied
+/// to the copy or judged on it. The builds of a version pack the same
+/// Ruby sources, so a file alone matches a copy to the records of builds
+/// that are not installed (#2545).
+pub async fn own_platform_records<'k>(
     pkg_path: &Path,
     keys: impl IntoIterator<Item = &'k str>,
-) -> Option<&'k str> {
-    let platform = copy_platform(pkg_path).await?;
-    keys.into_iter().find(|key| names_platform(key, &platform))
+) -> Vec<&'k str> {
+    let Some(facts) = copy_facts(pkg_path).await else {
+        return Vec::new();
+    };
+    let mut keys = keys.into_iter();
+    match facts.platform {
+        Some(platform) => keys
+            .find(|key| names_platform(key, &platform))
+            .into_iter()
+            .collect(),
+        None if facts.release.is_some() => {
+            keys.filter(|key| is_ruby_platform_record(key)).collect()
+        }
+        None => Vec::new(),
+    }
 }
 
 /// Whether the gem copy at `pkg_path` is, by its own gemspec, of the
@@ -9905,9 +9924,9 @@ mod tests {
         // Of the records of one version, the copy's own is the one that
         // names its platform; an MRI copy and a bare dir have none.
         let keys = [purl, "pkg:gem/a@1?platform=arm64-darwin", own];
-        assert_eq!(own_platform_record(&copy.gem_dir, keys).await, Some(own));
-        assert_eq!(own_platform_record(&copy.gem_dir, [purl]).await, None);
-        assert_eq!(own_platform_record(tmp.path(), keys).await, None);
+        assert_eq!(own_platform_records(&copy.gem_dir, keys).await, [own]);
+        assert!(own_platform_records(&copy.gem_dir, [purl]).await.is_empty());
+        assert!(own_platform_records(tmp.path(), keys).await.is_empty());
 
         // Any other copy takes the record as it is.
         let mri = precompiled_gem(&tmp.path().join("mri"));
@@ -10584,6 +10603,97 @@ mod tests {
         assert!(!copy_is_of_record_platform(&dir, linux).await);
         // A dir outside a `gems/` dir is no RubyGems install.
         assert!(!copy_is_of_record_platform(tmp.path(), ruby).await);
+    }
+
+    /// A `ruby`-platform copy's own record is the ruby-platform one, as
+    /// a platform gem's is the one that names its platform: the builds of
+    /// a version share their Ruby sources, so a file alone matches such a
+    /// copy to every record of the fix (#2545).
+    #[tokio::test]
+    async fn ruby_copy_takes_the_ruby_record_of_its_version() {
+        let ruby = "pkg:gem/a@1?platform=ruby";
+        let bare = "pkg:gem/a@1";
+        let darwin = "pkg:gem/a@1?platform=arm64-darwin";
+        let linux = "pkg:gem/a@1?platform=x86_64-linux";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("plain");
+        let dir = home.join("gems/a-1");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        std::fs::write(dir.join("lib/a.rb"), b"module A; end\n").unwrap();
+        let before = compute_file_git_sha256_sync(&dir.join("lib/a.rb")).unwrap();
+        let record: HashMap<String, PatchFileInfo> = HashMap::from([(
+            "lib/a.rb".to_string(),
+            PatchFileInfo {
+                before_hash: before,
+                after_hash: "9".repeat(64),
+                mode: None,
+            },
+        )]);
+        let variants = [(darwin, &record), (ruby, &record), (linux, &record)];
+        let select = || crate::patch::apply::select_installed_variants(&dir, &variants);
+
+        // No gemspec: nothing says which build the dir is, and every
+        // record whose file matches is kept.
+        assert!(own_platform_records(&dir, [darwin, ruby, linux])
+            .await
+            .is_empty());
+        assert_eq!(select().await, [0, 1, 2]);
+
+        std::fs::write(
+            home.join("specifications/a-1.gemspec"),
+            "Gem::Specification.new do |s|\n  s.name = \"a\".freeze\n  \
+             s.version = \"1\".freeze\nend\n",
+        )
+        .unwrap();
+        assert_eq!(
+            own_platform_records(&dir, [darwin, ruby, linux]).await,
+            [ruby]
+        );
+        assert_eq!(own_platform_records(&dir, [darwin, bare]).await, [bare]);
+        assert_eq!(select().await, [1]);
+
+        // No ruby-platform record among them: none is the copy's own, and
+        // the selection is left as it is.
+        assert!(own_platform_records(&dir, [darwin, linux]).await.is_empty());
+        let platforms = [(darwin, &record), (linux, &record)];
+        assert_eq!(
+            crate::patch::apply::select_installed_variants(&dir, &platforms).await,
+            [0, 1]
+        );
+
+        // An unqualified record beside `?platform=ruby`: both are the
+        // ruby build's, and the platform records still are not.
+        assert_eq!(
+            own_platform_records(&dir, [bare, darwin, ruby, linux]).await,
+            [bare, ruby]
+        );
+        let both = [
+            (bare, &record),
+            (darwin, &record),
+            (ruby, &record),
+            (linux, &record),
+        ];
+        assert_eq!(
+            crate::patch::apply::select_installed_variants(&dir, &both).await,
+            [0, 2]
+        );
+        // Only the records that match the copy are asked: a ruby-platform
+        // record for other bytes is not one of them.
+        let other: HashMap<String, PatchFileInfo> = HashMap::from([(
+            "lib/a.rb".to_string(),
+            PatchFileInfo {
+                before_hash: "1".repeat(64),
+                after_hash: "2".repeat(64),
+                mode: None,
+            },
+        )]);
+        let stale_bare = [(bare, &other), (darwin, &record), (ruby, &record)];
+        assert_eq!(
+            crate::patch::apply::select_installed_variants(&dir, &stale_bare).await,
+            [2]
+        );
     }
 
     /// A precompiled `a-1-arm64-darwin` copy in `home`, with a prebuilt
@@ -13601,15 +13711,19 @@ mod tests {
     /// record and another platform's do not.
     #[tokio::test]
     async fn a_platform_record_is_matched_to_its_own_copies() {
+        let platform_of = |dir: &Path| {
+            let dir = dir.to_path_buf();
+            async move { copy_facts(&dir).await.and_then(|facts| facts.platform) }
+        };
         let tmp = tempfile::tempdir().unwrap();
         let precompiled = precompiled_gem(&tmp.path().join("ruby/3.4.0"));
         assert_eq!(
-            copy_platform(&precompiled.gem_dir).await.as_deref(),
+            platform_of(&precompiled.gem_dir).await.as_deref(),
             Some("arm64-darwin")
         );
         let built = installed_gem(&tmp.path().join("built"), "lib");
-        assert_eq!(copy_platform(&built.gem_dir).await, None);
-        assert_eq!(copy_platform(tmp.path()).await, None);
+        assert_eq!(platform_of(&built.gem_dir).await, None);
+        assert_eq!(platform_of(tmp.path()).await, None);
 
         assert!(names_platform(
             "pkg:gem/a@1?platform=arm64-darwin",
