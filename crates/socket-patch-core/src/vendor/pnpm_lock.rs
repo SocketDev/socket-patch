@@ -2223,8 +2223,10 @@ pub(super) fn lock_has_target_package<L: EditLines>(lines: &L, name: &str, versi
 }
 
 /// The same package blocks back both unindexed preflight checks.
-fn package_blocks(lines: &[String]) -> impl Iterator<Item = YamlBlock> + '_ {
-    section_blocks(lines, section_bounds(lines, "packages"))
+fn package_blocks(lines: &[String]) -> impl Iterator<Item = YamlBlock<&str>> {
+    section_bounds(lines, "packages")
+        .into_iter()
+        .flat_map(move |bounds| block_headers(lines, bounds))
 }
 
 fn indexed_package_block(index: &LockIndex, key: &str) -> Option<(usize, usize)> {
@@ -2239,6 +2241,31 @@ fn indexed_package_block(index: &LockIndex, key: &str) -> Option<(usize, usize)>
         .map(|&i| &index.packages.blocks[i])
         .find(|block| block.key == key)?;
     Some((block.header, block.end))
+}
+
+/// The writer recognizes quoted `resolution` keys as well as plain
+/// ones. Present them to the revision check using the same spelling.
+pub(super) fn registry_revision_pinned(key: &str, body: &[String]) -> bool {
+    use crate::formats::pnpm::grammar::{pins_revision, Entry};
+    if !body.iter().any(|line| line.contains("revision")) {
+        return false;
+    }
+    let mut text = String::new();
+    for line in body {
+        match parse_key_line(line, 4) {
+            Some(("resolution", _, value)) => {
+                text.push_str("    resolution: ");
+                text.push_str(value);
+            }
+            _ => text.push_str(line),
+        }
+        text.push('\n');
+    }
+    pins_revision(&Entry {
+        key,
+        body: &text,
+        offset: 0,
+    })
 }
 
 /// Pre-flight fail-closed guard against reference forms the surgery does
@@ -2284,25 +2311,17 @@ fn check_rewritable_refs_with(
     let reg_key = format!("{name}@{version}");
     // Check every registry spelling the edit recognizes. If two coexist,
     // even a pin after the first match would make the next run refuse.
-    use crate::formats::pnpm::grammar::{pins_revision, Entry, REVISION_PIN};
+    use crate::formats::pnpm::grammar::REVISION_PIN;
     let pinned = |key: &str, header: usize, end: usize| {
-        if target_key(key, name, version) != Some(false) {
-            return false;
-        }
-        let body = &lines[header + 1..end];
-        body.iter().any(|line| line.contains("revision"))
-            && pins_revision(&Entry {
-                key: &reg_key,
-                body: &body.join("\n"),
-                offset: 0,
-            })
+        target_key(key, name, version) == Some(false)
+            && registry_revision_pinned(&reg_key, &lines[header + 1..end])
     };
     let has_revision = match index {
         Some(index) => index
             .packages
             .candidates(name, version)
             .any(|block| pinned(&block.key, block.header, block.end)),
-        None => package_blocks(lines).any(|block| pinned(&block.key, block.header, block.end)),
+        None => package_blocks(lines).any(|block| pinned(block.key, block.header, block.end)),
     };
     if has_revision {
         return Err(format!(
@@ -2492,7 +2511,7 @@ pub(super) fn check_hosted_dependents(
             return Ok(());
         }
         for block in package_blocks(lines) {
-            if let Some(slot @ None) = scanned.get_mut(block.key.as_str()) {
+            if let Some(slot @ None) = scanned.get_mut(block.key) {
                 *slot = Some((block.header, block.end));
                 missing -= 1;
                 if missing == 0 {
@@ -5119,6 +5138,28 @@ mod tests {
         for mode in [None, Some(&index)] {
             let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
             assert!(result.is_err_and(|e| e.contains("revision-specific")));
+        }
+    }
+
+    #[test]
+    fn revision_guard_recognizes_the_same_resolution_fields_as_the_writer() {
+        for field in ["resolution", "'resolution'", "\"resolution\""] {
+            for value in [
+                " {integrity: sha512-X, revision: 3}",
+                "\n      integrity: sha512-X\n      revision: 3",
+            ] {
+                let lines = split_lines(&format!(
+                    "lockfileVersion: '9.0'\npackages:\n  pkg@1.0.0:\n    {field}:{value}\n"
+                ));
+                let index = LockIndex::build(&lines);
+                for mode in [None, Some(&index)] {
+                    let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                    assert!(
+                        result.is_err_and(|e| e.contains("revision-specific")),
+                        "{field}:{value}"
+                    );
+                }
+            }
         }
     }
 
