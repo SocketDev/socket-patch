@@ -72,8 +72,8 @@ use super::state::{VendorEntry, WiringAction, WiringRecord};
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 use crate::constants::npm_family::PNPM_LOCK;
 use crate::formats::pnpm::lines::{
-    next_block, parse_key_line, section_bounds, split_lines, unquote_value, yaml_key,
-    yaml_key_like, yaml_value,
+    block_headers, next_block, parse_key_line, section_bounds, split_lines, unquote_value,
+    yaml_key, yaml_key_like, yaml_value,
 };
 use crate::formats::pnpm::PnpmLockGrammar;
 
@@ -425,11 +425,10 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
         }
     }
     // packages blocks: peer-suffixed keys + aliased/peer-suffixed dep refs.
-    if let Some((start, end)) = section_bounds(lines, "packages") {
-        let mut i = start + 1;
-        while let Some(block) = next_block(lines, i, end) {
+    if let Some(bounds) = section_bounds(lines, "packages") {
+        for block in block_headers(lines, bounds) {
             if block.key.starts_with(&key_peer_prefix) {
-                return refuse("a peer-suffixed packages key", &block.key);
+                return refuse("a peer-suffixed packages key", block.key);
             }
             for line in &lines[block.header + 1..block.end] {
                 let Some((dep, _repr, rest)) = parse_key_line(line, 6) else {
@@ -442,7 +441,6 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
                     return refuse("a peer-suffixed dependency reference", rest);
                 }
             }
-            i = block.end;
         }
     }
     Ok(())
@@ -773,37 +771,38 @@ pub(super) fn swap_block_sorted(
     new_block: &[String],
 ) -> Result<(), String> {
     let (start, end) = section_bounds(lines, section).ok_or("section vanished mid-rewrite")?;
-    // Collect the section's blocks in order.
-    let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
-    let mut last_block_end = start + 1;
-    let mut i = start + 1;
-    while let Some(block) = next_block(lines, i, end) {
-        blocks.push((block.key.clone(), lines[block.header..block.end].to_vec()));
-        last_block_end = block.end;
-        i = block.end;
+    // Plan the whole edit before moving any lines. Remove only the first
+    // old key and insert before the first remaining key greater than new_key.
+    let mut blocks = Vec::new();
+    let mut removed = false;
+    let mut insert_at = None;
+    let mut last = start + 1;
+    for block in block_headers(lines, (start, end)) {
+        last = block.end;
+        if !removed && block.key == old_key {
+            removed = true;
+            continue;
+        }
+        if block.key > new_key {
+            insert_at.get_or_insert(blocks.len());
+        }
+        blocks.push(Some(block.header..block.end));
     }
-    // Whatever trails the final block (the file's trailing blank when the
-    // section is last) is preserved verbatim.
-    let trailer: Vec<String> = lines[last_block_end..end].to_vec();
+    if !removed {
+        return Err(format!("{section} entry `{old_key}` vanished mid-rewrite"));
+    }
+    blocks.insert(insert_at.unwrap_or(blocks.len()), None);
 
-    let pos = blocks
-        .iter()
-        .position(|(k, _)| k == old_key)
-        .ok_or_else(|| format!("{section} entry `{old_key}` vanished mid-rewrite"))?;
-    blocks.remove(pos);
-    let insert_at = blocks
-        .iter()
-        .position(|(k, _)| k.as_str() > new_key)
-        .unwrap_or(blocks.len());
-    blocks.insert(insert_at, (new_key.to_string(), new_block.to_vec()));
-
-    let mut rebuilt: Vec<String> = Vec::with_capacity(end - start);
-    for (_, block_lines) in &blocks {
+    // Only the replacement needs copies. Leave the section trailer in place.
+    let mut rebuilt = Vec::with_capacity(last - start);
+    for block in blocks {
         rebuilt.push(String::new());
-        rebuilt.extend(block_lines.iter().cloned());
+        match block {
+            Some(range) => rebuilt.extend(lines[range].iter_mut().map(std::mem::take)),
+            None => rebuilt.extend_from_slice(new_block),
+        }
     }
-    rebuilt.extend(trailer);
-    lines.splice(start + 1..end, rebuilt);
+    lines.splice(start + 1..last, rebuilt);
     Ok(())
 }
 
@@ -984,6 +983,31 @@ mod tests {
     use std::path::PathBuf;
 
     const PACKAGE_JSON: &str = "package.json";
+
+    #[test]
+    fn sorted_rekey_moves_the_first_match_and_preserves_the_trailer() {
+        let mut lines = split_lines("packages:\n\n  '/b/1': {}\n\n  '/b/1':\n    keep: true\n  /z/1: {}\n  # trailer\n\nother:\n  a: {}\n");
+        let replacement = ["  file:b:".to_owned(), "    version: 1".to_owned()];
+        let original = lines.clone();
+        assert!(
+            swap_block_sorted(&mut lines, "packages", "/missing/1", "file:b", &replacement)
+                .is_err()
+        );
+        assert_eq!(lines, original);
+
+        swap_block_sorted(&mut lines, "packages", "/b/1", "file:b", &replacement).unwrap();
+        assert_eq!(lines, split_lines("packages:\n\n  '/b/1':\n    keep: true\n\n  /z/1: {}\n\n  file:b:\n    version: 1\n  # trailer\n\nother:\n  a: {}\n"));
+
+        swap_block_sorted(
+            &mut lines,
+            "packages",
+            "file:b",
+            "/a/1",
+            &["  /a/1: {}".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(lines, split_lines("packages:\n\n  /a/1: {}\n\n  '/b/1':\n    keep: true\n\n  /z/1: {}\n  # trailer\n\nother:\n  a: {}\n"));
+    }
 
     // ── normalize_canonical_root (pure string level; no Windows host) ─────
     // The synthetic inputs mirror what `std::fs::canonicalize` returns on
