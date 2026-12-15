@@ -3176,9 +3176,16 @@ async fn hosted_pin_drops_the_record_of_an_unpatched_cache_copy() {
 /// The pinned crate's own copy is never the record's to roll back, even
 /// when it is the only copy of the release in the cache and holds the very
 /// bytes the record names: a checkout built on a pin whose patch was
-/// republished under a new id, with a manifest that still records the old
-/// one. Nothing identifies that copy as one agent mode patched, so the run
-/// leaves it as it is, keeps the record and says where the bytes are.
+/// republished under a new id (or pinned before under the record's own),
+/// with a manifest that still records the old one.
+///
+/// - The project resolves crates.io from crates.io: agent mode patched a
+///   crates.io copy, there is none, so nothing is the record's to restore
+///   and the record goes.
+/// - The project's cargo config resolves crates.io from another registry:
+///   a copy there may be one agent mode patched, and nothing tells it from
+///   the pinned crate's. The copy is left as it is, the record stays, and
+///   the warning says where the bytes are.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3226,33 +3233,59 @@ async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     // The manifest still records patch A, whose file is byte for byte the
     // pinned patch's.
     std::fs::write(&manifest, recorded).unwrap();
-    for dry_run in [true, false] {
-        let args: Vec<&str> = scan
-            .iter()
-            .copied()
-            .chain(dry_run.then_some("--dry-run"))
-            .collect();
-        let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &args);
-        assert_eq!(code, 0, "dry_run={dry_run}: {stdout}");
-        assert_eq!(
-            std::fs::read(&pinned_lib).unwrap(),
-            fx.patched_b,
-            "dry_run={dry_run}: the pinned crate's copy keeps its patch: {stdout}"
-        );
-        assert!(
-            fx.recorded(&proj),
-            "dry_run={dry_run}: the record stays: {stdout}"
-        );
-        let kept = warning_details(&envelope, "hosted_manifest_cleanup_failed");
-        assert_eq!(kept.len(), 1, "dry_run={dry_run}: {stdout}");
-        assert!(
-            kept[0].starts_with(&format!("{}: its record ", fx.purl))
-                && kept[0].contains("cannot identify the registry"),
-            "dry_run={dry_run}: the warning says why: {stdout}"
-        );
-        assert!(
-            warning_details(&envelope, "hosted_manifest_record_dropped").is_empty(),
-            "dry_run={dry_run}: {stdout}"
-        );
+    let config = proj.join(".cargo/config.toml");
+    let pinned_config = std::fs::read_to_string(&config).unwrap();
+    for mirrored in [true, false] {
+        let mirror = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+                      registry = \"sparse+http://127.0.0.1:9/mirror/\"\n";
+        let text = if mirrored {
+            format!("{pinned_config}{mirror}")
+        } else {
+            pinned_config.clone()
+        };
+        std::fs::write(&config, text).unwrap();
+        for dry_run in [true, false] {
+            let tag = format!("mirrored={mirrored}, dry_run={dry_run}");
+            let args: Vec<&str> = scan
+                .iter()
+                .copied()
+                .chain(dry_run.then_some("--dry-run"))
+                .collect();
+            let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &args);
+            assert_eq!(code, 0, "{tag}: {stdout}");
+            assert_eq!(
+                std::fs::read(&pinned_lib).unwrap(),
+                fx.patched_b,
+                "{tag}: the pinned crate's copy keeps its patch: {stdout}"
+            );
+            let kept = warning_details(&envelope, "hosted_manifest_cleanup_failed");
+            let dropped = warning_details(&envelope, "hosted_manifest_record_dropped");
+            if mirrored {
+                assert!(fx.recorded(&proj), "{tag}: the record stays: {stdout}");
+                assert!(
+                    kept.len() == 1
+                        && kept[0].starts_with(&format!("{}: its record ", fx.purl))
+                        && kept[0].contains("cannot identify the registry"),
+                    "{tag}: the warning says why: {stdout}"
+                );
+                assert!(dropped.is_empty(), "{tag}: {stdout}");
+            } else {
+                assert_eq!(
+                    fx.recorded(&proj),
+                    dry_run,
+                    "{tag}: the record goes on the run: {stdout}"
+                );
+                assert!(kept.is_empty(), "{tag}: {stdout}");
+                assert!(
+                    dropped.len() == 1 && !dropped[0].contains("roll"),
+                    "{tag}: nothing is rolled back or said to be: {stdout}"
+                );
+                assert!(
+                    warning_details(&envelope, "cargo_cache_copy_restored").is_empty()
+                        && warning_details(&envelope, "cargo_cache_copy_would_restore").is_empty(),
+                    "{tag}: {stdout}"
+                );
+            }
+        }
     }
 }

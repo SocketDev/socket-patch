@@ -835,6 +835,7 @@ async fn migrate_legacy_manifest_records(
                         previous,
                         false,
                         run_client,
+                        crate::commands::cargo_cache_restore::OtherRegistries::Judged,
                     )
                 })
                 .await;
@@ -1540,9 +1541,9 @@ mod migration_tests {
         fs::create_dir_all(hosted.parent().unwrap()).unwrap();
         fs::rename(&cached, &hosted).unwrap();
         let client = crate::args::RunApiClient::new();
-        use crate::commands::cargo_cache_restore::restore;
+        use crate::commands::cargo_cache_restore::{restore, OtherRegistries::Judged};
         for dry in [false, true] {
-            let why = restore(&args, CRATE, &previous, dry, &client)
+            let why = restore(&args, CRATE, &previous, dry, &client, Judged)
                 .await
                 .err()
                 .unwrap();
@@ -1553,7 +1554,7 @@ mod migration_tests {
             assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"patched");
         }
         fs::write(hosted.join("lib.rs"), b"unrelated").unwrap();
-        assert!(restore(&args, CRATE, &previous, false, &client)
+        assert!(restore(&args, CRATE, &previous, false, &client, Judged)
             .await
             .unwrap()
             .is_none());
@@ -1563,7 +1564,7 @@ mod migration_tests {
         // An ordinary file named like an index cannot hold a crate.
         fs::write(home.join("registry/src/index.crates.io-unused"), b"").unwrap();
 
-        assert!(restore(&args, CRATE, &previous, true, &client)
+        assert!(restore(&args, CRATE, &previous, true, &client, Judged)
             .await
             .is_err());
         fs::write(
@@ -1576,7 +1577,7 @@ mod migration_tests {
             .files
             .insert("missing.rs".into(), mixed.files["lib.rs"].clone());
         for dry in [true, false] {
-            let why = restore(&args, CRATE, &mixed, dry, &client)
+            let why = restore(&args, CRATE, &mixed, dry, &client, Judged)
                 .await
                 .err()
                 .unwrap();
@@ -1588,11 +1589,13 @@ mod migration_tests {
         }
         let unknown = cached.join("missing.rs");
         fs::write(&unknown, b"local edit").unwrap();
-        assert!(restore(&args, CRATE, &mixed, false, &client).await.is_err());
+        assert!(restore(&args, CRATE, &mixed, false, &client, Judged)
+            .await
+            .is_err());
         assert_eq!(fs::read(&unknown).unwrap(), b"local edit");
         assert_eq!(fs::read(&file).unwrap(), b"patched");
         fs::rename(cached.join("Cargo.toml"), cached.join("saved")).unwrap();
-        let why = restore(&args, CRATE, &previous, true, &client)
+        let why = restore(&args, CRATE, &previous, true, &client, Judged)
             .await
             .err()
             .unwrap();
@@ -1604,7 +1607,7 @@ mod migration_tests {
             let saved = path.with_file_name("saved");
             fs::rename(path, &saved).unwrap();
             std::os::unix::fs::symlink(&saved, path).unwrap();
-            let why = restore(&args, CRATE, &previous, false, &client)
+            let why = restore(&args, CRATE, &previous, false, &client, Judged)
                 .await
                 .err()
                 .unwrap();
@@ -1631,7 +1634,7 @@ mod migration_tests {
         fs::write(outside.join("Cargo.toml"), package).unwrap();
         fs::write(outside.join("lib.rs"), b"patched").unwrap();
 
-        assert!(restore(&args, CRATE, &previous, false, &client)
+        assert!(restore(&args, CRATE, &previous, false, &client, Judged)
             .await
             .unwrap()
             .is_some());

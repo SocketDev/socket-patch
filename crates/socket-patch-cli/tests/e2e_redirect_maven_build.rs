@@ -2172,62 +2172,87 @@ mod mediation {
 /// project on the machine resolves from; the pin resolves under its own
 /// suffixed version, so no install replaces that file and the manifest
 /// record is the only way to restore it. The hosted run rolls the record's
-/// patch back there before the record goes, and a file it cannot put back
-/// (its original neither on disk nor served) keeps its record.
+/// patch back there before the record goes:
+///
+/// - `downloadable`: the original is not in `.socket/blobs` and is served.
+///   The file is restored, the record goes, and the downloaded original is
+///   not left behind;
+/// - `unrestorable`: the original is neither on disk nor served. The
+///   record stays;
+/// - `half-patched`: a second file of the record holds neither side. The
+///   patch is still on the first, so the record stays, in the dry run too.
 #[test]
 #[ignore = "real Maven + Maven Central (fixture); run with --ignored"]
 fn maven_hosted_pin_of_a_newer_patch_restores_the_agent_local_repository_copy() {
     const UUID_A: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    for restorable in [true, false] {
-        let Some(mvn) = Mvn::detect(SUITE) else {
-            return;
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().canonicalize().unwrap();
-        let m2 = root.join("m2");
-        let proj = root.join("proj");
-        let plain = root.join("settings-plain.xml");
-        write_settings(&plain, &[]);
-        let Some((jar, pom)) = warm_fixture(SUITE, &mvn, &proj, &m2, &plain) else {
-            return;
-        };
-        let tag = format!("restorable={restorable}");
+    let Some(mvn) = Mvn::detect(SUITE) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root: PathBuf = tmp.path().canonicalize().unwrap();
+    let m2 = root.join("m2");
+    let plain = root.join("settings-plain.xml");
+    write_settings(&plain, &[]);
+    // One warm-up for every case: each gets a project of its own with the
+    // warmed one's pom, and the release's files in the local repository
+    // back as Maven downloaded them.
+    let warmed = root.join("warmed");
+    let Some((jar, pom)) = warm_fixture(SUITE, &mvn, &warmed, &m2, &plain) else {
+        return;
+    };
+    let project_pom = std::fs::read(warmed.join("pom.xml")).unwrap();
+    let pom_leaf = format!("{ARTIFACT}-{VERSION}.pom");
+    let cached = repo_dir(&m2, VERSION).join(&pom_leaf);
+    let extra = repo_dir(&m2, VERSION).join("socket-extra.txt");
+    let orig = std::fs::read(&cached).unwrap();
+    for case in ["downloadable", "unrestorable", "half-patched"] {
+        let proj = root.join(format!("proj-{case}"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("pom.xml"), &project_pom).unwrap();
+        std::fs::write(&cached, &orig).unwrap();
+        let _ = std::fs::remove_file(&extra);
 
         // Agent mode: patch A over a file of the release, applied offline.
-        let pom_leaf = format!("{ARTIFACT}-{VERSION}.pom");
-        let cached = repo_dir(&m2, VERSION).join(&pom_leaf);
-        let orig = std::fs::read(&cached).unwrap();
         let patched_a: Vec<u8> = [orig.as_slice(), b"<!-- patch A -->\n".as_slice()].concat();
-        let manifest = serde_json::json!({ "patches": { purl(): {
-            "uuid": UUID_A,
-            "exportedAt": "2026-01-01T00:00:00Z",
-            "files": { format!("package/{pom_leaf}"): {
-                "beforeHash": git_sha256(&orig),
-                "afterHash": git_sha256(&patched_a),
-            } },
-            "vulnerabilities": { GHSA: {
-                "cves": [CVE], "summary": "s", "severity": "high", "description": "d"
-            } },
-            "description": "agent record", "license": "MIT", "tier": "free",
-        } } });
+        let record = |files: serde_json::Value| {
+            serde_json::json!({ "patches": { purl(): {
+                "uuid": UUID_A,
+                "exportedAt": "2026-01-01T00:00:00Z",
+                "files": files,
+                "vulnerabilities": { GHSA: {
+                    "cves": [CVE], "summary": "s", "severity": "high", "description": "d"
+                } },
+                "description": "agent record", "license": "MIT", "tier": "free",
+            } } })
+        };
+        let pom_key = format!("package/{pom_leaf}");
+        let pom_file = serde_json::json!({
+            "beforeHash": git_sha256(&orig),
+            "afterHash": git_sha256(&patched_a),
+        });
+        let manifest = proj.join(".socket/manifest.json");
+        let write_manifest = |files: serde_json::Value| {
+            std::fs::write(
+                &manifest,
+                serde_json::to_string_pretty(&record(files)).unwrap(),
+            )
+            .unwrap();
+        };
         let blobs = proj.join(".socket/blobs");
         std::fs::create_dir_all(&blobs).unwrap();
-        std::fs::write(
-            proj.join(".socket/manifest.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
+        write_manifest(serde_json::json!({ pom_key.as_str(): pom_file }));
         for bytes in [&orig, &patched_a] {
             std::fs::write(blobs.join(git_sha256(bytes)), bytes).unwrap();
         }
         let cwd = proj.to_str().unwrap();
         let (code, env, stderr) =
             socket(&proj, &m2, &["apply", "--json", "--offline", "--cwd", cwd]);
-        assert_eq!(code, Some(0), "{tag}: agent apply: {env}\n{stderr}");
-        assert_eq!(std::fs::read(&cached).unwrap(), patched_a, "{tag}: applied");
-        if !restorable {
-            std::fs::remove_file(blobs.join(git_sha256(&orig))).unwrap();
-        }
+        assert_eq!(code, Some(0), "{case}: agent apply: {env}\n{stderr}");
+        assert_eq!(
+            std::fs::read(&cached).unwrap(),
+            patched_a,
+            "{case}: applied"
+        );
 
         // Hosted mode pins patch B of the same release.
         let (_orig, patched) = patched_member(&jar, UUID);
@@ -2242,32 +2267,53 @@ fn maven_hosted_pin_of_a_newer_patch_restores_the_agent_local_repository_copy() 
         let server = Server::start();
         mount_api(&server, &patched_jar, &sfx_pom, &view);
         server.serve_repo(&HOSTED, &patched_jar, &sfx_pom, None);
+
+        let before_blob = blobs.join(git_sha256(&orig));
+        match case {
+            "downloadable" => {
+                std::fs::remove_file(&before_blob).unwrap();
+                server.get(
+                    &format!("/v0/orgs/{ORG}/patches/blob/{}", git_sha256(&orig)),
+                    200,
+                    orig.clone(),
+                );
+            }
+            "unrestorable" => std::fs::remove_file(&before_blob).unwrap(),
+            _ => {
+                // A second file of the record, at bytes that are neither
+                // its original nor its patched ones.
+                let (before, after) = (b"extra before\n".to_vec(), b"extra after\n".to_vec());
+                for bytes in [&before, &after] {
+                    std::fs::write(blobs.join(git_sha256(bytes)), bytes).unwrap();
+                }
+                std::fs::write(&extra, "drifted\n").unwrap();
+                write_manifest(serde_json::json!({
+                    pom_key.as_str(): pom_file,
+                    "package/socket-extra.txt": {
+                        "beforeHash": git_sha256(&before),
+                        "afterHash": git_sha256(&after),
+                    },
+                }));
+            }
+        }
+
         let uri = server.uri();
-        let (code, env, stderr) = socket(
-            &proj,
-            &m2,
-            &[
-                "scan",
-                "--mode",
-                "hosted",
-                "--json",
-                "--yes",
-                "--cwd",
-                cwd,
-                "--api-url",
-                &uri,
-                "--org",
-                ORG,
-                "--api-token",
-                "fake",
-            ],
-        );
-        assert_eq!(code, Some(0), "{tag}: scan --mode hosted: {env}\n{stderr}");
-        assert_eq!(env["summary"]["applied"], 1, "{tag}: {env}");
-        let recorded = std::fs::read_to_string(proj.join(".socket/manifest.json"))
-            .unwrap()
-            .contains(UUID_A);
-        let details = |code: &str| -> Vec<String> {
+        let scan = [
+            "scan",
+            "--mode",
+            "hosted",
+            "--json",
+            "--yes",
+            "--cwd",
+            cwd,
+            "--api-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ];
+        let details = |env: &serde_json::Value, code: &str| -> Vec<String> {
             env["warnings"]
                 .as_array()
                 .into_iter()
@@ -2276,36 +2322,71 @@ fn maven_hosted_pin_of_a_newer_patch_restores_the_agent_local_repository_copy() 
                 .filter_map(|w| w["detail"].as_str().map(str::to_string))
                 .collect()
         };
-        let dropped = details("hosted_manifest_record_dropped");
-        let kept = details("hosted_manifest_cleanup_failed");
-        if restorable {
-            assert_eq!(
-                std::fs::read(&cached).unwrap(),
-                orig,
-                "{tag}: the file in the local repository is rolled back: {env}"
-            );
-            assert!(!recorded, "{tag}: the record is gone: {env}");
+        let recorded = || std::fs::read_to_string(&manifest).unwrap().contains(UUID_A);
+
+        if case == "half-patched" {
+            // The dry run and the run agree: the record stays.
+            for dry_run in [true, false] {
+                let args: Vec<&str> = scan
+                    .iter()
+                    .copied()
+                    .chain(dry_run.then_some("--dry-run"))
+                    .collect();
+                let (code, env, stderr) = socket(&proj, &m2, &args);
+                let tag = format!("{case}, dry_run={dry_run}");
+                assert_eq!(code, Some(0), "{tag}: {env}\n{stderr}");
+                assert!(
+                    std::fs::read(&cached).unwrap() == patched_a,
+                    "{tag}: the file is untouched: {env}"
+                );
+                assert!(recorded(), "{tag}: the record stays: {env}");
+                let kept = details(&env, "hosted_manifest_cleanup_failed");
+                assert!(
+                    kept.len() == 1 && kept[0].starts_with(&format!("{}: its record ", purl())),
+                    "{tag}: the warning names the record: {env}"
+                );
+                assert!(
+                    details(&env, "hosted_manifest_record_dropped").is_empty(),
+                    "{tag}: {env}"
+                );
+            }
+            continue;
+        }
+
+        let (code, env, stderr) = socket(&proj, &m2, &scan);
+        assert_eq!(code, Some(0), "{case}: scan --mode hosted: {env}\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 1, "{case}: {env}");
+        let dropped = details(&env, "hosted_manifest_record_dropped");
+        let kept = details(&env, "hosted_manifest_cleanup_failed");
+        if case == "unrestorable" {
             assert!(
-                dropped.len() == 1 && dropped[0].contains("was rolled back there first"),
-                "{tag}: the warning names the rollback: {env}"
+                std::fs::read(&cached).unwrap() == patched_a,
+                "{case}: the file is untouched: {env}"
             );
-            assert!(kept.is_empty(), "{tag}: {env}");
-        } else {
-            assert_eq!(
-                std::fs::read(&cached).unwrap(),
-                patched_a,
-                "{tag}: the file is untouched: {env}"
-            );
-            assert!(recorded, "{tag}: the record stays: {env}");
+            assert!(recorded(), "{case}: the record stays: {env}");
             assert!(
                 kept.len() == 1
                     && kept[0].starts_with(&format!("{}: its record was left", purl()))
                     && kept[0].contains("could not be rolled back there"),
-                "{tag}: the warning names the record and why: {env}"
+                "{case}: the warning names the record and why: {env}"
             );
-            assert!(dropped.is_empty(), "{tag}: {env}");
+            assert!(dropped.is_empty(), "{case}: {env}");
             continue;
         }
+        assert!(
+            std::fs::read(&cached).unwrap() == orig,
+            "{case}: the file in the local repository is rolled back: {env}"
+        );
+        assert!(!recorded(), "{case}: the record is gone: {env}");
+        assert!(
+            dropped.len() == 1 && dropped[0].contains("was rolled back there first"),
+            "{case}: the warning names the rollback: {env}"
+        );
+        assert!(kept.is_empty(), "{case}: {env}");
+        assert!(
+            !before_blob.exists(),
+            "{case}: the downloaded original is not left in .socket/blobs: {env}"
+        );
 
         // The undo of the pin has no file left to strand.
         let (code, env, stderr) = socket(
@@ -2313,11 +2394,10 @@ fn maven_hosted_pin_of_a_newer_patch_restores_the_agent_local_repository_copy() 
             &m2,
             &["rollback", "--json", "--offline", "--yes", "--cwd", cwd],
         );
-        assert_eq!(code, Some(0), "{tag}: rollback: {env}\n{stderr}");
-        assert_eq!(
-            std::fs::read(&cached).unwrap(),
-            orig,
-            "{tag}: the file is original after the undo: {env}"
+        assert_eq!(code, Some(0), "{case}: rollback: {env}\n{stderr}");
+        assert!(
+            std::fs::read(&cached).unwrap() == orig,
+            "{case}: the file is original after the undo: {env}"
         );
     }
 }

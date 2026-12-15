@@ -40,7 +40,7 @@ use std::pin::Pin;
 
 use socket_patch_core::crawlers::types::Ecosystem;
 use socket_patch_core::manifest::operations::{
-    manifest_record_uuids, read_manifest, remove_manifest_records,
+    manifest_record_uuids, read_manifest_records, remove_manifest_records,
 };
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
@@ -50,8 +50,8 @@ use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vex::discover::Discovery;
 
 use crate::args::{GlobalArgs, RunApiClient};
-use crate::commands::agent_download::{roll_back_records, REPLACED_PATCH_NOT_ON_COPY};
-use crate::commands::cargo_cache_restore;
+use crate::commands::agent_download::{roll_back_records, PinnedCopies};
+use crate::commands::cargo_cache_restore::{self, OtherRegistries};
 use crate::json_envelope::RunWarning;
 
 /// Records were removed from the manifest (on a dry run: would be).
@@ -59,9 +59,6 @@ pub(in crate::commands::scan) const RECORD_DROPPED: &str = "hosted_manifest_reco
 /// The manifest could not be read or rewritten, or a record's patch could
 /// not be rolled back in a copy no install replaces: the records were left.
 pub(in crate::commands::scan) const CLEANUP_FAILED: &str = "hosted_manifest_cleanup_failed";
-/// The engine's note for a copy it leaves to the pin's own install. Here
-/// that is every copy of the pinned build, and the reason the record goes.
-const LEFT_TO_THE_PIN: &str = "rollback_record_superseded";
 
 /// What [`boxed_drop_superseded_records`] did.
 #[derive(Default)]
@@ -245,29 +242,36 @@ struct Outliving {
 /// of its patch) goes as before; one whose copy could not be put back, or
 /// could not be checked, is `kept`. A dry run only verifies.
 ///
+/// The pinned build's own copy is never the record's to roll back, though
+/// it can hold the very bytes the record names (the record of the patch
+/// the lockfile pinned before, a patch republished under a new id):
+///
 /// - **Cargo:** the restore a vendored run makes before a newer patch
 ///   replaces an entry ([`cargo_cache_restore::restore`], #2658). Cargo's
-///   cache holds one copy of a crate per registry, the pinned build's own
-///   among them, and a newer patch can change a file to the very bytes
-///   the record names. That restore writes only a copy the record can
-///   have patched (a crates.io index, a `cargo vendor` directory) and
-///   never another registry's.
+///   cache holds one copy of a crate per registry, a pinned build's among
+///   them. That restore writes only a copy agent mode patches (a crates.io
+///   index, a `cargo vendor` directory). A copy in another registry's
+///   directory is judged only where the project resolves crates.io from
+///   such a registry ([`OtherRegistries::JudgedBehindAMirror`]), and is
+///   then a reason to keep the record, never written.
 /// - **Maven:** the two passes agent mode runs before a newer patch
-///   replaces a record ([`roll_back_records`]). The pinned build sits
-///   under its own version directory, which is no copy of the record's
-///   release.
+///   replaces a record ([`roll_back_records`]). A pinned build sits under
+///   its own suffixed version directory, in the local repository and in
+///   Gradle's cache alike, so every copy of the record's release is judged
+///   as if no pin were there ([`PinnedCopies::Judged`]): one the patch is
+///   only partly on fails and keeps its record.
 ///
-/// The record is read through the schema here, since the rollback works
-/// from its files: a manifest this version cannot read that way keeps
-/// these records.
+/// The records are read through the schema here, each on its own, since
+/// the rollback works from their files: one this version cannot read
+/// that way is kept.
 async fn roll_back_outliving(
     common: &GlobalArgs,
     manifest_path: &Path,
     outliving: &[String],
 ) -> Outliving {
     let mut out = Outliving::default();
-    let manifest = match read_manifest(manifest_path).await {
-        Ok(Some(manifest)) => manifest,
+    let (manifest, unread) = match read_manifest_records(manifest_path).await {
+        Ok(Some(read)) => read,
         Ok(None) => return out,
         Err(e) => {
             out.kept = outliving
@@ -277,13 +281,17 @@ async fn roll_back_outliving(
             return out;
         }
     };
+    for (purl, why) in unread {
+        if outliving.contains(&purl) {
+            out.kept
+                .insert(purl, format!("its record could not be read ({why})"));
+        }
+    }
     // Built only if an original that is not on disk has to be downloaded.
     let api_client = RunApiClient::new();
     let mut maven = PatchManifest::new();
     for purl in outliving {
         let Some(record) = manifest.patches.get(purl) else {
-            out.kept
-                .insert(purl.clone(), "its record could not be read".to_string());
             continue;
         };
         if Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo) {
@@ -298,6 +306,7 @@ async fn roll_back_outliving(
             record,
             common.dry_run,
             &api_client,
+            OtherRegistries::JudgedBehindAMirror,
         ))
         .await;
         match restored {
@@ -319,14 +328,27 @@ async fn roll_back_outliving(
             }
         }
     }
+    if maven.patches.is_empty() {
+        out.rolled_back.sort();
+        return out;
+    }
+    let blobs = common.socket_dir().join("blobs");
+    let blobs_before = blob_names(&blobs).await;
     let rollback = Box::pin(roll_back_records(
         common,
         &common.socket_dir(),
         &manifest,
         maven,
         &api_client,
+        PinnedCopies::Judged,
     ))
     .await;
+    // An original the rollback downloaded is no record's once these go,
+    // as the Cargo restore removes the ones it downloads. A refused
+    // record keeps them for its retry.
+    if !common.dry_run && rollback.refused.is_empty() {
+        remove_new_blobs(&blobs, blobs_before.as_ref()).await;
+    }
     for (purl, why) in rollback.refused {
         let why = why.trim_end_matches('.').to_string();
         let why = if rollback.partial.contains(&purl) {
@@ -339,17 +361,51 @@ async fn roll_back_outliving(
     out.rolled_back.extend(rollback.restored.into_keys());
     out.rolled_back.extend(rollback.pending);
     out.rolled_back.sort();
-    // Not the engine's notes for a copy that holds none of the record's
-    // patch: the record goes because the pin superseded it, and such a
-    // copy is not its to restore.
     out.warnings.extend(
         rollback
             .warnings
             .into_iter()
-            .filter(|(code, _)| code != LEFT_TO_THE_PIN && code != REPLACED_PATCH_NOT_ON_COPY)
             .map(|(code, detail)| RunWarning::new(code, detail)),
     );
     out
+}
+
+/// The names in the blobs directory; `None` when there is no directory.
+async fn blob_names(blobs: &Path) -> Option<std::collections::HashSet<std::ffi::OsString>> {
+    let mut entries = tokio::fs::read_dir(blobs).await.ok()?;
+    let mut names = std::collections::HashSet::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        names.insert(entry.file_name());
+    }
+    Some(names)
+}
+
+/// Remove the regular files in `blobs` that `before` does not list, and
+/// the directory itself when it was not there before and is left empty.
+/// Best-effort: a blob that stays is one `socket-patch repair` removes.
+async fn remove_new_blobs(
+    blobs: &Path,
+    before: Option<&std::collections::HashSet<std::ffi::OsString>>,
+) {
+    let Some(now) = blob_names(blobs).await else {
+        return;
+    };
+    for name in now {
+        if before.is_some_and(|before| before.contains(&name)) {
+            continue;
+        }
+        let blob = blobs.join(&name);
+        if tokio::fs::symlink_metadata(&blob)
+            .await
+            .is_ok_and(|meta| meta.is_file())
+        {
+            let _ = tokio::fs::remove_file(&blob).await;
+        }
+    }
+    if before.is_none() {
+        // Fails, as it should, on a directory that still holds something.
+        let _ = tokio::fs::remove_dir(blobs).await;
+    }
 }
 
 /// The warning for a record [`roll_back_outliving`] kept.
@@ -869,6 +925,44 @@ mod tests {
             "{}",
             would.detail
         );
+    }
+
+    /// An original the rollback downloaded leaves with the record; a blob
+    /// that was there, and anything that is not a file, stays.
+    #[tokio::test]
+    async fn only_a_blob_the_rollback_added_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        tokio::fs::create_dir(&blobs).await.unwrap();
+        tokio::fs::write(blobs.join("kept"), "a").await.unwrap();
+        let before = blob_names(&blobs).await;
+        tokio::fs::write(blobs.join("downloaded"), "b")
+            .await
+            .unwrap();
+        tokio::fs::create_dir(blobs.join("a-directory"))
+            .await
+            .unwrap();
+        remove_new_blobs(&blobs, before.as_ref()).await;
+        let mut left: Vec<_> = blob_names(&blobs).await.unwrap().into_iter().collect();
+        left.sort();
+        assert_eq!(left, ["a-directory", "kept"]);
+
+        // A directory the rollback created goes with its last blob, and
+        // stays while it holds anything else.
+        let fresh = dir.path().join("fresh");
+        assert!(blob_names(&fresh).await.is_none());
+        tokio::fs::create_dir(&fresh).await.unwrap();
+        tokio::fs::write(fresh.join("downloaded"), "b")
+            .await
+            .unwrap();
+        remove_new_blobs(&fresh, None).await;
+        assert!(!fresh.exists());
+        remove_new_blobs(&fresh, None).await;
+        tokio::fs::create_dir_all(fresh.join("a-directory"))
+            .await
+            .unwrap();
+        remove_new_blobs(&fresh, None).await;
+        assert!(fresh.join("a-directory").exists());
     }
 
     #[test]
