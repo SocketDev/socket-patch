@@ -2324,9 +2324,7 @@ mod tests {
     async fn test_rollback_package_patch_cargo_resyncs_checksum_sidecar() {
         use sha2::{Digest, Sha256};
         fn sha256_hex(bytes: &[u8]) -> String {
-            let mut h = Sha256::new();
-            h.update(bytes);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(bytes))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();
@@ -2614,9 +2612,7 @@ mod tests {
     async fn test_rollback_retry_resyncs_already_original_checksum_entries() {
         fn plain_sha256(b: &[u8]) -> String {
             use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(b))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();

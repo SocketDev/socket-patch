@@ -680,7 +680,7 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
             if names[..i].contains(name) {
                 continue;
             }
-            let Ok(mut entry) = archive.by_name(name) else {
+            let Ok(mut entry) = crate::utils::zip_entry::by_exact_name(&mut archive, name) else {
                 continue;
             };
             if entry.is_dir() {

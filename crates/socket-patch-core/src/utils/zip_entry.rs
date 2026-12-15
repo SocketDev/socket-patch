@@ -26,9 +26,22 @@
 //! decoding agrees on ASCII bytes, and none turns another byte into an
 //! ASCII character.
 
-use std::io::Read;
+use std::io::{Read, Seek};
 
 use zip::read::ZipFile;
+
+/// Open a member by the exact bytes of its name and decompress its contents.
+/// In zip 9.9, `by_name` can fall back to a decoded CP437 alias, while
+/// `by_name_raw` also returns the compressed stream.
+pub(crate) fn by_exact_name<'a, R: Read + Seek>(
+    archive: &'a mut zip::ZipArchive<R>,
+    name: &str,
+) -> zip::result::ZipResult<ZipFile<'a, R>> {
+    let index = archive
+        .index_for_name_raw(name.as_bytes())
+        .ok_or(zip::result::ZipError::FileNotFound)?;
+    archive.by_index(index)
+}
 
 /// The general-purpose flag of a zip entry that says its name is UTF-8.
 const UTF8_NAME_FLAG: u16 = 1 << 11;

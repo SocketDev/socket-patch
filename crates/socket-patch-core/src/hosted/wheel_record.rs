@@ -53,7 +53,7 @@ fn read_member(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
 ) -> Option<String> {
-    let entry = archive.by_name(name).ok()?;
+    let entry = crate::utils::zip_entry::by_exact_name(archive, name).ok()?;
     if entry.size() > MAX_RECORD_BYTES {
         return None;
     }

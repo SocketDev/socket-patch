@@ -1139,12 +1139,12 @@ jobs:
         # The `./schema` export's zod tests. `npm install --no-save`, not
         # `npm ci`, for the reason release.yml's npm-publish job gives (a version-synced
         # lock can name platform packages not yet on the registry); the
-        # platform binaries are optional and not needed here. The pack
-        # test runs again once `npm test` has built dist/, so it also
-        # checks that the compiled schema ships.
+        # TypeScript 7 compiler is itself a platform-specific optional
+        # dependency. Run the pack test again after building dist/ to
+        # check that the compiled schema ships.
         working-directory: npm/socket-patch
         run: |
-          npm install --no-save --ignore-scripts --no-audit --no-fund --omit=optional
+          npm install --no-save --ignore-scripts --no-audit --no-fund --include=optional
           npm test
           node --test --test-name-pattern="npm package contents" bin/socket-patch.test.mjs
 

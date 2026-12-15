@@ -690,10 +690,9 @@ fn inflate_one<R: std::io::Read + std::io::Seek>(
         Ok(file) => file,
         Err(e) => return Some((*index, format!("unreadable zip entry: {e}"))),
     };
-    // The declared size is header data a crafted zip can understate (the zip
-    // crate does not bound an entry's read by it), so hold the caps against
-    // the ACTUAL decompressed bytes too: read at most declared+1 and refuse
-    // on any mismatch.
+    // Keep an independent bound on decompression even when the zip reader
+    // enforces the declared size. Read at most declared+1 and refuse on
+    // any mismatch.
     let copied = match drain_entry(&mut (&mut file).take(declared + 1), out.as_mut()) {
         Ok(copied) => copied,
         Err(e) => return Some((*index, format!("cannot extract `{rel_str}`: {e}"))),
@@ -848,10 +847,8 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
                 "module zip entry `{name}` is {declared} bytes (cap {max_entry_bytes})"
             ));
         }
-        // The caps count ACTUAL decompressed bytes — the declared size is
-        // header data a crafted zip can understate (the zip crate does not
-        // bound an entry's read by it), and this hash runs on lockfile-fetch
-        // bytes before any other verifier.
+        // This hash runs before any other verifier. Bound the decompressed
+        // bytes independently of the zip reader's declared-size checks.
         let mut hasher = Sha256::new();
         let mut entry_bytes: u64 = 0;
         let mut buf = [0u8; 64 * 1024];
@@ -1776,8 +1773,8 @@ mod tests {
 
     /// Binary-patch a single-entry zip's DECLARED uncompressed size (local
     /// header + central directory) — the exact lie a crafted artifact can
-    /// carry, since the crc and the deflate stream stay honest and zip 8.x
-    /// does not cross-check the declared size on read.
+    /// carry. The CRC and deflate stream stay honest so the zip reader
+    /// detects the mismatch when it reaches the first excess byte.
     fn patch_declared_uncompressed_size(zip_bytes: &mut [u8], lie: u32) {
         assert_eq!(&zip_bytes[0..4], b"PK\x03\x04", "local file header");
         zip_bytes[22..26].copy_from_slice(&lie.to_le_bytes());
@@ -1798,7 +1795,10 @@ mod tests {
         patch_declared_uncompressed_size(&mut zip_bytes, 1);
         let tmp = tempfile::tempdir().unwrap();
         let err = extract_zip(&zip_bytes, tmp.path(), false).unwrap_err();
-        assert!(err.contains("declares"), "{err}");
+        assert!(
+            err.contains("larger than its declared uncompressed size"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1819,7 +1819,10 @@ mod tests {
         patch_declared_uncompressed_size(&mut zip_bytes, 1);
         let tmp = tempfile::tempdir().unwrap();
         let err = extract_zip_with_prefix(&zip_bytes, tmp.path(), prefix).unwrap_err();
-        assert!(err.contains("declares"), "{err}");
+        assert!(
+            err.contains("larger than its declared uncompressed size"),
+            "{err}"
+        );
     }
 
     /// The extractors run `f` against `caps` on this thread.
@@ -1885,7 +1888,10 @@ mod tests {
         let mut zip_bytes = make_module_zip("m@v1/", &[("big.bin", &big)]);
         patch_declared_uncompressed_size(&mut zip_bytes, 4096);
         let err = with_caps(SMALL_CAPS, || go_h1_of_zip(&zip_bytes)).unwrap_err();
-        assert!(err.contains("cap"), "{err}");
+        assert!(
+            err.contains("larger than its declared uncompressed size"),
+            "{err}"
+        );
         // An entry of exactly the cap is hashed.
         let at_the_cap = vec![0u8; SMALL_CAPS.entry_bytes as usize];
         let zip_bytes = make_module_zip("m@v1/", &[("big.bin", &at_the_cap)]);
@@ -2829,7 +2835,7 @@ mod tests {
                 let bytes = std::fs::read(e.path()).unwrap();
                 #[cfg(unix)]
                 let mode = {
-                    use std::os::unix::fs::PermissionsExt as _;
+                    use walkdir::os::unix::PermissionsExt as _;
                     e.metadata().unwrap().permissions().mode() & 0o777
                 };
                 #[cfg(not(unix))]

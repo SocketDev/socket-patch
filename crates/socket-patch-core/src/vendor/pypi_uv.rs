@@ -2442,7 +2442,7 @@ pub(super) fn wheel_metadata_text(bytes: &[u8]) -> Option<String> {
         }
     }
     let metadata_name = metadata_name?;
-    let entry = archive.by_name(&metadata_name).ok()?;
+    let entry = crate::utils::zip_entry::by_exact_name(&mut archive, &metadata_name).ok()?;
     if entry.size() > MAX_WHEEL_METADATA_BYTES {
         return None;
     }

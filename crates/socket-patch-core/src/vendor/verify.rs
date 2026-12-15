@@ -1069,8 +1069,7 @@ async fn inventory_walk(
 ) -> Result<BTreeMap<String, String>, String> {
     let root = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use sha2::{Digest, Sha256};
-
+        let mut buf = vec![0; 64 * 1024];
         let mut out = BTreeMap::new();
         let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
         while let Some((abs, rel)) = stack.pop() {
@@ -1108,12 +1107,10 @@ async fn inventory_walk(
                 if out.len() >= max_entries {
                     return Err(format!("artifact dir exceeds {max_entries} files"));
                 }
-                let mut file = std::fs::File::open(entry.path())
+                let hash = std::fs::File::open(entry.path())
+                    .and_then(|file| read_sha256_hex(file, &mut buf))
                     .map_err(|e| format!("unreadable `{child_rel}`: {e}"))?;
-                let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)
-                    .map_err(|e| format!("unreadable `{child_rel}`: {e}"))?;
-                out.insert(child_rel, hex::encode(hasher.finalize()));
+                out.insert(child_rel, hash);
             }
         }
         Ok(out)
@@ -1447,6 +1444,25 @@ pub async fn describe_artifact_failure(
     })
 }
 
+/// Stream the digest with a reusable buffer, retrying interrupted reads
+/// as `io::copy` did when the hasher implemented `Write`.
+fn read_sha256_hex(mut reader: impl Read, buf: &mut [u8]) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    if buf.is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut hasher = Sha256::new();
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(hex::encode(hasher.finalize())),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Plain sha256 hex of a regular file, size-capped; `None` on any read
 /// failure or cap breach. Public for repair's ledger re-synthesis (the
 /// rebuilt artifact's recorded sha). Opens once through the shared guarded
@@ -1454,28 +1470,14 @@ pub async fn describe_artifact_failure(
 /// bytes hashed come from the same inode and a FIFO swapped in at the path
 /// can never wedge the health check in `open(2)`.
 pub async fn file_sha256_hex(path: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-
-    // Open, read and hash in ONE blocking hop. The loop below is pure CPU
-    // between `read`s, and a wheel or a `.nupkg` is megabytes of it — run on
-    // the async thread it would block the runtime for the whole digest.
+    // Open, read and hash in one blocking hop, off the async runtime.
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let (mut file, meta) = crate::utils::fs::open_regular_file_sync(&path).ok()?;
+        let (file, meta) = crate::utils::fs::open_regular_file_sync(&path).ok()?;
         if meta.len() > MAX_HEALTH_HASH_BYTES {
             return None;
         }
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Some(hex::encode(hasher.finalize()))
+        read_sha256_hex(file, &mut vec![0; 64 * 1024]).ok()
     })
     .await
     .ok()
@@ -1510,6 +1512,31 @@ mod tests {
 
     const UUID: &str = "9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f";
     const PATCHED: &[u8] = b"patched bytes\n";
+
+    #[test]
+    fn streaming_sha256_retries_interrupts_and_propagates_read_errors() {
+        use std::io::ErrorKind;
+
+        struct FailsOnce(Option<ErrorKind>);
+        impl Read for FailsOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+
+        let reader = |kind| (&b"ab"[..]).chain(FailsOnce(Some(kind))).chain(&b"c"[..]);
+        let mut buf = [0; 2];
+        assert_eq!(
+            read_sha256_hex(reader(ErrorKind::Interrupted), &mut buf).unwrap(),
+            crate::utils::digest::sha256_hex_of(b"abc")
+        );
+        assert_eq!(
+            read_sha256_hex(reader(ErrorKind::InvalidData), &mut buf)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     fn record(uuid: &str, file_key: &str) -> PatchRecord {
         let mut files = HashMap::new();

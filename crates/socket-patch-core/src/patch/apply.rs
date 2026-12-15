@@ -4963,9 +4963,7 @@ mod tests {
     async fn test_apply_retry_resyncs_already_patched_checksum_entries() {
         fn plain_sha256(b: &[u8]) -> String {
             use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(b))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();

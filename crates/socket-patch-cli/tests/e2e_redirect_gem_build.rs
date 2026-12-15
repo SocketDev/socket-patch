@@ -6505,7 +6505,9 @@ async fn release_upstream_1_1_0(fx: &RedirectFixture) {
         &[TRANSITIVE],
     );
     let fetch = |route: String| async move {
-        reqwest::get(route)
+        socket_patch_core::utils::test_http_client()
+            .get(route)
+            .send()
             .await
             .expect("mock upstream reachable")
             .text()
@@ -6550,7 +6552,7 @@ async fn serve_record_purl_with_platform(fx: &RedirectFixture) {
     let api = fx._server.uri();
     let bare = format!("\"purl\":\"{PURL}\"");
     let qualified = format!("\"purl\":\"{PURL}?platform=ruby\"");
-    let client = reqwest::Client::new();
+    let client = socket_patch_core::utils::test_http_client();
     let post = |route: &str| client.post(format!("{api}{route}")).body("{}");
     let get = |route: &str| client.get(format!("{api}{route}"));
     let batch = format!("/v0/orgs/{ORG}/patches/batch");

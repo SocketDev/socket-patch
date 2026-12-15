@@ -319,7 +319,8 @@ pub(crate) fn zip_bytes_match_after_hashes(
         if !is_safe_relative_subpath(normalized) {
             return false;
         }
-        let Ok(entry) = archive.by_name(normalized) else {
+        // A decoded CP437 alias must not satisfy a different manifest key.
+        let Ok(entry) = crate::utils::zip_entry::by_exact_name(&mut archive, normalized) else {
             return false;
         };
         if !compute_git_sha256_from_std_reader(entry.size(), entry)
@@ -1148,6 +1149,30 @@ mod tests {
             zip_matches_after_hashes(&jar, &files).await,
             "an archive matching every afterHash must read as in-sync"
         );
+    }
+
+    #[test]
+    fn zip_matches_after_hashes_requires_the_manifest_name_bytes() {
+        use crate::patch::jar_members::testing::rename_raw;
+
+        // 0x82 decodes to é in CP437. Both archives have the right content,
+        // but only the UTF-8 entry has the bytes in the manifest key.
+        let name = "lib/é.js";
+        let files = HashMap::from([(
+            name.to_string(),
+            PatchFileInfo {
+                before_hash: "before".into(),
+                after_hash: compute_git_sha256_from_bytes(b"patched"),
+                mode: None,
+            },
+        )]);
+        let deflated = |path: &str| {
+            write_zip_entries(&[(path.to_string(), b"patched".to_vec(), 0o644)]).unwrap()
+        };
+        let utf8 = deflated(name);
+        let cp437 = rename_raw(deflated("lib/e.js"), "lib/e.js", b"lib/\x82.js");
+        assert!(zip_bytes_match_after_hashes(&utf8, &files));
+        assert!(!zip_bytes_match_after_hashes(&cp437, &files));
     }
 
     #[test]
