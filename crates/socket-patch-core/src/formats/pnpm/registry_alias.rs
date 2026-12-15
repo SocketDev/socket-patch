@@ -1543,6 +1543,24 @@ mod tests {
     }
 
     #[test]
+    fn a_top_level_comment_does_not_keep_an_empty_override_section() {
+        let version = "lockfileVersion: '9.0'\n";
+        let suffix = "# retained\n\nsettings:\n";
+        let text = format!("{version}overrides:\n  y@2: socket-12345678:2\n{suffix}");
+        for prune in [true, false] {
+            let mut lock = OverrideLock::for_cleanup(&text, &Owned::default())
+                .unwrap()
+                .unwrap();
+            if prune {
+                lock.prune_overrides(&BTreeSet::new());
+            } else {
+                lock.set_overrides(&[]);
+            }
+            assert_eq!(lock.render().unwrap(), format!("{version}{suffix}"));
+        }
+    }
+
+    #[test]
     fn pin_refuses_both_plain_and_routed_keys_for_one_release() {
         let text = "lockfileVersion: '9.0'\n\npackages:\n\n  leaf@1.0.0:\n    \
                     resolution: {integrity: sha512-A}\n\n  leaf@socket-12345678:1.0.0:\n    \

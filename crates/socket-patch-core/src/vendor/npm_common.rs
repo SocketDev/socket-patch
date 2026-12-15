@@ -44,6 +44,17 @@ pub(super) struct NpmCoords {
     pub base_purl: String,
 }
 
+impl NpmCoords {
+    /// The same relative path for preflight, reuse and staging.
+    pub(super) fn rel_tgz(&self) -> String {
+        format!(
+            "{}/{}",
+            self.uuid_dir_rel,
+            tgz_rel_leaf(&self.name, &self.version)
+        )
+    }
+}
+
 /// Parse + validate the coordinates every npm flavor keys its artifact path
 /// (and lockfile strings) on.
 ///
@@ -371,11 +382,7 @@ async fn reuse_committed_pack(
     coords: &NpmCoords,
     record: &PatchRecord,
 ) -> Option<(Option<NpmStagedPack>, ApplyResult)> {
-    let rel_tgz = format!(
-        "{}/{}",
-        coords.uuid_dir_rel,
-        tgz_rel_leaf(&coords.name, &coords.version)
-    );
+    let rel_tgz = coords.rel_tgz();
     let art = match reuse::reusable_committed_artifact(project_root, "npm", record, Some(&rel_tgz))
         .await
     {
@@ -618,11 +625,7 @@ async fn prepare_tgz_dest(
     project_root: &Path,
     coords: &NpmCoords,
 ) -> Result<(String, PathBuf), Box<VendorOutcome>> {
-    let rel_tgz = format!(
-        "{}/{}",
-        coords.uuid_dir_rel,
-        tgz_rel_leaf(&coords.name, &coords.version)
-    );
+    let rel_tgz = coords.rel_tgz();
     let dest = project_root.join(&rel_tgz);
     if let Some(parent) = dest.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {

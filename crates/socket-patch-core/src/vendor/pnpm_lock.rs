@@ -310,7 +310,7 @@ impl NpmLockBackend for PnpmBackend {
 
         // ── 3. Pre-flight refusals (override conflicts, entry present) ───
         let previous = state::lookup_entry(&project.ledger.entries, &coords.base_purl);
-        let overrides = preflight_package(&project, name, version, &override_key, previous)?;
+        let overrides = preflight_package(&project, coords, &override_key, previous)?;
         // The env document of a two-document lock is never edited, so a
         // config dependency's own copy of the package (installed under
         // `node_modules/.pnpm-config`) keeps the registry bytes.
@@ -1014,11 +1014,11 @@ fn check_recorded_target(record: &WiringRecord, tar: bool) -> Result<(), String>
 /// or asking the service for an artifact.
 fn preflight_package(
     project: &PnpmProject,
-    name: &str,
-    version: &str,
+    coords: &NpmCoords,
     override_key: &str,
     previous: Option<&VendorEntry>,
 ) -> Result<PnpmOverrides, Box<VendorOutcome>> {
+    let (name, version) = (coords.name.as_str(), coords.version.as_str());
     // A user-authored exact-version pin equal to `version` is TAKEN OVER
     // (the pin's key is rewritten to our spec on every surface and the
     // original value recorded for revert); anything else same-name refuses.
@@ -1140,7 +1140,7 @@ fn preflight_package(
         ProjectLock::Legacy(lock) => {
             check_lock_override(&lock.lines, name, version, &effective_key, source, &known)
                 .map_err(conflict)?;
-            super::pnpm_lock_legacy::preflight_package(lock, name, version)?;
+            super::pnpm_lock_legacy::preflight_package(lock, coords)?;
         }
     }
     Ok(PnpmOverrides {
@@ -1179,7 +1179,7 @@ pub(super) async fn preflight_packages_dialect(
             let entry = previous
                 .as_ref()
                 .and_then(|lookup| lookup(&coords.base_purl));
-            preflight_package(project, &coords.name, &coords.version, &override_key, entry)
+            preflight_package(project, coords, &override_key, entry)
                 .map(drop)
                 .map_err(|o| refusal_code(&o))
         },
@@ -12469,10 +12469,16 @@ snapshots:
             _ => unreachable!(),
         };
 
+        let coords = NpmCoords {
+            name: "left-pad".into(),
+            version: "1.3.0".into(),
+            uuid_dir_rel: ".socket/vendor/npm/u".into(),
+            base_purl: "pkg:npm/left-pad@1.3.0".into(),
+        };
         // One package: the pre-flight passes on the scans alone.
         let fresh = project();
         let doc = doc_of(&fresh);
-        let key = preflight_package(&fresh, "left-pad", "1.3.0", "left-pad@1.3.0", None)
+        let key = preflight_package(&fresh, &coords, "left-pad@1.3.0", None)
             .map_err(|_| ())
             .unwrap();
         assert_eq!(key.effective_key, "left-pad@1.3.0");
@@ -12501,7 +12507,7 @@ snapshots:
         let rerun = project();
         let doc = doc_of(&rerun);
         for _ in 0..3 {
-            preflight_package(&rerun, "left-pad", "1.3.0", "left-pad@1.3.0", None)
+            preflight_package(&rerun, &coords, "left-pad@1.3.0", None)
                 .map_err(|_| ())
                 .unwrap();
         }

@@ -284,14 +284,14 @@ pub(super) fn read_lock(
 /// before a missing plain package key.
 pub(super) fn preflight_package(
     lock: &LegacyLock,
-    name: &str,
-    version: &str,
+    coords: &super::npm_common::NpmCoords,
 ) -> Result<(), Box<VendorOutcome>> {
+    let (name, version) = (coords.name.as_str(), coords.version.as_str());
     let ctx = Ctx {
         grammar: lock.grammar,
         name,
         version,
-        rel_tgz: "",
+        rel_tgz: &coords.rel_tgz(),
         spec: "",
         abs_spec: "",
         integrity: "",
@@ -484,9 +484,8 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
     }
     // packages blocks: peer-suffixed keys + aliased/peer-suffixed dep refs.
     check_rekey(lines, false, |block| {
-        let registry =
-            super::pnpm_lock::target_key(block.key, ctx.name, ctx.version) == Some(false);
-        if registry
+        let target = super::pnpm_lock::target_key(block.key, ctx.name, ctx.version);
+        if target == Some(false)
             && super::pnpm_lock::registry_revision_pinned(
                 block.key,
                 &lines[block.header + 1..block.end],
@@ -509,7 +508,10 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
                 return Err(refuse("a peer-suffixed dependency reference", rest));
             }
         }
-        Ok(registry)
+        // Updating a previously vendored patch to a different UUID
+        // also moves its block. Refuse before a dry run or batch can
+        // promise that the edit is possible.
+        Ok(target.is_some() && block.key != ctx.new_key())
     })
 }
 
@@ -1151,6 +1153,30 @@ mod tests {
             let (result, _, _) = expect_done(fx.vendor(false).await);
             assert!(result.success, "{:?}", result.error);
             assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_patch_uuid_preflights_legacy_rekey_gaps() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let (mut fx, _) = vendored(before).await;
+            let wired = fx.read(PNPM_LOCK).await;
+            let lock = wired.replacen(
+                "    dev: false",
+                "    note: |-\n      first\n\n      last\n    dev: false",
+                1,
+            );
+            assert_ne!(lock, wired);
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &lock)
+                .await
+                .unwrap();
+            let package = fx.read(PACKAGE_JSON).await;
+            fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_owned();
+            let refused = Err("vendor_lock_entry_unsupported");
+            assert_eq!(preflight_then_vendor(&fx).await, (refused, refused));
+            expect_refused(fx.vendor(true).await, "vendor_lock_entry_unsupported");
+            assert_eq!(fx.read(PNPM_LOCK).await, lock);
+            assert_eq!(fx.read(PACKAGE_JSON).await, package);
         }
     }
 
