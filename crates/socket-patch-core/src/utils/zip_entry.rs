@@ -43,11 +43,16 @@ enum NameEncoding {
 /// coalesce entries. Inspect the original directory in one buffered pass,
 /// without seeking to local headers or inflating any members.
 pub(crate) fn check_directory_names(reader: impl Read, limit: u64) -> io::Result<()> {
-    directory_bytes(reader, limit, NameEncoding::Utf8).map(|_| ())
+    directory_layout(reader, limit, NameEncoding::Utf8).map(|_| ())
 }
 
-/// Return the bytes occupied by the headers and their variable fields.
-fn directory_bytes(reader: impl Read, limit: u64, encoding: NameEncoding) -> io::Result<u64> {
+/// Count the headers before duplicate names can be coalesced and
+/// measure the bytes occupied by them and their variable fields.
+fn directory_layout(
+    reader: impl Read,
+    limit: u64,
+    encoding: NameEncoding,
+) -> io::Result<(u64, u64)> {
     use crate::patch::archive_limits::MAX_ENTRIES;
 
     let mut remaining = limit;
@@ -57,7 +62,7 @@ fn directory_bytes(reader: impl Read, limit: u64, encoding: NameEncoding) -> io:
         let mut header = [0; 46];
         input.read_exact(&mut header[..4])?;
         if !header.starts_with(b"PK\x01\x02") {
-            return Ok(limit - remaining);
+            return Ok((limit - remaining, index as u64));
         }
         if index == MAX_ENTRIES {
             return Err(io::Error::new(
@@ -91,7 +96,7 @@ fn directory_bytes(reader: impl Read, limit: u64, encoding: NameEncoding) -> io:
             ));
         }
     }
-    Ok(limit - remaining)
+    unreachable!("a header past the limit returns an error")
 }
 
 /// Info-ZIP records the CRC32 of the original header name so a rename
@@ -125,32 +130,65 @@ fn replaces_name(name: &[u8], mut extra: &[u8], uses_utf8: bool) -> bool {
     false
 }
 
-/// Keep a package installer that takes the last end record and a
-/// reader that can fall back to an earlier one on the same directory.
-/// Only records in the reader's bounded search window can be selected.
-/// Start after the central headers so a stored ZIP member or a member
-/// comment with the same signature does not count.
-fn check_package_end(reader: &mut (impl Read + Seek), start: u64, end: u64) -> io::Result<()> {
-    const RECORD: usize = 22;
-    const WINDOW: u64 = RECORD as u64 + 4 + (1 << 16);
-    if end.saturating_sub(start) <= RECORD as u64 {
-        return Ok(());
+/// Read up to eight little-endian bytes from a checked ZIP field.
+pub(crate) fn le(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0u64, |n, b| (n << 8) | u64::from(*b))
+}
+
+/// Check the footer immediately after the directory the reader chose.
+/// Readers that stop at an entry count and installers that read by byte
+/// length must see the same headers. A second end signature can change
+/// which directory an installer finds, even with a truncated comment.
+fn package_footer(tail: &[u8], offset: u64, size: u64, count: u64) -> bool {
+    const END: &[u8; 4] = b"PK\x05\x06";
+    let zip64 = tail.starts_with(b"PK\x06\x06");
+    let end = if zip64 {
+        // A standard single-disk ZIP64 end record and its locator.
+        // Other layouts cannot be assumed to work with wheel installers.
+        if tail.len() < 76
+            || le(&tail[4..12]) != 44
+            || le(&tail[16..24]) != 0
+            || le(&tail[24..32]) != count
+            || le(&tail[32..40]) != count
+            || le(&tail[40..48]) != size
+            || le(&tail[48..56]) != offset
+            || &tail[56..60] != b"PK\x06\x07"
+            || le(&tail[60..64]) != 0
+            || le(&tail[64..72]) != offset + size
+            || le(&tail[72..76]) != 1
+        {
+            return false;
+        }
+        &tail[76..]
+    } else {
+        tail
+    };
+    if end.len() < 22
+        || !end.starts_with(END)
+        || le(&end[4..8]) != 0
+        || le(&end[20..22]) != (end.len() - 22) as u64
+        || (end.len() > 22 && end[4..].windows(4).any(|sig| sig == END))
+    {
+        return false;
     }
-    let from = end.saturating_sub(WINDOW).max(start);
-    reader.seek(SeekFrom::Start(from))?;
-    let mut tail = vec![0; end.saturating_sub(from) as usize];
-    reader.read_exact(&mut tail)?;
-    let mut ends = tail.windows(RECORD).enumerate().filter(|(at, record)| {
-        record.starts_with(b"PK\x05\x06")
-            && at + RECORD + usize::from(u16::from_le_bytes([record[20], record[21]])) <= tail.len()
-    });
-    if ends.nth(1).is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the package has multiple possible ZIP end records",
-        ));
-    }
-    Ok(())
+    // The reader consults a locator only if at least one of these
+    // fields has a ZIP64 sentinel. Other readers always consult it.
+    let max16 = u64::from(u16::MAX);
+    let max32 = u64::from(u32::MAX);
+    let uses_locator =
+        le(&end[10..12]) == max16 || le(&end[12..16]) == max32 || le(&end[16..20]) == max32;
+    let agrees = |field: &[u8], actual, sentinel| {
+        let value = le(field);
+        value == actual || (zip64 && value == sentinel)
+    };
+    (!zip64 || uses_locator)
+        && agrees(&end[8..10], count, max16)
+        && agrees(&end[10..12], count, max16)
+        && agrees(&end[12..16], size, max32)
+        && agrees(&end[16..20], offset, max32)
 }
 
 /// Validate the directory chosen by the reader before using any of its
@@ -163,8 +201,35 @@ pub(crate) fn package_archive<R: Read + Seek + Clone>(
     let start = archive.central_directory_start();
     let end = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(start))?;
-    let size = directory_bytes(&mut reader, end.saturating_sub(start), NameEncoding::Header)?;
-    check_package_end(&mut reader, start + size, end)?;
+    let (size, count) =
+        directory_layout(&mut reader, end.saturating_sub(start), NameEncoding::Header)?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "inconsistent package ZIP directory",
+        )
+    };
+    let offset = start.checked_sub(archive.offset()).ok_or_else(invalid)?;
+    // Counted directory bytes are bounded by the file length. Read at
+    // most a standard ZIP64 footer and a maximum-length archive comment.
+    let remaining = end.checked_sub(start + size).ok_or_else(invalid)?;
+    if remaining > 76 + 22 + u64::from(u16::MAX) {
+        return Err(invalid().into());
+    }
+    // A locator immediately before a classic footer can also be
+    // hidden in the last member comment. Inspect that boundary too.
+    let prefix = (start + size).min(20);
+    reader.seek(SeekFrom::Start(start + size - prefix))?;
+    let mut buf = vec![0; (prefix + remaining) as usize];
+    reader.read_exact(&mut buf)?;
+    let (previous, tail) = buf.split_at(prefix as usize);
+    if (tail.starts_with(b"PK\x05\x06")
+        && previous.len() == 20
+        && previous.starts_with(b"PK\x06\x07"))
+        || !package_footer(tail, offset, size, count)
+    {
+        return Err(invalid().into());
+    }
     Ok(archive)
 }
 
@@ -340,6 +405,73 @@ mod tests {
         let mut extra = zip[zip.len() - 22..].to_vec();
         extra[4] = 1;
         zip.extend(extra);
+        assert!(package_archive(Cursor::new(&zip)).is_err());
+    }
+
+    #[test]
+    fn package_end_comment_must_identify_one_directory() {
+        let mut zip = zip_of(&[("note.txt", b"notes", 0o644)]);
+        let end = zip.len() - 22;
+        // A normal comment, including a maximum-length comment, is fine.
+        zip[end + 20..].copy_from_slice(&u16::MAX.to_le_bytes());
+        zip.resize(zip.len() + usize::from(u16::MAX), b'a');
+        package_archive(Cursor::new(&zip)).unwrap();
+        // Readers that search backwards for a signature can pick a
+        // truncated record that another reader ignores.
+        let last = zip.len() - 22;
+        zip[last..last + 4].copy_from_slice(b"PK\x05\x06");
+        assert!(package_archive(Cursor::new(&zip)).is_err());
+    }
+
+    #[test]
+    fn package_end_cannot_hide_outside_the_comment_limit() {
+        let mut zip = zip_of(&[("note.txt", b"notes", 0o644)]);
+        let mut extra = zip[zip.len() - 22..].to_vec();
+        extra[4] = 1;
+        zip.resize(zip.len() + 65_522, 0);
+        zip.extend(extra);
+        assert!(package_archive(Cursor::new(&zip)).is_err());
+    }
+
+    #[test]
+    fn package_count_and_directory_size_must_agree() {
+        let mut zip = zip_of(&[("a", b"one", 0o644), ("b", b"two", 0o644)]);
+        assert_eq!(package_archive(Cursor::new(&zip)).unwrap().len(), 2);
+        let end = zip.len() - 22;
+        for start in [end + 8, end + 10] {
+            zip[start..start + 2].copy_from_slice(&1u16.to_le_bytes());
+        }
+        assert!(package_archive(Cursor::new(&zip)).is_err());
+    }
+
+    #[test]
+    fn package_zip64_must_describe_the_same_directory() {
+        let mut zip = zip_of(&[("note.txt", b"notes", 0o644)]);
+        let mut end = zip.split_off(zip.len() - 22);
+        let offset = zip.len() as u64;
+        let size = u32::from_le_bytes(end[12..16].try_into().unwrap());
+        let start = u32::from_le_bytes(end[16..20].try_into().unwrap());
+        zip.extend(b"PK\x06\x06");
+        zip.extend(44u64.to_le_bytes());
+        zip.extend([45, 0, 45, 0]);
+        zip.extend([0; 8]);
+        zip.extend(1u64.to_le_bytes());
+        zip.extend(1u64.to_le_bytes());
+        zip.extend(u64::from(size).to_le_bytes());
+        zip.extend(u64::from(start).to_le_bytes());
+        zip.extend(b"PK\x06\x07");
+        zip.extend([0; 4]);
+        zip.extend(offset.to_le_bytes());
+        zip.extend(1u32.to_le_bytes());
+        end[8..20].fill(0xff);
+        zip.extend(end);
+        assert_eq!(package_archive(Cursor::new(&zip)).unwrap().len(), 1);
+        // A locator without placeholders can be ignored by one
+        // reader while another reader still uses the ZIP64 record.
+        let at = zip.len() - 22;
+        zip[at + 8..at + 12].copy_from_slice(&[1, 0, 1, 0]);
+        zip[at + 12..at + 16].copy_from_slice(&size.to_le_bytes());
+        zip[at + 16..at + 20].copy_from_slice(&start.to_le_bytes());
         assert!(package_archive(Cursor::new(&zip)).is_err());
     }
 

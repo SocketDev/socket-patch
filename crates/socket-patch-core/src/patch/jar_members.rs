@@ -72,6 +72,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
+use crate::utils::zip_entry::le;
 
 /// Entries one jar may hold (see the module docs).
 pub(crate) const MAX_ENTRIES: usize = super::archive_limits::MAX_ENTRIES;
@@ -592,13 +593,6 @@ fn check_directory_names<R: Read + Seek>(
             unread(err)
         }
     })
-}
-
-fn le(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0u64, |n, b| (n << 8) | u64::from(*b))
 }
 
 /// `bytes` at `at`, when the archive holds them.
