@@ -16,6 +16,7 @@ pub mod multi_release;
 pub(crate) mod npm_bin;
 pub mod package;
 pub(crate) mod path_safety;
+pub(crate) mod pnpm_cargo;
 pub mod pypi_wheel;
 pub mod redirect;
 pub mod rollback;

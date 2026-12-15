@@ -1,0 +1,63 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"addMissingPeerTypes": true,
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"devDependencies": {
+				"leaf": {
+					"specifier": "^1.0.0",
+					"version": "1.0.0",
+				},
+			},
+		},
+
+		"packages/a": {
+			"dependencies": {
+				"leaf": "1.0.0",
+				"mid": "1.0.0",
+			},
+		},
+
+		"packages/b": {
+			"dependencies": {
+				"host": {
+					"specifier": "^1.0.0",
+					"version": "1.1.0",
+				},
+			},
+			"optionalDependencies": {
+				"leaf": {
+					"specifier": "~1.0.0",
+					"version": "1.0.0",
+				},
+			},
+		},
+	},
+
+	"packages": {
+		"host@1.1.0": {
+			"integrity": "sha512-oL6hZqb1cvnQNlY6vRNq1H5zdvNUMWfaGHq4lTfS3joFocAn9PVwApkhq1TghDd1lg0ZW0xAhfMu010YANbLjA==",
+		},
+
+		"leaf@1.0.0": {
+			"integrity": "sha512-iuZ2dEUwKbJuRnXq78FAd95+hAtb2Y+tujnKMgcQFHj+5DKBz46Mo578ZeRnXrP8kRoNqCyWTAjJFw5m88RRFg==",
+			"engines": {"node": ">=8"},
+		},
+
+		"mid@1.0.0": {
+			"integrity": "sha512-KgTAgictdFo5Wq2/+mO75142wnayvsOHEaj9y43h9CO4tJGffqGKaBhp6QSgTEV6F1jcrpF7pxXhj6+x8ZnViA==",
+			"dependencies": {
+				"leaf": "1.0.0",
+			},
+		},
+	},
+}
