@@ -913,6 +913,16 @@ pub async fn pixi_env_site_packages(env: &super::pixi_env::PixiEnvironment) -> V
 // lazily and at most once per discovery, even when both settings need it.
 type PdmSiteDirs = tokio::sync::OnceCell<Vec<PathBuf>>;
 
+// Pass owned paths to the async reader so callers can send the scan
+// future between threads without carrying a borrowed slice iterator.
+async fn pdm_site_files(var: &impl Fn(&str) -> Option<String>, site: &PdmSiteDirs) -> Vec<PathBuf> {
+    site.get_or_init(|| pdm_site_config_dirs(var))
+        .await
+        .iter()
+        .map(|dir| dir.join("config.toml"))
+        .collect()
+}
+
 /// A PDM project uses a recorded interpreter ahead of an activated
 /// environment. A working base Python means local PEP 582 packages.
 /// Return `None` for a missing interpreter so the usual probes can run.
@@ -1009,15 +1019,7 @@ async fn pdm_project_setting(
     }
     // On macOS the implicit site layer needs PDM's runtime; do not probe
     // it when a higher-precedence file already supplies the setting.
-    pdm_setting_from_files(
-        site.get_or_init(|| pdm_site_config_dirs(var))
-            .await
-            .iter()
-            .map(|dir| dir.join("config.toml")),
-        table,
-        key,
-    )
-    .await
+    pdm_setting_from_files(pdm_site_files(var, site).await, table, key).await
 }
 
 async fn pdm_setting_from_files(
@@ -1092,11 +1094,7 @@ async fn pdm_location_venv_site_packages(
     let configured = match pdm_setting_from_files(user_files, "venv", "location").await {
         Some(setting) => Some(setting),
         None => {
-            let site_files = site
-                .get_or_init(|| pdm_site_config_dirs(var))
-                .await
-                .iter()
-                .map(|dir| dir.join("config.toml"));
+            let site_files = pdm_site_files(var, site).await;
             pdm_setting_from_files(site_files, "venv", "location").await
         }
     };
