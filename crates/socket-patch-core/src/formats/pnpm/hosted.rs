@@ -29,12 +29,28 @@ fn pnpm_resolves_to(entry: &pnpm::Entry<'_>, artifact_url: &str) -> bool {
     pnpm::resolution(entry).is_some_and(|r| r.tarball() == Some(artifact_url))
 }
 
-/// The first dependency of `fname@version` that a `snapshots:` section of
-/// `text` (lockfileVersion 9) installs from a local `file:` path, as
-/// `dep: value`. A registry package only gets one from an override, a
-/// vendored package's among them. A `link:` value is not one: pnpm writes
-/// it for a peer a workspace project satisfies.
-fn local_dependency(text: &str, fname: &str, version: &str) -> Option<String> {
+/// The first dependency of `fname@version` installed from a local file.
+/// v13 records it directly on the matching package or one of its variants.
+/// v9 records it in a separate snapshots section. A `link:` value may be
+/// a peer provided by a workspace project and is left alone.
+fn local_dependency(
+    lock: &PnpmLockState<'_>,
+    hits: &[usize],
+    fname: &str,
+    version: &str,
+) -> Option<String> {
+    if hits
+        .first()
+        .is_some_and(|&i| lock.entry(i).body.starts_with('{'))
+    {
+        return hits.iter().find_map(|&i| {
+            let package = super::v13::decode(lock.entry(i).body).ok()?;
+            let (dep, value) =
+                super::v13::graph::find_reference(&package, &|_, v| v.starts_with("file:"))?;
+            Some(format!("{dep}: {value}"))
+        });
+    }
+    let text = &lock.text;
     let mut in_snapshots = false;
     let mut in_entry = false;
     for line in text.lines() {
@@ -385,6 +401,23 @@ pub(crate) fn plan_hosted(
     if npm.is_empty() || lock_keys.is_empty() {
         return;
     }
+    let mut tar_locks = HashSet::new();
+    for path in &lock_keys {
+        let check = super::tar_project(&files[*path]);
+        if matches!(check, Ok(Some(_))) {
+            tar_locks.insert(path.as_str());
+        }
+        if let Err(why) = check {
+            result
+                .refused_pnpm_uuids
+                .extend(npm.iter().map(|dep| dep.patch_uuid.clone()));
+            result.warnings.push(RewriteWarning {
+                code: "redirect_pnpm_unsupported_lock_key".into(),
+                detail: format!("{path} {why}. No pnpm lock was changed."),
+            });
+            return;
+        }
+    }
     // Each lock is parsed and indexed ONCE; splices accumulate per lock and
     // are applied in one pass at the end (see `PnpmLockState`).
     let mut locks: Vec<PnpmLockState> = lock_keys
@@ -410,6 +443,24 @@ pub(crate) fn plan_hosted(
             })
             .collect();
         let refused_env_warnings = || env_copy_warnings(&env_copies, &fname, &dep.version, None);
+        if let Some((lock, _)) = locks
+            .iter()
+            .zip(&hits)
+            .find(|(lock, hits)| hits.iter().any(|&i| pnpm::pins_revision(&lock.entry(i))))
+        {
+            result.refused_pnpm_uuids.insert(dep.patch_uuid.clone());
+            result.warnings.push(RewriteWarning {
+                code: "redirect_pnpm_unsupported_lock_key".into(),
+                detail: format!(
+                    "The entry for {fname}@{} in {} {}. It was left unchanged in every lock.",
+                    dep.version,
+                    lock.path,
+                    pnpm::REVISION_PIN
+                ),
+            });
+            result.warnings.extend(refused_env_warnings());
+            continue;
+        }
         let unsafe_locks: Vec<_> = locks
             .iter()
             .zip(&hits)
@@ -433,6 +484,20 @@ pub(crate) fn plan_hosted(
             result.warnings.extend(refused_env_warnings());
             continue;
         };
+        if dep.integrity.pnpm_tar_sha512.is_none()
+            && locks
+                .iter()
+                .zip(&hits)
+                .any(|(lock, hits)| !hits.is_empty() && tar_locks.contains(lock.path.as_str()))
+        {
+            result.refused_pnpm_uuids.insert(dep.patch_uuid.clone());
+            result.warnings.push(RewriteWarning {
+                code: "redirect_pnpm_missing_sha512".into(),
+                detail: format!("{fname}@{} needs the verified uncompressed tar digest for lockfile.integrityTarget: tar", dep.version),
+            });
+            result.warnings.extend(refused_env_warnings());
+            continue;
+        }
         // Every peer instance must be redirected, including nested peer
         // contexts and the block resolutions emitted by pnpm 1–5.
         let mut matched_any = false;
@@ -449,6 +514,11 @@ pub(crate) fn plan_hosted(
         // depending on a local file, with that dependency.
         let mut local_dependencies: Vec<(&str, String)> = Vec::new();
         for (idx, (lock, hits)) in locks.iter().zip(&hits).enumerate() {
+            let sha512 = if tar_locks.contains(lock.path.as_str()) {
+                dep.integrity.pnpm_tar_sha512.as_ref().unwrap_or(&sha512)
+            } else {
+                &sha512
+            };
             // (entry, byte range to replace, replacement text) per instance,
             // plus one FileEdit per instance keyed by the canonical instance
             // key — per-instance edits keep the revert ledger lossless when
@@ -487,7 +557,7 @@ pub(crate) fn plan_hosted(
                 matched_any = true;
                 matched[idx] = true;
                 let original = &lock.text[resolution.range.clone()];
-                let rebuilt = resolution.rewrite(&sha512, Some(&dep.artifact_url));
+                let rebuilt = resolution.rewrite(sha512, Some(&dep.artifact_url));
                 let rel =
                     resolution.range.start - entry.offset..resolution.range.end - entry.offset;
                 let body = format!(
@@ -526,7 +596,7 @@ pub(crate) fn plan_hosted(
                 continue;
             }
             if newly_hosted {
-                if let Some(local) = local_dependency(&lock.text, &fname, &dep.version) {
+                if let Some(local) = local_dependency(lock, hits, &fname, &dep.version) {
                     local_dependencies.push((lock.path.as_str(), local));
                 }
             }
@@ -541,6 +611,11 @@ pub(crate) fn plan_hosted(
         if !residuals.is_empty() {
             result.refused_pnpm_uuids.insert(dep.patch_uuid.clone());
             for (lock_key, keys) in &residuals {
+                let format = if super::v13::may_have_json(&files[*lock_key]) {
+                    13
+                } else {
+                    9
+                };
                 result.warnings.push(RewriteWarning {
                     code: "redirect_pnpm_unsupported_lock_key".into(),
                     detail: format!(
@@ -548,7 +623,7 @@ pub(crate) fn plan_hosted(
                          resolution the redirect grammar cannot repoint: {} in \
                          {lock_key}; the dep is left unredirected in EVERY lock \
                          (nothing rewritten, nothing confirmed) — regenerate the \
-                         lock with a current pnpm (lockfileVersion 9) and re-run",
+                         lock with a current pnpm (lockfileVersion {format}) and re-run",
                         dep.version,
                         keys.join(", ")
                     ),
