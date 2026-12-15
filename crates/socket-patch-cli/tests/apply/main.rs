@@ -30,6 +30,7 @@ mod e2e_safety_advisories;
 mod gem_bootsnap_stale_cache;
 mod gem_other_platform_record;
 mod gem_patch_update_qualified;
+mod gem_ruby_copy_platform_records;
 mod gem_stale_bundler_plugin;
 mod gem_unmatched_copy_reporting;
 mod gem_without_lib_dir;

@@ -78,10 +78,19 @@ const HOSTED_ERAS: &[(&str, &str)] = &[
     ("10.33.0", "pnpm-lock.yaml"),
     ("11.27.0", "pnpm-lock.yaml"),
     ("12.4.2", "pnpm-lock.yaml"),
+    ("13.0.0-alpha.0", "pnpm-lock.yaml"),
 ];
 
 /// The captured locks `vendor` wires (lockfileVersion 5.4 / 6.0 / 9.0).
-const VENDORED_ERAS: &[&str] = &["7.33.7", "8.15.9", "9.15.9", "10.33.0", "11.27.0", "12.4.2"];
+const VENDORED_ERAS: &[&str] = &[
+    "7.33.7",
+    "8.15.9",
+    "9.15.9",
+    "10.33.0",
+    "11.27.0",
+    "12.4.2",
+    "13.0.0-alpha.0",
+];
 
 /// The captured locks `vendor` refuses (shrinkwrap 3, lockfile 5.0-5.3).
 const HAND_WIRED_ERAS: &[(&str, &str)] = &[
@@ -471,7 +480,12 @@ fn vendored_every_wired_pnpm_era_manifestless_evidence_cells() {
             assert_absent(out.doc.as_ref(), PURL);
         }
         assert_ne!(wired_lock, pristine_lock.as_bytes());
-        assert_ne!(wired_pkg, pristine_pkg);
+        if version.starts_with("13.") {
+            // pnpm 13 only reads overrides from pnpm-workspace.yaml.
+            assert_eq!(wired_pkg, pristine_pkg);
+        } else {
+            assert_ne!(wired_pkg, pristine_pkg);
+        }
         eprintln!("vendored pnpm {version}: all cells OK");
     }
 }

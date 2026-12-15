@@ -263,6 +263,18 @@ fn project_for(
         )
         .collect();
     project.set_ancestor_yarnrcs(ancestor_yarnrcs);
+    // pnpm installs standalone Cargo projects below the workspace too.
+    // Only the nearest settings file governs. An absent local file must
+    // not make an unreadable ancestor look like an opt-out.
+    let workspace = crate::utils::pnpm_workspace::PNPM_WORKSPACE;
+    if project.contains("Cargo.lock") && !project.contains(workspace) {
+        project.inherited_pnpm_cargo = roots::strict_ancestors(root)
+            .find_map(|dir| files.get(&roots::join_root(dir, workspace)))
+            .is_some_and(|file| match &file.entry {
+                MemoryEntry::Text(text) => crate::formats::pnpm::cargo::enabled(text),
+                _ => true,
+            });
+    }
     // uv applies the settings file above a project that has none of its
     // own. Selection includes them for Python locks and requirements.
     let mut up = String::new();
@@ -1199,20 +1211,15 @@ async fn engine(
             .await,
         );
     }
-    let npm_classic: BTreeSet<(String, String)> = planned
-        .iter()
-        .flat_map(|(_, p)| p.npm_classic.iter().cloned())
-        .collect();
-    let artifact_classic = if npm_classic.is_empty() {
-        BTreeMap::new()
-    } else {
-        discover::fetch_classic_artifacts(
-            &provider,
-            &npm_classic,
-            options.limits.max_artifact_bytes,
-        )
-        .await
-    };
+    let mut npm_artifacts = BTreeMap::new();
+    for (key, needs) in planned.iter().flat_map(|(_, p)| &p.npm_artifacts) {
+        let wanted = npm_artifacts.entry(key.clone()).or_insert(*needs);
+        wanted.pnpm_tar |= needs.pnpm_tar;
+        wanted.yarn_classic |= needs.yarn_classic;
+    }
+    let npm_archives =
+        discover::fetch_npm_artifacts(&provider, &npm_artifacts, options.limits.max_artifact_bytes)
+            .await;
     let gem_index_urls: BTreeSet<String> = planned
         .iter()
         .flat_map(|(_, p)| p.gem_indexes.iter().cloned())
@@ -1241,7 +1248,7 @@ async fn engine(
         match stages::rewrite(
             plan,
             &artifact_metadata,
-            &artifact_classic,
+            &npm_archives,
             &gem_indexes,
             stage_options,
         )
@@ -1337,7 +1344,7 @@ async fn engine(
             match stages::rewrite(
                 plan,
                 &artifact_metadata,
-                &artifact_classic,
+                &npm_archives,
                 &gem_indexes,
                 stage_options,
             )
