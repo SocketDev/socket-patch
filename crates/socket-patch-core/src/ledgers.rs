@@ -133,7 +133,7 @@ impl Matches {
 }
 
 /// The lockfiles' hosted pins a remove/rollback `target` selects, sorted
-/// by purl: every pin the target names ([`Target::matches_patch`]), plus
+/// by purl: every pin the target names ([`Target::matches_hosted_pin`]), plus
 /// every pin wiring the same release as one of `manifest_keys` (the
 /// manifest entries the target matched). The second half is the hosted
 /// twin of [`Ledgers::matching`]'s claim groups: `remove <uuid>` of a
@@ -148,7 +148,7 @@ pub fn hosted_pins_matching(
     let mut matches: Vec<HostedPin> = pins
         .iter()
         .filter(|pin| {
-            target.matches_patch(&pin.purl, &pin.uuid)
+            target.matches_hosted_pin(&pin.purl, &pin.uuid)
                 || manifest_keys
                     .iter()
                     .any(|key| PurlKey::same(key, &pin.purl))
@@ -728,5 +728,29 @@ mod tests {
             ]
         );
         assert!(hosted_pins_matching(&pins, &Target::parse("nope"), &[]).is_empty());
+    }
+
+    /// #2792: a hosted pin is read back from the lockfile with no
+    /// qualifier, and a hosted scan reports the gem under its record's
+    /// qualified purl. That purl selects the pin of its release.
+    #[test]
+    fn hosted_pins_matching_takes_the_qualified_purl_a_scan_reports() {
+        let pins = vec![
+            pin("pkg:gem/rack@3.2.9", "hosted-rack"),
+            pin("pkg:gem/rake@13.4.2", "hosted-rake"),
+            pin("pkg:pypi/six@1.16.0", "hosted-six"),
+        ];
+        let select = |target: &str| hosted_pins_matching(&pins, &Target::parse(target), &[]);
+        let rack = vec![pin("pkg:gem/rack@3.2.9", "hosted-rack")];
+        assert_eq!(select("pkg:gem/rack@3.2.9?platform=ruby"), rack);
+        assert_eq!(select("pkg:gem/rack@3.2.9?platform=x86_64-linux-gnu"), rack);
+        assert_eq!(select("pkg:gem/rack@3.2.9"), rack);
+        assert_eq!(
+            select("pkg:pypi/Six@1.16.0?artifact_id=abc"),
+            vec![pin("pkg:pypi/six@1.16.0", "hosted-six")]
+        );
+        // Another release, or another package, is still not selected.
+        assert!(select("pkg:gem/rack@3.2.8?platform=ruby").is_empty());
+        assert!(select("pkg:gem/rackup@3.2.9?platform=ruby").is_empty());
     }
 }

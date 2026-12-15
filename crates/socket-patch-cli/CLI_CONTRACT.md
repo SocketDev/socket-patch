@@ -49,6 +49,17 @@ name — full name or last segment, case-insensitive, PEP 503 for PyPI — the s
 matcher as `scan --package` and `socket.yml`. A name never matches by prefix or
 substring, and a Go major-version suffix (`v2`) alone never selects a module.
 
+A hosted pin is the exception to "exactly one" for `remove` and `rollback`: hosted
+mode keeps no ledger, so a pin is read back from the lockfile as its release
+(`pkg:gem/rack@3.2.9`) with no qualifier, and the lock wires one release to one
+patch registry whichever builds it holds. A `?qualified` purl therefore selects
+the hosted pin of its release (or, without a version, of its package) and the
+qualifier is not compared, so the purl a hosted scan reports
+(`pkg:gem/rack@3.2.9?platform=ruby`) is accepted as it is for a manifest record or
+a vendored entry. `report` names a patch by its UUID and a pin carries only its
+registry's, so there a qualified purl still selects no hosted pin: use the base
+purl or the UUID.
+
 A full-name match takes precedence over last-segment matches: `lodash` selects
 only `lodash` when `@types/lodash` is also present. **Ambiguous names**: `get`,
 `remove` and `rollback` act on one package per name, so a name that still reaches
@@ -2578,7 +2589,7 @@ The duality holds from a checkout's root too: a bare `rollback` rolls back the p
 
 ### Targets
 
-`rollback [TARGET]...` — zero or more targets, unioned. `pkg:` tokens are PURLs (base purl matches every release variant; qualified purl exact; versionless purl every version; PyPI names compare by their PEP 503 canonical form, so `pkg:pypi/typing_extensions@4.7.1` selects `pkg:pypi/typing-extensions@4.7.1`), other tokens follow the target grammar (UUID or exact package name), and only **path-shaped** tokens (separator, glob metachar `*?[`, `./` prefix, or absolute) are path globs — see the per-subcommand args table for the safety rationale. Identifier matching runs across ALL THREE sources (a hosted pin matches by purl or by the patch uuid in its hosted URL); an identifier that matches a manifest entry also selects the vendored ledger entry that entry claims and every hosted pin of the same package release under any patch uuid (one owned pin per release — `remove` parity); an identifier matching nothing anywhere is the familiar exit-1 error. Path globs use the same matcher as `scan [PATHS]` (ancestor rule, `require_literal_separator`, absolute-only outside `--cwd`, Windows case-insensitive): installed copies of every candidate purl are discovered and purls with ≥ 1 matching copy are selected. Scoping sentences (shared with scan):
+`rollback [TARGET]...` — zero or more targets, unioned. `pkg:` tokens are PURLs (base purl matches every release variant; qualified purl exact, except that it selects the hosted pin of its release, which carries no qualifier; versionless purl every version; PyPI names compare by their PEP 503 canonical form, so `pkg:pypi/typing_extensions@4.7.1` selects `pkg:pypi/typing-extensions@4.7.1`), other tokens follow the target grammar (UUID or exact package name), and only **path-shaped** tokens (separator, glob metachar `*?[`, `./` prefix, or absolute) are path globs — see the per-subcommand args table for the safety rationale. Identifier matching runs across ALL THREE sources (a hosted pin matches by purl or by the patch uuid in its hosted URL); an identifier that matches a manifest entry also selects the vendored ledger entry that entry claims and every hosted pin of the same package release under any patch uuid (one owned pin per release — `remove` parity); an identifier matching nothing anywhere is the familiar exit-1 error. Path globs use the same matcher as `scan [PATHS]` (ancestor rule, `require_literal_separator`, absolute-only outside `--cwd`, Windows case-insensitive): installed copies of every candidate purl are discovered and purls with ≥ 1 matching copy are selected. Scoping sentences (shared with scan):
 
 * **A target that selects nothing is an error on `rollback` (exit 1) and an empty scan on `scan` (exit 0).** Each rollback path pattern must select at least one patched package; the error names the pattern and the reachability rule.
 * **Path targets select installed copies; entries with no installed copy are reachable only by identifier or unscoped runs.**
