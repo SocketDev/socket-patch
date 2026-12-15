@@ -317,16 +317,17 @@ pub fn npm_pack_like(pkg_dir: &Path) -> Vec<u8> {
 
 /// `npm ci` against an empty cache.
 pub fn npm_ci(dir: &Path, cache: &Path) -> Output {
-    npm(
-        dir,
-        &[
-            "ci",
-            "--cache",
-            cache.to_str().unwrap(),
-            "--no-audit",
-            "--no-fund",
-        ],
-    )
+    npm_ci_with_args(dir, cache, &[])
+}
+
+pub fn npm_ci_with_args(dir: &Path, cache: &Path, extra: &[&str]) -> Output {
+    npm_command(dir)
+        .args(["ci", "--cache"])
+        .arg(cache)
+        .args(["--no-audit", "--no-fund"])
+        .args(extra)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {:?}: {e}", npm_program()))
 }
 
 pub fn output_text(out: &Output) -> String {

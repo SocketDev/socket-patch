@@ -718,7 +718,7 @@ fn checkout(fx: &RedirectFixture, dst: &Path) {
 ///
 /// npm >= 12 first proves the auto-configured `.npmrc` is LOAD-BEARING: a
 /// twin checkout without it is refused EALLOWREMOTE and installs nothing.
-fn fresh_checkout_npm_ci(fx: &RedirectFixture) -> (PathBuf, Output) {
+fn fresh_checkout_npm_ci(fx: &RedirectFixture, extra: &[&str]) -> (PathBuf, Output) {
     let fresh = fx.tmp.path().join("fresh");
     checkout(fx, &fresh);
     assert_eq!(
@@ -743,7 +743,7 @@ fn fresh_checkout_npm_ci(fx: &RedirectFixture) -> (PathBuf, Output) {
         );
     }
     let fresh_cache = fx.tmp.path().join("fresh-npm-cache");
-    let ci = npm_e2e_common::npm_ci(&fresh, &fresh_cache);
+    let ci = npm_e2e_common::npm_ci_with_args(&fresh, &fresh_cache, extra);
     (fresh, ci)
 }
 
@@ -804,7 +804,7 @@ fn rollback_removes_npmrc(fx: &RedirectFixture) {
 /// EINTEGRITY against the patched sha512 pin and leave nothing installed
 /// (the tail then exercises the lockfile basis). Returns `(fresh, installed)`.
 fn fresh_install_patched(fx: &RedirectFixture) -> (PathBuf, bool) {
-    let (fresh, ci) = fresh_checkout_npm_ci(fx);
+    let (fresh, ci) = fresh_checkout_npm_ci(fx, &[]);
     let text = npm_e2e_common::output_text(&ci);
     let index = fresh.join("node_modules").join(DEP).join("index.js");
     if fx.major <= 6 {
@@ -1027,7 +1027,7 @@ async fn npm_redirect_shrinkwrap_fresh_checkout_and_manifestless_vex() {
 /// install. This is what makes the redirect safe to commit: a compromised or
 /// swapped hosted artifact cannot slip past the pin.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "wall-bound real-npm install (~150s); runs on all 3 OSes as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-npm install; runs on the e2e CI matrix"]
 async fn npm_redirect_tampered_hosted_tarball_fails_fresh_npm_ci() {
     let Some(fx) = redirect_scanned_project(
         "tampered",
@@ -1041,21 +1041,19 @@ async fn npm_redirect_tampered_hosted_tarball_fails_fresh_npm_ci() {
         return;
     };
 
-    let (_fresh, ci) = fresh_checkout_npm_ci(&fx);
+    // The local server returns the same tampered bytes on every request.
+    // Keep npm's retries and integrity checks, but shorten the backoff.
+    // npm 6 fetches from the real registry and keeps its defaults.
+    let extra: &[&str] = if fx.major >= 7 {
+        &["--fetch-retry-mintimeout=1"]
+    } else {
+        &[]
+    };
+    let (_fresh, ci) = fresh_checkout_npm_ci(&fx, extra);
+    let text = npm_e2e_common::output_text(&ci);
     assert!(
-        !ci.status.success(),
-        "npm ci MUST fail when the served tarball does not match the pinned sha512.\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&ci.stdout),
-        String::from_utf8_lossy(&ci.stderr),
-    );
-    let chatter = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&ci.stdout),
-        String::from_utf8_lossy(&ci.stderr)
-    );
-    assert!(
-        chatter.contains("EINTEGRITY") || chatter.to_lowercase().contains("integrity"),
-        "the failure must be the integrity check, not something incidental:\n{chatter}"
+        !ci.status.success() && text.contains("EINTEGRITY"),
+        "npm ci must reject the tampered tarball with EINTEGRITY\n{text}"
     );
 }
 
