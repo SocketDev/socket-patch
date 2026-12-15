@@ -8,7 +8,7 @@ use crate::patch::path_safety;
 use crate::utils::composer_version::composer_versions_equivalent;
 use crate::utils::fs::{is_dir, is_dir_sync, is_file, run_blocking};
 use crate::utils::process::{CommandRunner, EnvKeyedMemo, ProbeRunner};
-use crate::utils::relpath::normalize_lexically;
+use crate::utils::relpath::{normalize_lexically_keeping_escapes, relative_inside};
 
 #[cfg(test)]
 mod oracle;
@@ -893,20 +893,18 @@ async fn resolve_project_root(vendor_path: &Path) -> PathBuf {
         .take(PROJECT_ROOT_SEARCH_DEPTH)
     {
         if fallback.is_none() {
-            fallback = Some(ancestor.to_path_buf());
+            fallback = Some(ancestor);
         }
         if is_file(&ancestor.join("composer.json")).await
             || is_file(&ancestor.join("composer.lock")).await
         {
-            return normalize_lexically(ancestor).unwrap_or_else(|| ancestor.to_path_buf());
+            return normalize_lexically_keeping_escapes(ancestor);
         }
     }
-    let root = fallback.unwrap_or_else(|| vendor_path.to_path_buf());
-    normalize_lexically(&root).unwrap_or(root)
+    // Folded with its leading `..` kept (`--cwd ..`, `--cwd ../app`), so
+    // the boundary is one spelling of the directory, in `--cwd`'s terms.
+    normalize_lexically_keeping_escapes(fallback.unwrap_or(vendor_path))
 }
-
-// `normalize_lexically` (resolve `.`/`..` without touching the filesystem)
-// lives in `crate::utils::relpath` with every other lexical normalizer.
 
 /// Resolve an installed.json `install-path` against the vendor tree.
 ///
@@ -933,20 +931,23 @@ fn resolve_install_path(
     )
 }
 
-/// `joined`, normalized, when it stays inside `project_root`; else `None`.
+/// `joined`, normalized in `--cwd`'s spelling, when it stays inside
+/// `project_root`; else `None`.
 fn contain_in_project(project_root: &Path, joined: &Path) -> Option<PathBuf> {
-    let resolved = normalize_lexically(joined)?;
-    // A RELATIVE vendor path (the CLI default is `--cwd .`) yields a
-    // relative project root that can normalize to the EMPTY path — and
-    // `starts_with("")` holds for EVERY path, absolute ones included, so
-    // the prefix check alone is vacuous there. An anchored install-path
-    // can never legitimately live inside a relative project root, so
-    // require the resolved path to be anchored exactly when the boundary
-    // is.
+    let resolved = normalize_lexically_keeping_escapes(joined);
+    // A RELATIVE vendor path (the CLI default is `--cwd .`, and a CI step
+    // in a subdirectory passes `--cwd ..`) yields a relative project
+    // root. An anchored install-path under one is refused whatever it
+    // names: require the resolved path to be anchored exactly when the
+    // boundary is.
     if is_anchored(&resolved) != is_anchored(project_root) {
         return None;
     }
-    resolved.starts_with(project_root).then_some(resolved)
+    // Compared as absolute paths: the two spellings share a base that
+    // may fold to the empty path (`.`), which every path starts with, or
+    // start with `..`, where a climb out of the project (`../../evil`
+    // under a root of `..`) starts with the root component for component.
+    relative_inside(project_root, &resolved).map(|_| resolved)
 }
 
 /// Whether a path is anchored to a filesystem root: absolute, or carrying
@@ -2238,6 +2239,71 @@ mod tests {
         assert_eq!(
             resolve_install_path(vendor, &root, "../monolog/monolog"),
             Some(PathBuf::from("vendor/monolog/monolog"))
+        );
+    }
+
+    #[tokio::test]
+    async fn install_path_resolves_under_a_cwd_that_starts_with_dotdot() {
+        // `apply --cwd ..` from a subdirectory, `--cwd ../app` from a
+        // sibling: the vendor path, and so the project root, starts with
+        // `..`. The package Composer installed is still inside the project.
+        for (vendor, want) in [
+            ("../vendor", "../vendor/monolog/monolog"),
+            ("../app/vendor", "../app/vendor/monolog/monolog"),
+            ("../../app/vendor", "../../app/vendor/monolog/monolog"),
+        ] {
+            let vendor = Path::new(vendor);
+            let root = resolve_project_root(vendor).await;
+            assert_eq!(
+                resolve_install_path(vendor, &root, "../monolog/monolog"),
+                Some(PathBuf::from(want)),
+                "vendor path {} (project root {})",
+                vendor.display(),
+                root.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_path_that_leaves_a_dotdot_root_is_refused() {
+        // Under `--cwd ..` the project root is `..`, and a climb out of
+        // it (`../../evil`) starts with `..` too: a prefix check on the
+        // two spellings would pass it. The resolved directory is a patch
+        // WRITE target.
+        let vendor = Path::new("../vendor");
+        let root = resolve_project_root(vendor).await;
+        assert_eq!(root, Path::new(".."));
+        for escape in [
+            "../../../evil",
+            "../../..",
+            "../../../vendor/monolog/monolog",
+        ] {
+            assert_eq!(
+                resolve_install_path(vendor, &root, escape),
+                None,
+                "install-path {escape}"
+            );
+        }
+        let absolute = std::env::temp_dir().join("socket-composer-escape-probe");
+        assert_eq!(
+            resolve_install_path(vendor, &root, absolute.to_str().unwrap()),
+            None
+        );
+
+        // Control: a composer/installers location beside the vendor tree
+        // is inside the project, and the project root itself is the
+        // boundary, not above it.
+        assert_eq!(
+            resolve_install_path(vendor, &root, "../../wp-content/plugins/akismet/"),
+            Some(PathBuf::from("../wp-content/plugins/akismet"))
+        );
+        assert_eq!(
+            contain_in_project(&root, &root.join("wp-content/plugins/akismet/")),
+            Some(PathBuf::from("../wp-content/plugins/akismet"))
+        );
+        assert_eq!(
+            resolve_install_path(vendor, &root, "../.."),
+            Some(PathBuf::from(".."))
         );
     }
 

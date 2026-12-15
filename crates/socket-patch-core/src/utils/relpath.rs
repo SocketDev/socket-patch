@@ -166,6 +166,20 @@ pub(crate) fn absolute_lexically(path: &Path) -> PathBuf {
     normalize_lexically_keeping_escapes(&abs)
 }
 
+/// `path` relative to `dir` when it is `dir` or below it, else `None`.
+/// The two are compared as absolute paths ([`absolute_lexically`]), so
+/// the answer does not depend on how their shared base is spelled.
+/// Folded as they stand, two relative paths compare wrongly at both
+/// ends: under `--cwd ..` or `--cwd ../app` each starts with `..`,
+/// which [`normalize_lexically`] refuses, and under `--cwd .` the
+/// directory folds to the empty path, which every path starts with.
+pub(crate) fn relative_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    absolute_lexically(path)
+        .strip_prefix(absolute_lexically(dir))
+        .ok()
+        .map(Path::to_path_buf)
+}
+
 /// The directories at and above `dir`, nearest first, each as its
 /// absolute path ([`absolute_lexically`]) paired with a spelling in
 /// `dir`'s own terms, for an upward walk whose finds are reported the
@@ -235,6 +249,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn relative_inside_gives_one_answer_for_every_spelling_of_the_base() {
+        let cwd = absolute_lexically(Path::new("."));
+        let name = cwd.file_name().unwrap();
+        let inside = |dir: &str, path: &str| relative_inside(Path::new(dir), Path::new(path));
+        let p = |s: &str| Some(PathBuf::from(s));
+        // `.`, the empty path, a `..` spelling and the absolute path are
+        // one directory.
+        for (dir, path) in [
+            ("", "a/b"),
+            (".", "./a/b"),
+            (".", "a/x/../b"),
+            ("..", "../a/b"),
+            ("../..", "../../a/b"),
+            ("../x", "../x/a/b"),
+            ("../x/../y", "../y/a/b"),
+        ] {
+            assert_eq!(inside(dir, path), p("a/b"), "{path} in {dir}");
+        }
+        assert_eq!(relative_inside(&cwd, &cwd.join("a/b")), p("a/b"));
+        assert_eq!(relative_inside(&cwd, Path::new("a/b")), p("a/b"));
+        assert_eq!(relative_inside(Path::new("."), &cwd.join("a/b")), p("a/b"));
+        // The directory itself is inside it.
+        assert_eq!(inside("..", ".."), p(""));
+        assert_eq!(inside(".", ""), p(""));
+        // A climb out starts with the same `..` as the base does.
+        assert_eq!(inside("..", "../../a"), None);
+        assert_eq!(inside("..", "../x/../../a"), None);
+        assert_eq!(inside("../x", "../y/a"), None);
+        assert_eq!(inside(".", "../a"), None);
+        // The working directory is below `..`, under its own name.
+        assert_eq!(
+            relative_inside(Path::new(".."), Path::new("a")),
+            Some(Path::new(name).join("a"))
+        );
+        // Every path starts with the empty path; an absolute one is not
+        // inside the working directory for that.
+        let elsewhere = cwd.parent().unwrap().join("elsewhere-than-the-cwd");
+        assert_eq!(relative_inside(Path::new(""), &elsewhere), None);
+        assert_eq!(relative_inside(Path::new("."), &elsewhere), None);
+    }
 
     #[test]
     fn resolve_rel_folds_against_base_with_a_floor() {
