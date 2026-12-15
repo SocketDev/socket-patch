@@ -932,69 +932,59 @@ async fn pdm_project_site_packages(
     owned: bool,
     site: &PdmSiteDirs,
 ) -> Option<Vec<PathBuf>> {
-    let overridden = var("PDM_PYTHON")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|python| cwd.join(python));
-    let saved = if pdm_env_flag(var, "PDM_IGNORE_SAVED_PYTHON") {
-        None
-    } else {
-        pdm_saved_interpreter(cwd).await
-    };
-    // A path inside a recorded environment may be a symlink. Keep it
-    // lexical. An existing base interpreter outranks a stale saved venv.
-    let interpreter = overridden.into_iter().chain(saved).find_map(|path| {
-        if let Some(root) = env_root_of_interpreter(&path) {
-            return Some(Some(root));
-        }
-        path.is_file().then_some(None)
-    });
-    if !owned && interpreter.is_none() {
-        return None;
-    }
-    let recorded_env = matches!(interpreter, Some(Some(_)));
-    if owned && !pdm_uses_venv(cwd, var, site, recorded_env).await {
+    if owned && !pdm_uses_venv(cwd, var, site).await {
         return Some(pdm_pep582_dirs(cwd).await);
     }
-    match interpreter? {
-        Some(root) => {
-            let found = find_site_packages_under(&root, "site-packages").await;
-            (!found.is_empty()).then_some(found)
-        }
-        None => {
-            let local = pdm_pep582_dirs(cwd).await;
-            // A pdm-backend library installed by pip keeps its generic
-            // project probes when no PDM environment exists.
-            (owned || !local.is_empty()).then_some(local)
+    // PDM_PYTHON replaces the saved value even when it is stale.
+    // PDM_IGNORE_SAVED_PYTHON makes PDM skip both sources.
+    if pdm_env_flag(var, "PDM_IGNORE_SAVED_PYTHON") {
+        return None;
+    }
+    let interpreter = match var("PDM_PYTHON").filter(|v| !v.trim().is_empty()) {
+        Some(value) => cwd.join(value.trim()),
+        None => pdm_saved_interpreter(cwd).await?,
+    };
+    // A venv's interpreter can be a symlink to a base interpreter.
+    // Read the installation next to its lexical path.
+    if let Some(root) = env_root_of_interpreter(&interpreter) {
+        let found = find_site_packages_under(&root, "site-packages").await;
+        return (!found.is_empty()).then_some(found);
+    }
+    // Never execute a path read from project metadata to validate it.
+    let meta = std::fs::metadata(&interpreter).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
         }
     }
+    let local = pdm_pep582_dirs(cwd).await;
+    // A pdm-backend library installed by pip keeps its generic project
+    // probes when no PDM environment exists.
+    (owned || !local.is_empty()).then_some(local)
 }
 
-/// PDM's `python.use_venv` for `cwd`, resolved through PDM's config
-/// layers (see [`pdm_project_setting`]): `PDM_USE_VENV`, then `[python]
-/// use_venv` in the project, user and site configs. Unset, it is on,
-/// except for a legacy PDM 1.x layout with local PEP 582 packages.
-/// A `.pdm.toml` by itself also occurs with PDM 2.x and a local venv.
+/// PDM's `python.use_venv` for `cwd`. Environment overrides take
+/// precedence over project, user and site settings. PDM 2.x defaults to
+/// venvs, including with a legacy config file. Local PEP 582 packages
+/// remain the fallback when there is no venv.
 async fn pdm_uses_venv(
     cwd: &Path,
     var: &impl Fn(&str) -> Option<String>,
     site: &PdmSiteDirs,
-    recorded_env: bool,
 ) -> bool {
     if var("PDM_USE_VENV").is_some() {
         return pdm_env_flag(var, "PDM_USE_VENV");
     }
-    if let Some(on) = pdm_project_setting(cwd, var, site, "python", "use_venv")
+    pdm_project_setting(cwd, var, site, "python", "use_venv")
         .await
         .as_ref()
         .and_then(pdm_config_bool)
-    {
-        return on;
-    }
-    recorded_env
-        || !cwd.join(".pdm.toml").is_file()
-        || cwd.join(".pdm-python").is_file()
-        || !cwd.join("__pypackages__").is_dir()
+        .unwrap_or(true)
 }
 
 /// The first `[table] key` set in PDM's file-backed config for the project
@@ -5342,14 +5332,34 @@ mod tests {
             );
         }
 
-        // A base `PDM_PYTHON` (CI's system Python) does not displace the
-        // saved venv PDM installs into.
+        // An invalid override skips the saved interpreter altogether.
         let system = tmp.path().join("usr").join("bin").join("python3");
         let base_override = env_of(&[("PDM_PYTHON", system.to_string_lossy().into_owned())]);
         assert_eq!(
             find_local_venv_site_packages_with(&project, &base_override).await,
-            vec![pdm_site.clone()]
+            vec![stray.clone()]
         );
+        fake_pdm_base_python(&system);
+        assert!(find_local_venv_site_packages_with(&project, &base_override)
+            .await
+            .is_empty());
+        let ignore_override = env_of(&[
+            ("PDM_PYTHON", system.to_string_lossy().into_owned()),
+            ("PDM_IGNORE_SAVED_PYTHON", "1".into()),
+        ]);
+        assert_eq!(
+            find_local_venv_site_packages_with(&project, &ignore_override).await,
+            vec![stray.clone()]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&system, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                find_local_venv_site_packages_with(&project, &base_override).await,
+                vec![stray.clone()]
+            );
+        }
 
         // A conda env PDM reuses (`conda-meta/`, no pyvenv.cfg) is an env.
         let conda = tmp.path().join("conda").join("envs").join("app");
@@ -5927,7 +5937,7 @@ mod tests {
         for name in [".pdm.toml", "pdm.toml"] {
             let file = project.join(name);
             std::fs::write(&file, "[python]\nuse_venv = false\n").unwrap();
-            assert!(!pdm_uses_venv(&project, &env, &PdmSiteDirs::new(), false).await);
+            assert!(!pdm_uses_venv(&project, &env, &PdmSiteDirs::new()).await);
             std::fs::remove_file(file).unwrap();
         }
         let user = tmp.path().join("config.toml");
@@ -5936,7 +5946,7 @@ mod tests {
             ("PATH", path),
             ("PDM_CONFIG_FILE", user.to_string_lossy().into_owned()),
         ]);
-        assert!(!pdm_uses_venv(&project, &env, &PdmSiteDirs::new(), false).await);
+        assert!(!pdm_uses_venv(&project, &env, &PdmSiteDirs::new()).await);
         assert!(!marker.exists(), "a lower-priority probe ran unnecessarily");
     }
 
@@ -8111,6 +8121,16 @@ G=
         assert_eq!(local_sites_with(&project, &var).await, (Vec::new(), false));
     }
 
+    fn fake_pdm_base_python(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     /// A missing path lets PDM choose a venv. A saved base Python and
     /// a legacy saved venv both take precedence over active environments.
     #[tokio::test]
@@ -8118,7 +8138,7 @@ G=
         let tmp = tempfile::tempdir().unwrap();
         let (project, lib, _) = pdm_pep582_fixture(tmp.path());
         let base = tmp.path().join("usr/bin/python3.12");
-        std::fs::write(&base, "").unwrap();
+        fake_pdm_base_python(&base);
         fake_venv(tmp.path(), "other");
         let var = env_of(&[(
             "CONDA_PREFIX",
@@ -8159,7 +8179,7 @@ G=
         let project = pdm_project_fixture(tmp.path());
         let base = tmp.path().join("usr").join("bin").join("python3");
         std::fs::create_dir_all(base.parent().unwrap()).unwrap();
-        std::fs::write(&base, "").unwrap();
+        fake_pdm_base_python(&base);
         let home = tmp.path().join("home").to_string_lossy().into_owned();
         let via_env = env_of(&[
             ("HOME", home.clone()),
@@ -8194,7 +8214,7 @@ G=
 
         let site = fake_venv(&project, ".venv");
         let base = tmp.path().join("python");
-        std::fs::write(&base, "").unwrap();
+        fake_pdm_base_python(&base);
         let base_env = env_of(&[
             ("PDM_PYTHON", base.to_string_lossy().into_owned()),
             ("PDM_USE_VENV", "0".to_string()),
@@ -8283,6 +8303,7 @@ G=
             let tmp = tempfile::tempdir().unwrap();
             let project = tmp.path().join("app");
             let local = fake_venv(&project, "env");
+            std::fs::create_dir_all(project.join("__pypackages__")).unwrap();
             fake_venv(&project, "unused");
             std::fs::write(project.join(file), "[venv]\nin_project = true\n").unwrap();
             std::fs::write(project.join("pyproject.toml"), "[project]\nname = 'app'\n").unwrap();
