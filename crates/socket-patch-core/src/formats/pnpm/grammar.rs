@@ -1,6 +1,6 @@
-//! The `packages:` entry grammar: read pnpm's package blocks without
-//! reserializing unrelated YAML. The old shrinkwrap and lockfile 5.1/5.2
-//! formats use block resolutions; newer locks use flow mappings. Peer
+//! Read package entries without reserializing unrelated data. Old
+//! shrinkwrap and lockfile 5.1/5.2 use block resolutions. Later YAML
+//! locks use flow mappings and v13 uses JSON with trailing commas. Peer
 //! suffixes are identities, not part of the version. Every reader reads
 //! entries through [`super::PnpmLock`], which wraps this walk; the writers
 //! that splice byte ranges (the hosted planner, [`super::hosted`], and the
@@ -16,6 +16,7 @@ use regex::Regex;
 use crate::formats::text::strip_bom;
 
 use super::lines::ENV_DOC_IMPORTER_FIELDS;
+use super::v13;
 
 pub(crate) struct Entry<'a> {
     pub key: &'a str,
@@ -24,6 +25,23 @@ pub(crate) struct Entry<'a> {
 }
 
 pub(crate) fn entries(content: &str) -> Vec<Entry<'_>> {
+    if v13::may_have_json(content) {
+        return documents(content)
+            .into_iter()
+            .flat_map(|(span, _)| {
+                let doc = &content[span.clone()];
+                if v13::is_json(doc) {
+                    v13::entries(doc, span.start)
+                } else {
+                    yaml_entries(doc, span.start)
+                }
+            })
+            .collect();
+    }
+    yaml_entries(content, 0)
+}
+
+fn yaml_entries(content: &str, base: usize) -> Vec<Entry<'_>> {
     let mut out = Vec::new();
     let mut in_packages = false;
     let mut current: Option<(&str, usize)> = None;
@@ -38,7 +56,7 @@ pub(crate) fn entries(content: &str) -> Vec<Entry<'_>> {
                 out.push(Entry {
                     key,
                     body: &content[start..offset],
-                    offset: start,
+                    offset: base + start,
                 });
             }
         }
@@ -55,7 +73,7 @@ pub(crate) fn entries(content: &str) -> Vec<Entry<'_>> {
         out.push(Entry {
             key,
             body: &content[start..],
-            offset: start,
+            offset: base + start,
         });
     }
     out
@@ -76,6 +94,9 @@ pub(crate) fn unquote(s: &str) -> &str {
 /// discovery's sniff before it reads any entry. A leading BOM is encoding,
 /// not key text: pnpm reads a BOM lock like its plain twin (#903).
 pub(crate) fn is_pnpm_lock_text(text: &str) -> bool {
+    if v13::may_have_json(text) {
+        return matches!(v13::checked_project(text), Ok(Some(_)));
+    }
     strip_bom(text)
         .lines()
         .any(|line| line.starts_with("lockfileVersion:") || line.starts_with("shrinkwrapVersion:"))
@@ -205,6 +226,9 @@ fn is_env_document(doc: &str) -> bool {
 /// entry fields. Reads the `name:` / `version:` lines the vendor backends
 /// write on rekeyed entries.
 pub(crate) fn entry_field<'a>(entry: &Entry<'a>, field: &str) -> Option<&'a str> {
+    if entry.body.starts_with('{') {
+        return v13::entry_field(entry.body, field);
+    }
     let mut values = entry.body.lines().filter_map(|line| {
         let line = line.trim_end_matches('\r');
         let rest = line.strip_prefix("    ")?;
@@ -238,6 +262,9 @@ pub(crate) enum Bundled<'a> {
 /// `false` or an empty list; a value this grammar cannot read is
 /// [`Bundled::All`] (fail closed).
 pub(crate) fn entry_bundled<'a>(entry: &Entry<'a>) -> Option<Bundled<'a>> {
+    if entry.body.starts_with('{') {
+        return v13::bundled(entry.body);
+    }
     let mut lines = entry.body.lines().map(|line| line.trim_end_matches('\r'));
     let value = lines.by_ref().find_map(|line| {
         let rest = line.strip_prefix("    ").filter(|r| !r.starts_with(' '))?;
@@ -310,7 +337,8 @@ pub(crate) struct Resolution<'a> {
     pub range: Range<usize>,
     pub fields: Vec<(&'a str, &'a str)>,
     /// Newline and indentation before each block field. Flow maps use `None`.
-    block_prefix: Option<&'static str>,
+    pub(super) block_prefix: Option<&'static str>,
+    pub(super) json: Option<v13::JsonResolution<'a>>,
 }
 
 impl<'a> Resolution<'a> {
@@ -335,6 +363,9 @@ impl<'a> Resolution<'a> {
     /// restoring a registry entry whose URL pnpm derives. Other fields
     /// keep their original spelling and relative order.
     pub fn rewrite(&self, integrity: &str, tarball: Option<&str>) -> String {
+        if let Some(json) = &self.json {
+            return json.replace(integrity, tarball);
+        }
         // Only replacement values are new scalars. JSON strings are
         // valid YAML and protect flow delimiters and whitespace.
         fn scalar(s: &str) -> Cow<'_, str> {
@@ -388,6 +419,9 @@ const RESOLUTION_KEY: &str = "    resolution:";
 /// it. For readers that must still SEE a mapping [`resolution`] refuses
 /// (lockfile discovery diagnoses one that names a Socket patch).
 pub(crate) fn resolution_raw_lines<'a>(entry: &Entry<'a>) -> Vec<&'a str> {
+    if entry.body.starts_with('{') {
+        return v13::raw_resolutions(entry.body);
+    }
     let mut out = Vec::new();
     let mut in_resolution = false;
     for line in entry.body.lines() {
@@ -402,6 +436,24 @@ pub(crate) fn resolution_raw_lines<'a>(entry: &Entry<'a>) -> Vec<&'a str> {
         }
     }
     out
+}
+
+/// A registry revision binds the release to a specific registry URL
+/// and a digest of its uncompressed tar. Moving either invalidates the pin.
+pub(crate) const REVISION_PIN: &str =
+    "pins a registry revision. pnpm requires its revision-specific URL and checksum, so a replacement tarball would invalidate the lock";
+
+pub(crate) fn pins_revision(entry: &Entry<'_>) -> bool {
+    if entry.body.starts_with('{') {
+        return v13::decode(entry.body).is_ok_and(|pkg| pkg.get("revision").is_some());
+    }
+    entry.body.contains("revision")
+        && match resolution(entry) {
+            Some(r) => r.fields.iter().any(|(key, _)| *key == "revision"),
+            None => resolution_raw_lines(entry)
+                .iter()
+                .any(|line| line.contains("revision")),
+        }
 }
 
 /// The fields of a flow map's text between its braces, split at the commas
@@ -560,6 +612,9 @@ pub(crate) fn reflowed_resolution<'a>(entry: &Entry<'a>) -> Option<Vec<(&'a str,
 /// Flat string mapping only. Aliases, nested values, duplicate keys and
 /// malformed mappings are refused, never guessed or partially replaced.
 pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
+    if entry.body.starts_with('{') {
+        return v13::resolution(entry);
+    }
     let mut offset = entry.offset;
     let mut lines = entry.body.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
@@ -617,6 +672,7 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
                     "\n      "
                 }
             }),
+            json: None,
         });
     }
     None

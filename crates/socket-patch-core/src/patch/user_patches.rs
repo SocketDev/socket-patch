@@ -427,6 +427,14 @@ impl UserPatchIndex {
         if refused {
             if let Some(root) = view.disk_root_reading([&rel]) {
                 read = read_regular_to_string(&root.join(&rel)).await;
+                // The boundary also refuses a dangling link to a missing
+                // destination outside the checkout. The manager cannot
+                // read settings there. Other I/O errors still fail closed.
+                if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    && crate::utils::repo_root::dangling_project_link(root, &root.join(&rel))
+                {
+                    return None;
+                }
             }
         }
         match read {
@@ -916,6 +924,9 @@ impl UserPatchIndex {
             Ok(documents) => {
                 for value in &documents {
                     self.patched_dependencies(&value["patchedDependencies"], path);
+                    if lock && value["lockfileVersion"] == "13.0" {
+                        self.patched_dependencies(&value["settings"]["patchedDependencies"], path);
+                    }
                     if any_map {
                         self.patched_dependencies(&value["pnpm"]["patchedDependencies"], path);
                     }
@@ -1421,6 +1432,34 @@ mod tests {
             let index = UserPatchIndex::discover(tmp.path()).await;
             assert!(!index.conflicts("pkg:npm/%40s/pkg@1.2.0").is_empty(), "{index:?}");
             assert!(index.conflicts("pkg:npm/@s/pkg@2.0.0").is_empty());
+        }
+    }
+
+    #[test]
+    fn pnpm_v13_native_patches_protect_only_selected_releases() {
+        let project = "{\n\t\"lockfileVersion\": \"13.0\",\n\t\"settings\": {\n\t\t\"patchedDependencies\": {\"@s/pkg@1.2.0\": \"abc\",},\n\t},\n\t\"packages\": {\"other@1.0.0(patch_hash=def)\": {},},\n}\n";
+        for prefix in [
+            "",
+            "---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies: {}\n---\n",
+        ] {
+            let text = format!("{prefix}{project}");
+            let patches = UserPatchIndex::from_locks(&[("pnpm-lock.yaml", &text)]);
+            assert!(
+                !patches.conflicts("pkg:npm/%40s/pkg@1.2.0").is_empty(),
+                "{patches:?}"
+            );
+            assert!(
+                !patches.conflicts("pkg:npm/other@1.0.0").is_empty(),
+                "{patches:?}"
+            );
+            assert!(
+                patches.conflicts("pkg:npm/@s/pkg@1.2.1").is_empty(),
+                "{patches:?}"
+            );
+            assert!(
+                patches.conflicts("pkg:npm/plain@1.0.0").is_empty(),
+                "{patches:?}"
+            );
         }
     }
 
@@ -2456,6 +2495,26 @@ mod tests {
             !index.conflicts("pkg:npm/left-pad@1.3.0").is_empty(),
             "{index:?}"
         );
+        assert!(
+            index.conflicts("pkg:npm/other@1.0.0").is_empty(),
+            "{index:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_external_settings_do_not_claim_every_package() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&repo, "package.json", "{}");
+        std::os::unix::fs::symlink(
+            outer.path().join("missing"),
+            repo.join("pnpm-workspace.yaml"),
+        )
+        .unwrap();
+        let view = ProjectView::Disk(&repo);
+        let index = UserPatchIndex::npm_family_in(&view, &[]).await;
         assert!(
             index.conflicts("pkg:npm/other@1.0.0").is_empty(),
             "{index:?}"

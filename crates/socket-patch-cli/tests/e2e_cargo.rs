@@ -111,6 +111,21 @@ async fn scan_discovers_fake_registry_crates() {
         "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n",
     )
     .unwrap();
+    // And the lock: it names the registry crates the project builds, the
+    // ones the crawl looks up in the cache. A scan given no `--mode` leaves
+    // the cache of a project with no lock alone (#2577).
+    std::fs::write(
+        dir.path().join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"myapp\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"serde\",\n \"tokio\",\n]\n\n\
+         [[package]]\nname = \"serde\"\nversion = \"1.0.200\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"aa\"\n\n\
+         [[package]]\nname = \"tokio\"\nversion = \"1.38.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"bb\"\n",
+    )
+    .unwrap();
 
     // Set up a fake CARGO_HOME/registry/src/index.crates.io-xxx/ structure
     let index_dir = dir
