@@ -114,3 +114,6 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - `scan --prune --offline` fails `offline_unsupported`: scan always needs the patch API (documented). The `patch_stale` remedy `scan --prune` works online (run 55).
 - A PnP project (`.pnp.cjs`) below `--cwd` doesn't keep an agent record from being stale (#2632): a root run can't patch PnP, matching docs/usage.md "only where such a run would patch the project" (run 56).
 - With a withdrawn paid pin, a mock that keeps listing the withdrawn patch in batch/by-package makes the sweep roll back rather than move to a granted free patch. That is the mock talking; unproven against the real service (run 57).
+- A vendored package whose patch is later withdrawn stays vendored (`already_vendored`, `vendor --check` ok, vex `not_affected`): the withdrawn sweep is scoped to hosted pins in CLI_CONTRACT (run 58).
+- A SIGKILL during the hosted→vendored takeover just before the state.json rename leaves `.socket/vendor/.socket-stage-state.json-<uuid>`, which nothing sweeps and `git add -A` stages: covered by #2337 (run 58).
+- `e2e_yarn_legacy_cachekey_refusal_build` yarn 2.4.3 legs fail in the sandbox because corepack can't fetch 2.4.3 (not on the npm registry, repo.yarnpkg.com blocked): sandbox artifact (run 58).
