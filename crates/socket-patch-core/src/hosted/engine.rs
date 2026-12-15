@@ -11,6 +11,8 @@
 //! 3. (caller) the apply lock and the vendored→hosted takeover.
 //! 4. [`read_candidate_files`] → [`wheel_targets`] → (caller) wheel metadata,
 //!    and [`yarn_berry_manifest_targets`] → (caller) served npm manifests.
+//!    [`ReferenceMetadata`] answers each of those targets the references
+//!    state the metadata of, and the caller downloads only the rest.
 //! 5. [`rewrite`] — the rewriters, the pnpm named-registry /
 //!    `trustLockfile` and npm `allow-remote` auto-configs, and the
 //!    per-ecosystem confirmation.
@@ -811,12 +813,27 @@ pub fn withhold_foreign_host_pins(
     skipped: &mut Vec<SkippedPatch>,
     warnings: &mut Vec<RewriteWarning>,
 ) {
+    use crate::vex::discover::{foreign_hosted_host_in_text, foreign_hosted_pins};
+
+    // A few literal searches are cheaper than examining all the dashes in
+    // a lockfile. For larger batches, search once for all candidates.
+    let pins = (candidates.len() > 4).then(|| {
+        foreign_hosted_pins(
+            files,
+            candidates.iter().map(|c| c.dep.patch_uuid.as_str()),
+            accepted_origins,
+        )
+    });
     candidates.retain(|c| {
         let uuid = c.dep.patch_uuid.as_str();
-        let Some((file, host)) = files.iter().find_map(|(path, text)| {
-            crate::vex::discover::foreign_hosted_host_in_text(text, uuid, accepted_origins)
-                .map(|host| (path.as_str(), host))
-        }) else {
+        let pin = match &pins {
+            Some(pins) => pins.get(uuid).cloned(),
+            None => files.iter().find_map(|(path, text)| {
+                foreign_hosted_host_in_text(text, uuid, accepted_origins)
+                    .map(|host| (path.as_str(), host))
+            }),
+        };
+        let Some((file, host)) = pin else {
             return true;
         };
         let detail = format!(
@@ -1909,22 +1926,45 @@ pub async fn read_candidate_files_in(
         .files
         .keys()
         .any(|path| path == "uv.lock" || crate::utils::python_lock::is_script_lock_name(path));
-    // A PEP 751 lock is installed with `uv pip`, which refuses the patched
-    // wheel under the `no-binary` settings of the root's `uv.toml` (#1603).
-    let pylock_lane = out
-        .files
-        .keys()
-        .any(|path| crate::utils::python_lock::is_pep751_lock_name(path));
-    if uv_lane || pylock_lane {
+    // `uv pip` reads options from included files even when the package
+    // being patched is pinned directly in the root requirements file.
+    let requirements = out.files.contains_key(PYPI_REQUIREMENTS)
+        && candidates.iter().any(|c| c.dep.ecosystem == "pypi");
+    if requirements {
+        let text = &out.files[PYPI_REQUIREMENTS];
+        if !crate::vendor::pypi_requirements::requirements_includes_in(
+            *view,
+            PYPI_REQUIREMENTS,
+            text,
+        )
+        .is_empty()
+        {
+            use crate::patch::redirect::requirements::INCLUDED_WHEEL_POLICY;
+            let policy = crate::vendor::pypi_requirements::included_no_binary_options(*view).await;
+            if !policy.options.is_empty() || policy.unreadable.is_some() {
+                out.files.insert(
+                    INCLUDED_WHEEL_POLICY.to_string(),
+                    serde_json::to_string(&policy).expect("requirements policy serializes"),
+                );
+            }
+        }
+    }
+    let uv_pip_lane = requirements
+        || out
+            .files
+            .keys()
+            .any(|path| crate::utils::python_lock::is_pep751_lock_name(path));
+    if uv_lane || uv_pip_lane {
         let rel = crate::utils::python_script::UV_TOML;
         if let Some(text) = read_advisory(view, unreadable, rel).await {
             out.files.insert(rel.to_string(), text);
         }
     }
-    // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
-    // PEP 751 lock (#1603) also takes uv's settings from above the root
-    // when the root holds none; only a disk view has an above.
-    if (uv_lane || pylock_lane)
+    // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing
+    // a PEP 751 lock (#1603) or requirements file also takes uv's settings
+    // from above the root when the root holds none. In memory, only files
+    // supplied by the host can provide those settings.
+    if (uv_lane || uv_pip_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
             out.files
@@ -1936,18 +1976,49 @@ pub async fn read_candidate_files_in(
             .disk_root_reading(std::iter::empty::<&std::path::Path>())
             .map(crate::utils::python_script::ancestor_uv_config_files)
             .unwrap_or_default();
-        if let Some(config) = view
-            .disk_root_reading(files.iter().map(|(_, path)| path))
-            .and_then(crate::utils::python_script::find_ancestor_uv_config)
-        {
+        let (config, unknown) = match view {
+            // The root's own `uv.toml` came without its text (a link, a
+            // file marked present): it governs, and as an advisory file
+            // it is left out, so nothing above is asked either.
+            ProjectView::Memory(project)
+                if project.contains(crate::utils::python_script::UV_TOML) =>
+            {
+                (None, None)
+            }
+            // A file above that came without its text may be the one uv
+            // applies, so the wiring is refused as it is under a settings
+            // file above the repository.
+            ProjectView::Memory(project) => match project.ancestor_uv_config() {
+                Ok(config) => (config, None),
+                Err(rel) => (
+                    None,
+                    Some(format!(
+                        "uv may apply the settings in {rel}, whose content this scan was not \
+                         given (a symbolic link, or a file passed without its text)"
+                    )),
+                ),
+            },
+            _ => {
+                let config = view
+                    .disk_root_reading(files.iter().map(|(_, path)| path))
+                    .and_then(crate::utils::python_script::find_ancestor_uv_config);
+                let outside = match config {
+                    Some(_) => None,
+                    None => view
+                        .disk_root_reading(std::iter::empty::<&std::path::Path>())
+                        .and_then(|root| {
+                            crate::utils::python_script::uv_config_above_repo(root, None)
+                        }),
+                };
+                (config, outside)
+            }
+        };
+        if let Some(config) = config {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_CONFIG_KEY.to_string(),
                 format!("{}\n{}", config.rel, config.text),
             );
-        } else if let Some(why) = view
-            .disk_root_reading(std::iter::empty::<&std::path::Path>())
-            .and_then(|root| crate::utils::python_script::uv_config_above_repo(root, None))
-        {
+        } else if let Some(why) = unknown {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_OUTSIDE_KEY.to_string(),
                 why,
@@ -2448,7 +2519,8 @@ async fn read_gradle_file(
 }
 
 /// The Bundler manifest/lock spellings among the candidate files.
-const GEM_MANIFEST_FILES: [&str; 4] = ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
+pub(crate) const GEM_MANIFEST_FILES: [&str; 4] =
+    ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
 
 /// Leave only the gem manifest pair bundler loads in the candidate set
 /// (see [`crate::formats::gem::manifest`]). The gem rewriter picks between
@@ -2718,6 +2790,143 @@ pub fn wheel_targets<'a>(
     out
 }
 
+/// What the patch API's references state about the served archives
+/// themselves, by patch uuid: an npm tarball's own `package.json`
+/// (`npmPackageJson`) and a wheel's core metadata (`pypiWheelMetadata`).
+///
+/// Hosted mode sets a project up from the reference response. The three
+/// lock shapes that read the archive ([`wheel_targets`],
+/// [`yarn_berry_manifest_targets`], [`yarn_classic_artifact_targets`]) read
+/// the fields directly when usable (#2625). Missing, oversized or invalid
+/// text leaves the target to the download. So does an unusable tarball
+/// sha512 when supplied. Classic Yarn needs both sha512 and sha1.
+/// The reference supplies both the metadata and the hash a download would
+/// check. Reading it alone does not check the rest of the archive.
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceMetadata {
+    npm_package_json: HashMap<String, String>,
+    pypi_wheel_metadata: HashMap<String, String>,
+}
+
+impl ReferenceMetadata {
+    /// The metadata `references` state, keyed as they are: by patch uuid.
+    pub fn of(references: &HashMap<String, PackageVendorResult>) -> Self {
+        let mut out = Self::default();
+        let bounded = |text: &&String| text.len() <= super::MAX_REFERENCE_FIELD_BYTES;
+        for (uuid, reference) in references {
+            if let Some(text) = reference.npm_package_json.as_ref().filter(bounded) {
+                out.npm_package_json.insert(uuid.clone(), text.clone());
+            }
+            if let Some(text) = reference.pypi_wheel_metadata.as_ref().filter(bounded) {
+                out.pypi_wheel_metadata.insert(uuid.clone(), text.clone());
+            }
+        }
+        out
+    }
+
+    /// The served tarball's `package.json` text the reference of `dep`
+    /// states, if it is one the tarball's own would be read as.
+    fn npm_manifest(&self, dep: &DepOverride) -> Option<String> {
+        let text = self.npm_package_json.get(&dep.patch_uuid)?;
+        // Berry permits an absent sha512. A supplied one must be a
+        // canonical 64-byte digest or the download's SRI check would
+        // fail. Leave that failure to the download, including for "".
+        if let Some(sri) = dep.integrity.sha512.as_deref() {
+            use base64::Engine as _;
+            let digest = sri.strip_prefix("sha512-")?;
+            let len = base64::engine::general_purpose::STANDARD
+                .decode_slice(digest, &mut [0; 64])
+                .ok()?;
+            if len != 64 {
+                return None;
+            }
+        }
+        super::npm_manifest::reference_npm_manifest(text)
+    }
+
+    /// Answer `targets` ([`wheel_targets`]) from the references: the
+    /// `[package.metadata]` block of each answered wheel goes into
+    /// `metadata` under its artifact URL, as the caller's own download
+    /// would record it (a wheel with no dependency metadata is answered
+    /// with no block). Returns the targets still to download, in order.
+    pub fn answer_wheels<'a>(
+        &self,
+        targets: Vec<(&'a DepOverride, &'a str)>,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> Vec<(&'a DepOverride, &'a str)> {
+        targets
+            .into_iter()
+            .filter(|(dep, sha256)| {
+                let Some(block) = self
+                    .pypi_wheel_metadata
+                    .get(&dep.patch_uuid)
+                    .and_then(|text| crate::vendor::pypi::reference_wheel_metadata(text, sha256))
+                else {
+                    return true;
+                };
+                if let Some(block) = block {
+                    metadata.insert(dep.artifact_url.clone(), block);
+                }
+                false
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_berry_manifest_targets`]) from the
+    /// references: each answered tarball's `package.json` text goes into
+    /// `manifests` under its artifact URL. Returns the targets still to
+    /// download, in order.
+    pub fn answer_berry_manifests<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| match self.npm_manifest(dep) {
+                Some(manifest) => {
+                    manifests.insert(dep.artifact_url.clone(), manifest);
+                    false
+                }
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_classic_artifact_targets`]) from the
+    /// references, like [`Self::answer_berry_manifests`]. A classic pin
+    /// requires a usable tarball sha512 and a nonempty sha1 (#558).
+    /// The download is the only other source of a missing sha1
+    /// ([`record_classic_artifact`]).
+    pub fn answer_classic_artifacts<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| {
+                if dep.integrity.sha512.is_none() || !grants_sha1(dep) {
+                    return true;
+                }
+                match self.npm_manifest(dep) {
+                    Some(manifest) => {
+                        manifests.insert(dep.artifact_url.clone(), manifest);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether the grant of `dep` carries the tarball's sha1. An empty one is
+/// none: it would pin `resolved "<url>#"`, the fragmentless URL of #558.
+fn grants_sha1(dep: &DepOverride) -> bool {
+    dep.integrity.sha1.as_deref().is_some_and(|s| !s.is_empty())
+}
+
 /// `text` about one hosted artifact made safe to show: every URL in it
 /// through [`crate::utils::redact::redact_urls_in`], and then the grant
 /// token of `artifact_url` wherever it is still spelled as a path level.
@@ -2883,6 +3092,36 @@ fn classic_registry_copies(lock: &str) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// Record a downloaded classic tarball after checking its cache key.
+/// Several candidates can share a URL. Reject only the ones whose granted
+/// sha1 disagrees with the bytes, even when the sha512 matched.
+pub fn record_checked_classic_artifact(
+    candidates: &mut Vec<Candidate>,
+    manifests: &mut BTreeMap<String, String>,
+    url: &str,
+    artifact: &crate::hosted::npm_manifest::HostedClassicArtifact,
+    skipped: &mut Vec<SkippedPatch>,
+) {
+    candidates.retain(|candidate| {
+        let dep = &candidate.dep;
+        if dep.artifact_url == url
+            && dep
+                .integrity
+                .sha1
+                .as_deref()
+                .is_some_and(|sha1| !sha1.is_empty() && !sha1.eq_ignore_ascii_case(&artifact.sha1))
+        {
+            skipped.push(npm_tarball_unavailable(
+                dep,
+                "hosted tarball does not match its published sha1",
+            ));
+            return false;
+        }
+        true
+    });
+    record_classic_artifact(candidates, manifests, url, artifact);
+}
+
 /// Record what the served tarball at `url` yielded: its sha1 on every
 /// candidate granted that artifact without one, and its manifest (keyed by
 /// URL) for the rewriter.
@@ -2894,7 +3133,7 @@ pub fn record_classic_artifact(
 ) {
     for candidate in candidates
         .iter_mut()
-        .filter(|c| c.dep.artifact_url == url && c.dep.integrity.sha1.is_none())
+        .filter(|c| c.dep.artifact_url == url && !grants_sha1(&c.dep))
     {
         candidate.dep.integrity.sha1 = Some(artifact.sha1.clone());
     }
@@ -2902,7 +3141,7 @@ pub fn record_classic_artifact(
 }
 
 /// The skip recorded for an npm dep whose served tarball could not be
-/// fetched, did not match its grant's sha512 or had no readable
+/// fetched, disagreed with a granted digest or had no readable
 /// package.json, so its yarn classic pin could not be checked (`detail`
 /// redacted by [`redact_artifact_text`]).
 pub fn npm_tarball_unavailable(dep: &DepOverride, detail: &str) -> SkippedPatch {
@@ -4597,7 +4836,7 @@ fn pnpm_trust(
         format!("{detail}.")
     } else {
         let rush_note = if spliced_rush > 0 && !all_locks_legacy {
-            format!(" {PNPM_TRUST_RUSH_MIXED_NOTE}.")
+            format!(" For the Rush lockfiles repointed in the same run, follow these steps. {PNPM_TRUST_RUSH_MIXED_NOTE}.")
         } else {
             String::new()
         };
@@ -4607,8 +4846,8 @@ fn pnpm_trust(
              node_modules tree and an empty store with \
              `pnpm install --frozen-lockfile --store-dir <new-empty-directory>`\
              {store_note}. Do not rely on `--force`: some versions re-resolve the \
-             upstream artifact. Run `socket-patch vex` after installation to verify \
-             the patched files.{rush_note}",
+             upstream artifact.{rush_note} Run `socket-patch vex` after installation to verify \
+             the patched files.",
             detail.trim_end_matches('.')
         )
     };
@@ -4656,7 +4895,7 @@ fn respell_earlier_route(
     options: &RewriteOptions<'_>,
 ) -> Respelled {
     use crate::formats::pnpm::named_registries::{is_current_alias, Address, Owned};
-    use crate::formats::pnpm::registry_alias::{AliasPin, OverrideLock, Pinned};
+    use crate::formats::pnpm::registry_alias::{may_key_route, AliasPin, OverrideLock, Pinned};
     use crate::formats::pnpm::PnpmLock;
 
     let mut out = Respelled::default();
@@ -4671,18 +4910,14 @@ fn respell_earlier_route(
     let owned = Owned::of(Some(&workspace), &|origin| {
         is_patch_server(origin, overrides, options)
     });
-    let governing: Vec<String> = governing_pnpm_locks(files, member_lock_keys, rush_lock_keys)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    for key in governing {
-        let Some(text) = files.get(&key).cloned() else {
+    for key in governing_pnpm_locks(files, member_lock_keys, rush_lock_keys) {
+        let Some(text) = files.get(key) else {
             continue;
         };
-        if pnpm_lock_version_major(&text) != Some(9) {
+        if !may_key_route(text) || pnpm_lock_version_major(text) != Some(9) {
             continue;
         }
-        let Ok(mut lock) = OverrideLock::parse(&text, &owned) else {
+        let Ok(mut lock) = OverrideLock::parse(text, &owned) else {
             continue;
         };
         let earlier: Vec<_> = lock
@@ -4693,7 +4928,7 @@ fn respell_earlier_route(
         if earlier.is_empty() {
             continue;
         }
-        let parsed = PnpmLock::parse(&text);
+        let parsed = PnpmLock::parse(text);
         let respell = |lock: &mut OverrideLock| -> Option<Vec<FileEdit>> {
             let mut edits = Vec::new();
             for pin in &earlier {
@@ -4709,7 +4944,7 @@ fn respell_earlier_route(
                 // directory is named after.
                 let patch = Address::parse(&tarball[..=tarball.rfind('/')?])?;
                 let alias = owned.name_for(&patch.uuid, &BTreeSet::new())?;
-                let pinned = lock.pin(&AliasPin {
+                let pinned = lock.pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias: &alias,
@@ -4718,7 +4953,7 @@ fn respell_earlier_route(
                 });
                 if let Pinned::Rewritten { from } = pinned.ok()? {
                     edits.push(FileEdit {
-                        path: key.clone(),
+                        path: key.to_string(),
                         kind: REDIRECT_PNPM_REGISTRY_ALIAS_EDIT_KIND.into(),
                         action: "rewritten".into(),
                         key: Some(pin.key()),
@@ -4737,8 +4972,8 @@ fn respell_earlier_route(
             continue;
         };
         if let Some(respelled) = lock.render() {
-            files.insert(key.clone(), respelled);
-            out.keys.push(key);
+            files.insert(key.to_string(), respelled);
+            out.keys.push(key.to_string());
             out.edits.extend(edits);
         }
     }
@@ -5040,11 +5275,11 @@ fn pnpm_route(
     let governing = governing_pnpm_locks(files, member_lock_keys, rush_lock_keys);
     let is_v9 = |text: &String| pnpm_lock_version_major(text).is_some_and(|major| major >= 9);
     // Every governing lock as the rewriters left it.
-    let texts: Vec<(&str, String)> = governing
+    let texts: Vec<(&str, &str)> = governing
         .iter()
         .filter_map(|key| {
             let text = rewrite.files.get(*key).or_else(|| files.get(*key))?;
-            Some((*key, text.clone()))
+            Some((*key, text.as_str()))
         })
         .collect();
     if texts.is_empty() {
@@ -5215,7 +5450,7 @@ fn hold_routed_releases(
     governing: &[&str],
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Vec<String> {
-    use crate::formats::pnpm::registry_alias::{AliasPin, OverrideLock, Pinned};
+    use crate::formats::pnpm::registry_alias::{may_key_route, AliasPin, OverrideLock, Pinned};
     use crate::formats::pnpm::PnpmLock;
 
     let mut held: BTreeSet<String> = BTreeSet::new();
@@ -5223,6 +5458,9 @@ fn hold_routed_releases(
         let (Some(before), Some(after)) = (files.get(*key), rewrite.files.get(*key)) else {
             continue;
         };
+        if !may_key_route(after) {
+            continue;
+        }
         let Ok(mut lock) = OverrideLock::parse(after, owned) else {
             continue;
         };
@@ -5337,7 +5575,7 @@ struct Routed {
 #[allow(clippy::too_many_arguments)]
 fn pnpm_registry_route(
     view: &ProjectView<'_>,
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     workspace: &std::io::Result<Option<String>>,
     symlinked: bool,
     owned: &crate::formats::pnpm::named_registries::Owned,
@@ -5534,7 +5772,7 @@ fn pnpm_registry_route(
             };
             let release = route.key();
             let pinned = lock
-                .pin(&AliasPin {
+                .pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias,
@@ -5702,7 +5940,7 @@ fn routed_build_approvals<'a>(
 /// the dependent locked on such a release may move to the patched one when
 /// pnpm next resolves.
 fn also_locked_in_range(
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     routed: &[crate::formats::pnpm::named_registries::HostedOverride],
 ) -> Vec<(String, String, Vec<String>)> {
     use crate::formats::pnpm::{pnpm_registry_key, range_admits, PnpmDocument, PnpmLock};
@@ -5904,22 +6142,19 @@ fn workspace_without_route(
 /// file as they are, since half of the route would not install.
 fn pnpm_unroute(
     view: &ProjectView<'_>,
-    texts: &[(&str, String)],
+    texts: &[(&str, &str)],
     existing: Option<&str>,
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Option<Result<Cleaned, String>> {
     use crate::formats::pnpm::named_registries;
-    use crate::formats::pnpm::registry_alias::{manifest_specifier, names_a_route, OverrideLock};
+    use crate::formats::pnpm::registry_alias::{manifest_specifier, OverrideLock};
 
-    let mut locks: Vec<(&str, OverrideLock)> = Vec::new();
+    let mut locks = Vec::new();
     for (key, text) in texts {
-        match OverrideLock::parse(text, owned) {
-            Ok(lock) => locks.push((*key, lock)),
-            // A lock these edits cannot read may still key a release by a
-            // registry of ours: with the route gone from the workspace
-            // file beside it, it would not install.
-            Err(why) if names_a_route(text) => return Some(Err(format!("{key} {why}"))),
-            Err(_) => {}
+        match OverrideLock::for_cleanup(text, owned) {
+            Ok(Some(lock)) => locks.push((*key, lock)),
+            Ok(None) => {}
+            Err(why) => return Some(Err(format!("{key} {why}"))),
         }
     }
     let routed = locks.iter().any(|(_, lock)| lock.holds_route());
@@ -5981,46 +6216,36 @@ fn pnpm_unroute(
 /// is gone (`existing` is `None`). A release a lock still routes keeps its
 /// override and its registry as they are.
 pub(crate) fn pnpm_prune(
-    texts: &[(&str, String)],
+    texts: &[(&str, impl AsRef<str>)],
     existing: Option<&str>,
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Option<Cleaned> {
     use crate::formats::pnpm::named_registries::HostedOverride;
-    use crate::formats::pnpm::registry_alias::{names_a_route, OverrideLock};
+    use crate::formats::pnpm::registry_alias::OverrideLock;
 
-    // A lock these edits cannot read may still key a release by a registry
-    // of ours, or record an override of ours: everything stays.
-    let unread = |text: &String| OverrideLock::parse(text, owned).is_err() && names_a_route(text);
-    if texts.iter().any(|(_, text)| unread(text)) {
-        return None;
+    let mut locks = Vec::new();
+    for (key, text) in texts {
+        if let Some(lock) = OverrideLock::for_cleanup(text.as_ref(), owned).ok()? {
+            locks.push((*key, lock));
+        }
     }
-    let mut locks: Vec<(&str, OverrideLock)> = texts
-        .iter()
-        .filter_map(|(key, text)| Some((*key, OverrideLock::parse(text, owned).ok()?)))
-        .collect();
     let routed: BTreeSet<HostedOverride> =
         locks.iter().flat_map(|(_, lock)| lock.aliased()).collect();
     let routed: Vec<HostedOverride> = routed.into_iter().collect();
-    let stale = |pin: &HostedOverride| !routed.iter().any(|kept| kept.key() == pin.key());
+    let keep = routed.iter().map(HostedOverride::key).collect();
     let workspace = existing.and_then(|text| workspace_without_route(text, owned, &routed));
-    let orphaned = workspace.is_some()
-        || locks
-            .iter()
-            .any(|(_, lock)| lock.routed_overrides().iter().any(stale));
-    if !orphaned {
-        return None;
-    }
+    let mut changed = Vec::new();
     let mut lock_edits = Vec::new();
-    for (key, lock) in &mut locks {
+    for (key, mut lock) in locks {
         let before = lock.overrides();
-        lock.prune_overrides(&|pin| !stale(pin));
-        lock_edits.extend(lock_override_edits(key, &before, &lock.overrides()));
+        lock.prune_overrides(&keep);
+        if let Some(text) = lock.render() {
+            changed.push((key.to_string(), text));
+            lock_edits.extend(lock_override_edits(key, &before, &lock.overrides()));
+        }
     }
-    Some(Cleaned {
-        locks: locks
-            .into_iter()
-            .filter_map(|(key, lock)| Some((key.to_string(), lock.render()?)))
-            .collect(),
+    (workspace.is_some() || !changed.is_empty()).then_some(Cleaned {
+        locks: changed,
         lock_edits,
         workspace,
     })
@@ -7229,6 +7454,30 @@ mod tests {
         assert_eq!(skipped[0].reason, MIRROR_URL_REFUSED);
     }
 
+    #[test]
+    fn batched_foreign_pins_report_every_candidate_in_input_order() {
+        let mut candidates: Vec<_> = ["d", "a", "b", "c", "e", "f"]
+            .map(|name| mirror_candidate("npm", name, "1.0.0"))
+            .into();
+        // A grant token in the same URL is not a pin for that uuid.
+        candidates[2].dep.patch_uuid = candidates[0].dep.token.clone();
+        let url = candidates[0]
+            .dep
+            .artifact_url
+            .replace("patch.socket.dev", "other.example");
+        let files = BTreeMap::from([("package-lock.json".to_string(), url)]);
+        let (mut skipped, mut warnings) = (Vec::new(), Vec::new());
+        withhold_foreign_host_pins(&files, &[], &mut candidates, &mut skipped, &mut warnings);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].dep.name, "b");
+        assert_eq!(skipped.len(), 5);
+        assert_eq!(warnings.len(), 5);
+        for (i, name) in ["d", "a", "c", "e", "f"].iter().enumerate() {
+            assert_eq!(skipped[i].purl, format!("pkg:npm/{name}@1.0.0"));
+            assert_eq!(skipped[i].detail.as_ref(), Some(&warnings[i].detail));
+        }
+    }
+
     /// A patch the project's files already pin through a host the run was
     /// not given is withheld; one pinned on an accepted origin, or not
     /// pinned at all, is not.
@@ -7431,12 +7680,277 @@ mod tests {
         let mut dep = grant_dep("npm", url);
         dep.name = name.into();
         dep.version = version.into();
-        dep.integrity.sha512 = Some("sha512-x".into());
+        dep.integrity.sha512 = Some(crate::utils::digest::sha512_sri_of(b"archive"));
         dep.integrity.sha1 = sha1.map(Into::into);
         Candidate {
             purl: format!("pkg:npm/{name}@{version}"),
             dep,
         }
+    }
+
+    /// #2625: the archive reads are answered from what the references
+    /// state, by patch uuid, and only an unanswered target is left to
+    /// download. A classic pin also needs the grant's sha1; a text the
+    /// archive's own would be refused for answers nothing.
+    #[test]
+    fn reference_metadata_answers_only_the_targets_it_states() {
+        let mut stated = classic_candidate("stated", "1.0.0", Some("s1"));
+        let mut no_sha1 = classic_candidate("no-sha1", "1.0.0", None);
+        let mut empty_sha1 = classic_candidate("empty-sha1", "1.0.0", Some(""));
+        let mut unusable = classic_candidate("unusable", "1.0.0", Some("s1"));
+        let mut silent = classic_candidate("silent", "1.0.0", Some("s1"));
+        let mut references = HashMap::new();
+        for (candidate, uuid, field) in [
+            (&mut stated, "u-stated", Some(r#"{"name":"stated"}"#)),
+            (&mut no_sha1, "u-no-sha1", Some(r#"{"name":"no-sha1"}"#)),
+            (
+                &mut empty_sha1,
+                "u-empty-sha1",
+                Some(r#"{"name":"empty-sha1"}"#),
+            ),
+            (&mut unusable, "u-unusable", Some("[]")),
+            (&mut silent, "u-silent", None),
+        ] {
+            candidate.dep.patch_uuid = uuid.into();
+            references.insert(
+                uuid.to_string(),
+                reference(serde_json::json!({ "status": "granted", "npmPackageJson": field })),
+            );
+        }
+        let metadata = ReferenceMetadata::of(&references);
+        let mut candidates = [stated, no_sha1, empty_sha1, unusable, silent];
+        let targets = || candidates.iter().map(|c| &c.dep).collect::<Vec<_>>();
+        let names = |left: Vec<&DepOverride>| -> Vec<String> {
+            left.into_iter().map(|d| d.name.clone()).collect()
+        };
+
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_classic_artifacts(targets(), &mut manifests)),
+            ["no-sha1", "empty-sha1", "unusable", "silent"]
+        );
+        assert_eq!(
+            manifests,
+            BTreeMap::from([(
+                candidates[0].dep.artifact_url.clone(),
+                r#"{"name":"stated"}"#.to_string()
+            )])
+        );
+
+        // A berry pin needs no sha1.
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_berry_manifests(targets(), &mut manifests)),
+            ["unusable", "silent"]
+        );
+        assert_eq!(manifests.len(), 3);
+
+        // Nothing stated: every target is left.
+        let mut manifests = BTreeMap::new();
+        let nothing = ReferenceMetadata::default();
+        assert_eq!(
+            nothing
+                .answer_classic_artifacts(targets(), &mut manifests)
+                .len(),
+            5
+        );
+        assert_eq!(
+            nothing
+                .answer_berry_manifests(targets(), &mut manifests)
+                .len(),
+            5
+        );
+        assert!(manifests.is_empty());
+
+        // The download fills the sha1 an empty grant left out, as it does
+        // for a grant with none, and never replaces a granted one.
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "from-the-tarball".into(),
+            manifest: "{}".into(),
+        };
+        for candidate in &mut candidates {
+            let url = candidate.dep.artifact_url.clone();
+            record_classic_artifact(
+                std::slice::from_mut(candidate),
+                &mut manifests,
+                &url,
+                &artifact,
+            );
+        }
+        let sha1s: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.dep.integrity.sha1.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            sha1s,
+            ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
+        );
+    }
+
+    #[test]
+    fn downloaded_classic_tarball_checks_each_grant_sharing_its_url() {
+        let claimed = "B".repeat(40);
+        let mut candidates: Vec<_> = [Some("a".repeat(40)), Some(claimed.clone()), None]
+            .into_iter()
+            .map(|hash| classic_candidate("same", "1.0.0", hash.as_deref()))
+            .collect();
+        candidates[0].dep.patch_uuid = "bad".into();
+        candidates.push(classic_candidate("other", "2.0.0", None));
+        let url = candidates[0].dep.artifact_url.clone();
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "b".repeat(40),
+            manifest: "{}".into(),
+        };
+        let mut skipped = Vec::new();
+        let mut manifests = BTreeMap::new();
+        record_checked_classic_artifact(
+            &mut candidates,
+            &mut manifests,
+            &url,
+            &artifact,
+            &mut skipped,
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].uuid, "bad");
+        assert_eq!(skipped[0].reason, "npm_tarball_unavailable");
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].dep.integrity.sha1, Some(claimed));
+        assert_eq!(candidates[1].dep.integrity.sha1, Some(artifact.sha1));
+        assert!(candidates[2].dep.integrity.sha1.is_none());
+        assert_eq!(manifests[&url], artifact.manifest);
+    }
+
+    #[test]
+    fn reference_metadata_bounds_both_fields_before_copying() {
+        let limit = crate::hosted::MAX_REFERENCE_FIELD_BYTES;
+        let mut grant = reference(serde_json::json!({ "status": "granted" }));
+        grant.npm_package_json = Some(" ".repeat(limit));
+        grant.pypi_wheel_metadata = Some(" ".repeat(limit + 1));
+        let mut other = reference(serde_json::json!({ "status": "granted" }));
+        other.npm_package_json = Some(" ".repeat(limit + 1));
+        other.pypi_wheel_metadata = Some(" ".repeat(limit));
+        let metadata = ReferenceMetadata::of(&HashMap::from([
+            ("first".into(), grant),
+            ("second".into(), other),
+        ]));
+        assert_eq!(metadata.npm_package_json.len(), 1);
+        assert_eq!(metadata.npm_package_json["first"].len(), limit);
+        assert_eq!(metadata.pypi_wheel_metadata.len(), 1);
+        assert_eq!(metadata.pypi_wheel_metadata["second"].len(), limit);
+    }
+
+    #[test]
+    fn reference_metadata_leaves_unusable_tarball_digests_to_the_download() {
+        let mut dep = classic_candidate("one", "1.0.0", Some(&"a".repeat(40))).dep;
+        let references = HashMap::from([(
+            dep.patch_uuid.clone(),
+            reference(serde_json::json!({ "status": "granted", "npmPackageJson": "{}" })),
+        )]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut manifests = BTreeMap::new();
+        // The grant gate accepts empty optional fields and checks the
+        // alphabet of an SRI. A download would reject all these digests.
+        for sri in [
+            "",
+            "sha512-x",
+            "sha512-YQ==",
+            &format!("sha512-{}", "A".repeat(88)),
+        ] {
+            dep.integrity.sha512 = Some(sri.into());
+            assert_eq!(
+                metadata
+                    .answer_classic_artifacts(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert_eq!(
+                metadata
+                    .answer_berry_manifests(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert!(manifests.is_empty());
+        }
+        // Berry can rely on its own cache checksum when no tarball
+        // integrity was supplied. Classic needs both hashes.
+        dep.integrity.sha512 = None;
+        assert_eq!(
+            metadata
+                .answer_classic_artifacts(vec![&dep], &mut manifests)
+                .len(),
+            1
+        );
+        assert!(metadata
+            .answer_berry_manifests(vec![&dep], &mut manifests)
+            .is_empty());
+        assert_eq!(manifests[&dep.artifact_url], "{}");
+    }
+
+    /// #2625: a wheel whose metadata declares no dependencies is answered
+    /// with no block to record, which is not the same as left to download.
+    #[test]
+    fn reference_metadata_answers_wheels_with_and_without_a_block() {
+        let sha = "a".repeat(64);
+        let wheel = |name: &str, uuid: &str| {
+            let mut dep = grant_dep("pypi", format!("https://h/serve/{GRANT}/{name}.whl"));
+            dep.name = name.into();
+            dep.patch_uuid = uuid.into();
+            dep
+        };
+        let headers = "Metadata-Version: 2.1\nName: x\nVersion: 1.0\n";
+        let deps = [
+            wheel("with-deps", "u-deps"),
+            wheel("no-deps", "u-plain"),
+            wheel("unusable", "u-unusable"),
+            wheel("silent", "u-silent"),
+        ];
+        let references = HashMap::from([
+            (
+                "u-deps".to_string(),
+                reference(serde_json::json!({
+                    "status": "granted",
+                    "pypiWheelMetadata": format!("{headers}Requires-Dist: requests>=2\n"),
+                })),
+            ),
+            (
+                "u-plain".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": headers })),
+            ),
+            (
+                "u-unusable".to_string(),
+                reference(
+                    serde_json::json!({ "status": "granted", "pypiWheelMetadata": "Name: x\n" }),
+                ),
+            ),
+            (
+                "u-silent".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": 7 })),
+            ),
+        ]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut blocks = BTreeMap::new();
+        let left = metadata.answer_wheels(
+            deps.iter().map(|dep| (dep, sha.as_str())).collect(),
+            &mut blocks,
+        );
+        assert_eq!(
+            left.iter()
+                .map(|(d, _)| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["unusable", "silent"]
+        );
+        assert_eq!(
+            blocks.keys().collect::<Vec<_>>(),
+            [&deps[0].artifact_url],
+            "only the wheel with dependency metadata records a block"
+        );
+        assert!(blocks[&deps[0].artifact_url].contains("requests"));
+
+        // A sha256 no lock can pin is the download's to report.
+        let left = metadata.answer_wheels(vec![(&deps[0], "short")], &mut BTreeMap::new());
+        assert_eq!(left.len(), 1);
     }
 
     #[test]
@@ -8866,7 +9380,7 @@ snapshots:
     }
 
     /// #713: a run that spliced only Rush locks gets the Rush remedy (the
-    /// env var rush forwards, the pnpm 11 experiment, `rush purge`), never
+    /// env var Rush forwards, the frozen install setting, `rush purge`), never
     /// the pnpm-only one, and writes no workspace file. The same lock at the
     /// repo root still plans the trustLockfile write, and a run that spliced
     /// both keeps the generic text plus the Rush note.
@@ -8908,6 +9422,42 @@ snapshots:
         let detail = pnpm_trust_detail(&done);
         assert!(detail.contains("--store-dir"), "{detail}");
         assert!(detail.contains(PNPM_TRUST_RUSH_MIXED_NOTE), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn rush_only_and_mixed_warnings_put_the_frozen_install_setting_before_install() {
+        let mut repo = MemoryProject::new();
+        repo.insert_text("rush.json", r#"{"rushVersion":"5.182.1"}"#);
+        let lock = "common/config/subspaces/team-b/pnpm-lock.yaml";
+        repo.insert_text(lock, LEFT_PAD_V9_LOCK);
+        for mixed in [false, true] {
+            if mixed {
+                repo.insert_text("pnpm-lock.yaml", LEFT_PAD_V9_LOCK);
+            }
+            let (_, done) = npm_rewrite(&ProjectView::Memory(&repo), &BTreeSet::new()).await;
+            assert!(done.rewrite.files.contains_key(lock));
+            let detail = pnpm_trust_detail(&done);
+            assert_eq!(
+                detail.contains("No repo-root trust setting was written"),
+                !mixed
+            );
+            let mut remaining = detail;
+            for step in [
+                "repo-root `trustLockfile` setting",
+                "`--trust-lockfile` do not reach Rush's install",
+                "pnpm 12 with subspaces",
+                "usePnpmFrozenLockfileForRushInstall",
+                "common/config/rush/experiments.json",
+                "rush purge",
+                "pnpm_config_trust_lockfile=true rush install",
+                "socket-patch vex",
+            ] {
+                remaining = remaining
+                    .split_once(step)
+                    .unwrap_or_else(|| panic!("missing or out of order: {step} in {detail}"))
+                    .1;
+            }
+        }
     }
 
     /// Hosted pins the Rush locks lockfile discovery reads
@@ -11603,6 +12153,30 @@ snapshots:
         .await;
     }
 
+    #[tokio::test]
+    async fn a_late_importer_refusal_discards_every_legacy_alias_rename() {
+        let legacy = |text: String| {
+            text.replace(IS_NUMBER_ALIAS, &format!("socket-patch-{IS_NUMBER_UUID}"))
+                .replace(LEFT_PAD_ALIAS, &format!("socket-patch-{FIXTURE_UUID}"))
+        };
+        let lock = legacy(two_package_routed_lock());
+        let mut project = pnpm12_project(&lock);
+        project.insert_text(PNPM_WORKSPACE_REL, legacy(two_package_routed_workspace()));
+        let grants = [is_number_candidate(true), left_pad_registry_candidate()];
+        let converted = registry_rewrite(&project, &grants).await;
+        assert_eq!(
+            lock_of(&converted),
+            Some(two_package_routed_lock().as_str())
+        );
+
+        // is-number moves first. Only the second rename lacks a specifier.
+        let missing = format!("        specifier: socket-patch-{FIXTURE_UUID}:1.3.0\n");
+        project.insert_text("pnpm-lock.yaml", lock.replace(&missing, ""));
+        let refused = registry_rewrite(&project, &grants).await;
+        assert_eq!(lock_of(&refused), None);
+        assert!(edits_of(&refused, "pnpm-lock.yaml").is_empty());
+    }
+
     /// A registry per patch named by the whole UUID, with the override
     /// value `<alias>:<version>` and the lock keyed by that registry.
     #[tokio::test]
@@ -11972,6 +12546,23 @@ snapshots:
                 "{why}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_registry_refusal_discards_the_whole_lock_edit() {
+        let lock = TWO_PACKAGE_V9_LOCK.replace("specifier: 1.3.0", "specifier: latest");
+        let root = pnpm12_project(&lock);
+        let plain =
+            registry_rewrite(&root, &[is_number_candidate(false), left_pad_candidate()]).await;
+        let routed = registry_rewrite(
+            &root,
+            &[is_number_candidate(true), left_pad_registry_candidate()],
+        )
+        .await;
+        assert!(!routed.pnpm_named_registries);
+        assert!(pnpm_trust_detail(&routed).contains("`latest`"));
+        assert_eq!(routed.rewrite.files, plain.rewrite.files);
+        assert_eq!(routed.rewrite.edits, plain.rewrite.edits);
     }
 
     /// Patched packages are routed through the registry only for a project
@@ -12395,6 +12986,10 @@ snapshots:
         assert_eq!(carried(serde_json::json!(address)), Some(address.clone()));
         // A patch service that gives no address omits the field.
         assert_eq!(carried(serde_json::Value::Null), None);
+        // An unusable optional address must not cost the batch its grants.
+        for value in serde_json::json!([false, 42, {}, []]).as_array().unwrap() {
+            assert_eq!(carried(value.clone()), None, "{value:?}");
+        }
         let without_slash = address.trim_end_matches('/').to_string();
         let above = format!("https://patch.test/patch/npm/left-pad/1.3.0/{FIXTURE_TOKEN}/");
         let other_patch = address.replace(FIXTURE_UUID, IS_NUMBER_UUID);
@@ -13303,14 +13898,13 @@ snapshots:
     }
 
     /// A refused Gradle build is never confirmed by a snippet pasted into a
-    /// build script, though it names the suffixed version and the index url.
+    /// build script or by pasting the literal registry URL.
     #[tokio::test]
     async fn a_pasted_gradle_snippet_is_not_confirmed() {
         let c = gradle_candidate();
         let ov = c.dep.registry_override.as_ref().unwrap();
-        let snippet = crate::patch::redirect::gradle::fallback_snippet(
+        let snippet = crate::patch::redirect::gradle::property_snippet(
             &[crate::gradle::dsl::Dsl::Groovy],
-            &ov.index_url,
             "com.socketfixture",
             "victim",
             "1.10.0",
@@ -13318,15 +13912,27 @@ snapshots:
             GRADLE_UUID,
             false,
         );
-        let mut p = MemoryProject::new();
-        p.insert_text("settings.gradle", "");
-        p.insert_text(
-            "build.gradle",
-            format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+        let property = format!("socketPatchRepo_{}", GRADLE_UUID.replace('-', "_"));
+        let with_url = snippet.replace(
+            &crate::patch::redirect::gradle::grant_url(crate::gradle::dsl::Dsl::Groovy, &property),
+            &format!("url = '{}'", ov.index_url),
         );
-        let (_, done) = gradle_rewrite(&p).await;
-        assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
-        assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        assert!(with_url.contains(&ov.index_url) && !with_url.contains("gradleProperty("));
+        for snippet in [
+            snippet,
+            with_url,
+            format!("repositories {{ maven {{ url '{}' }} }}", ov.index_url),
+        ] {
+            let mut p = MemoryProject::new();
+            p.insert_text("settings.gradle", "");
+            p.insert_text(
+                "build.gradle",
+                format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+            );
+            let (_, done) = gradle_rewrite(&p).await;
+            assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
+            assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        }
     }
 
     /// A pom.xml beside a Gradle build: both must pin the patch.

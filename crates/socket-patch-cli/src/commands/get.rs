@@ -1091,7 +1091,7 @@ async fn filter_to_installed_purls(
             // The supplement also names the gems the lock resolves only
             // as precompiled platform builds, and a hosted run's the jars
             // of a Bazel workspace's hubs.
-            present.extend(supplement.purls.iter().cloned());
+            present.extend(supplement.purls);
             let vendored =
                 super::scan::project_vendored_supplement(&ctx, &[], &ctx.loaded().await.vendor)
                     .await;
@@ -2840,6 +2840,7 @@ async fn run_get_vendored(
         .await
     };
     let download_failures = download.failed_outcomes();
+    let failed_before = download.failed_packages();
     let (dl_code, _, records) = download.into_envelope(&mut env);
 
     // The vendor step (scan's, verbatim): apply lock, in-memory staging
@@ -2858,7 +2859,10 @@ async fn run_get_vendored(
         download_errors: dl_code != 0,
         download_failures,
         telemetry_auth: telemetry,
-        closing_lines: None,
+        closing: super::vendored_backend::Closing {
+            lines: None,
+            failed_before,
+        },
     })
     .await
     {

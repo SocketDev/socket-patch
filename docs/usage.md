@@ -388,7 +388,9 @@ socket-patch apply
 
 Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
-applying it. `apply` skips packages owned by the vendor ledger.
+applying it. `apply` skips packages owned by the vendor ledger and needs none of
+their patch files, so `apply --offline` works in a vendored project that commits no
+`.socket/blobs/`.
 
 Patch files are kept in `.socket/blobs/`. A project that has them committed under
 `.socket/blob/`, an older folder name, keeps working: `apply` reads the files it needs
@@ -404,7 +406,8 @@ that folder once `socket-patch apply --offline` runs without the warning. `repai
 copies the files of every record in the manifest, including a record whose package is
 vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
 for a vendored package: it downloads none for it, because the committed artifact is
-the patch.
+the patch. `apply` reads such a record's files only in a `--global` run, which patches
+copies the project's vendored artifact does not cover.
 
 A project set up that long ago may also hold patches that Socket has since replaced.
 `socket-patch scan` updates those. It stores files only for the patches it replaces,
@@ -433,7 +436,16 @@ package in another interpreter or a tool's environment.
 
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
-same package at another version. A Python project with no virtualenv of its own is
+same package at another version. One manifest at the root of a repository can serve
+several npm projects, since a run from the root reads the `node_modules` of the
+projects below it. So an npm record isn't stale, and `scan --prune` keeps it, while
+the lockfile of a project below still resolves the recorded version, even when the
+root or another project there has moved on. Until that project is installed, `apply`
+reports the record as not installed, which fails a run in which no patch matched. A
+lockfile counts only where such a run would patch the project: not in a hidden folder
+or one named `dist`, `build`, `coverage`, `tmp`, `temp` or `vendor`, and not the
+leftover lockfile of a workspace member, which is installed from the workspace's
+lockfile. A Python project with no virtualenv of its own is
 read from the interpreter on `PATH`, which other projects share. A package that is
 read there only because the manifest records a patch for it doesn't count (see
 [PyPI: projects without a virtualenv](ecosystems.md#pypi-projects-without-a-virtualenv)),

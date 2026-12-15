@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::args::GlobalArgs;
 
 use socket_patch_core::crawlers::npm_crawler::{
-    build_npm_purl, parse_package_name, with_store_peer_variant_copies, LiveStoreEntries,
+    build_npm_purl, parse_package_name, with_manifest_peer_variants, LiveStoreEntries,
 };
 use socket_patch_core::crawlers::walk_pool;
 use socket_patch_core::crawlers::CargoCrawler;
@@ -99,16 +99,7 @@ pub async fn pypi_copies_still_patched_within<'a>(
     }
     let partitioned = HashMap::from([(Ecosystem::Pypi, pypi)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    if machine
-        && PythonCrawler::new()
-            .installs_into_a_shared_interpreter(options)
-            .await
-    {
-        let machine = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
+    if let Some(machine) = additional_rollback_scope(options, Ecosystem::Pypi, machine).await {
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &machine, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {
@@ -171,6 +162,44 @@ async fn purls_still_patched(
     patched
 }
 
+/// The copies reachable only with global rollback. Both the stale
+/// notice and prune must use the same eligibility rule.
+pub(crate) async fn additional_rollback_scope(
+    options: &CrawlerOptions,
+    ecosystem: Ecosystem,
+    enabled: bool,
+) -> Option<CrawlerOptions> {
+    if !enabled {
+        return None;
+    }
+    let reachable = match ecosystem {
+        Ecosystem::Cargo => cargo_registry_is_shadowed(options).await,
+        Ecosystem::Pypi => {
+            PythonCrawler::new()
+                .installs_into_a_shared_interpreter(options)
+                .await
+        }
+        _ => false,
+    };
+    reachable.then(|| CrawlerOptions {
+        cwd: options.cwd.clone(),
+        global: true,
+        global_prefix: None,
+    })
+}
+
+async fn cargo_registry_is_shadowed(options: &CrawlerOptions) -> bool {
+    let local = !options.global && options.global_prefix.is_none();
+    let cargo_project =
+        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
+    local
+        && cargo_project
+        && CargoCrawler::new()
+            .directory_source(&options.cwd)
+            .await
+            .is_some()
+}
+
 /// The copies of the Cargo `purls` [`find_all_packages_for_rollback`]
 /// locates (the roots rollback restores), plus, with `shadowed_registry`,
 /// the shared `$CARGO_HOME/registry/src` copies of a local Cargo project
@@ -186,22 +215,9 @@ pub async fn find_cargo_copies(
 ) -> HashMap<String, Vec<PathBuf>> {
     let partitioned = HashMap::from([(Ecosystem::Cargo, purls)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    let local = !options.global && options.global_prefix.is_none();
-    let cargo_project =
-        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
-    if shadowed_registry
-        && local
-        && cargo_project
-        && CargoCrawler::new()
-            .directory_source(&options.cwd)
-            .await
-            .is_some()
+    if let Some(registry) =
+        additional_rollback_scope(options, Ecosystem::Cargo, shadowed_registry).await
     {
-        let registry = CrawlerOptions {
-            cwd: options.cwd.clone(),
-            global: true,
-            global_prefix: None,
-        };
         for (purl, paths) in find_all_packages_for_rollback(&partitioned, &registry, true).await {
             let copies = found.entry(purl).or_default();
             for path in paths {
@@ -575,9 +591,11 @@ fn merge_cargo_copies(
 /// cache: `index.crates.io-<hash>` (sparse, cargo ≥ 1.70) or the git
 /// index's `github.com-1ecc6299db9ec823` (cargo < 1.70).
 fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
-    crate_dir
-        .parent()
-        .and_then(|p| p.file_name())
+    crate_dir.parent().is_some_and(is_crates_io_index)
+}
+
+pub(crate) fn is_crates_io_index(path: &std::path::Path) -> bool {
+    path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("index.crates.io-") || n == "github.com-1ecc6299db9ec823")
 }
@@ -588,10 +606,14 @@ fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
 /// after the first.
 fn merge_npm_copies(
     out: &mut HashMap<String, Vec<PathBuf>>,
-    purls: &[String],
+    _purls: &[String],
     packages: HashMap<String, Vec<CrawledPackage>>,
 ) {
-    merge_each_copy(merge_variant_copies, out, purls, packages);
+    for (purl, copies) in packages {
+        for pkg in copies {
+            push_path(out, purl.clone(), pkg.path);
+        }
+    }
 }
 
 /// `paths` in order with every path that resolves to an already-listed
@@ -644,11 +666,9 @@ fn merge_qualified(
     purls: &[String],
     packages: HashMap<String, CrawledPackage>,
 ) {
-    for (base_purl, pkg) in packages {
-        for qualified in purls {
-            if strip_purl_qualifiers(qualified) == base_purl {
-                push_path(out, qualified.clone(), pkg.path.clone());
-            }
+    for qualified in purls {
+        if let Some(pkg) = packages.get(strip_purl_qualifiers(qualified)) {
+            push_path(out, qualified.clone(), pkg.path.clone());
         }
     }
 }
@@ -1182,7 +1202,9 @@ async fn drop_registry_copies_of_checkout_gems(
 ///   off ([`drop_store_copies_of_replaced_versions`], #2565);
 /// - a copy in a `gem env` home (the system gems, an rbenv or asdf home,
 ///   `~/.gem`) while the project installs into an explicit or deployment
-///   `path` (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
+///   `path`, or in the gem home an env `BUNDLE_PATH` names while the app
+///   config's `path` shadows it (#2531)
+///   (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
 ///   fetches every non-default gem into that path, so such a copy belongs
 ///   to other projects on the machine: patching it would change their code
 ///   and nothing this project runs (#2313), and an unpatched one must not
@@ -1220,9 +1242,9 @@ async fn retain_bundler_loaded_gem_copies_disclosing(
     if !copies.keys().any(|p| is_gem(p)) {
         return;
     }
-    let stores = RubyCrawler::discover_bundle_stores(&options.cwd)
-        .await
-        .stores;
+    let discovery = RubyCrawler::discover_bundle_stores(&options.cwd).await;
+    let stores = discovery.stores;
+    let shadowed = discovery.shadowed_env_stores;
     drop_store_copies_of_replaced_versions(copies, &options.cwd, &stores, disclosed).await;
     if !copies.keys().any(|p| is_gem(p)) {
         return;
@@ -1238,7 +1260,20 @@ async fn retain_bundler_loaded_gem_copies_disclosing(
     {
         return;
     }
-    let unused = RubyCrawler.bundler_unused_system_gem_homes(options).await;
+    // A copy outside the stores is in a `gem env` home, or in an env
+    // `BUNDLE_PATH` home the app config's `path` shadows (#2531). With
+    // every such copy in a shadowed home, that list is the whole answer
+    // and `gem env` is not asked.
+    let in_shadowed = |path: &PathBuf| shadowed.iter().any(|home| path.starts_with(home));
+    let unused = if copies
+        .iter()
+        .filter(|(purl, _)| is_gem(purl))
+        .all(|(_, paths)| paths.iter().all(|path| in_store(path) || in_shadowed(path)))
+    {
+        shadowed.clone()
+    } else {
+        RubyCrawler.bundler_unused_system_gem_homes(options).await
+    };
     if unused.is_empty() {
         return;
     }
@@ -1618,19 +1653,26 @@ impl GemCopiesCrawler {
     }
 }
 
-/// Feed every copy in `packages` through `merge`, one copy at a time and in
-/// order, so a crawler that returns several copies per PURL reaches the
-/// one-copy [`MergeFn`]s unchanged.
+/// Merge all first copies together, then all second copies, and so on.
+/// This preserves discovery order for each gem while looking up the
+/// requested variants once per batch.
 fn merge_each_copy(
     merge: MergeFn,
     out: &mut HashMap<String, Vec<PathBuf>>,
     purls: &[String],
     packages: HashMap<String, Vec<CrawledPackage>>,
 ) {
+    let mut batches = Vec::new();
     for (purl, copies) in packages {
-        for pkg in copies {
-            merge(out, purls, HashMap::from([(purl.clone(), pkg)]));
+        for (i, pkg) in copies.into_iter().enumerate() {
+            if i == batches.len() {
+                batches.push(HashMap::new());
+            }
+            batches[i].insert(purl.clone(), pkg);
         }
+    }
+    for batch in batches {
+        merge(out, purls, batch);
     }
 }
 
@@ -1778,12 +1820,7 @@ pub(crate) async fn find_manifest_package_copies_judged(
     // `apply` also writes every store variant of each npm copy (a pnpm peer
     // suffix, a Deno `_N` copy index, a vlt peer extra), so "every copy"
     // includes them (#603).
-    for (purl, paths) in copies.iter_mut() {
-        if purl.starts_with("pkg:npm/") {
-            *paths =
-                with_store_peer_variant_copies(common.read_scope(), std::mem::take(paths)).await;
-        }
-    }
+    copies = with_manifest_peer_variants(common.read_scope(), copies).await;
     // A Bun or pnpm store entry nothing links any more (Bun never prunes
     // `.bun`; pnpm keeps the entry an in-place install replaced) is no
     // copy the install loads, so the check skips it (#599, #2353). A pnpm
@@ -2669,6 +2706,30 @@ mod tests {
             out.get("pkg:pypi/flask@3.0.0?artifact_id=sdist"),
             Some(&vec![PathBuf::from("/flask")])
         );
+    }
+
+    #[test]
+    fn merge_gem_copies_keeps_each_variants_paths_in_discovery_order() {
+        let a = "pkg:gem/a@1";
+        let b = "pkg:gem/b@2";
+        let purls = vec![
+            format!("{a}?platform=ruby"),
+            format!("{b}?platform=ruby"),
+            format!("{a}?platform=arm64-darwin"),
+        ];
+        let copies = HashMap::from([
+            (
+                a.to_owned(),
+                vec![pkg(a, "/a1"), pkg(a, "/a2"), pkg(a, "/a1")],
+            ),
+            (b.to_owned(), vec![pkg(b, "/b")]),
+        ]);
+        let mut out = HashMap::new();
+        merge_each_copy(merge_qualified, &mut out, &purls, copies);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[&purls[0]], [PathBuf::from("/a1"), PathBuf::from("/a2")]);
+        assert_eq!(out[&purls[1]], [PathBuf::from("/b")]);
+        assert_eq!(out[&purls[2]], out[&purls[0]]);
     }
 
     #[test]

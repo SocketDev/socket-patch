@@ -875,6 +875,133 @@ async fn scan_vendor_fetch_failure_reports_error() {
     );
 }
 
+/// A second installed package beside [`write_fixture`]'s left-pad, in the
+/// lock and in `node_modules`.
+fn add_is_number(root: &Path) {
+    let lock_path = root.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
+    lock["packages"][""]["dependencies"]["is-number"] = "^7.0.0".into();
+    lock["packages"]["node_modules/is-number"] = serde_json::json!({
+        "version": "7.0.0",
+        "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+        "integrity": "sha512-orig==",
+        "license": "MIT"
+    });
+    let mut lock_bytes = serde_json::to_vec_pretty(&lock).unwrap();
+    lock_bytes.push(b'\n');
+    std::fs::write(lock_path, lock_bytes).unwrap();
+    let pkg = root.join("node_modules/is-number");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"is-number","version":"7.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("index.js"), BEFORE).unwrap();
+}
+
+/// [`mount_patch_api`], with a second patch on offer (for is-number) whose
+/// view the service fails to serve.
+async fn mount_patch_api_with_one_failing_view_of_two(mock: &MockServer) {
+    let offer = |purl: &str, uuid: &str| {
+        serde_json::json!({
+            "purl": purl,
+            "patches": [{
+                "uuid": uuid,
+                "purl": purl,
+                "tier": "free",
+                "cveIds": ["CVE-2026-0001"],
+                "ghsaIds": [],
+                "severity": "high",
+                "title": "vendor target"
+            }]
+        })
+    };
+    // Ahead of the one-package discovery `mount_patch_api` mounts.
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG_SLUG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [offer(PURL, UUID), offer("pkg:npm/is-number@7.0.0", NEW_UUID)],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(1)
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v0/orgs/{ORG_SLUG}/patches/by-package/pkg%3Anpm%2Fis-number%407.0.0"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "patches": [{
+                "uuid": NEW_UUID,
+                "purl": "pkg:npm/is-number@7.0.0",
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "Vendor patch",
+                "license": "MIT",
+                "tier": "free",
+                "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG_SLUG}/patches/view/{NEW_UUID}")))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(mock)
+        .await;
+    mount_patch_api(mock, UUID).await;
+}
+
+/// The closing line counts a patch the download phase failed beside the
+/// package the run vendored, as the `--json` summary of the same run does
+/// (#2589): it said `Vendored 1 package.` over an exit of 1.
+#[tokio::test]
+async fn scan_vendor_closing_line_counts_a_failed_download() {
+    let argv = |uri: &str, json: bool| {
+        let mut argv = vec!["scan", "--mode", "vendored", "--yes"];
+        if json {
+            argv.push("--json");
+        }
+        argv.extend(["--api-token", "fake-token", "--org", ORG_SLUG, "--api-url"]);
+        argv.into_iter()
+            .map(str::to_string)
+            .chain([uri.to_string()])
+            .collect::<Vec<_>>()
+    };
+    let run = |root: &Path, argv: Vec<String>| {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_cli_env(root, &argv, &[])
+    };
+
+    let mock = MockServer::start().await;
+    mount_patch_api_with_one_failing_view_of_two(&mock).await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture(tmp.path());
+    add_is_number(tmp.path());
+    let (code, stdout, stderr) = run(tmp.path(), argv(&mock.uri(), false));
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    assert!(
+        stderr.contains("  [fail] pkg:npm/is-number@7.0.0 "),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Vendored 1 package; 1 failed.\n"),
+        "stdout={stdout}; stderr={stderr}"
+    );
+
+    // The same run under `--json`, on a fresh project.
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture(tmp.path());
+    add_is_number(tmp.path());
+    let (code, stdout, stderr) = run(tmp.path(), argv(&mock.uri(), true));
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(v["summary"]["applied"], 1, "envelope={v}");
+    assert_eq!(v["summary"]["failed"], 1, "envelope={v}");
+}
+
 #[tokio::test]
 async fn scan_mode_sync_conflicts_are_usage_errors() {
     // --sync means --mode agent --prune, so it conflicts with any other mode.
@@ -1453,6 +1580,231 @@ async fn scan_prune_reverts_unused_vendored_entry() {
         std::fs::read(tmp.path().join("package-lock.json")).unwrap(),
         lock_bytes
     );
+}
+
+/// The pnpm project of the re-flowed lock tests: `left-pad@1.3.0` locked
+/// by a hand-written 9.0 lock, installed, and vendored by a scan.
+fn vendored_pnpm_project(root: &Path, mock_uri: &str) {
+    std::fs::write(
+        root.join("package.json"),
+        "{\n  \"name\": \"scan-vendor-test\",\n  \"version\": \"0.0.0\",\n  \"packageManager\": \"pnpm@10.28.0\",\n  \"dependencies\": {\n    \"left-pad\": \"1.3.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}\n\nsnapshots:\n\n  left-pad@1.3.0: {}\n",
+    )
+    .unwrap();
+    let pkg = root.join("node_modules/left-pad");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        br#"{"name":"left-pad","version":"1.3.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("index.js"), BEFORE).unwrap();
+    let (code, stdout, stderr) = run_scan_vendor(root, mock_uri, &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert!(ledger_has_entry(root), "the scan vendored {PURL}");
+}
+
+fn ledger_has_entry(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(".socket/vendor/state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|s| s["entries"].get(PURL).is_some())
+}
+
+/// `lock` with the vendored entry's one-line `resolution:` map rewritten
+/// by `rewrite`, which gets the text between its braces.
+fn rewrite_vendored_resolution(lock: &str, rewrite: impl Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut rewritten = 0;
+    for line in lock.split_inclusive('\n') {
+        let inner = line
+            .trim_end_matches('\n')
+            .strip_prefix("    resolution: {")
+            .and_then(|r| r.strip_suffix('}'))
+            .filter(|inner| inner.contains("tarball: file:.socket/vendor/"));
+        match inner {
+            Some(inner) => {
+                out.push_str(&rewrite(inner));
+                rewritten += 1;
+            }
+            None => out.push_str(line),
+        }
+    }
+    assert_eq!(rewritten, 1, "the lock has one vendored entry:\n{lock}");
+    out
+}
+
+/// The vendored entry's `resolution:` map as Prettier 3.8.1 re-flows it (a
+/// map longer than its line width goes on the lines under the key).
+fn reflow_like_prettier(lock: &str) -> String {
+    rewrite_vendored_resolution(lock, |inner| {
+        let fields: String = inner
+            .split(", ")
+            .map(|field| format!("        {field},\n"))
+            .collect();
+        format!("    resolution:\n      {{\n{fields}      }}\n")
+    })
+}
+
+/// A plain `scan --prune` against an API that offers no patch: the run a
+/// withdrawn patch, or a token without access to it, makes.
+async fn prune_with_no_patch_offered(root: &Path) -> serde_json::Value {
+    let none = MockServer::start().await;
+    mount_empty_discovery(&none).await;
+    let (code, stdout, stderr) = run_cli_env(
+        root,
+        &[
+            "scan",
+            "--json",
+            "--prune",
+            "--yes",
+            "--api-url",
+            &none.uri(),
+            "--api-token",
+            "fake-token",
+            "--org",
+            ORG_SLUG,
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    serde_json::from_str(stdout.trim()).expect("valid JSON")
+}
+
+/// #2551: Prettier re-flows the `resolution:` map of a vendored
+/// `pnpm-lock.yaml` entry onto the lines under its key (it formats the
+/// file unless the project ignores it). pnpm installs the vendored
+/// tarball from such a lock and leaves it as it is. The entry was read as
+/// no wiring: `vendor --check` exited 1 with "dependency removed" and named
+/// the prune, and a `scan --prune` that was offered no patch reverted the
+/// patch. The formatted lock is the vendored lock: the check passes, a
+/// re-scan and a prune change nothing.
+#[tokio::test]
+async fn a_vendored_pnpm_lock_a_formatter_reflowed_is_still_vendored() {
+    let mock = MockServer::start().await;
+    mount_patch_api(&mock, UUID).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    vendored_pnpm_project(root, &mock.uri());
+
+    let lock_path = root.join("pnpm-lock.yaml");
+    let vendored = std::fs::read_to_string(&lock_path).unwrap();
+    let formatted = reflow_like_prettier(&vendored);
+    assert!(
+        formatted.contains("    resolution:\n      {\n        integrity: "),
+        "{formatted}"
+    );
+    std::fs::write(&lock_path, &formatted).unwrap();
+    let artifact = root.join(format!(".socket/vendor/npm/{UUID}/left-pad-1.3.0.tgz"));
+    let unchanged = |step: &str| {
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            formatted,
+            "{step} left the formatted lock as it was"
+        );
+        assert!(ledger_has_entry(root), "{step} kept the ledger entry");
+        assert!(artifact.is_file(), "{step} kept the artifact");
+    };
+
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(v["status"], "success", "{v}");
+    unchanged("vendor --check");
+
+    // A scan that is offered the patch finds it vendored.
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    unchanged("a vendored scan");
+
+    // A pruning scan that is offered no patch keeps what pnpm installs.
+    let v = prune_with_no_patch_offered(root).await;
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    unchanged("scan --prune");
+
+    // A re-flowed map with a field the vendored entry never has is not the
+    // entry in sync: the scan writes its own entry again, on one line, as
+    // it does for such a map on the key line.
+    let typed = formatted.replace(",\n      }\n", ",\n        type: directory,\n      }\n");
+    assert_ne!(typed, formatted);
+    std::fs::write(&lock_path, &typed).unwrap();
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), vendored);
+}
+
+/// #2551: a vendored entry whose `resolution:` map the lock grammar
+/// refuses (here an anchor on the map, which pnpm reads as the same map)
+/// is unread, not removed. `vendor --check` fails it as incomplete wiring
+/// and names the entry, not "dependency removed" and the prune; a
+/// `scan --prune` keeps the patch; a vendored scan writes the entry again.
+#[tokio::test]
+async fn a_vendored_pnpm_entry_with_an_unread_resolution_is_kept_by_the_prune() {
+    let mock = MockServer::start().await;
+    mount_patch_api(&mock, UUID).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    vendored_pnpm_project(root, &mock.uri());
+
+    let lock_path = root.join("pnpm-lock.yaml");
+    let vendored = std::fs::read_to_string(&lock_path).unwrap();
+    let anchored = rewrite_vendored_resolution(&vendored, |inner| {
+        format!("    resolution: &pin {{{inner}}}\n")
+    });
+    std::fs::write(&lock_path, &anchored).unwrap();
+    let artifact = root.join(format!(".socket/vendor/npm/{UUID}/left-pad-1.3.0.tgz"));
+
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    let failed = with_action(&v, "failed");
+    assert_eq!(failed.len(), 1, "{v}");
+    let reason = failed[0]["reason"].as_str().unwrap_or_default();
+    for part in [
+        "wiring incomplete: pnpm-lock.yaml: packages entry",
+        UUID,
+        "a resolution that is not a flat pnpm resolution map",
+        "socket-patch scan --mode vendored",
+    ] {
+        assert!(reason.contains(part), "{part:?} is missing: {reason}");
+    }
+    for wrong in ["dependency removed", "--prune"] {
+        assert!(!reason.contains(wrong), "{wrong:?} in: {reason}");
+    }
+
+    let v = prune_with_no_patch_offered(root).await;
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    assert!(ledger_has_entry(root), "the prune kept the ledger entry");
+    assert!(artifact.is_file(), "the prune kept the artifact");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), anchored);
+
+    // The remedy the check names: the scan writes the entry again.
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), vendored);
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
 }
 
 /// #1155: `npm install left-pad@1.3.1` after vendoring 1.3.0 keeps the
@@ -3680,13 +4032,15 @@ snapshots:
         (root, cargo_home.to_string_lossy().into_owned())
     }
 
-    /// cargo's `locked_version_mismatch` is refused before the view only
-    /// for a crate installed at the unlocked version (the loop hands it to
-    /// the backend); a crate the lock does not resolve and nothing
-    /// installed keeps the loop's `package_not_installed` skip — on
-    /// `scan --mode vendored` and on exact-purl `get --mode vendored`.
+    /// cargo's `locked_version_mismatch` is refused before the view for a
+    /// crate installed at the unlocked version and for one the lock does not
+    /// resolve and nothing installed, on `scan --mode vendored` and on
+    /// exact-purl `get --mode vendored`. The vendor loop hands every cargo
+    /// candidate to its backend, so neither is a `package_not_installed`
+    /// skip: before #2554 the second one's view was fetched, it was
+    /// downloaded, and the backend then failed it with the same code.
     #[tokio::test]
-    async fn cargo_refuses_early_only_an_installed_crate() {
+    async fn cargo_refuses_before_the_view_installed_or_not() {
         let mock = MockServer::start().await;
         mount_patch_api(&mock, &CARGO_SCOPE, "package/src/lib.rs").await;
         let registry = format!("{}/registry", mock.uri());
@@ -3696,6 +4050,18 @@ snapshots:
                 ("CARGO_HOME".to_string(), home.to_string()),
                 ("SOCKET_CRATES_REGISTRY".to_string(), registry.clone()),
             ]
+        };
+        let refused_early = |v: &serde_json::Value, purl: &str| {
+            let record = record_for(v, purl);
+            assert_eq!(
+                (&record["action"], &record["errorCode"]),
+                (
+                    &serde_json::json!("failed"),
+                    &serde_json::json!("locked_version_mismatch")
+                ),
+                "{purl}: {v}"
+            );
+            assert!(events_for(v, purl).is_empty(), "{purl}: {v}");
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -3707,61 +4073,194 @@ snapshots:
             &api_argv(&uri, &["scan", "--mode", "vendored"]),
             &env,
         );
-        let dl = &v;
-        let installed = record_for(dl, CARGO_SCOPE[0].0);
-        assert_eq!(
-            (&installed["action"], &installed["errorCode"]),
-            (
-                &serde_json::json!("failed"),
-                &serde_json::json!("locked_version_mismatch")
-            ),
-            "{v}"
-        );
-        assert!(events_for(&v, CARGO_SCOPE[0].0).is_empty(), "{v}");
-        assert_eq!(
-            record_for(dl, CARGO_SCOPE[1].0)["action"],
-            "downloaded",
-            "{v}"
-        );
-        assert_eq!(
-            events_for(&v, CARGO_SCOPE[1].0),
-            vec![("failed", "locked_version_mismatch")],
-            "{v}"
-        );
-        assert_eq!(viewed_uuids(&mock).await, vec![UUID_Z.to_string()]);
+        for (purl, _) in CARGO_SCOPE {
+            refused_early(&v, purl);
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let (root, home) = write_cargo_scope_fixture(tmp.path());
         let env = env_for(&home);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let v = run_json(
-            &root,
-            &api_argv(&uri, &["get", CARGO_SCOPE[1].0, "--mode", "vendored"]),
-            &env,
-        );
-        assert_eq!(
-            record_for(&v, CARGO_SCOPE[1].0)["action"],
-            "downloaded",
-            "{v}"
-        );
-        assert_eq!(
-            events_for(&v, CARGO_SCOPE[1].0),
-            vec![("failed", "locked_version_mismatch")],
-            "{v}"
-        );
-        let v = run_json(
-            &root,
-            &api_argv(&uri, &["get", CARGO_SCOPE[0].0, "--mode", "vendored"]),
-            &env,
-        );
-        let installed = record_for(&v, CARGO_SCOPE[0].0);
-        assert_eq!(installed["errorCode"], "locked_version_mismatch", "{v}");
+        for (purl, _) in CARGO_SCOPE {
+            let v = run_json(
+                &root,
+                &api_argv(&uri, &["get", purl, "--mode", "vendored"]),
+                &env,
+            );
+            refused_early(&v, purl);
+        }
         assert_eq!(
             viewed_uuids(&mock).await,
-            vec![UUID_Z.to_string(), UUID_Z.to_string()],
-            "the installed crate's view is never fetched"
+            Vec::<String>::new(),
+            "a refused crate's view is never fetched"
         );
         assert_no_registry_request(&mock).await;
+    }
+
+    /// A crate's unpacked copy in the registry cache of `cargo_home`.
+    fn write_registry_crate(cargo_home: &Path, name: &str, version: &str) {
+        let krate = cargo_home.join(format!(
+            "registry/src/index.crates.io-6f17d22bba15001f/{name}-{version}"
+        ));
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(krate.join("src/lib.rs"), BEFORE).unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+    }
+
+    /// Every refusal the cargo backend raises before it asks the patch
+    /// service is decided before the view, and previewed by the dry run
+    /// (#2554). REGRESSION: only `locked_version_mismatch` was. From a
+    /// workspace member's directory the dry run said "Would download and
+    /// vendor 1 patch" and the wet run refused; a crate the lock resolves
+    /// from a git source took the one slot of a capped rollout on every
+    /// run, and the crate ranked below it was never vendored.
+    #[tokio::test]
+    async fn cargo_previews_every_refusal_decided_before_the_service() {
+        const CFG_IF: &str = "pkg:cargo/cfg-if@1.0.4";
+        const ITOA: &str = "pkg:cargo/itoa@1.0.17";
+        let mock = MockServer::start().await;
+        mount_patch_api(
+            &mock,
+            &[(CFG_IF, UUID_Y), (ITOA, UUID_Z)],
+            "package/src/lib.rs",
+        )
+        .await;
+        let uri = mock.uri();
+        let registry = format!("{uri}/registry");
+        let event = |v: &serde_json::Value, purl: &str| -> (String, String) {
+            let events: Vec<&serde_json::Value> = v["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .filter(|e| e["purl"] == purl)
+                .collect();
+            assert_eq!(events.len(), 1, "one event for {purl}: {v}");
+            (
+                events[0]["action"].as_str().unwrap_or_default().to_string(),
+                events[0]["errorCode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        let refused = |code: &str| ("skipped".to_string(), code.to_string());
+
+        // A workspace member's directory: cargo reads `[patch]` from the
+        // root manifest only.
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, home) = write_cargo_scope_fixture(tmp.path());
+        write_registry_crate(Path::new(&home), "cfg-if", "1.0.4");
+        let member = root.join("m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::rename(root.join("Cargo.toml"), member.join("Cargo.toml")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"m\"]\n").unwrap();
+        let env = [
+            ("CARGO_HOME", home.as_str()),
+            ("SOCKET_CRATES_REGISTRY", registry.as_str()),
+        ];
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["scan", "--mode", "vendored", "--dry-run"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("cargo_manifest_not_workspace_root"),
+            "{v}"
+        );
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["scan", "--mode", "vendored"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            (
+                "failed".to_string(),
+                "cargo_manifest_not_workspace_root".to_string()
+            ),
+            "{v}"
+        );
+        // An exact-purl `get` previews the same refusal.
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["get", CFG_IF, "--mode", "vendored", "--dry-run"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("cargo_manifest_not_workspace_root"),
+            "{v}"
+        );
+        assert!(
+            !viewed_uuids(&mock).await.contains(&UUID_Y.to_string()),
+            "a refused crate's view is never fetched"
+        );
+        assert!(!member.join(".socket").exists() && !root.join(".socket").exists());
+
+        // A capped rollout: the lock resolves cfg-if from a git source,
+        // which vendored mode refuses; itoa, ranked below it, takes the
+        // slot.
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, home) = write_cargo_scope_fixture(tmp.path());
+        // cargo unpacks a git crate under `git/checkouts`: the registry
+        // cache holds itoa only.
+        write_registry_crate(Path::new(&home), "itoa", "1.0.17");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             cfg-if = { git = \"https://example.com/fork/cfg-if\" }\nitoa = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"cfg-if\",\n \"itoa\",\n]\n\n\
+                 [[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n\
+                 source = \"git+https://example.com/fork/cfg-if#abc123\"\n\n\
+                 [[package]]\nname = \"itoa\"\nversion = \"1.0.17\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{}\"\n",
+                "9".repeat(64)
+            ),
+        )
+        .unwrap();
+        let env = [
+            ("CARGO_HOME", home.as_str()),
+            ("SOCKET_CRATES_REGISTRY", registry.as_str()),
+        ];
+        let v = run_json(
+            &root,
+            &api_argv(
+                &uri,
+                &[
+                    "scan",
+                    "--mode",
+                    "vendored",
+                    "--dry-run",
+                    "--max-new-patches",
+                    "1",
+                ],
+            ),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("vendor_source_unsupported"),
+            "{v}"
+        );
+        assert_eq!(event(&v, ITOA).0, "verified", "{v}");
+        assert_eq!(
+            (&v["rollout"]["counts"]["new"], &v["rollout"]["deferred"]),
+            (&serde_json::json!(1), &serde_json::json!([])),
+            "itoa takes the slot and nothing waits behind the refused crate: {v}"
+        );
     }
 
     /// #1197: pnpm 7–11 keep a removed package's `.pnpm/<name>@<version>`

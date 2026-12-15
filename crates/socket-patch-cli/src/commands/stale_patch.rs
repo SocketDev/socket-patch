@@ -23,8 +23,15 @@
 //! sign of is not stale; it stays `package_not_installed`. A version found
 //! in a store every project on the machine shares is no such sign
 //! ([`with_installed_evidence`]), and a global run has no project to ask.
+//!
+//! One manifest may serve several npm projects: the crawl from `--cwd`
+//! reads every `node_modules` below it, so the other version it finds may
+//! be one project's while another still uses the record's. No npm record
+//! is stale while the lockfile of a project directory below `--cwd`
+//! resolves its version ([`resolved_below`]), and `scan --prune` keeps it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use socket_patch_core::crawlers::{Ecosystem, PythonCrawler};
 use socket_patch_core::manifest::schema::PatchManifest;
@@ -107,6 +114,10 @@ impl StalePatch {
     /// The reason of the `skipped` event: what the project uses instead,
     /// and the command that removes the record.
     pub(crate) fn detail(&self, common: &GlobalArgs) -> String {
+        self.detail_with_prune(common, &OnceCell::new())
+    }
+
+    fn detail_with_prune(&self, common: &GlobalArgs, prune: &OnceCell<String>) -> String {
         let remedy = match self.still_patched {
             Some(PatchedCopy::Unloaded) => format!(
                 "a copy of {} that Bundler does not load is still on disk, so run `{}` to \
@@ -123,7 +134,7 @@ impl StalePatch {
             ),
             None => format!(
                 "run `{}` to remove it from the manifest",
-                prune_command(common)
+                prune.get_or_init(|| prune_command(common))
             ),
         };
         format!(
@@ -156,16 +167,35 @@ pub(crate) fn warn_once(
     stale: &[StalePatch],
     common: &GlobalArgs,
 ) {
-    for patch in stale {
-        let named = warning_detail(&patch.purl, "");
-        if !env
-            .warnings
-            .iter()
-            .any(|w| w.code == PATCH_STALE && w.detail.starts_with(&named))
-        {
-            env.warnings.push(patch.warning(common));
-        }
+    if stale.is_empty() {
+        return;
     }
+    // The first detail at or after a prefix is the only one we need to
+    // check. Keep the exact prefix test even for names containing ": ".
+    let mut details: BTreeSet<_> = env
+        .warnings
+        .iter()
+        .filter(|w| w.code == PATCH_STALE)
+        .map(|w| w.detail.as_str())
+        .collect();
+    // Give new warnings stable slots so the index can borrow their
+    // redacted details until we append them in input order.
+    let mut pending = vec![None; stale.len()];
+    let prune = OnceCell::new();
+    for (patch, slot) in stale.iter().zip(&mut pending) {
+        let mut named = warning_detail(&patch.purl, "");
+        if details
+            .range(named.as_str()..)
+            .next()
+            .is_some_and(|detail| detail.starts_with(&named))
+        {
+            continue;
+        }
+        named.push_str(&patch.detail_with_prune(common, &prune));
+        let warning = slot.insert(RunWarning::new(PATCH_STALE, named));
+        details.insert(warning.detail.as_str());
+    }
+    env.warnings.extend(pending.into_iter().flatten());
 }
 
 /// The detail of the run warning for the stale patch `purl` whose event
@@ -289,21 +319,56 @@ pub(crate) async fn mark_still_patched(
     socket_dir: &std::path::Path,
     stale: &mut [StalePatch],
 ) {
-    use crate::ecosystem_dispatch::{cargo_copies_still_patched, pypi_copies_still_patched_within};
+    use crate::ecosystem_dispatch::{
+        additional_rollback_scope, cargo_copies_still_patched, pypi_copies_still_patched_within,
+    };
     let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
     let options = common.crawler_options();
     let blobs = socket_dir.join("blobs");
-    // The copies a plain `rollback <purl>` restores, then every copy the
-    // prune keeps a record for.
-    let mut reach = [Vec::new(), Vec::new()];
-    for (kept, global) in reach.iter_mut().zip([false, true]) {
-        *kept = cargo_copies_still_patched(manifest, purls.iter(), &options, &blobs, global).await;
-        kept.extend(
-            pypi_copies_still_patched_within(manifest, purls.iter(), &options, &blobs, global)
+    let mut in_scope: HashSet<String> =
+        cargo_copies_still_patched(manifest, &purls, &options, &blobs, false)
+            .await
+            .into_iter()
+            .collect();
+    in_scope
+        .extend(pypi_copies_still_patched_within(manifest, &purls, &options, &blobs, false).await);
+    let missing = |ecosystem| {
+        purls
+            .iter()
+            .filter(move |p| Ecosystem::from_purl(p) == Some(ecosystem))
+            .filter(|p| !in_scope.contains(*p))
+    };
+    let mut anywhere = HashSet::new();
+    if let Some(global) = additional_rollback_scope(
+        &options,
+        Ecosystem::Cargo,
+        missing(Ecosystem::Cargo).next().is_some(),
+    )
+    .await
+    {
+        anywhere.extend(
+            cargo_copies_still_patched(manifest, missing(Ecosystem::Cargo), &global, &blobs, false)
                 .await,
         );
     }
-    let [in_scope, anywhere] = reach;
+    if let Some(global) = additional_rollback_scope(
+        &options,
+        Ecosystem::Pypi,
+        missing(Ecosystem::Pypi).next().is_some(),
+    )
+    .await
+    {
+        anywhere.extend(
+            pypi_copies_still_patched_within(
+                manifest,
+                missing(Ecosystem::Pypi),
+                &global,
+                &blobs,
+                false,
+            )
+            .await,
+        );
+    }
     let gems: Vec<String> = purls
         .iter()
         .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
@@ -340,11 +405,14 @@ pub(crate) async fn mark_still_patched(
 ///
 /// Packages are compared as [`PurlKey`]s, so a name's spelling, a purl's
 /// qualifiers and a release's spelling never make two of one package.
-pub(crate) fn classify(
+pub(crate) fn classify<'a>(
     candidates: &[String],
-    known: &[PurlKey],
+    known: impl IntoIterator<Item = &'a PurlKey>,
     evidence: Evidence,
 ) -> (Vec<StalePatch>, Vec<String>) {
+    if candidates.is_empty() {
+        return Default::default();
+    }
     let mut by_package: HashMap<&str, Vec<&PurlKey>> = HashMap::new();
     for key in known {
         if let Some((package, _)) = key.package_and_version() {
@@ -417,43 +485,147 @@ pub(crate) async fn with_installed_evidence(common: &GlobalArgs, purls: &[String
     evident
 }
 
+/// The releases the lockfiles of the project at `common.cwd` resolve for
+/// `ecosystems`, as the stale rule reads them: the set `apply` and the
+/// prunes go by ([`ProjectContext::lock_resolved`], the lock inventory and
+/// what it leaves out though the lock names it), and the versions the
+/// Bundler lock's other sections list, read only for the ecosystems asked
+/// about.
+///
+/// [`ProjectContext::lock_resolved`]: crate::commands::context::ProjectContext::lock_resolved
+async fn locked_releases(common: &GlobalArgs, mut ecosystems: HashSet<Ecosystem>) -> Vec<PurlKey> {
+    use socket_patch_core::vendor::lock_inventory::{
+        gem_locked_versions_in, gem_platform_only_purls_in, inventory_selected_in,
+        npm_bundled_purls_in, DiskSnapshot, ProjectView,
+    };
+    let snapshot = DiskSnapshot::new(&common.cwd);
+    let view = ProjectView::Snapshot(&snapshot);
+    let mut locked = Vec::new();
+    if ecosystems.contains(&Ecosystem::Gem) {
+        // A readable Bundler lock lists every source and platform. Keep
+        // partial registry evidence from locks Bundler would refuse.
+        if let Some(listed) = gem_locked_versions_in(&view).await {
+            ecosystems.remove(&Ecosystem::Gem);
+            for (name, versions) in listed {
+                locked.extend(
+                    versions
+                        .iter()
+                        .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
+                );
+            }
+        } else {
+            locked.extend(
+                gem_platform_only_purls_in(&view)
+                    .await
+                    .iter()
+                    .map(|p| PurlKey::new(p)),
+            );
+        }
+    }
+    // A copy the npm lock names only inside a dependency's bundle is
+    // left out of the inventory, and is resolved all the same.
+    if ecosystems.contains(&Ecosystem::Npm) {
+        locked.extend(
+            npm_bundled_purls_in(&view)
+                .await
+                .iter()
+                .map(|p| PurlKey::new(p)),
+        );
+    }
+    locked.extend(
+        inventory_selected_in(&view, &ecosystems)
+            .await
+            .into_iter()
+            .map(|entry| PurlKey::new(&entry.purl)),
+    );
+    locked
+}
+
 /// The `candidates` the project's lockfiles resolve at another version
 /// only, and the ones no lockfile names.
 pub(crate) async fn stale_by_lock(
     common: &GlobalArgs,
     candidates: &[String],
 ) -> (Vec<StalePatch>, Vec<String>) {
-    let ctx = crate::commands::context::ProjectContext::new(common);
-    let mut locked: Vec<PurlKey> = ctx
-        .locks()
-        .await
-        .entries
+    let ecosystems: HashSet<Ecosystem> = candidates
         .iter()
-        .map(|entry| PurlKey::new(&entry.purl))
+        .filter_map(|p| Ecosystem::from_purl(PurlKey::new(p).as_str()))
         .collect();
-    // A gem the lock resolves only as platform builds is left out of
-    // the inventory, and is resolved all the same.
-    locked.extend(
-        ctx.gem_platform_only_purls()
-            .await
-            .iter()
-            .map(|purl| PurlKey::new(purl)),
-    );
-    // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
-    // it too, and the lock lists its version all the same: the gem copy
-    // filter goes by every section, and so does this.
-    let is_gem = |purl: &String| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
-    if candidates.iter().any(is_gem) {
-        let listed = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd).await;
-        for (name, versions) in listed.iter().flatten() {
-            locked.extend(
-                versions
-                    .iter()
-                    .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
-            );
+    let locked = locked_releases(common, ecosystems).await;
+    classify(candidates, &locked, Evidence::Lockfile)
+}
+
+/// The npm `purls` whose own version the lockfile of a project directory
+/// below `--cwd` resolves: that project still uses the version, whatever
+/// `--cwd`'s lockfiles or another project's installed tree hold.
+///
+/// Only the npm crawl reads the installed trees of the projects below
+/// `--cwd` (every `node_modules` its walk finds); every other crawl reads
+/// what `--cwd`'s own project installs or locks. So the directories asked
+/// are the npm-family projects that walk reaches (`npm_projects_below`,
+/// which leaves out the members of `--cwd`'s own workspace): a record one
+/// of them resolves is one a run from `--cwd` patches as soon as that
+/// project is installed. Each one's lockfiles are read as `--cwd`'s are
+/// ([`locked_releases`]).
+pub(crate) async fn resolved_below<'a>(
+    common: &GlobalArgs,
+    purls: impl Iterator<Item = &'a String>,
+) -> HashSet<String> {
+    let mut npm = purls
+        .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm))
+        .peekable();
+    let mut resolved = HashSet::new();
+    if npm.peek().is_none() {
+        return resolved;
+    }
+    let projects = socket_patch_core::hosted::governing_root::npm_projects_below(&common.cwd).await;
+    if projects.is_empty() {
+        return resolved;
+    }
+    // For npm an exact release key answers the whole question. Keep
+    // every manifest spelling of the release, including its variants.
+    let mut unresolved: HashMap<PurlKey, Vec<&String>> = HashMap::new();
+    for purl in npm {
+        let key = PurlKey::new(purl);
+        if key.package_and_version().is_some() {
+            unresolved.entry(key).or_default().push(purl);
         }
     }
-    classify(candidates, &locked, Evidence::Lockfile)
+    for dir in projects {
+        if unresolved.is_empty() {
+            break;
+        }
+        let below = GlobalArgs {
+            cwd: dir,
+            ..common.clone()
+        };
+        for key in locked_releases(&below, HashSet::from([Ecosystem::Npm])).await {
+            if let Some(matches) = unresolved.remove(&key) {
+                resolved.extend(matches.into_iter().cloned());
+            }
+        }
+    }
+    resolved
+}
+
+/// The records of `stale` that stand, sorted and marked: without the ones
+/// a lockfile below `--cwd` resolves ([`resolved_below`]), and with the
+/// ones `scan --prune` keeps told apart ([`mark_still_patched`]). Every
+/// stale verdict, of `apply` and of `scan`, goes through here.
+pub(crate) async fn confirmed(
+    common: &GlobalArgs,
+    manifest: &PatchManifest,
+    socket_dir: &std::path::Path,
+    mut stale: Vec<StalePatch>,
+) -> Vec<StalePatch> {
+    let in_use = resolved_below(common, stale.iter().map(|patch| &patch.purl)).await;
+    stale.retain(|patch| !in_use.contains(&patch.purl));
+    if stale.is_empty() {
+        return stale;
+    }
+    stale.sort_by(|a, b| a.purl.cmp(&b.purl));
+    mark_still_patched(common, manifest, socket_dir, &mut stale).await;
+    stale
 }
 
 /// The stale ones among `candidates`: manifest keys no installed copy
@@ -461,8 +633,9 @@ pub(crate) async fn stale_by_lock(
 ///
 /// The project's lockfiles are asked first. The installed tree is crawled
 /// only for the candidates no lockfile names, and only where the installed
-/// tree is the project's own ([`with_installed_evidence`]). A global run
-/// has no project to
+/// tree is the project's own ([`with_installed_evidence`]). An npm record
+/// the lockfile of a project directory below `--cwd` resolves is not stale
+/// either way ([`confirmed`]). A global run has no project to
 /// ask, and what is installed globally says nothing of the records of the
 /// project in `--cwd`: nothing is stale there. `manifest` and `socket_dir`
 /// tell which of the stale records `scan --prune` keeps
@@ -497,14 +670,15 @@ pub(crate) async fn detect(
             .collect();
         stale.extend(classify(&undecided, &installed, Evidence::Installed).0);
     }
-    stale.sort_by(|a, b| a.purl.cmp(&b.purl));
-    mark_still_patched(common, manifest, socket_dir, &mut stale).await;
-    stale
+    confirmed(common, manifest, socket_dir, stale).await
 }
 
 /// `purls` without the stale ones.
 pub(crate) fn without(purls: &mut Vec<String>, stale: &[StalePatch]) {
-    purls.retain(|purl| !stale.iter().any(|patch| patch.purl == *purl));
+    if !stale.is_empty() {
+        let removed: HashSet<_> = stale.iter().map(|patch| &patch.purl).collect();
+        purls.retain(|purl| !removed.contains(purl));
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +704,87 @@ mod tests {
 
     fn candidates(purls: &[&str]) -> Vec<String> {
         purls.iter().map(|purl| (*purl).to_string()).collect()
+    }
+
+    const BUNDLED_LOCK: &str = r#"{"lockfileVersion":3,"packages":{
+                "node_modules/host":{"version":"1.0.0","bundleDependencies":["widget"]},
+                "node_modules/host/node_modules/widget":{"version":"2.0.0","inBundle":true}
+            }}"#;
+
+    #[tokio::test]
+    async fn scoped_locks_include_bundled_copies_only_for_npm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        std::fs::write(tmp.path().join("package-lock.json"), BUNDLED_LOCK).unwrap();
+        std::fs::write(tmp.path().join("requirements.txt"), "httpx==0.28.1\n").unwrap();
+        let mut npm = locked_releases(&args, HashSet::from([Ecosystem::Npm])).await;
+        npm.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(npm, keys(&["pkg:npm/host@1.0.0", "pkg:npm/widget@2.0.0"]));
+        assert_eq!(
+            locked_releases(&args, HashSet::from([Ecosystem::Pypi])).await,
+            keys(&["pkg:pypi/httpx@0.28.1"])
+        );
+    }
+
+    /// Apply and prune use the same lock evidence. The stale check also
+    /// sees the Gemfile.lock sections for gems from a checkout.
+    #[tokio::test]
+    async fn all_scoped_locks_match_apply_and_prune_plus_bundler_checkout_sources() {
+        use crate::commands::context::ProjectContext;
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        let write = |file: &str, body: &str| std::fs::write(tmp.path().join(file), body).unwrap();
+        write("package-lock.json", BUNDLED_LOCK);
+        write("requirements.txt", "httpx==0.28.1\n");
+        write("Cargo.lock", "version = 3\n[[package]]\nname = \"bytes\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+        write(
+            "go.sum",
+            "example.org/lib v1.0.0 h1:4idEAncQnU5cB7BeOkPtxjfCSye0AAm1R0RVIqJ+Jmg=\n",
+        );
+        write(
+            "composer.lock",
+            r#"{"packages":[{"name":"example/lib","version":"v3.5.0",
+            "dist":{"type":"zip","url":"https://example.org/lib.zip"}}]}"#,
+        );
+        write("Gemfile.lock", "GIT\n  remote: https://example.org/remote.git\n  specs:\n    remote (1.0.0)\n\n\
+            PATH\n  remote: .\n  specs:\n    local (2.0.0)\n\n\
+            GEM\n  remote: https://rubygems.org/\n  specs:\n    native (2.0.0-arm64-darwin)\n    rack (2.2.8)\n");
+        let mut expected = ProjectContext::new(&args).lock_resolved().await;
+        for key in keys(&[
+            "pkg:npm/widget@2.0.0",
+            "pkg:gem/native@2.0.0",
+            "pkg:gem/rack@2.2.8",
+            "pkg:cargo/bytes@1.0.0",
+            "pkg:golang/example.org/lib@v1.0.0",
+            "pkg:composer/example/lib@3.5.0",
+            "pkg:pypi/httpx@0.28.1",
+        ]) {
+            assert!(expected.contains(&key), "missing {key:?} from {expected:?}");
+        }
+        expected.extend(keys(&["pkg:gem/local@2.0.0", "pkg:gem/remote@1.0.0"]));
+        let all = Ecosystem::all().iter().copied().collect();
+        let actual: HashSet<_> = locked_releases(&args, all).await.into_iter().collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn scoped_locks_keep_gem_platforms_and_non_registry_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        std::fs::write(tmp.path().join("Gemfile.lock"), "PATH\n  remote: .\n  specs:\n    local (2.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    native (2.0.0-arm64-darwin)\n").unwrap();
+        std::fs::write(tmp.path().join("requirements.txt"), "httpx==0.28.1\n").unwrap();
+        let gems = candidates(&["pkg:gem/native@1.0.0", "pkg:gem/local@1.0.0"]);
+        let mut locked = locked_releases(&args, HashSet::from([Ecosystem::Gem])).await;
+        locked.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            locked,
+            keys(&["pkg:gem/local@2.0.0", "pkg:gem/native@2.0.0"])
+        );
+        let mut all = gems;
+        all.push("pkg:pypi/httpx@0.27.0".into());
+        let (stale, unknown) = stale_by_lock(&args, &all).await;
+        assert!(unknown.is_empty());
+        assert_eq!(stale.len(), all.len());
     }
 
     #[test]
@@ -621,6 +876,44 @@ mod tests {
             others: others.iter().map(|v| (*v).to_string()).collect(),
             evidence,
             still_patched: None,
+        }
+    }
+
+    #[test]
+    fn warnings_keep_the_first_detail_for_each_normalized_name() {
+        use crate::json_envelope::{Command, Envelope};
+        let common = common(&[]);
+        let mut env = Envelope::new(Command::Scan);
+        env.warnings.push(RunWarning::new(
+            PATCH_STALE,
+            "pkg:npm/@org/tool@1: reported by apply",
+        ));
+        env.warnings.push(RunWarning::new(
+            "other",
+            "pkg:npm/widget@1: a different warning",
+        ));
+        let patches = [
+            "pkg:npm/widget@10",
+            "pkg:npm/%40org/tool@1",
+            "pkg:npm/widget@1",
+            "pkg:npm/widget@10",
+            "pkg:npm/x%3A%20y@1",
+            "pkg:npm/x%3A%20z@1",
+        ]
+        .map(|purl| StalePatch {
+            purl: purl.to_string(),
+            ..stale(&["2"], Evidence::Project)
+        });
+        warn_once(&mut env, &patches, &common);
+        warn_once(&mut env, &patches, &common);
+        assert_eq!(env.warnings.len(), 6);
+        assert_eq!(
+            env.warnings[0].detail,
+            "pkg:npm/@org/tool@1: reported by apply"
+        );
+        for (warning, index) in env.warnings[2..].iter().zip([0, 2, 4, 5]) {
+            assert_eq!(warning.code, PATCH_STALE);
+            assert_eq!(warning.detail, patches[index].warning(&common).detail);
         }
     }
 

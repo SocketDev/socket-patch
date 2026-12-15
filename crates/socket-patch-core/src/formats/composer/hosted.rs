@@ -80,17 +80,21 @@ pub(crate) enum ComposerEntry {
 /// or padded `6.4.1.0`); matching on name alone repointed whatever version the
 /// lock happened to hold at a patch built for a different one.
 pub(crate) fn find_composer_entry(content: &str, pkg: &str, version: &str) -> ComposerEntry {
-    let mut mismatched: Option<String> = None;
-    for (name_idx, _) in content.match_indices("\"name\": \"") {
-        // The name is the value at `name_idx` — the entry's first field —
-        // and its closing quote precedes any `}` the object walk can stop
-        // at, so test it before walking to the end of the object: most
-        // occurrences name some other package.
-        if !json_string_field(&content[name_idx..], "name")
-            .is_some_and(|n| n.eq_ignore_ascii_case(pkg))
-        {
+    // Compile the literal search once. Each splice can move the offsets
+    // of later entries, so search the current text on every lookup.
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""name": ""#).expect("literal composer name prefix"));
+    let mut mismatched = None;
+    for prefix in NAME.find_iter(content) {
+        // The match already ends at the start of the value. Read it
+        // directly, and walk the object only for the requested package.
+        let Some((name, _)) = content[prefix.end()..].split_once('"') else {
+            break;
+        };
+        if !name.eq_ignore_ascii_case(pkg) {
             continue;
         }
+        let name_idx = prefix.start();
         let Some(end) = json_object_end_from(content, name_idx) else {
             continue;
         };
@@ -103,10 +107,10 @@ pub(crate) fn find_composer_entry(content: &str, pkg: &str, version: &str) -> Co
         if composer_versions_equivalent(locked, version) {
             return ComposerEntry::Found(name_idx, end);
         }
-        mismatched = Some(locked.to_string());
+        mismatched = Some(locked);
     }
     match mismatched {
-        Some(locked) => ComposerEntry::VersionMismatch(locked),
+        Some(locked) => ComposerEntry::VersionMismatch(locked.to_string()),
         None => ComposerEntry::NotFound,
     }
 }
@@ -151,37 +155,51 @@ pub(crate) static COMPOSER_DIST_SHASUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"("shasum": ")[^"]*(")"#).expect("static dist shasum regex is valid")
 });
 
+fn redirect_dist(block: &str, url: &str, sha1: &str) -> String {
+    // Keep dollars in the value literal. A replacement template would
+    // interpret them as capture references.
+    fn between(value: &str) -> impl Fn(&regex::Captures<'_>) -> String + '_ {
+        move |m| format!("{}{value}{}", &m[1], &m[2])
+    }
+    let block = COMPOSER_DIST_TYPE_RE.replace(block, "${1}zip${2}");
+    let block = COMPOSER_DIST_URL_RE.replace(&block, between(url));
+    if block.contains("\"shasum\": \"") {
+        COMPOSER_DIST_SHASUM_RE
+            .replace(&block, between(sha1))
+            .into_owned()
+    } else {
+        append_composer_shasum(&block, sha1)
+    }
+}
+
 pub(crate) fn rewrite_composer_lock(
     files: &BTreeMap<String, String>,
     overrides: &[DepOverride],
     result: &mut RewriteResult,
 ) {
-    let composer: Vec<&DepOverride> = overrides
+    let mut composer = overrides
         .iter()
         .filter(|o| o.ecosystem == "composer")
-        .collect();
-    if composer.is_empty() {
+        .peekable();
+    if composer.peek().is_none() {
         return;
     }
     // Parity with `redirect_npm_no_lockfile`: a granted dep the project has
     // no lock to pin must be SAID, not silently dropped from the redirected
     // count (a composer.json + installed vendor tree without a lock is
     // discovered and granted like any other).
-    if !files.contains_key("composer.lock") {
+    let Some(lock) = files.get("composer.lock") else {
         result.warnings.push(RewriteWarning {
             code: "redirect_composer_no_lockfile".into(),
             detail: "no composer.lock present; composer redirect skipped".into(),
         });
         return;
-    }
-    let mut content = files["composer.lock"].clone();
-    let type_re: &Regex = &COMPOSER_DIST_TYPE_RE;
-    let url_re: &Regex = &COMPOSER_DIST_URL_RE;
-    let shasum_re: &Regex = &COMPOSER_DIST_SHASUM_RE;
+    };
+    let mut content = lock.clone();
     let mut changed = false;
-    for dep in &composer {
+    for dep in composer {
         let composer_name = full_name(dep);
-        let Some(sha1) = dep.integrity.sha1.clone() else {
+        let Some(sha1) = dep.integrity.sha1.as_deref() else {
             result.warnings.push(RewriteWarning {
                 code: "redirect_composer_missing_sha1".into(),
                 detail: format!("{composer_name} has no sha1 (dist.shasum) integrity"),
@@ -251,13 +269,13 @@ pub(crate) fn rewrite_composer_lock(
         // dropped with the mirrors, leaving the upstream url pinned to the
         // patched sha1.
         let current = &content[dist_start..=dist_end];
-        let block =
-            composer_source::strip_dist_mirrors(current).unwrap_or_else(|| current.to_string());
+        let stripped = composer_source::strip_dist_mirrors(current);
+        let block = stripped.as_deref().unwrap_or(current);
         // Already redirected (either slash spelling): only the source/mirrors
         // heal applies, so a re-run over a healed lock records no edit and
         // the ledger never grows.
         let already_redirected =
-            artifact_url_present(&block, &dep.artifact_url) && block.contains(&sha1);
+            artifact_url_present(block, &dep.artifact_url) && block.contains(sha1);
         if !already_redirected && !block.contains("\"url\": \"") {
             result.warnings.push(RewriteWarning {
                 code: "redirect_composer_no_dist_url".into(),
@@ -265,22 +283,8 @@ pub(crate) fn rewrite_composer_lock(
             });
             continue;
         }
-        // The value between the two captured delimiters, written as it is:
-        // a closure, since a template would read a `$` in it as a capture.
-        let between = |value: &str| {
-            let value = value.to_string();
-            move |m: &regex::Captures<'_>| format!("{}{value}{}", &m[1], &m[2])
-        };
-        let mut rewritten = type_re.replace(&block, "${1}zip${2}").to_string();
-        rewritten = url_re
-            .replace(&rewritten, between(&dep.artifact_url))
-            .to_string();
-        rewritten = if rewritten.contains("\"shasum\": \"") {
-            shasum_re.replace(&rewritten, between(&sha1)).to_string()
-        } else {
-            append_composer_shasum(&rewritten, &sha1)
-        };
-        let rewritten = (!already_redirected).then_some(rewritten);
+        let rewritten =
+            (!already_redirected).then(|| redirect_dist(block, &dep.artifact_url, sha1));
         // Drops the entry's `source` wherever it sits and the dist's
         // `mirrors` (see `composer_source`); the edit spans both, so a
         // ledger fragment revert restores them byte-for-byte (the upstream
@@ -304,5 +308,33 @@ pub(crate) fn rewrite_composer_lock(
     }
     if changed {
         result.files.insert("composer.lock".into(), content);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_lookup_keeps_the_first_matching_release_and_the_last_mismatch() {
+        let lock = r#"{"packages": [
+            {"name": "acme/tool", "version": "1.0.0"},
+            {"name": "other/pkg", "authors": [{"name": "acme/tool"}]}
+        ], "packages-dev": [
+            {"name": "Acme/Tool", "version": "v2.0.0"},
+            {"name": "acme/tool", "version": "2.0.0"}
+        ]}"#;
+        let ComposerEntry::Found(start, end) = find_composer_entry(lock, "acme/tool", "2.0.0.0")
+        else {
+            panic!("expected the mixed-case entry");
+        };
+        assert_eq!(
+            &lock[start..=end],
+            r#""name": "Acme/Tool", "version": "v2.0.0"}"#
+        );
+        assert!(matches!(
+            find_composer_entry(lock, "Acme/Tool", "3.0.0"),
+            ComposerEntry::VersionMismatch(v) if v == "2.0.0"
+        ));
     }
 }

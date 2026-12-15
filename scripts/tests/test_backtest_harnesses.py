@@ -830,7 +830,8 @@ class VltOracleTests(unittest.TestCase):
                                  'a cell that ran still owes its codes')
 
     def test_a_warm_install_keeps_a_vendored_optional_copy_from_0_0_0_30(self):
-        for version, kept in (('0.0.0-29', False), ('0.0.0-30', True), ('1.2.0', True)):
+        for version, kept in (('0.0.0-29', False), ('0.0.0-30', True), ('1.2.0', True),
+                              ('1.3.8', True), ('1.3.9', True), ('1.4.0', False), ('1.10.0', False)):
             with self.subTest(version=version):
                 self.assertEqual(vlt.optional_warm_kept(version, 'vendored', 'optional-mixed'),
                                  kept)

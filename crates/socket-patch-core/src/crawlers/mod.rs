@@ -3,6 +3,7 @@ pub mod composer_crawler;
 pub mod coursier_cache;
 pub mod deno_crawler;
 pub mod fuzzy_match;
+pub mod gem_other_locks;
 pub mod go_crawler;
 pub mod gradle_cache;
 pub mod hatch_env;

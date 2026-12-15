@@ -129,6 +129,19 @@ enum Content {
 
 type Render = fn(&(dyn Any + Send + Sync)) -> std::io::Result<Vec<u8>>;
 
+impl Captured {
+    fn value<T: Any + Send + Sync>(value: Arc<T>, render: Render) -> Self {
+        Self {
+            bytes: Some(Content::Value {
+                value,
+                render,
+                rendered: OnceLock::new(),
+            }),
+            preserve_mode: false,
+        }
+    }
+}
+
 impl Clone for Content {
     fn clone(&self) -> Self {
         match self {
@@ -266,30 +279,22 @@ pub(crate) fn read(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
 /// serialization skips rendering (and later re-parsing) the whole ledger
 /// per package. `render` produces the bytes the durable writer would have
 /// written, only when a byte reader or the commit needs them; typed readers
-/// ([`read_value`]) get the value back. `false` when `path` is not captured.
+/// ([`read_value`]) get the value back. When `path` is not captured,
+/// return `false` without making a copy of the ledger.
 pub(crate) fn capture_value<T: Any + Send + Sync>(
     path: &Path,
-    value: Arc<T>,
+    value: impl FnOnce() -> Arc<T>,
     render: Render,
 ) -> bool {
     let Some((overlay, key)) = resolve(path) else {
         return false;
     };
+    let captured = Captured::value(value(), render);
     overlay
         .files
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            key,
-            Captured {
-                bytes: Some(Content::Value {
-                    value,
-                    render,
-                    rendered: OnceLock::new(),
-                }),
-                preserve_mode: false,
-            },
-        );
+        .insert(key, captured);
     true
 }
 
@@ -332,17 +337,6 @@ where
     if ours {
         files.remove(&key);
     }
-    let captured = |value: &Arc<T>| {
-        let held: Arc<dyn Any + Send + Sync> = Arc::clone(value) as Arc<dyn Any + Send + Sync>;
-        Captured {
-            bytes: Some(Content::Value {
-                value: held,
-                render,
-                rendered: OnceLock::new(),
-            }),
-            preserve_mode: false,
-        }
-    };
     // Should `edit` (or the copy `make_mut` makes) unwind, the key must not
     // be left missing from the overlay: a commit that still ran would then
     // write the lock edits beside the pre-run ledger. Put the caller's value
@@ -351,11 +345,11 @@ where
     if let Err(panic) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(Arc::make_mut(value))))
     {
-        files.insert(key, captured(value));
+        files.insert(key, Captured::value(Arc::clone(value), render));
         drop(files);
         std::panic::resume_unwind(panic);
     }
-    files.insert(key, captured(value));
+    files.insert(key, Captured::value(Arc::clone(value), render));
     Ok(())
 }
 
@@ -1765,7 +1759,7 @@ mod tests {
         std::fs::write(&ledger, b"pre-run").unwrap();
         let group = GroupCommit::begin(root);
         let mut value = Arc::new("first".to_string());
-        assert!(capture_value(&ledger, Arc::clone(&value), render_string));
+        assert!(capture_value(&ledger, || Arc::clone(&value), render_string));
         // Second save by the same caller: its Arc is the held one, so the
         // overlay entry is released for the in-place edit.
         assert!(edit_value(&ledger, &mut value, |s| s.push_str("+a"), render_string).is_ok());
@@ -1799,10 +1793,15 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir_all(root.join(".socket/vendor")).unwrap();
         let ledger = root.join(".socket/vendor/state.json");
+        assert!(!capture_value::<String>(
+            &ledger,
+            || panic!("a direct save needs no captured copy"),
+            render_string
+        ));
         let group = GroupCommit::begin(root);
         assert!(capture_value(
             &ledger,
-            Arc::new("{\"version\":1}\n".to_string()),
+            || Arc::new("{\"version\":1}\n".to_string()),
             render_string
         ));
         assert_eq!(

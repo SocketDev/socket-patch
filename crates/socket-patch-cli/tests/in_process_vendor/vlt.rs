@@ -1078,7 +1078,7 @@ fn vendor_vlt_revert_asks_for_a_reinstall_of_a_linked_vendored_copy() {
     assert_eq!(got.len(), 1, "{env:#}");
     assert!(
         got[0].contains(
-            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 and later) \
+            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
              keeps node_modules linked to the vendored `file:` directory"
         ) && got[0].contains("run `vlt ci` (or delete node_modules and run `vlt install`)"),
         "{}",

@@ -10,6 +10,7 @@ use crate::formats::cargo::source_replacement::{
 use crate::formats::cargo::CargoLock;
 use crate::patch::path_safety;
 use crate::utils::fs::{is_dir, is_dir_sync, run_blocking};
+use crate::utils::purl::{cargo_names_match, fold_cargo_name};
 
 #[cfg(test)]
 mod oracle;
@@ -31,6 +32,67 @@ impl CargoCrawler {
     // ------------------------------------------------------------------
     // Public API
     // ------------------------------------------------------------------
+
+    /// Look for a copy before dropping a record. An ordinary crawl can
+    /// skip an unreadable manifest. Here that would strand patched files.
+    /// Keep the normal lookup's rules for the name and version.
+    pub async fn recorded_copy(&self, root: &Path, purl: &str) -> std::io::Result<Option<PathBuf>> {
+        use std::io::{Error, ErrorKind};
+        let (name, version) = crate::utils::purl::parse_cargo_purl(purl)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid Cargo package URL"))?;
+        let (name, version) = (name.as_ref(), version.as_ref());
+        if !path_safety::is_safe_name_version(name, version) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid crate name or version",
+            ));
+        }
+        let found = self
+            .find_by_purls(root, &[purl.to_string()])
+            .await?
+            .remove(purl);
+        let reject_link = |path: &Path| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("cannot restore through linked crate {}. Replace the link with the crate directory and retry", path.display()),
+            )
+        };
+        if let Some(pkg) = found {
+            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink() {
+                return Err(reject_link(&pkg.path));
+            }
+            return Ok(Some(pkg.path));
+        }
+        // A candidate with a different version is fine, but an unreadable
+        // candidate is not evidence that the patch is gone.
+        for path in [root.join(format!("{name}-{version}")), root.join(name)] {
+            match tokio::fs::symlink_metadata(&path).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(Error::new(
+                        e.kind(),
+                        format!("{}: {e}. Restore access and retry", path.display()),
+                    ))
+                }
+                Ok(meta) if meta.is_symlink() => return Err(reject_link(&path)),
+                Ok(meta) if !meta.is_dir() => continue,
+                Ok(_) => {}
+            }
+            let manifest = path.join("Cargo.toml");
+            crate::utils::fs::read_regular_to_string(&manifest)
+                .await
+                .map_err(|e| {
+                    Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot read {}: {e}. Restore the crate manifest and retry",
+                            manifest.display()
+                        ),
+                    )
+                })?;
+        }
+        Ok(None)
+    }
 
     /// Get crate source paths based on options.
     ///
@@ -84,6 +146,7 @@ impl CargoCrawler {
             registry_lock_scope(options, project_registry)
                 .await?
                 .into_iter()
+                .map(|(name, version)| (fold_cargo_name(&name).into_owned(), version))
                 .collect(),
         ))
     }
@@ -136,6 +199,11 @@ impl CargoCrawler {
         purls: &[String],
     ) -> Result<HashMap<String, CrawledPackage>, std::io::Error> {
         let mut result: HashMap<String, CrawledPackage> = HashMap::new();
+        // The source root's entries, listed only when a purl's own spelling
+        // finds no crate dir: the purl may carry the folded crate name
+        // (`lazy-static`) of a crate published, and so unpacked, as
+        // `lazy_static`.
+        let mut listing: Option<Vec<String>> = None;
 
         for purl in purls {
             if let Some((name, version)) = crate::utils::purl::parse_cargo_purl(purl) {
@@ -151,28 +219,74 @@ impl CargoCrawler {
                 }
 
                 // Registry layout first (<name>-<version>/), then vendor (<name>/).
-                for dir in [
-                    src_path.join(format!("{name}-{version}")),
-                    src_path.join(name),
-                ] {
-                    if self.verify_crate_at_path(&dir, name, version).await {
-                        result.insert(
-                            purl.clone(),
-                            CrawledPackage {
-                                name: name.to_string(),
-                                version: version.to_string(),
-                                namespace: None,
-                                purl: purl.clone(),
-                                path: dir,
-                            },
-                        );
-                        break;
+                let mut found = self.find_crate_dir(src_path, name, version).await;
+                if found.is_none() {
+                    if listing.is_none() {
+                        let mut names = Vec::new();
+                        for entry in crate::utils::fs::list_dir_entries(src_path).await {
+                            if let Some(n) = entry.file_name().to_str() {
+                                names.push(n.to_string());
+                            }
+                        }
+                        listing = Some(names);
                     }
+                    for dir_name in listing.as_deref().unwrap_or_default() {
+                        // `<name>-<version>` (registry) or `<name>` (vendor),
+                        // under another spelling of the same crate name:
+                        // the purl's own spelling was tried above.
+                        let spelled = dir_name
+                            .strip_suffix(version)
+                            .and_then(|n| n.strip_suffix('-'))
+                            .filter(|n| cargo_names_match(n, name))
+                            .unwrap_or(dir_name);
+                        if spelled == name
+                            || !cargo_names_match(spelled, name)
+                            || !path_safety::is_safe_name_version(spelled, version)
+                        {
+                            continue;
+                        }
+                        found = self.find_crate_dir(src_path, spelled, version).await;
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if let Some((dir, crate_name)) = found {
+                    result.insert(
+                        purl.clone(),
+                        CrawledPackage {
+                            name: crate_name,
+                            version: version.to_string(),
+                            namespace: None,
+                            purl: purl.clone(),
+                            path: dir,
+                        },
+                    );
                 }
             }
         }
 
         Ok(result)
+    }
+
+    /// The crate dir of `name@version` under `src_path` (registry layout
+    /// `<name>-<version>/`, then vendor layout `<name>/`), with the crate
+    /// name its `Cargo.toml` declares: the published spelling.
+    async fn find_crate_dir(
+        &self,
+        src_path: &Path,
+        name: &str,
+        version: &str,
+    ) -> Option<(PathBuf, String)> {
+        for dir in [
+            src_path.join(format!("{name}-{version}")),
+            src_path.join(name),
+        ] {
+            if let Some(crate_name) = self.verify_crate_at_path(&dir, name, version).await {
+                return Some((dir, crate_name));
+            }
+        }
+        None
     }
 
     // ------------------------------------------------------------------
@@ -199,22 +313,22 @@ impl CargoCrawler {
     }
 
     /// Verify that a crate directory contains a Cargo.toml with the expected
-    /// name and version.
-    async fn verify_crate_at_path(&self, path: &Path, name: &str, version: &str) -> bool {
+    /// name (compared as crates.io compares names, [`cargo_names_match`])
+    /// and version, and return the name it declares.
+    async fn verify_crate_at_path(&self, path: &Path, name: &str, version: &str) -> Option<String> {
         let cargo_toml_path = path.join("Cargo.toml");
-        let content = match crate::utils::fs::read_regular_to_string(&cargo_toml_path).await {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
+        let content = crate::utils::fs::read_regular_to_string(&cargo_toml_path)
+            .await
+            .ok()?;
 
-        match package_name_version(&content) {
-            Some((n, v)) => n == name && v == version,
+        package_name_version(&content)
             // Fallback: check directory name
-            None => path
-                .file_name()
-                .and_then(|n| Self::parse_dir_name_version(&n.to_string_lossy()))
-                .is_some_and(|(n, v)| n == name && v == version),
-        }
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| Self::parse_dir_name_version(&n.to_string_lossy()))
+            })
+            .filter(|(n, v)| cargo_names_match(n, name) && v == version)
+            .map(|(n, _)| n)
     }
 
     /// Parse a registry directory name into (name, version).
@@ -283,16 +397,19 @@ impl CargoCrawler {
 }
 
 /// The registry-sourced `(name, version)`s of a project's `Cargo.lock`
-/// ([`CargoCrawler::locked_registry_crates`]).
+/// ([`CargoCrawler::locked_registry_crates`]), names folded
+/// ([`fold_cargo_name`]).
 #[derive(Debug, Clone, Default)]
 pub struct LockedRegistryCrates(HashSet<(String, String)>);
 
 impl LockedRegistryCrates {
-    /// Whether the lock takes `purl`'s `name@version` from a registry.
-    /// A purl that is not a Cargo one never is.
+    /// Whether the lock takes `purl`'s `name@version` from a registry,
+    /// comparing crate names as crates.io does (`lazy-static` is the lock's
+    /// `lazy_static`). A purl that is not a Cargo one never is.
     pub fn contains_purl(&self, purl: &str) -> bool {
         crate::utils::purl::parse_cargo_purl(purl).is_some_and(|(name, version)| {
-            self.0.contains(&(name.into_owned(), version.into_owned()))
+            self.0
+                .contains(&(fold_cargo_name(&name).into_owned(), version.into_owned()))
         })
     }
 }
@@ -610,6 +727,72 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("pkg:cargo/serde@1.0.200"));
         assert!(!result.contains_key("pkg:cargo/tokio@1.38.0"));
+    }
+
+    /// The patch API may name a crate by its folded name (`lazy-static`,
+    /// `inflector`): it finds the crate published, and unpacked, as
+    /// `lazy_static` / `Inflector`, under the purl it was asked with and
+    /// with the name the crate's own `Cargo.toml` declares.
+    #[tokio::test]
+    async fn find_by_purls_matches_a_folded_crate_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for (dir_name, name, version) in [
+            ("lazy_static-1.4.0", "lazy_static", "1.4.0"),
+            ("Inflector", "Inflector", "0.11.4"),
+            ("serde-1.0.200", "serde", "1.0.200"),
+        ] {
+            let crate_dir = dir.path().join(dir_name);
+            tokio::fs::create_dir_all(&crate_dir).await.unwrap();
+            tokio::fs::write(
+                crate_dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+            )
+            .await
+            .unwrap();
+        }
+
+        let purls = vec![
+            "pkg:cargo/lazy-static@1.4.0".to_string(),
+            "pkg:cargo/inflector@0.11.4".to_string(),
+            "pkg:cargo/serde@1.0.200".to_string(),
+            // Another version of a folded name is still no match.
+            "pkg:cargo/lazy-static@1.5.0".to_string(),
+        ];
+        let result = CargoCrawler::new()
+            .find_by_purls(dir.path(), &purls)
+            .await
+            .unwrap();
+
+        assert_eq!(result.len(), 3, "{result:?}");
+        let lazy = &result["pkg:cargo/lazy-static@1.4.0"];
+        assert_eq!(lazy.name, "lazy_static");
+        assert_eq!(lazy.path, dir.path().join("lazy_static-1.4.0"));
+        assert_eq!(lazy.purl, "pkg:cargo/lazy-static@1.4.0");
+        let inflector = &result["pkg:cargo/inflector@0.11.4"];
+        assert_eq!(inflector.name, "Inflector");
+        // A case-insensitive filesystem (macOS) opens `Inflector/` under the
+        // purl's own spelling: either spelling names the one dir.
+        assert!(inflector
+            .path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Inflector")));
+        assert_eq!(inflector.path.parent(), Some(dir.path()));
+        assert_eq!(result["pkg:cargo/serde@1.0.200"].name, "serde");
+    }
+
+    #[test]
+    fn locked_registry_crates_match_a_folded_crate_name() {
+        let locked = LockedRegistryCrates(
+            [("lazy_static", "1.4.0"), ("Inflector", "0.11.4")]
+                .into_iter()
+                .map(|(n, v)| (fold_cargo_name(n).into_owned(), v.to_string()))
+                .collect(),
+        );
+        assert!(locked.contains_purl("pkg:cargo/lazy-static@1.4.0"));
+        assert!(locked.contains_purl("pkg:cargo/lazy_static@1.4.0"));
+        assert!(locked.contains_purl("pkg:cargo/inflector@0.11.4"));
+        assert!(locked.contains_purl("pkg:cargo/Inflector@0.11.4"));
+        assert!(!locked.contains_purl("pkg:cargo/lazy-static@1.5.0"));
     }
 
     #[tokio::test]

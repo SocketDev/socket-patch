@@ -62,6 +62,9 @@ struct Staged {
     purl: String,
     uuid: String,
     entry: VendorEntry,
+    /// A renamed Bundler pair uses the paths staged by the revert.
+    /// An already restored pair stages no edits.
+    gem_files: Option<Vec<String>>,
     /// The revert's own advisories that outlive the takeover (vlt's
     /// reinstall notice, a deleted wiring file).
     advisories: Vec<serde_json::Value>,
@@ -118,11 +121,15 @@ impl Takeover {
             return Ok(out);
         }
         let mut refused: Vec<String> = Vec::new();
+        let lookup = vendor_state
+            .as_ref()
+            .ok()
+            .map(|s| socket_patch_core::vendor::entry_lookup(&s.entries));
         for candidate in candidates.iter() {
             let purl = &candidate.purl;
-            let entry = vendor_state.as_ref().ok().and_then(|s| {
-                socket_patch_core::vendor::lookup_entry(&s.entries, strip_purl_qualifiers(purl))
-            });
+            let entry = lookup
+                .as_ref()
+                .and_then(|find| find(strip_purl_qualifiers(purl)));
             if !takeover::in_reach(purl, entry) {
                 continue;
             }
@@ -251,7 +258,7 @@ impl Takeover {
             }
             let savepoint = group.savepoint();
             let outcome =
-                crate::commands::vendor::dispatch_revert_one(&entry, &common.cwd, false).await;
+                crate::commands::vendor::dispatch_takeover_revert(&entry, &common.cwd).await;
             let refusal = if !outcome.success {
                 Some(serde_json::json!({
                     "code": REVERT_FAILED,
@@ -263,27 +270,36 @@ impl Takeover {
                     ),
                 }))
             } else if let Some(residual) = residual_only_keep(&outcome) {
-                // Nothing drifted: another project file (an exported
-                // requirements file) still installs from the vendored
-                // wheel. Name it, not a drift.
-                let pin = purl
-                    .strip_prefix("pkg:pypi/")
-                    .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
-                    .and_then(|rest| rest.split_once('@'))
-                    .map_or_else(
-                        || "the registry release".to_string(),
-                        |(name, version)| format!("`{name}=={version}`"),
-                    );
-                Some(serde_json::json!({
-                    "code": REVERT_FAILED,
-                    "detail": format!(
-                        "{purl} is vendored and another project file still installs from its \
-                         vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
-                         first replace the wheel path in that file with {pin} by hand (the lock is \
-                         still vendored, so a re-export now would name the wheel again), re-run \
-                         `scan --mode hosted`, and only then re-export the file from the rewired lock"
-                    ),
-                }))
+                if socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                    == Some(socket_patch_core::crawlers::Ecosystem::Gem)
+                {
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!("{purl} remains vendored because {residual}. Check Gemfile, Gemfile.lock, gems.rb and gems.locked for references to the vendored gem before retrying the hosted scan"),
+                    }))
+                } else {
+                    // Nothing drifted: another project file (an exported
+                    // requirements file) still installs from the vendored
+                    // wheel. Name it, not a drift.
+                    let pin = purl
+                        .strip_prefix("pkg:pypi/")
+                        .map(|rest| rest.split(['?', '#']).next().unwrap_or(rest))
+                        .and_then(|rest| rest.split_once('@'))
+                        .map_or_else(
+                            || "the registry release".to_string(),
+                            |(name, version)| format!("`{name}=={version}`"),
+                        );
+                    Some(serde_json::json!({
+                        "code": REVERT_FAILED,
+                        "detail": format!(
+                            "{purl} is vendored and another project file still installs from its \
+                             vendored wheel ({residual}), so it is left in place; NOT switched to hosted — \
+                             first replace the wheel path in that file with {pin} by hand (the lock is \
+                             still vendored, so a re-export now would name the wheel again), re-run \
+                             `scan --mode hosted`, and only then re-export the file from the rewired lock"
+                        ),
+                    }))
+                }
             } else if outcome.kept_artifact
                 || (outcome.drift_skipped() && !outcome.dependency_moved_on())
             {
@@ -321,7 +337,23 @@ impl Takeover {
                 })
                 .map(|w| serde_json::json!({ "code": w.code, "detail": w.detail }))
                 .collect();
+            // Count the staged writes. An untouched file on disk (None)
+            // and an earlier staged removal (Some(false)) are neither
+            // edits of this revert nor evidence for the old ledger paths.
+            let gem_files = (socket_patch_core::crawlers::Ecosystem::from_purl(&purl)
+                == Some(socket_patch_core::crawlers::Ecosystem::Gem))
+            .then(|| {
+                ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"]
+                    .into_iter()
+                    .filter(|rel| {
+                        socket_patch_core::utils::group_commit::exists(&common.cwd.join(rel))
+                            == Some(true)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            });
             self.staged.push(Staged {
+                gem_files,
                 purl,
                 uuid,
                 entry,
@@ -451,7 +483,11 @@ impl Takeover {
                     });
                 }
             }
-            files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            if let Some(gem_files) = staged.gem_files {
+                files.extend(gem_files);
+            } else {
+                files.extend(staged.entry.wiring.iter().map(|w| w.file.clone()));
+            }
             migrated.push(staged.purl);
         }
         Finished {
@@ -491,15 +527,33 @@ async fn explain(
     // wording ("wheel", "uv", "sync") can read as another package's name,
     // so neither pass may pick one. Nor one of the pnpm env document
     // warnings, which speak of a config dependency ("config", "registry").
+    use socket_patch_core::patch::redirect::{
+        CARGO_CONFIG_CONFLICT, PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
+    };
     let candidates = || {
-        use socket_patch_core::patch::redirect::{
-            PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
-        };
         warnings.iter().filter(|w| {
+            // A config path and words such as "index" can also be crate
+            // names. A config conflict belongs only to its named crate.
+            if w.code == CARGO_CONFIG_CONFLICT {
+                return dep.is_some_and(|d| {
+                    d.ecosystem == "cargo"
+                        && w.detail.split_once('@').is_some_and(|(name, rest)| {
+                            socket_patch_core::utils::purl::cargo_names_match(name, &d.name)
+                                && rest
+                                    .strip_prefix(&d.version)
+                                    .is_some_and(|s| s.starts_with(':'))
+                        })
+                });
+            }
             !UV_OLD_RELEASE_ADVISORIES.contains(&w.code.as_str())
                 && !PNPM_ENV_DOCUMENT_WARNINGS.contains(&w.code.as_str())
         })
     };
+    // An exact crate and version match takes precedence over incidental
+    // mentions, including when the served PURL folds a hyphen to an underscore.
+    if let Some(w) = candidates().find(|w| w.code == CARGO_CONFIG_CONFLICT) {
+        return (w.code.clone(), vec![w.clone()]);
+    }
     if let Some(w) = dep.and_then(|dep| candidates().find(|w| names_package(&w.detail, &dep.name)))
     {
         return (w.code.clone(), vec![w.clone()]);
@@ -620,6 +674,65 @@ fn residual_only_keep(outcome: &RevertOutcome) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn gem_takeover_counts_only_files_staged_for_restore() {
+        use socket_patch_core::utils::{fs, group_commit};
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_GEMFILE", Some("gems.rb")),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+        ]);
+        for edited in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let common = crate::args::GlobalArgs {
+                cwd: root.to_path_buf(),
+                offline: true,
+                ..Default::default()
+            };
+            let uuid = "11111111-1111-4111-8111-111111111111";
+            let purl = "pkg:gem/rack@1.0.0";
+            let path = format!(".socket/vendor/gem/{uuid}/rack-1.0.0");
+            let original = "gem \"rack\"";
+            let wired = format!("{original}, path: \"{path}\"");
+            let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+                "ecosystem": "gem", "basePurl": purl, "uuid": uuid,
+                "artifact": { "path": path },
+                "wiring": [{ "file": "Gemfile", "kind": "gemfile_line", "action": "rewritten",
+                    "key": "rack", "original": original, "new": wired }],
+            }))
+            .unwrap();
+            std::fs::create_dir_all(root.join(&path)).unwrap();
+            std::fs::write(root.join("Gemfile"), original).unwrap();
+            std::fs::write(root.join("gems.rb"), if edited { &wired } else { original }).unwrap();
+            std::fs::write(root.join("gems.locked"), "PLATFORMS\n  ruby\n").unwrap();
+            let group = GroupCommit::begin(root);
+            group.defer_removals();
+            fs::remove_file(&root.join("Gemfile")).await.unwrap();
+            assert_eq!(group_commit::exists(&root.join("Gemfile")), Some(false));
+            assert_eq!(group_commit::exists(&root.join("gems.locked")), None);
+            let mut takeover = Takeover {
+                base: Some(group.savepoint()),
+                attempts: vec![(purl.into(), uuid.into(), entry)],
+                staged: vec![],
+                warnings: vec![],
+                explained: vec![],
+            };
+            takeover
+                .stage(&common, &group, &mut Vec::new(), &mut Vec::new())
+                .await;
+            let finished = takeover.finish(true, &mut Ok(VendorState::default()), &[]);
+            assert_eq!(finished.migrated, [purl], "{:?}", finished.warnings);
+            let expected = if edited {
+                BTreeSet::from(["gems.rb".to_owned()])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(finished.files, expected);
+        }
+    }
+
     #[test]
     fn names_package_matches_whole_names_only() {
         assert!(names_package("the patched wheel for six==1.16.0 is", "six"));
@@ -635,6 +748,64 @@ mod tests {
             "@types/node@20.0.0 is missing",
             "@types/node"
         ));
+    }
+
+    #[tokio::test]
+    async fn cargo_conflict_only_explains_its_crate_and_version() {
+        use socket_patch_core::patch::redirect::{DepOverride, CARGO_CONFIG_CONFLICT};
+        let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "cargo",
+            "basePurl": "pkg:cargo/config@1.0.0",
+            "uuid": "u1",
+            "artifact": { "path": ".socket/vendor/cargo/u1/config" },
+            "wiring": [],
+        }))
+        .unwrap();
+        let dep = DepOverride {
+            ecosystem: "cargo".into(),
+            name: "config".into(),
+            namespace: None,
+            version: "1.0.0".into(),
+            token: String::new(),
+            patch_uuid: "u1".into(),
+            artifact_url: String::new(),
+            npm_registry_url: None,
+            registry_override: None,
+            integrity: Default::default(),
+        };
+        let conflict = |p: &str| RewriteWarning {
+            code: CARGO_CONFIG_CONFLICT.into(),
+            detail: format!("{p}: .cargo/config.toml conflicts with the requested index"),
+        };
+        let mut warnings = vec![conflict("aaa@1.0.0"), conflict("config@1.0.1")];
+        let root = std::path::Path::new(".");
+        assert_eq!(
+            explain(root, &entry, Some(&dep), &warnings).await.0,
+            NOT_PINNED
+        );
+        let own = conflict("config@1.0.0");
+        warnings.push(own.clone());
+        assert_eq!(
+            explain(root, &entry, Some(&dep), &warnings).await.1,
+            vec![own]
+        );
+
+        let folded = DepOverride {
+            name: "cfg_if".into(),
+            ..dep
+        };
+        let own = conflict("cfg-if@1.0.0");
+        let warnings = [
+            RewriteWarning {
+                code: "redirect_other".into(),
+                detail: "Some other package".into(),
+            },
+            own.clone(),
+        ];
+        assert_eq!(
+            explain(root, &entry, Some(&folded), &warnings).await.1,
+            vec![own]
+        );
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::common::read_package_json;
 use super::vlt_bundled::{installed_purl, is_package_name, real_package_dirs};
 
 /// A bundled copy found in the installed tree.
@@ -83,8 +84,14 @@ fn bundled_copies_sync(root: &Path) -> BTreeMap<String, BundledCopy> {
                 continue;
             }
             let nested = format!("{package}/node_modules");
+            // Only a package with its own node_modules can contain a
+            // bundled copy. Most packages in a hoisted tree have none.
+            if !is_real_dir(root, &nested) {
+                continue;
+            }
+            // A deeper package can bundle even if this manifest is missing.
             pending.push(nested.clone());
-            let Some(manifest) = read_manifest(root, &package) else {
+            let Some(manifest) = read_package_json(&root.join(&package)) else {
                 continue;
             };
             let names = bundled_names(&manifest);
@@ -97,6 +104,7 @@ fn bundled_copies_sync(root: &Path) -> BTreeMap<String, BundledCopy> {
             ) else {
                 continue;
             };
+            // Recheck before descending after reading the manifest.
             if !is_real_dir(root, &nested) {
                 continue;
             }
@@ -135,7 +143,7 @@ fn bundle_closure(root: &Path, nested: &str, names: Vec<String>) -> BTreeSet<Str
         if found.contains(&dir) || !scope_ok || !is_real_dir(root, &dir) {
             continue;
         }
-        if let Some(manifest) = read_manifest(root, &dir) {
+        if let Some(manifest) = read_package_json(&root.join(&dir)) {
             queue.extend(dependency_names(&manifest));
         }
         found.insert(dir);
@@ -238,12 +246,6 @@ fn dependency_names(manifest: &Value) -> Vec<String> {
         .collect()
 }
 
-fn read_manifest(root: &Path, dir: &str) -> Option<Value> {
-    let text =
-        crate::utils::fs::read_regular_to_string_sync(&root.join(dir).join("package.json")).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
 /// Whether root-relative `rel` is a directory and not a symlink (a link
 /// may point outside the project, and yarn never links a bundled copy).
 fn is_real_dir(root: &Path, rel: &str) -> bool {
@@ -273,6 +275,42 @@ mod tests {
     }
 
     const LEFT_PAD: &str = r#"{"name":"left-pad","version":"1.3.0"}"#;
+
+    #[tokio::test]
+    async fn a_missing_manifest_does_not_hide_deeper_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = "node_modules/outer/node_modules/@scope/bund";
+        let copy = format!("{parent}/node_modules/left-pad");
+        package(
+            tmp.path(),
+            parent,
+            r#"{"name":"@scope/bund","version":"1.0.0","bundleDependencies":["left-pad"]}"#,
+        );
+        package(tmp.path(), &copy, LEFT_PAD);
+        assert_eq!(
+            locations(tmp.path()).await,
+            [("pkg:npm/left-pad@1.3.0".to_string(), copy)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_node_modules_is_not_a_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        package(
+            &root,
+            "node_modules/bund",
+            r#"{"name":"bund","version":"1.0.0","bundleDependencies":["left-pad"]}"#,
+        );
+        package(tmp.path(), "outside/left-pad", LEFT_PAD);
+        std::os::unix::fs::symlink(
+            tmp.path().join("outside"),
+            root.join("node_modules/bund/node_modules"),
+        )
+        .unwrap();
+        assert!(locations(&root).await.is_empty());
+    }
 
     /// A bundled package's peer is packed beside it (npm 7+), so it is part
     /// of the bundle; a sibling the parent merely depends on is not.
@@ -351,5 +389,51 @@ mod tests {
                 "packages/app/node_modules/bund/node_modules/left-pad".to_string()
             )]
         );
+    }
+
+    /// node, npm and yarn read a `package.json` that opens with a BOM, so a
+    /// bundle is found whether or not a manifest in it has one: the
+    /// bundling package's (where the bundle is named), a bundled package's
+    /// (where its own dependencies are), or a copy's (where its purl is).
+    #[tokio::test]
+    async fn a_bom_manifest_bundles_like_its_plain_twin() {
+        const BOM: &str = "\u{feff}";
+        let bund = r#"{"name":"bund","version":"1.0.0","bundleDependencies":["plugin"]}"#;
+        let plugin = r#"{"name":"plugin","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"}}"#;
+        let mut found = Vec::new();
+        for (what, bund_bom, plugin_bom, copy_bom) in [
+            ("no BOM", "", "", ""),
+            ("a BOM in the bundling package's manifest", BOM, "", ""),
+            ("a BOM in the bundled package's manifest", "", BOM, ""),
+            ("a BOM in its dependency's manifest", "", "", BOM),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            package(root, "node_modules/bund", &format!("{bund_bom}{bund}"));
+            package(
+                root,
+                "node_modules/bund/node_modules/plugin",
+                &format!("{plugin_bom}{plugin}"),
+            );
+            package(
+                root,
+                "node_modules/bund/node_modules/left-pad",
+                &format!("{copy_bom}{LEFT_PAD}"),
+            );
+            found.push((what, locations(root).await));
+        }
+        let want = [
+            (
+                "pkg:npm/left-pad@1.3.0".to_string(),
+                "node_modules/bund/node_modules/left-pad".to_string(),
+            ),
+            (
+                "pkg:npm/plugin@1.0.0".to_string(),
+                "node_modules/bund/node_modules/plugin".to_string(),
+            ),
+        ];
+        for (what, copies) in &found {
+            assert_eq!(copies.as_slice(), want.as_slice(), "{what}: {found:#?}");
+        }
     }
 }

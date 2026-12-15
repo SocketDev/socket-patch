@@ -119,6 +119,9 @@ impl RubyCrawler {
         )
         .await;
         let mut paths = discovery.stores.clone();
+        // Not the project's, and listed all the same: see
+        // [`BundleStoreDiscovery::shadowed_env_stores`].
+        paths.extend(discovery.shadowed_env_stores.iter().cloned());
 
         // Historic early-return, kept ONLY for the implicit project-local
         // `vendor/bundle` probe: a deployment-style install is the
@@ -397,7 +400,9 @@ impl RubyCrawler {
     /// 2. `$BUNDLE_PATH` — bundler's explicit install root (a relative
     ///    value resolves against the project root, matching
     ///    `Bundler.bundle_path`; a leading `~` expands against home).
-    ///    Trusted as-is: it is the user's own environment.
+    ///    Trusted as-is: it is the user's own environment. Not a root
+    ///    when root 1 is set and names another directory: the app config
+    ///    shadows it (#2531).
     /// 3. `<cwd>/bundle` when it holds `bundler/setup.rb` — the tree
     ///    `bundle install --standalone` writes and the app loads through
     ///    that script. Bundler 2 also recorded it as `BUNDLE_PATH:
@@ -510,6 +515,9 @@ impl RubyCrawler {
         let mut roots: Vec<PathBuf> = Vec::new();
         let mut skipped_config_path = None;
         let mut skipped_config_root = None;
+        // The install root the app config's `path` names, refused or not.
+        let mut config_root: Option<PathBuf> = None;
+        let mut shadowed_env_root = None;
         if has_manifest {
             if let Some(value) =
                 Self::app_config_bundle_path(cwd, app_config_env, ignore_config, home).await
@@ -521,7 +529,10 @@ impl RubyCrawler {
                         .and_then(|moved| resolve_config_bundle_path(&containment, moved, home)),
                 };
                 match contained {
-                    Some(root) => roots.push(root),
+                    Some(root) => {
+                        config_root = Some(root.clone());
+                        roots.push(root);
+                    }
                     // Refused by the containment guard. Recorded — not
                     // printed: the crawler has no --silent/--json context,
                     // so the CLI surfaces it (see
@@ -531,12 +542,37 @@ impl RubyCrawler {
                     None => {
                         skipped_config_root =
                             Some(resolve_bundle_path(cwd, Path::new(&value), home));
+                        config_root = skipped_config_root.clone();
                         skipped_config_path = Some(value);
                     }
                 }
             }
-            if let Some(v) = bundle_path_env.filter(|v| !v.is_empty() && !uses_system_gems) {
-                roots.push(resolve_bundle_path(cwd, Path::new(v), home));
+            // An app config `path` shadows the env `BUNDLE_PATH`: Bundler
+            // reads the local tier first, in every release, and the gem
+            // home the environment names is then one this project never
+            // loads (a Docker image's `ENV BUNDLE_PATH=/gems` under
+            // `bundle config set --local path vendor/bundle`). As a store
+            // its upstream copy fails `vex` and the hosted stale-install
+            // check for good, and agent `apply` writes a home that only
+            // other projects load (#2531). It is kept apart instead, as a
+            // home the project does not use.
+            //
+            // Only a `path` shadows it here. A local `path.system` or
+            // `disable_shared_gems` alone also does on Bundler 2.1 and
+            // later, but not before, and a root dropped by mistake is a
+            // copy Bundler loads that nothing patches or judges.
+            //
+            // An env value naming the config's own root is that root: it
+            // is how the user vouches for a config path the containment
+            // guard refused ([`config_path_ignored_warning`]).
+            if let Some(root) = bundle_path_env
+                .filter(|v| !v.is_empty() && !uses_system_gems)
+                .map(|v| resolve_bundle_path(cwd, Path::new(v), home))
+            {
+                match &config_root {
+                    Some(config) if !is_same_root(config, &root) => shadowed_env_root = Some(root),
+                    _ => roots.push(root),
+                }
             }
             let standalone_root = cwd.join("bundle");
             if is_file(&standalone_root.join("bundler").join("setup.rb")).await {
@@ -609,8 +645,17 @@ impl RubyCrawler {
                 }
             }
         }
+        let mut shadowed_env_stores = Vec::new();
+        if let Some(root) = shadowed_env_root {
+            for gems_dir in Self::bundle_root_gems_dirs(&root).await {
+                if seen.insert(gems_dir.clone()) {
+                    shadowed_env_stores.push(gems_dir);
+                }
+            }
+        }
         BundleStoreDiscovery {
             stores,
+            shadowed_env_stores,
             default_root_has_stores,
             skipped_config_path,
             skipped_config_root,
@@ -833,7 +878,10 @@ impl RubyCrawler {
         )
     }
 
-    /// The `gem env` homes Bundler never loads this project's gems from.
+    /// The gem homes Bundler never loads this project's gems from: an env
+    /// `BUNDLE_PATH` home the app config's `path` shadows
+    /// ([`BundleStoreDiscovery::shadowed_env_stores`], #2531), and the
+    /// `gem env` homes of a project with a path of its own.
     /// [`Self::get_gem_paths`] keeps them for default gems, but under an
     /// explicit or deployment `path` Bundler fetches every other gem into
     /// that path, so a copy there that is neither a default gem
@@ -849,14 +897,20 @@ impl RubyCrawler {
             return Vec::new();
         }
         let discovery = Self::discover_bundle_stores(&options.cwd).await;
+        let mut unused = discovery.shadowed_env_stores.clone();
         if Self::bundler_uses_system_gems(&options.cwd, &discovery).await {
-            return Vec::new();
+            return unused;
         }
-        Self::gem_env_gems_dirs(ProbeRunner::project(&options.cwd))
-            .await
-            .into_iter()
-            .filter(|home| !discovery.stores.contains(home))
-            .collect()
+        unused.extend(
+            Self::gem_env_gems_dirs(ProbeRunner::project(&options.cwd))
+                .await
+                .into_iter()
+                .filter(|home| {
+                    !discovery.stores.contains(home)
+                        && !discovery.shadowed_env_stores.contains(home)
+                }),
+        );
+        unused
     }
 
     /// Whether `bundle install` installs into, and loads from, the system
@@ -1205,6 +1259,27 @@ pub(crate) fn is_platform_dir_of(dir_name: &str, name: &str, version: &str) -> b
         .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+/// The platform builds of the gem `purl` among `names` (the entry names of
+/// a gem home's `gems/` dir), each named `<name>-<version>-<platform>`, in
+/// name order.
+fn platform_builds_among(names: &[String], purl: &str) -> Vec<crate::formats::gem::GemBuild> {
+    let Some((ecosystem, name, version)) = crate::utils::purl::purl_parts(purl) else {
+        return Vec::new();
+    };
+    if ecosystem != "gem" || !path_safety::is_safe_name_version(&name, &version) {
+        return Vec::new();
+    }
+    let mut builds: Vec<crate::formats::gem::GemBuild> = names
+        .iter()
+        .filter(|leaf| path_safety::is_safe_single_segment(leaf))
+        .filter(|leaf| is_platform_dir_of(leaf, &name, &version))
+        .filter_map(|leaf| crate::formats::gem::GemBuild::of_leaf(purl, leaf))
+        .collect();
+    builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
+    builds.dedup();
+    builds
+}
+
 impl Default for RubyCrawler {
     fn default() -> Self {
         Self::new()
@@ -1232,6 +1307,39 @@ impl RubyCrawler {
                     }
                     let dir = gem_path.join(leaf);
                     verify_gem_at_path_sync(&dir).then_some(dir)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The precompiled platform builds of each gem of `purls` installed in
+    /// `gem_path` (`<gem_path>/<name>-<version>-<platform>`, each an
+    /// installed-looking gem dir), in name order: element `i` answers
+    /// `purls[i]`. The ruby-platform dir (`<name>-<version>`) is never one
+    /// of them.
+    ///
+    /// For a lock that names a gem as its ruby-platform gem alone: Bundler
+    /// still installs, and loads, the precompiled gem of the machine's
+    /// platform for such an entry, under a name the lock never states, so
+    /// only the gem home says which builds those are.
+    pub async fn find_platform_builds(
+        &self,
+        gem_path: &Path,
+        purls: &[String],
+    ) -> Vec<Vec<crate::formats::gem::GemBuild>> {
+        let gem_path = gem_path.to_path_buf();
+        let purls = purls.to_vec();
+        run_blocking(move || {
+            let mut names: Option<Vec<String>> = None;
+            purls
+                .iter()
+                .map(|purl| {
+                    let listed = super::listing::names_memoized(&gem_path, &mut names);
+                    platform_builds_among(&listed, purl)
+                        .into_iter()
+                        .filter(|build| verify_gem_at_path_sync(&gem_path.join(&build.leaf)))
+                        .collect()
                 })
                 .collect()
         })
@@ -1724,8 +1832,18 @@ pub struct BundleStoreDiscovery {
     /// order (local config > env > standalone `bundle/` > default
     /// `vendor/bundle`). Copies found
     /// under these are the PRIMARY class in apply's multi-copy fan-out;
-    /// paths outside them are `gem env` fallback-home copies.
+    /// paths outside them are copies in a `gem env` fallback home or in
+    /// one of `shadowed_env_stores`.
     pub stores: Vec<PathBuf>,
+    /// The `gems/` stores under an env `BUNDLE_PATH` that the app config's
+    /// `path` shadows (#2531), less any that is also one of `stores`.
+    /// Bundler never loads the project's gems from them, so they are
+    /// treated like the `gem env` homes of a project with an explicit
+    /// path: [`RubyCrawler::get_gem_paths`] still lists them, for
+    /// `rollback` to restore a copy an earlier release patched there, and
+    /// [`RubyCrawler::bundler_unused_system_gem_homes`] names them as
+    /// homes `apply` does not write and the verifiers do not judge.
+    pub shadowed_env_stores: Vec<PathBuf>,
     /// Whether any store sits under the implicit project-local
     /// `vendor/bundle` root — which keeps its historic
     /// [`RubyCrawler::get_gem_paths`] early-return (a deployment install
@@ -1764,8 +1882,8 @@ pub fn config_path_ignored_warning(value: &str) -> (&'static str, String) {
         format!(
             "bundler app config BUNDLE_PATH \"{value}\" resolves outside the project \
              root; ignoring it as an install root (a committed .bundle/config is \
-             untrusted input — set BUNDLE_PATH in the environment to use an \
-             out-of-tree bundle path)"
+             untrusted input — set BUNDLE_PATH in the environment to the same \
+             path to use an out-of-tree bundle path)"
         ),
     )
 }
@@ -2472,6 +2590,85 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
     }
 }
 
+/// Whether Bundler certainly installs and loads the ruby-platform gem of
+/// each gem of `names` in the project at `root`, never a precompiled
+/// platform gem. Element `i` answers `names[i]`. Two things say so:
+///
+/// * Bundler's `force_ruby_platform` setting, read in `Bundler::Settings`
+///   priority (the app config file, then `BUNDLE_FORCE_RUBY_PLATFORM`,
+///   then the global config file; the first tier that sets it decides).
+///   It holds for every gem.
+/// * The gem's own declaration: every manifest the project holds
+///   (`Gemfile`, `gems.rb`) declares it once, unconditionally, with
+///   `force_ruby_platform: true`
+///   ([`forces_ruby_platform`](crate::formats::gem::declarations::forces_ruby_platform)).
+///
+/// The answer is for a caller that leaves a platform copy unjudged, so it
+/// is `true` only where that is certain: a manifest that merely mentions
+/// the option, sets it conditionally, or cannot be read says nothing, and
+/// the caller then judges the platform copy as well as the ruby one.
+pub async fn gems_forced_to_ruby_platform(root: &Path, names: &[String]) -> Vec<bool> {
+    gems_forced_to_ruby_platform_with_env(
+        root,
+        names,
+        bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
+        bundle_env("BUNDLE_APP_CONFIG").as_deref(),
+        bundler_ignores_config(),
+        ambient_bundler_global_config_file(root).as_deref(),
+    )
+    .await
+}
+
+/// [`gems_forced_to_ruby_platform`] with the environment passed explicitly
+/// (hermetic tests).
+pub async fn gems_forced_to_ruby_platform_with_env(
+    root: &Path,
+    names: &[String],
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> Vec<bool> {
+    const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
+    let in_file = |text: Option<String>| text.and_then(|text| bundle_config_setting(&text, KEY));
+    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
+        .or_else(|| {
+            setting_env
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        })
+        .or(in_file(
+            read_global_config(global_config, ignore_config).await,
+        ));
+    if setting.as_deref().is_some_and(bundler_truthy) {
+        return vec![true; names.len()];
+    }
+    // The manifests the project holds. Which one Bundler loads depends on
+    // the Bundler that runs, so each must say it; one that is there and
+    // cannot be read as text says nothing for any gem.
+    let mut manifests: Vec<Option<String>> = Vec::new();
+    for manifest in ["Gemfile", "gems.rb"] {
+        let path = root.join(manifest);
+        // Guarded: a FIFO or device squatting the path must not block.
+        match crate::utils::fs::read_regular_to_string(&path).await {
+            Ok(text) => manifests.push(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => manifests.push(None),
+        }
+    }
+    names
+        .iter()
+        .map(|name| {
+            !manifests.is_empty()
+                && manifests.iter().all(|text| {
+                    text.as_deref().is_some_and(|text| {
+                        crate::formats::gem::declarations::forces_ruby_platform(text, name)
+                    })
+                })
+        })
+        .collect()
+}
+
 /// Bundler's app cache dir for `root` — where `bundle cache` writes and
 /// `bundle install` installs from in preference to fetching
 /// (`Bundler.app_cache`: `<root>/<cache_path>`, default `vendor/cache`).
@@ -2550,6 +2747,19 @@ fn resolve_bundle_path(root: &Path, value: &Path, home: Option<&Path>) -> PathBu
         root.join(expanded)
     };
     normalize_lexically(&resolved).unwrap_or(resolved)
+}
+
+/// Whether two resolved install roots are one directory: equal once made
+/// absolute and lexically normalized (under a relative `--cwd` a config
+/// value's `..` stays in front of the root, and a `path` of `.` resolves
+/// to the empty path), or the same directory on disk behind a link.
+fn is_same_root(a: &Path, b: &Path) -> bool {
+    use crate::utils::relpath::absolute_lexically;
+    absolute_lexically(a) == absolute_lexically(b)
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// Resolve a CONFIG-sourced `BUNDLE_PATH` value (bundler's app config file
@@ -3940,9 +4150,226 @@ mod tests {
         .await;
         assert_eq!(
             paths,
-            vec![flats[0].clone(), flats[1].clone(), default_flat],
-            "stores must come back config-first, env second, default last (bundler precedence); got {paths:?}"
+            vec![flats[0].clone(), default_flat.clone()],
+            "the config store comes first and the default last, and the env root the config shadows is no store; got {paths:?}"
         );
+
+        // With no path in the app config the env root is Bundler's, and
+        // comes before the default.
+        tokio::fs::write(dir.path().join(".bundle").join("config"), "---\n")
+            .await
+            .unwrap();
+        let paths = RubyCrawler::get_vendor_bundle_paths_with_env(
+            dir.path(),
+            Some(env_root.as_os_str()),
+            None,
+        )
+        .await;
+        assert_eq!(paths, vec![flats[1].clone(), default_flat]);
+    }
+
+    /// A project dir with a Gemfile and an app config of `config`, and a
+    /// gem home outside it (what a Docker image's `ENV BUNDLE_PATH=/gems`
+    /// names) holding `rack-3.1.8`. Returns the project, the outside root
+    /// and its `gems/` store.
+    fn project_beside_env_gem_home(dir: &Path, config: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = dir.join("proj");
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        std::fs::write(root.join("Gemfile"), "gem \"rack\"\n").unwrap();
+        std::fs::write(root.join(".bundle").join("config"), config).unwrap();
+        let env_root = dir.join("gems");
+        let env_store = env_root.join("ruby").join("3.3.0").join("gems");
+        std::fs::create_dir_all(env_store.join("rack-3.1.8").join("lib")).unwrap();
+        (root, env_root, env_store)
+    }
+
+    /// #2531: the app config's `path` outranks the environment's
+    /// `BUNDLE_PATH` (`Settings#path` stops at the first tier that sets
+    /// one), so Bundler never reads the environment's gem home for this
+    /// project. It is no store of the project: not judged, not written.
+    #[tokio::test]
+    async fn app_config_path_shadows_the_env_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, env_root, env_store) =
+            project_beside_env_gem_home(dir.path(), "---\nBUNDLE_PATH: \"vendor/bundle\"\n");
+        let local_store = root
+            .join("vendor")
+            .join("bundle")
+            .join("ruby")
+            .join("3.3.0")
+            .join("gems");
+        std::fs::create_dir_all(local_store.join("rack-3.1.8").join("lib")).unwrap();
+
+        let discovery = RubyCrawler::discover_bundle_stores_with_env(
+            &root,
+            Some(env_root.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(discovery.stores, vec![local_store.clone()]);
+        assert_eq!(discovery.shadowed_env_stores, vec![env_store.clone()]);
+
+        // The lookup still lists the shadowed home, last, so `rollback`
+        // can restore a copy an earlier release patched there.
+        let options = CrawlerOptions {
+            cwd: root.clone(),
+            global: false,
+            global_prefix: None,
+        };
+        let paths = RubyCrawler::gem_paths_and_discovery(
+            &options,
+            None,
+            Some(env_root.as_os_str()),
+            &BundlerEnvPathFlags::default(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .0;
+        assert_eq!(paths[..2], [local_store.clone(), env_store.clone()]);
+
+        // `BUNDLE_IGNORE_CONFIG` takes the app config out of Bundler's
+        // tiers, so the environment decides again.
+        let ignoring = RubyCrawler::discover_bundle_stores_impl(
+            &root,
+            None,
+            Some(env_root.as_os_str()),
+            &BundlerEnvPathFlags::default(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(ignoring.stores, vec![env_store, local_store]);
+        assert!(ignoring.shadowed_env_stores.is_empty());
+    }
+
+    /// #2531: only an app-config `path` that names a root shadows the env
+    /// `BUNDLE_PATH`. A config with a `path.system` or
+    /// `disable_shared_gems` that keeps Bundler off the system gems leaves
+    /// the env root a store: Bundler 2.0 and older read the environment's
+    /// path past such a config, and a store dropped by mistake is a loaded
+    /// copy nothing patches or judges. An empty `path` names no root, and
+    /// the discovery reads it as unset, as it did before.
+    #[tokio::test]
+    async fn app_config_without_a_path_leaves_the_env_bundle_path_a_store() {
+        for config in [
+            "---\nBUNDLE_JOBS: \"4\"\n",
+            "---\nBUNDLE_PATH: \"\"\n",
+            "---\nBUNDLE_PATH__SYSTEM: \"false\"\n",
+            "---\nBUNDLE_DISABLE_SHARED_GEMS: \"true\"\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, env_root, env_store) = project_beside_env_gem_home(dir.path(), config);
+            let discovery = RubyCrawler::discover_bundle_stores_with_env(
+                &root,
+                Some(env_root.as_os_str()),
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(discovery.stores, vec![env_store], "{config:?}");
+            assert!(discovery.shadowed_env_stores.is_empty(), "{config:?}");
+        }
+    }
+
+    /// An env `BUNDLE_PATH` that names the app config's own root is that
+    /// root, however each is spelled: under a relative `--cwd` the
+    /// config's `..` stays in front of it, and either may go through a
+    /// link.
+    #[test]
+    #[serial_test::serial]
+    fn same_root_is_told_across_spellings() {
+        let cwd = std::env::current_dir().unwrap();
+        let parent = cwd.parent().unwrap();
+        // A config `path` of `.` under `--cwd .` resolves to the empty
+        // path.
+        assert!(is_same_root(Path::new(""), &cwd));
+        assert!(!is_same_root(Path::new(""), parent));
+        assert!(is_same_root(
+            Path::new("../shared-gems"),
+            &parent.join("shared-gems")
+        ));
+        assert!(!is_same_root(
+            Path::new("../shared-gems"),
+            &parent.join("other-gems")
+        ));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            std::fs::create_dir(&real).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(is_same_root(&real, &link));
+        }
+    }
+
+    /// #2531: an app-config `path` the containment guard refuses (it
+    /// resolves outside the project) still shadows the env `BUNDLE_PATH`:
+    /// Bundler installs into the config's path. The refused root stays a
+    /// read-only one for the verifiers, and the env home is neither.
+    #[tokio::test]
+    async fn refused_app_config_path_still_shadows_the_env_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        let outside_store = outside.join("ruby").join("3.3.0").join("gems");
+        std::fs::create_dir_all(outside_store.join("rack-3.1.8").join("lib")).unwrap();
+        let (root, env_root, env_store) = project_beside_env_gem_home(
+            dir.path(),
+            &format!("---\nBUNDLE_PATH: \"{}\"\n", outside.display()),
+        );
+
+        let discovery = RubyCrawler::discover_bundle_stores_with_env(
+            &root,
+            Some(env_root.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(discovery.stores.is_empty(), "{:?}", discovery.stores);
+        assert_eq!(discovery.shadowed_env_stores, vec![env_store]);
+        assert_eq!(discovery.skipped_config_root, Some(outside.clone()));
+
+        // An env `BUNDLE_PATH` naming the refused root is the user vouching
+        // for it (the remedy the refusal's warning names): a store again.
+        let vouched = RubyCrawler::discover_bundle_stores_with_env(
+            &root,
+            Some(outside.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(vouched.stores, vec![outside_store.clone()]);
+        assert!(vouched.shadowed_env_stores.is_empty());
+
+        let crawler = RubyCrawler::new();
+        let options = CrawlerOptions {
+            cwd: root.clone(),
+            global: false,
+            global_prefix: None,
+        };
+        let verified = crawler
+            .verification_only_gem_paths_with_env(
+                &options,
+                None,
+                Some(env_root.as_os_str()),
+                None,
+                None,
+                None,
+                false,
+            )
+            .await;
+        assert_eq!(verified, vec![outside_store]);
     }
 
     // ── `bundle install --standalone` root (#796) ─────
@@ -6317,6 +6744,113 @@ mod tests {
                 "{home_rel}"
             );
         }
+    }
+
+    /// `force_ruby_platform`, by tier and by declaration: the app config
+    /// decides before the environment, the environment before the global
+    /// config, a falsy value at a higher tier shadows a truthy one below.
+    /// A manifest counts for the gem it declares with the option, never
+    /// for a mention of the word, and only when every manifest says so.
+    #[tokio::test]
+    async fn force_ruby_platform_is_read_by_tier_and_by_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        let global = tmp.path().join("global-config");
+        let names = ["nokogiri".to_string(), "rack".to_string()];
+        let forced = |env: Option<&'static str>, global: Option<PathBuf>| {
+            let (root, names) = (root.clone(), names.clone());
+            async move {
+                gems_forced_to_ruby_platform_with_env(
+                    &root,
+                    &names,
+                    env.map(OsStr::new),
+                    None,
+                    false,
+                    global.as_deref(),
+                )
+                .await
+            }
+        };
+        let (all, none) = (vec![true, true], vec![false, false]);
+        assert_eq!(forced(None, None).await, none);
+        assert_eq!(forced(Some("true"), None).await, all);
+        assert_eq!(forced(Some("false"), None).await, none);
+        assert_eq!(forced(Some(""), None).await, none);
+
+        std::fs::write(&global, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert_eq!(forced(None, Some(global.clone())).await, all);
+        assert_eq!(forced(Some("false"), Some(global.clone())).await, none);
+
+        let app = root.join(".bundle").join("config");
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"false\"\n").unwrap();
+        assert_eq!(forced(Some("true"), Some(global.clone())).await, none);
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert_eq!(forced(Some("false"), None).await, all);
+        std::fs::remove_file(&app).unwrap();
+
+        // The gem's own declaration, for that gem alone.
+        let gemfile = root.join("Gemfile");
+        let declared = "gem \"nokogiri\", force_ruby_platform: true\ngem \"rack\"\n";
+        std::fs::write(&gemfile, declared).unwrap();
+        assert_eq!(forced(None, None).await, [true, false]);
+        // A mention of the word is no setting.
+        std::fs::write(&gemfile, "# force_ruby_platform\ngem \"nokogiri\"\n").unwrap();
+        assert_eq!(forced(None, None).await, none);
+        // Both manifests must say it, and an unreadable one says nothing.
+        std::fs::write(&gemfile, declared).unwrap();
+        std::fs::write(root.join("gems.rb"), "gem \"nokogiri\"\n").unwrap();
+        assert_eq!(forced(None, None).await, none);
+        std::fs::write(root.join("gems.rb"), declared).unwrap();
+        assert_eq!(forced(None, None).await, [true, false]);
+        std::fs::write(root.join("gems.rb"), [0xff, 0xfe]).unwrap();
+        assert_eq!(forced(None, None).await, none);
+    }
+
+    /// #2619: the platform builds of a gem version a gem home holds. Never
+    /// the ruby-platform gem, another version, another gem whose name
+    /// starts the same way, or a dir that is no installed gem.
+    #[tokio::test]
+    async fn platform_builds_are_listed_by_gem_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gems = tmp.path().join("gems");
+        for (dir, installed) in [
+            ("foo-1.0", true),
+            ("foo-1.0-x86_64-linux-gnu", true),
+            ("foo-1.0-arm64-darwin", true),
+            ("foo-1.0-java", false),
+            ("foo-1.0-2.0", true),
+            ("foo-1.1-x86_64-linux-gnu", true),
+            ("foobar-1.0-x86_64-linux-gnu", true),
+        ] {
+            let dir = gems.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if installed {
+                std::fs::create_dir(dir.join("lib")).unwrap();
+            }
+        }
+        let purls = [
+            "pkg:gem/foo@1.0".to_string(),
+            "pkg:gem/foo@1.0?platform=ruby".to_string(),
+            "pkg:gem/bar@1.0".to_string(),
+            "pkg:npm/foo@1.0".to_string(),
+        ];
+        let leaves = |found: &[Vec<crate::formats::gem::GemBuild>]| -> Vec<Vec<String>> {
+            found
+                .iter()
+                .map(|builds| builds.iter().map(|b| b.leaf.clone()).collect())
+                .collect()
+        };
+        let found = RubyCrawler::new().find_platform_builds(&gems, &purls).await;
+        let both = vec![
+            "foo-1.0-arm64-darwin".to_string(),
+            "foo-1.0-x86_64-linux-gnu".to_string(),
+        ];
+        assert_eq!(
+            leaves(&found),
+            [both.clone(), both.clone(), Vec::new(), Vec::new()]
+        );
+        assert_eq!(found[0][0].platform.as_deref(), Some("arm64-darwin"));
     }
 
     /// A dir that merely starts with `<name>-<version>-` is not a platform

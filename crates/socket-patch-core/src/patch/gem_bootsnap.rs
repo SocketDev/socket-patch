@@ -548,7 +548,11 @@ mod tests {
     async fn finds_the_cache_under_bootsnap_cache_dir_and_the_old_layout() {
         let tmp = tempfile::tempdir().unwrap();
         let default = project(tmp.path(), Some(&lock(Some("1.4.9"))));
-        let old_layout = tmp.path().join("tmp/cache/bootsnap-load-path-cache");
+        let old_layout = tmp
+            .path()
+            .join("tmp")
+            .join("cache")
+            .join("bootsnap-load-path-cache");
         std::fs::write(&old_layout, b"stale").unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let moved = elsewhere.path().join("bootsnap").join("load-path-cache");

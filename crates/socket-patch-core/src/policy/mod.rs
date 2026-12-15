@@ -24,6 +24,7 @@ use crate::api::ranking::max_severity_order;
 use crate::api::types::PatchSearchResult;
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::crawlers::Ecosystem;
+use crate::utils::purl::fold_cargo_name;
 use crate::utils::purl_key::PurlKey;
 
 use self::filter::SelectionFilter;
@@ -860,7 +861,8 @@ impl Offers {
 /// case-insensitively (PyPI, NuGet and Composer names are case-insensitive;
 /// npm forbids uppercase). PyPI names compare by their PEP 503 canonical
 /// form, so `typing_extensions` and `typing.extensions` name the project
-/// whose purl is `pkg:pypi/typing-extensions`.
+/// whose purl is `pkg:pypi/typing-extensions`. Cargo names compare the
+/// way crates.io folds them, so `lazy_static` names `pkg:cargo/lazy-static`.
 pub fn package_spec_matches(spec: &str, purl: &str) -> bool {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -905,6 +907,10 @@ pub fn package_spec_matches(spec: &str, purl: &str) -> bool {
     let spec = spec.to_lowercase();
     if eco == "pypi" {
         return name == canonicalize_pypi_name(&spec);
+    }
+    if eco == "cargo" {
+        // The purl's name is folded the crates.io way (`_` read as `-`).
+        return name == fold_cargo_name(&spec);
     }
     let spec = spec.replace(':', "/");
     name == spec || name.rsplit('/').next() == Some(spec.as_str())
