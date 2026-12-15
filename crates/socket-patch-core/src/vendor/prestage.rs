@@ -346,7 +346,7 @@ pub async fn settle() {
 
 /// The backends whose copy dirs get pre-staged siblings, and how deep
 /// below the uuid dir a copy dir can sit: cargo and gem copies are direct
-/// children (`<name>-<version>`); composer (`<vendor>/<name>@<version>`)
+/// children (`<name>-<version>`, with a separate sweep inside Cargo's optional `.pnpm`); composer (`<vendor>/<name>@<version>`)
 /// and golang (`<module path>@<version>`) copies end in an `@` leaf under
 /// any number of plain path levels.
 const PRESTAGED_ECOSYSTEMS: [(&str, bool); 4] = [
@@ -386,6 +386,12 @@ pub async fn sweep_stale(project_root: &Path) -> usize {
             }
             for uuid_dir in plain_subdirs(&vendor_dir.join(eco)) {
                 let depth = if nested { SWEEP_MAX_DEPTH } else { 1 };
+                if eco == "cargo" {
+                    let pnpm = uuid_dir.join(".pnpm");
+                    if std::fs::symlink_metadata(&pnpm).is_ok_and(|m| m.is_dir()) {
+                        removed += sweep_level(&pnpm, 1, &socket_dir);
+                    }
+                }
                 removed += sweep_level(&uuid_dir, depth, &socket_dir);
             }
         }
@@ -464,6 +470,7 @@ mod sweep_tests {
         let u = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let stale = [
             format!("cargo/{u}/foo-1.0.0.socket-prestage"),
+            format!("cargo/{u}/.pnpm/also-1.0.0.socket-prestage"),
             format!("gem/{u}/bar-2.0.0.socket-prestage"),
             format!("composer/{u}/psr/log@3.0.2.socket-prestage"),
             format!("golang/{u}/github.com/a/b@v1.0.0.socket-prestage"),
@@ -474,6 +481,7 @@ mod sweep_tests {
         }
         let kept = [
             format!("cargo/{u}/live-1.0.0/src/x.socket-prestage"),
+            format!("cargo/{u}/.pnpm/live-1.0.0/src/x.socket-prestage"),
             format!("cargo/{u}/live-1.0.0.socket-stage"),
             format!("composer/{u}/psr/cache@1.0.0/deep.socket-prestage"),
             format!("golang/{u}/github.com/a/c@v1.0.0"),
