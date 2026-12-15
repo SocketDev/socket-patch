@@ -4617,11 +4617,17 @@ impl ImporterManifest {
     /// Whether a workspace member's file is reached through a symlinked
     /// directory or is a link itself. Such a manifest is read but never
     /// written: the link's target may lie outside the project. The root's
-    /// is the file the override is written to already.
+    /// is the file the override is written to already. A level that cannot
+    /// be probed counts as linked: a writer fails closed.
     fn linked(&self, project_root: &Path) -> bool {
         self.importer != "."
-            && crate::utils::containment::linked_level(project_root, &project_root.join(self.rel()))
-                .is_some()
+            && !matches!(
+                crate::utils::containment::try_linked_level(
+                    project_root,
+                    &project_root.join(self.rel())
+                ),
+                Ok(None)
+            )
     }
 
     /// The dependency lines that install from a vendored npm tarball, in
