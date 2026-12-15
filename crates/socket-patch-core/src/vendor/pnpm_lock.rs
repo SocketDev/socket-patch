@@ -2222,14 +2222,14 @@ pub(super) fn lock_has_target_package<L: EditLines>(lines: &L, name: &str, versi
         .is_some_and(|bounds| block_headers(lines, bounds).any(|block| target(block.key)))
 }
 
-/// The same package blocks back both unindexed preflight checks.
+/// Package blocks for the unindexed dependent lookup.
 fn package_blocks(lines: &[String]) -> impl Iterator<Item = YamlBlock> + '_ {
     section_blocks(lines, section_bounds(lines, "packages"))
 }
 
 fn indexed_package_block(index: &LockIndex, key: &str) -> Option<(usize, usize)> {
     // The candidate index groups keys with and without a leading slash.
-    // Preflight needs the exact key, just like the unindexed scan.
+    // A dependent lookup needs the exact key, just like the unindexed scan.
     let lookup = key.strip_prefix('/').unwrap_or(key);
     let block = index
         .packages
@@ -2282,11 +2282,20 @@ fn check_rewritable_refs_with(
     index: Option<&LockIndex>,
 ) -> Result<(), String> {
     let reg_key = format!("{name}@{version}");
+    // Check the same registry entry the edit would move, in lock order.
+    // An exact key lookup would miss /name@version and name/version.
+    let registry = |key: &str| target_key(key, name, version) == Some(false);
     let target = match index {
-        Some(index) => indexed_package_block(index, &reg_key),
-        None => package_blocks(lines)
-            .find(|block| block.key == reg_key)
+        Some(index) => index
+            .packages
+            .candidates(name, version)
+            .find(|block| registry(&block.key))
             .map(|block| (block.header, block.end)),
+        None => section_bounds(lines, "packages").and_then(|bounds| {
+            block_headers(lines, bounds)
+                .find(|block| registry(block.key))
+                .map(|block| (block.header, block.end))
+        }),
     };
     if let Some((header, end)) = target {
         use crate::formats::pnpm::grammar::{pins_revision, Entry, REVISION_PIN};
@@ -5080,6 +5089,29 @@ mod tests {
     /// everything else must be byte-identical.
     const SPIKE_INTEGRITY: &str =
         "sha512-VR8nCbFxvOcFX5Rxku2psjaj0+xzKdzFkcuqZJSHf597bMVomG100t6+cJkMBFRLhyVdSVwufbCwVzlCzZkUwg==";
+
+    #[test]
+    fn revision_guard_checks_the_first_registry_key_the_edit_would_move() {
+        for key in ["pkg@1.0.0", "/pkg@1.0.0", "pkg/1.0.0", "/pkg/1.0.0"] {
+            let lines = split_lines(&format!(
+                "lockfileVersion: '9.0'\npackages:\n  '{key}':\n    resolution: {{integrity: sha512-X, revision: 3}}\n  pkg@1.0.0:\n    resolution: {{integrity: sha512-Y}}\n"
+            ));
+            let bounds = section_bounds(&lines, "packages").unwrap();
+            let (edited, rekeyed) = target_block(&lines, "packages", bounds, "pkg", "1.0.0")
+                .unwrap()
+                .unwrap();
+            assert_eq!(edited.key, key);
+            assert!(!rekeyed);
+            let index = LockIndex::build(&lines);
+            for mode in [None, Some(&index)] {
+                let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                assert!(
+                    result.is_err_and(|e| e.contains("revision-specific")),
+                    "{key}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn pnpm_registry_revision_refused_before_vendoring() {
