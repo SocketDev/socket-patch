@@ -31,11 +31,12 @@ use crate::crawlers::python_crawler::canonicalize_pypi_name;
 // flavor-routing probes ahead of the load are metadata-only, so these are
 // the first opens.
 use crate::patch::redirect::upstream::{
-    declared_lock_specifier, respell_lock_specifier, LockRequirementArray,
+    declared_lock_specifier, respell_lock_specifier, LockRequirementArray, UvRestoreSpec,
+    UV_REQUIREMENT_CHANGED,
 };
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::line_endings::terminator;
-use crate::utils::purl::purl_name_version;
+use crate::utils::purl::parse_pypi_purl;
 use crate::utils::python_lock::preserve_each_line_ending;
 use crate::utils::python_script::{
     find_ancestor_uv_config, refuse_uv_no_binary, refuse_uv_no_sources,
@@ -926,6 +927,25 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
         Err(e) => return RevertOutcome::failed(format!("cannot read uv.lock: {e}")),
     };
     let mut warnings: Vec<VendorWarning> = Vec::new();
+    let (name, version) = parse_pypi_purl(&entry.base_purl).unwrap_or_default();
+    let canon = canonicalize_pypi_name(&name);
+    // Older ledgers could pin a different release from the recorded registry unit.
+    let recorded_version = entry
+        .wiring
+        .iter()
+        .find(|r| r.kind == "uv_lock_package")
+        .and_then(|r| r.original.as_ref()?.as_str()?.parse::<DocumentMut>().ok())
+        .and_then(|doc| {
+            Some(
+                doc.get("package")?
+                    .as_array_of_tables()?
+                    .get(0)?
+                    .get("version")?
+                    .as_str()?
+                    .to_string(),
+            )
+        });
+    let mut restore = UvRestoreSpec::new(recorded_version.as_deref().unwrap_or(&version));
     let created_sources_table = entry
         .uv
         .as_ref()
@@ -1003,7 +1023,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
         // NOW, never the recorded one blindly (#840).
         let respelled = match (recorded, rec.key.as_deref()) {
             (Some(orig), Some(key)) => {
-                match respell_original(orig, &rec.kind, key, &pyproject_text) {
+                match respell_original(orig, &rec.kind, key, &pyproject_text, &mut restore) {
                     Ok(text) => Some(text),
                     Err(reason) => {
                         if let Some(w) = removed(rec) {
@@ -1211,10 +1231,13 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
     if !drift_kept {
         // A root element uv wrote through our source after vendoring (a
         // transitive package promoted by `uv add`, #1374) has no record.
-        let canon = purl_name_version(&entry.base_purl)
-            .map(|(name, _)| canonicalize_pypi_name(name))
-            .unwrap_or_default();
-        match respell_unrecorded_path_entries(&lock_text, &canon, &needle_lower, &pyproject_text) {
+        match respell_unrecorded_path_entries(
+            &lock_text,
+            &canon,
+            &needle_lower,
+            &pyproject_text,
+            &mut restore,
+        ) {
             Ok(t) => lock_text = t,
             Err(reason) => {
                 drift_kept = true;
@@ -1261,6 +1284,11 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             if let Some(why) = refusal {
                 return super::pypi_lock::unconfined(entry, file, &why);
             }
+        }
+    }
+    if !drift_kept {
+        if let Some(detail) = restore.warning {
+            warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
         }
     }
     if !dry_run && !drift_kept {
@@ -1310,6 +1338,7 @@ fn respell_original(
     kind: &str,
     canon: &str,
     pyproject_text: &str,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<String, String> {
     // (offset of the element list in `orig`, the array it mirrors).
     let (offset, array) = match kind {
@@ -1347,6 +1376,7 @@ fn respell_original(
             canon,
             specifier,
             marker,
+            restore,
         )? {
             out.replace_range(s..e, &with_specifier(element, spec.as_deref()));
         }
@@ -1385,6 +1415,7 @@ fn respell_unrecorded_path_entries(
     canon: &str,
     needle: &str,
     pyproject_text: &str,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<String, String> {
     let Some(unit) = find_unit_span(lock_text, unit_is_root) else {
         return Ok(lock_text.to_string());
@@ -1444,7 +1475,7 @@ fn respell_unrecorded_path_entries(
     for (span, array) in edits {
         let element = &lock_text[span.clone()];
         let marker = entry_value(element, "marker");
-        let spec = declared_lock_specifier(pyproject_text, array, canon, marker)?;
+        let spec = declared_lock_specifier(pyproject_text, array, canon, marker, restore)?;
         let inner = element.trim().trim_start_matches('{').trim_end_matches('}');
         let kept: Vec<&str> = split_top_level_commas(inner)
             .into_iter()
@@ -8288,6 +8319,28 @@ six = { path = ".socket/vendor/pypi/9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f/six-1.1
         let outcome = revert_uv(&entry, tmp.path(), false).await;
         let reverted = read_pair(tmp.path()).await;
         (outcome, (edited_py, wired_lock), reverted)
+    }
+
+    #[tokio::test]
+    async fn revert_never_writes_a_specifier_the_restored_pin_fails() {
+        for to in ["six==1.17.0", "six>=1.17", "six>=1.17,<2", "six!=1.16.*"] {
+            let (outcome, _, (py, lock)) = revert_after_declaration_edit(
+                DIRECT_REGISTRY_PYPROJECT,
+                DIRECT_REGISTRY_LOCK,
+                "six==1.16.0",
+                to,
+            )
+            .await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert_eq!(py, DIRECT_REGISTRY_PYPROJECT.replace("six==1.16.0", to));
+            assert_eq!(lock, DIRECT_REGISTRY_LOCK);
+            assert_eq!(outcome.warnings.len(), 1);
+            let warning = &outcome.warnings[0];
+            assert_eq!(warning.code, "upstream_uv_requirement_changed");
+            for part in [to, "six==1.16.0", "uv lock"] {
+                assert!(warning.detail.contains(part), "{warning:?}");
+            }
+        }
     }
 
     /// #840: `uv add "six>=1.15"` after vendoring. The revert must write the

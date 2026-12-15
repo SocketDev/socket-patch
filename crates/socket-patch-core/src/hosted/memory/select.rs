@@ -192,6 +192,11 @@ fn classify(
         return Some(Need::Text);
     }
     if !rel.contains('/') {
+        if rel == crate::utils::python_script::UV_TOML
+            && root_files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS)
+        {
+            return Some(Need::Text);
+        }
         if is_python_lock_name(rel) {
             return Some(Need::Text);
         }

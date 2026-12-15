@@ -2615,6 +2615,30 @@ fn rewrite_cargo_with(
         // when a healthy block is already wired in).
         let config_plan = plan_cargo_config(&cargo_config, cargo_config_key, &reg, index_url);
 
+        let proposed = config_plan
+            .as_ref()
+            .map_or(cargo_config.as_str(), |plan| plan.content.as_str());
+        let valid = crate::formats::text::strip_bom(proposed)
+            .parse::<toml_edit::DocumentMut>()
+            .ok()
+            .is_some_and(|doc| {
+                doc.get("registries")
+                    .and_then(|registries| registries.get(&reg))
+                    .and_then(|table| table.get("index"))
+                    .and_then(toml_edit::Item::as_str)
+                    == Some(index_url)
+            });
+        if !valid {
+            result.warnings.push(RewriteWarning {
+                code: "redirect_cargo_config_conflict".into(),
+                detail: format!(
+                    "{cargo_config_key} cannot define [registries.{reg}] as a separate table. Check the TOML and expand inline registries before retrying. Nothing rewritten for {}@{}",
+                    dep.name, dep.version
+                ),
+            });
+            continue;
+        }
+
         // In a Bazel workspace, a rules_rust hub that reads these files
         // and not the config would fail on the pin, and `bazel build` with
         // it ([`crate::bazel::cargo`]): nothing is written for the crate.
@@ -22784,6 +22808,24 @@ mod tests {
                 second.warnings
             );
         }
+    }
+
+    #[test]
+    fn cargo_inline_registries_refuse_before_any_edits() {
+        let files = BTreeMap::from([
+            (
+                "Cargo.toml".into(),
+                "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n".into(),
+            ),
+            (
+                ".cargo/config.toml".into(),
+                "registries = { local = { index = 'sparse+https://example.org/' } }\n".into(),
+            ),
+        ]);
+        let result = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(result.files.is_empty() && result.edits.is_empty());
+        assert!(result.confirmed_cargo_uuids.is_empty());
+        assert_eq!(result.warnings[0].code, "redirect_cargo_config_conflict");
     }
 
     /// A re-run over already-redirected cargo output must be SILENT: the

@@ -23,7 +23,7 @@ rollbackByteIdentical and rollbackOriginalBytes.
 Checks (vendored): cliSuccess, publishedPatch, referenceWritten,
 lockFormatPreserved, freshCi, freshOrdinary, vexManifestless,
 repeatStableLock, warmOrdinary / warmCi (the project's own tree, which still
-links the registry copy; from 0.0.0-30 `vlt install` keeps an optional one),
+links the registry copy; 0.0.0-30 … 1.3.8 keep an optional one),
 repair (a deleted payload is rebuilt and installs
 patched),
 rollbackByteIdentical (`vendor --revert`) and rollbackOriginalBytes.
@@ -315,11 +315,11 @@ def known_vlt_limitation(version, mode, shape_name):
 
 
 def optional_warm_kept(version, mode, shape_name):
-    """From 0.0.0-30 a plain `vlt install` keeps an installed optional
+    """On 0.0.0-30 … 1.3.8 a plain `vlt install` keeps an installed optional
     dependency whose spec moved to the vendored `file:` directory; `vlt ci`
     relinks it (boundary table)."""
-    return mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and at_least(
-        version, '0.0.0-30')
+    return mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and between(
+        version, '0.0.0-30', '1.3.8')
 
 
 def integrity_enforced(version, optional, code, err, installed, patched_bytes_used):

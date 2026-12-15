@@ -53,8 +53,9 @@ pub(crate) use client::{
     compact_index_checksum, is_rubygems_remote, rubygems_base, rubygems_secure_base,
 };
 pub(crate) use uv::{
-    declared_lock_specifier, lock_cutoff, pylock_no_binary, respell_lock_specifier,
-    root_uv_settings, LockRequirementArray,
+    declared_lock_specifier, lock_cutoff, pylock_no_binary, requirements_no_binary,
+    respell_lock_specifier, root_uv_settings, LockRequirementArray, UvRestoreSpec,
+    UV_REQUIREMENT_CHANGED,
 };
 
 use super::staged::{flush, preflight, read_rel, Pending, Staged, StagedBytes};

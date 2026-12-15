@@ -295,6 +295,13 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   `redirect_uv_lock_unsupported`, #1603). The settings count even when
   the header shows `--no-config`: that flag only kept them from the
   compile, and `uv pip sync` reads them.
+- For `requirements.txt`, both modes skip a wheel when a project setting
+  above applies or `--no-binary` names the package or `:all:` in the file
+  or a `-r` include. Hosted mode reports `redirect_requirements_no_binary`
+  and vendored mode reports `pypi_uv_no_binary`. uv 0.11.32 still rejects
+  the wheel if a later requirements line says `--no-binary :none:`.
+  pip accepts direct wheels here, but the file alone doesn't identify
+  which installer will read it.
 - Native projects and scripts resolving multiple versions of the same package
   are refused when a global uv source would replace another version. Supporting
   those cases requires marker-specific source mappings. Standalone PEP 751
@@ -347,13 +354,16 @@ into its multi-line form. Revert restores or removes just that element.
 A path source records no specifier, so changing the vendored package's own
 declaration (`uv add "six>=1.16"`) leaves uv.lock unchanged. Revert then
 restores the `requires-dist`, `requires-dev` and `[manifest] constraints`
-entries with the specifier pyproject.toml declares at revert time, not the one
-recorded when vendoring. When uv's spelling can't be derived, as with a
-multi-clause range (uv orders clauses differently across releases), the edit is
-treated as drift and both files are kept. A PEP 723 script lock follows the
-same rule: its `[manifest]` entries are restored with the specifier the
-script's `# /// script` block declares at revert time. Tests also cover restoring one package while
-preserving another package's vendored entries.
+entries with the current specifier if it admits the restored release. The same
+rule applies to the `[manifest]` entries in PEP 723 script locks. If the new
+requirement excludes that release, revert restores the recorded specifier.
+Hosted rollback and newly promoted direct dependencies have no recorded
+specifier, so they get an exact pin to the restored version. This leaves
+the lock visibly out of date. The `upstream_uv_requirement_changed` warning
+identifies the new requirement and tells you to run `uv lock` (or
+`uv lock --script <file>`) before installing. A compatible edit whose
+spelling can't be derived, such as a multi-clause range that different uv
+versions order differently, counts as drift and both files stay wired.
 
 ## Reproduce the release-family matrix
 

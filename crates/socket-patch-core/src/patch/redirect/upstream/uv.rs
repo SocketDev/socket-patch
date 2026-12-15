@@ -308,10 +308,14 @@ async fn retire_orphaned_overrides(
             continue;
         }
         let before = doc.clone();
-        if let Err(why) = restore_requirements(&mut doc, &hit, Some(&meta), &styles, ctx) {
-            doc = before;
-            result.refuse(&hit.uuid, format!("{rel}: {why}"));
-            continue;
+        match restore_requirements(&mut doc, &hit, Some(&meta), &styles, ctx) {
+            Ok(Some(detail)) => result.warnings.push((UV_REQUIREMENT_CHANGED, detail)),
+            Ok(None) => {}
+            Err(why) => {
+                doc = before;
+                result.refuse(&hit.uuid, format!("{rel}: {why}"));
+                continue;
+            }
         }
         restore_metadata(&mut meta, &hit, ctx);
         result.warnings.push((
@@ -543,6 +547,7 @@ async fn restore_lock(
     let styles = SpecStyle::learn(&doc, metadata.as_ref());
 
     let mut restored: BTreeSet<String> = BTreeSet::new();
+    let mut needs_relock = false;
     for hit in &hits {
         if result.refused.contains_key(&hit.uuid) {
             continue;
@@ -572,15 +577,22 @@ async fn restore_lock(
         // requirement array are restored together or not at all.
         let before = doc.clone();
         let restore = if pep751 {
-            restore_pylock_entry(&mut doc, hit, &shape, artifacts)
+            restore_pylock_entry(&mut doc, hit, &shape, artifacts).map(|()| None)
         } else {
             restore_uv_entry(&mut doc, collection, legacy, hit, &shape, artifacts, ctx)
                 .and_then(|()| restore_requirements(&mut doc, hit, metadata.as_ref(), &styles, ctx))
         };
-        if let Err(why) = restore {
-            doc = before;
-            result.refuse(&hit.uuid, format!("{rel}: {why}"));
-            continue;
+        match restore {
+            Ok(Some(detail)) => {
+                result.warnings.push((UV_REQUIREMENT_CHANGED, detail));
+                needs_relock = true;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                doc = before;
+                result.refuse(&hit.uuid, format!("{rel}: {why}"));
+                continue;
+            }
         }
         if let Some(meta) = metadata.as_mut() {
             if restore_metadata(meta, hit, ctx) {
@@ -607,7 +619,7 @@ async fn restore_lock(
             .collect();
         result.warnings.push((
             "upstream_uv_entry_rebuilt",
-            rebuilt_detail(rel, &doc, &shape, &entries),
+            rebuilt_detail(rel, &doc, &shape, &entries, needs_relock),
         ));
     }
     view.write(rel, preserve_line_endings(&text, doc.to_string()));
@@ -832,6 +844,27 @@ pub(crate) fn pylock_no_binary(
     let (path, key) = settings_no_binary(settings, &name)?;
     Some(format!(
         "{path}'s uv `{key}` setting covers {name}, {consequence}"
+    ))
+}
+
+/// In a requirements file uv 0.11.32 combines restrictions line by line.
+/// A separate `:none:` line doesn't undo an earlier line or an include.
+pub(crate) fn requirements_no_binary(
+    name: &str,
+    options: &[(String, String)],
+    settings: &[(String, toml_edit::Table)],
+) -> Option<String> {
+    let name = canonicalize_pypi_name(name);
+    let (file, option) = match options
+        .iter()
+        .find(|(_, value)| specifiers_cover(false, value.split(',').map(str::trim), &name))
+    {
+        Some((path, value)) => (path.clone(), format!("--no-binary {value}")),
+        None => settings_no_binary(settings, &name)?,
+    };
+    Some(format!(
+        "{file} sets `{option}` for {name}. `uv pip install` and `uv pip sync` would reject \
+         the patched wheel. Allow wheels for {name} before patching requirements.txt."
     ))
 }
 
@@ -1437,7 +1470,13 @@ fn revision_artifact_keys(doc: &DocumentMut) -> Result<Vec<String>, String> {
 /// The `upstream_uv_entry_rebuilt` detail: `entries` came back with no
 /// sibling to copy the shape from ([`Assumed`]), so say what they were
 /// rebuilt as and how to check the result.
-fn rebuilt_detail(rel: &str, doc: &DocumentMut, shape: &Shape, entries: &[String]) -> String {
+fn rebuilt_detail(
+    rel: &str,
+    doc: &DocumentMut,
+    shape: &Shape,
+    entries: &[String],
+    needs_relock: bool,
+) -> String {
     let revision = match lock_revision(doc) {
         Some(0) | None => "a lock with no `revision`".to_string(),
         Some(revision) => format!("lock revision {revision}"),
@@ -1459,10 +1498,14 @@ fn rebuilt_detail(rel: &str, doc: &DocumentMut, shape: &Shape, entries: &[String
         Some(script) => format!("uv lock --check --script {script}"),
         None => "uv lock --check".to_string(),
     };
+    let guidance = if needs_relock {
+        String::new()
+    } else {
+        format!("; run `{check}` to confirm the lock is current")
+    };
     format!(
         "{rel}: no other registry package of the lock shows how it records one, so {} was \
-         rebuilt from PyPI{index} with the artifact fields uv records for {revision} ({}){spelling}; \
-         run `{check}` to confirm the lock is current",
+         rebuilt from PyPI{index} with the artifact fields uv records for {revision} ({}){spelling}{guidance}",
         entries.join(", "),
         fields.join(", ")
     )
@@ -2366,6 +2409,44 @@ fn declared_clauses(
     })
 }
 
+pub(crate) const UV_REQUIREMENT_CHANGED: &str = "upstream_uv_requirement_changed";
+
+/// uv checks the lock's declared constraints without checking that a restored
+/// registry version satisfies them. Keep the lock visibly stale if it doesn't.
+pub(crate) struct UvRestoreSpec<'a> {
+    version: &'a str,
+    pub(crate) warning: Option<String>,
+}
+
+impl<'a> UvRestoreSpec<'a> {
+    pub(crate) fn new(version: &'a str) -> Self {
+        Self {
+            version,
+            warning: None,
+        }
+    }
+
+    fn admits(&mut self, rel: &str, name: &str, clauses: &[String]) -> bool {
+        if crate::utils::pep440::admits_version(clauses, self.version) {
+            return true;
+        }
+        let command = if rel.ends_with(".py") {
+            format!("uv lock --script {rel}")
+        } else {
+            "uv lock".to_string()
+        };
+        self.warning.get_or_insert_with(|| {
+            format!(
+                "{rel} now declares `{name}{}`, which excludes the restored `{name}=={}`. \
+             Run `{command}` to resolve the updated requirement before installing.",
+                clauses.join(","),
+                self.version
+            )
+        });
+        false
+    }
+}
+
 /// Which lock requirement array a vendored revert is restoring an entry
 /// of, for [`respell_lock_specifier`].
 #[derive(Clone, Copy, Debug)]
@@ -2406,6 +2487,7 @@ pub(crate) fn respell_lock_specifier(
     name: &str,
     recorded: Option<&str>,
     marker: Option<&str>,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<Option<Option<String>>, String> {
     let Ok(doc) = pyproject_text.parse::<DocumentMut>() else {
         return Ok(None);
@@ -2453,7 +2535,7 @@ pub(crate) fn respell_lock_specifier(
         c.sort();
         c
     };
-    if sorted(&clauses) == sorted(&recorded) {
+    if sorted(&clauses) == sorted(&recorded) || !restore.admits(rel, name, &clauses) {
         return Ok(None);
     }
     match clauses.as_slice() {
@@ -2481,6 +2563,7 @@ pub(crate) fn declared_lock_specifier(
     array: LockRequirementArray<'_>,
     name: &str,
     marker: Option<&str>,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<Option<String>, String> {
     let doc = pyproject_text
         .parse::<DocumentMut>()
@@ -2498,6 +2581,9 @@ pub(crate) fn declared_lock_specifier(
     };
     match declared_clauses(&meta, declared, name, marker)? {
         None => Err(format!("pyproject.toml no longer declares {name}")),
+        Some(clauses) if !restore.admits(&meta.rel, name, &clauses) => {
+            Ok(Some(format!("=={}", restore.version)))
+        }
         Some(clauses) => match clauses.as_slice() {
             [] => Ok(None),
             [one] => Ok(Some(one.clone())),
@@ -2558,8 +2644,10 @@ fn restore_requirement_array(
     meta: Option<&Metadata>,
     styles: &[SpecStyle],
     ctx: &Ctx<'_>,
-    transitive_override: bool,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<(), String> {
+    let rewrite_override = matches!(declared, Declared::Manifest("overrides"))
+        && meta.is_some_and(|m| pushed_override(m, hit).is_some());
     let mut drop: Vec<usize> = Vec::new();
     for (i, value) in array.iter_mut().enumerate() {
         let Some(entry) = value.as_inline_table_mut() else {
@@ -2574,8 +2662,6 @@ fn restore_requirement_array(
             .and_then(Value::as_str)
             .and_then(|u| ctx.hosted_uuid(u))
             .is_some_and(|u| u == hit.uuid);
-        let rewrite_override =
-            matches!(declared, Declared::Manifest("overrides")) && transitive_override;
         // uv before 0.5.6 records the rewrite's override without folding in
         // its `[tool.uv.sources]` url: `{ name, specifier = "==<version>" }`.
         let bare_pin = entry.get("url").is_none()
@@ -2605,6 +2691,9 @@ fn restore_requirement_array(
             )
         })?;
         let specifier = match clauses.as_slice() {
+            _ if !restore.admits(&meta.rel, &hit.name, &clauses) => {
+                Some(format!("=={}", hit.version))
+            }
             [] => None,
             [one] => Some(one.clone()),
             _ => match styles {
@@ -2636,12 +2725,8 @@ fn restore_requirements(
     meta: Option<&Metadata>,
     styles: &[SpecStyle],
     ctx: &Ctx<'_>,
-) -> Result<(), String> {
-    // A transitive dependency's `overrides` entry is the rewrite's own when
-    // the metadata's `override-dependencies` holds the pin it adds, under
-    // its ownership comment; a user's own pin is restored like any other
-    // declaration.
-    let transitive_override = meta.is_some_and(|m| pushed_override(m, hit).is_some());
+) -> Result<Option<String>, String> {
+    let mut restore = UvRestoreSpec::new(&hit.version);
     for package in doc
         .get_mut("package")
         .and_then(Item::as_array_of_tables_mut)
@@ -2658,7 +2743,7 @@ fn restore_requirements(
             .get_mut("requires-dist")
             .and_then(Item::as_array_mut)
         {
-            restore_requirement_array(array, Declared::Dist, hit, meta, styles, ctx, false)?;
+            restore_requirement_array(array, Declared::Dist, hit, meta, styles, ctx, &mut restore)?;
         }
         if let Some(groups) = metadata
             .get_mut("requires-dev")
@@ -2674,7 +2759,7 @@ fn restore_requirements(
                         meta,
                         styles,
                         ctx,
-                        false,
+                        &mut restore,
                     )?;
                 }
             }
@@ -2698,7 +2783,7 @@ fn restore_requirements(
                 meta,
                 styles,
                 ctx,
-                transitive_override,
+                &mut restore,
             )?;
             if key == "overrides" && array.is_empty() {
                 manifest.remove(key);
@@ -2709,7 +2794,7 @@ fn restore_requirements(
     if emptied_manifest {
         doc.remove("manifest");
     }
-    Ok(())
+    Ok(restore.warning)
 }
 
 // ── paired metadata ──────────────────────────────────────────────────────────
@@ -3236,6 +3321,16 @@ mod declaration_tests {
 
     const HEAD: &str =
         "[project]\nname = \"uvp\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n";
+
+    #[test]
+    fn hosted_undo_marks_the_lock_stale_when_the_declaration_excludes_the_pin() {
+        let lock_text = lock(&[six(None)], &[]);
+        for constraint in ["==1.17.0", ">=1.17,<2", "~=1.17", "!=1.16.*"] {
+            let py = format!("{HEAD}dependencies = [\"six{constraint}\"]\n");
+            let out = unwind(&py, &lock_text).unwrap();
+            assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+        }
+    }
 
     /// #411: the lock's `[manifest] overrides` record of a user's own
     /// `override-dependencies` pin gets its specifier back instead of being

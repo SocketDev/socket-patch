@@ -18,7 +18,7 @@ vlt project, and the caveats users meet, are in
 | C | 1.0.0-rc.15 … 1.0.0-rc.32 | `1` | `~` / `+` + `_x` escapes (`~npm~name@ver`), `peer.N` | absent |
 | D | 1.0.0-rc.33 … 1.0.7 | `1` | as C | the registry URL |
 | E | 1.0.8 … 1.1.1 | `1` | as C, `peer.<16 hex>` | the registry URL |
-| F | 1.2.0 … 1.3.8 | `1` | as E; the global store (`store-linker`) | the registry URL |
+| F | 1.2.0 … 1.10.0 | `1` | as E; the global store (`store-linker`) | the registry URL |
 
 On every release that writes slot [3], it is omitted when the project
 configures `registry` and the node's tarball URL starts with it (vlt's
@@ -200,6 +200,7 @@ toolchain problem a failure, and so does `CI=true` with `_JS` unset.
 | supported | `1.0.0-rc.22`, `1.0.0-rc.23`, `1.0.0-rc.24`, `1.0.0-rc.25`, `1.0.0-rc.26`, `1.0.0-rc.27`, `1.0.0-rc.28`, `1.0.0-rc.29`, `1.0.0-rc.30`, `1.0.0-rc.31`, `1.0.0-rc.32`, `1.0.0-rc.33`, `1.0.0-rc.34` |
 | supported | `1.0.1`, `1.0.2`, `1.0.3`, `1.0.4`, `1.0.5`, `1.0.6`, `1.0.7`, `1.0.8`, `1.0.9`, `1.0.10`, `1.1.0`, `1.1.1`, `1.2.0` |
 | supported | `1.3.0`, `1.3.1`, `1.3.2`, `1.3.3`, `1.3.4`, `1.3.5`, `1.3.6`, `1.3.7`, `1.3.8` |
+| supported | `1.4.0`, `1.5.0`, `1.6.0`, `1.6.1`, `1.6.2`, `1.6.3`, `1.6.4`, `1.7.0`, `1.8.0`, `1.8.1`, `1.8.2`, `1.9.0`, `1.10.0` |
 | excluded (broken install) | `0.0.0-0` |
 | excluded (Deno-compiled wrappers) | `0.0.0-2`, `0.0.0-3`, `0.0.0-4`, `0.0.0-5`, `0.0.0-6`, `0.0.0-7`, `0.0.0-8`, `0.0.0-9`, `0.0.0-10` |
 | excluded (`vlt install` exits 13 on Node 24 after "Done") | `0.0.0-22` |
@@ -210,7 +211,10 @@ toolchain problem a failure, and so does `CI=true` with `_JS` unset.
 through 1.2.0 was run through all five capstones on macOS during SP-9;
 1.3.0 … 1.3.8 were run through them on Linux, and the nightly canary ran
 1.3.x `vlt@latest` through them on Linux, macOS and Windows (the CI matrix
-samples them per OS).
+samples them per OS). On macOS arm64 with Node 24.23.0, every release from
+1.3.8 through 1.10.0 passed the production backtest for direct and mixed
+optional dependencies in all three modes, both takeover directions and
+vendored optional-only installs.
 
 ## Leg inventory
 
@@ -291,7 +295,8 @@ store-linker knob, `unset` when not given), `cache_root` and `upgrade`
 | an optional-only project: lock-driven installs install nothing | `0.0.0-30 … 1.0.4` | — | — | — | — |
 | an optional-only project installs from the lock again | `>= 1.0.5` | — | — | — | — |
 | after a hosted→vendored takeover a plain `vlt install` already links the vendored dir | `<= 0.0.0-29` | — | — | — | — |
-| a plain `vlt install` keeps an installed optional dependency whose spec moved to a vendored `file:` directory (the upstream copy stays linked until `vlt ci`); vendored mode says so with `vendor_vlt_reinstall_required`, which `optional_warm_reinstall` pins; the same holds in reverse after `vendor --revert` (the link to the removed vendored directory stays until `vlt ci`), and the revert repeats the advisory | `>= 0.0.0-30` | — | — | — | — |
+| a plain `vlt install` keeps an installed optional dependency whose spec moved to a vendored `file:` directory (the upstream copy stays linked until `vlt ci`); vendored mode says so with `vendor_vlt_reinstall_required`, which `optional_warm_reinstall` pins; the same holds in reverse after `vendor --revert` (the link to the removed vendored directory stays until `vlt ci`), and the revert repeats the advisory | `0.0.0-30 … 1.3.8` | — | — | — | — |
+| a plain `vlt install` relinks optional dependencies after vendoring, hosted-to-vendored takeover, and revert | `>= 1.4.0` | — | — | — | — |
 | lockless `file:` directory dependencies fail to resolve | `0.0.0-31 … 1.0.0-rc.5` | — | — | — | — |
 | a re-save (`vlt install <new>`) drops slot [3] of default-registry nodes (the hosted URL; the patched integrity stays, so `vlt ci` fails `EINTEGRITY` until a rescan re-pins, and rollback reports drift) | `1.0.0-rc.6 … 1.0.0-rc.17` | — | — | — | — |
 | a warm cache re-fetches a changed tarball and fails its integrity (no stale-bytes hazard) | `1.0.0-rc.27 … 1.0.2` | — | — | — | — |

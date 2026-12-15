@@ -3239,6 +3239,7 @@ impl ProbeFilter {
 /// targets this dir holds a copy of, in target order — sparse, because
 /// every dir of a BFS level carries one of these at once.
 struct ResolverVisit {
+    incomplete: bool,
     /// The visited dir is a store entry's `node_modules`.
     store_entry: bool,
     /// Each matched target's index and the path of its copy: below the
@@ -3893,10 +3894,9 @@ impl NpmCrawler {
     ///
     /// EVERY matching physical copy of each target lands in `result`
     /// (keyed by the target's verbatim PURL, root-copy-first). Targets are
-    /// kept live across the whole walk — a duplicate copy can live at any
-    /// depth — so the traversal continues past the first match rather than
-    /// stopping. Targets for which NO copy was found anywhere are returned
-    /// (the pass-2 fallback re-probes them with the unfiltered store walk).
+    /// kept live across the whole walk. Unresolved targets need a second
+    /// pass only if the store filter skipped entries or a directory
+    /// listing was incomplete.
     /// `filter_store_entries` selects whether pnpm virtual-store entries are
     /// bounded by the still-unmatched-name filter (pass 1) or all probed
     /// (the pass-2 fallback) — see `find_by_purls`.
@@ -3925,6 +3925,7 @@ impl NpmCrawler {
         }
         // Each dir is tagged `true` when it is a store entry's
         // `node_modules` (see `StoreKind::classify`).
+        let mut retry_unresolved = false;
         let mut level: Vec<(PathBuf, bool)> = vec![(node_modules_path.to_path_buf(), false)];
         let mut visited = HashSet::new();
         // The root's relocated Yarn pnpm-linker store (#859), contributed
@@ -3955,6 +3956,7 @@ impl NpmCrawler {
             }
             let mut next_level: Vec<(PathBuf, bool)> = Vec::new();
             for visit in visits {
+                retry_unresolved |= visit.incomplete;
                 for (index, pkg_path) in visit.matched {
                     let target = &pending[index];
                     let copies = result.entry(target.purl.clone()).or_default();
@@ -3999,6 +4001,7 @@ impl NpmCrawler {
                             let (probed, skipped): (Vec<StoreEntry>, Vec<StoreEntry>) = entries
                                 .into_iter()
                                 .partition(|entry| Self::store_entry_may_hold(entry, filter));
+                            retry_unresolved |= !skipped.is_empty();
                             next_level.extend(probed.into_iter().map(|e| (e.node_modules, true)));
                             // A skipped entry's own package can still
                             // carry a BUNDLED copy of a target that was
@@ -4018,7 +4021,9 @@ impl NpmCrawler {
             }
             level = next_level;
         }
-        // Only the targets with zero copies remain "pending" for pass 2.
+        if !retry_unresolved {
+            return Vec::new();
+        }
         pending.retain(|t| !result.contains_key(&t.purl));
         pending
     }
@@ -4048,6 +4053,7 @@ impl NpmCrawler {
         pending: &[Target],
     ) -> ResolverVisit {
         let listing = list_dir_sync(&nm_path);
+        let incomplete = !listing.complete;
         let probe_filter = ProbeFilter::new(&listing);
         let mut matched: Vec<(usize, PathBuf)> = pending
             .iter()
@@ -4093,6 +4099,7 @@ impl NpmCrawler {
             }
         }
         ResolverVisit {
+            incomplete,
             store_entry,
             matched,
             nested,
@@ -5963,6 +5970,26 @@ mod tests {
             version: version.to_string(),
             dir_key: dir_key.to_string(),
         }
+    }
+
+    #[test]
+    fn unresolved_targets_need_another_walk_only_after_a_filtered_or_incomplete_walk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        let unresolved = || {
+            NpmCrawler::resolve_pending_targets(
+                crate::utils::repo_root::ReadScope::Workspace,
+                &nm,
+                vec![target_of("absent", "1.0.0")],
+                &mut HashMap::new(),
+                true,
+            )
+        };
+        assert_eq!(unresolved().len(), 1);
+        std::fs::create_dir_all(nm.join("host/node_modules")).unwrap();
+        assert!(unresolved().is_empty());
+        std::fs::create_dir_all(nm.join(".pnpm/other@1.0.0/node_modules/other")).unwrap();
+        assert_eq!(unresolved().len(), 1);
     }
 
     /// A resolver visit records one entry per MATCH, not one probe slot

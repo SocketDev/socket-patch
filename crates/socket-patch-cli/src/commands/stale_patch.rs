@@ -295,21 +295,53 @@ pub(crate) async fn mark_still_patched(
     socket_dir: &std::path::Path,
     stale: &mut [StalePatch],
 ) {
-    use crate::ecosystem_dispatch::{cargo_copies_still_patched, pypi_copies_still_patched_within};
+    use crate::ecosystem_dispatch::{
+        cargo_copies_still_patched, cargo_registry_is_shadowed, pypi_copies_still_patched_within,
+    };
     let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
     let options = common.crawler_options();
     let blobs = socket_dir.join("blobs");
-    // The copies a plain `rollback <purl>` restores, then every copy the
-    // prune keeps a record for.
-    let mut reach = [Vec::new(), Vec::new()];
-    for (kept, global) in reach.iter_mut().zip([false, true]) {
-        *kept = cargo_copies_still_patched(manifest, purls.iter(), &options, &blobs, global).await;
-        kept.extend(
-            pypi_copies_still_patched_within(manifest, purls.iter(), &options, &blobs, global)
+    let mut in_scope: HashSet<String> =
+        cargo_copies_still_patched(manifest, &purls, &options, &blobs, false)
+            .await
+            .into_iter()
+            .collect();
+    in_scope
+        .extend(pypi_copies_still_patched_within(manifest, &purls, &options, &blobs, false).await);
+    let missing = |ecosystem| {
+        purls
+            .iter()
+            .filter(move |p| Ecosystem::from_purl(p) == Some(ecosystem))
+            .filter(|p| !in_scope.contains(*p))
+    };
+    let global = socket_patch_core::crawlers::CrawlerOptions {
+        cwd: options.cwd.clone(),
+        global: true,
+        global_prefix: None,
+    };
+    let mut anywhere = HashSet::new();
+    if missing(Ecosystem::Cargo).next().is_some() && cargo_registry_is_shadowed(&options).await {
+        anywhere.extend(
+            cargo_copies_still_patched(manifest, missing(Ecosystem::Cargo), &global, &blobs, false)
                 .await,
         );
     }
-    let [in_scope, anywhere] = reach;
+    if missing(Ecosystem::Pypi).next().is_some()
+        && PythonCrawler::new()
+            .installs_into_a_shared_interpreter(&options)
+            .await
+    {
+        anywhere.extend(
+            pypi_copies_still_patched_within(
+                manifest,
+                missing(Ecosystem::Pypi),
+                &global,
+                &blobs,
+                false,
+            )
+            .await,
+        );
+    }
     let gems: Vec<String> = purls
         .iter()
         .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
@@ -423,45 +455,46 @@ pub(crate) async fn with_installed_evidence(common: &GlobalArgs, purls: &[String
     evident
 }
 
-/// Whether `purls` holds a gem.
-fn any_gem<'a>(mut purls: impl Iterator<Item = &'a String>) -> bool {
-    purls.any(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
-}
-
-/// The releases the lockfiles of the project at `common.cwd` resolve, as
-/// the stale rule reads them: the lock inventory and what it leaves out
-/// though the lock names it. `gems` says whether a gem is asked about:
-/// the Bundler lock's other sections are read only then.
-async fn locked_releases(common: &GlobalArgs, gems: bool) -> Vec<PurlKey> {
-    let ctx = crate::commands::context::ProjectContext::new(common);
-    let mut locked: Vec<PurlKey> = ctx
-        .locks()
-        .await
-        .entries
+/// Releases resolved by the project locks for the candidate ecosystems.
+async fn locked_releases(common: &GlobalArgs, candidates: &[String]) -> Vec<PurlKey> {
+    use socket_patch_core::vendor::lock_inventory::{
+        gem_locked_versions_in, gem_platform_only_purls_in, inventory_selected_in, DiskSnapshot,
+        ProjectView,
+    };
+    let snapshot = DiskSnapshot::new(&common.cwd);
+    let view = ProjectView::Snapshot(&snapshot);
+    let mut ecosystems: HashSet<Ecosystem> = candidates
         .iter()
-        .map(|entry| PurlKey::new(&entry.purl))
+        .filter_map(|p| Ecosystem::from_purl(PurlKey::new(p).as_str()))
         .collect();
-    // A gem the lock resolves only as platform builds is left out of
-    // the inventory, and is resolved all the same.
-    locked.extend(
-        ctx.gem_platform_only_purls()
-            .await
-            .iter()
-            .map(|purl| PurlKey::new(purl)),
-    );
-    // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
-    // it too, and the lock lists its version all the same: the gem copy
-    // filter goes by every section, and so does this.
-    if gems {
-        let listed = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd).await;
-        for (name, versions) in listed.iter().flatten() {
+    let mut locked = Vec::new();
+    if ecosystems.contains(&Ecosystem::Gem) {
+        // A readable Bundler lock lists every source and platform. Keep
+        // partial registry evidence from locks Bundler would refuse.
+        if let Some(listed) = gem_locked_versions_in(&view).await {
+            ecosystems.remove(&Ecosystem::Gem);
+            for (name, versions) in listed {
+                locked.extend(
+                    versions
+                        .iter()
+                        .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
+                );
+            }
+        } else {
             locked.extend(
-                versions
+                gem_platform_only_purls_in(&view)
+                    .await
                     .iter()
-                    .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
+                    .map(|p| PurlKey::new(p)),
             );
         }
     }
+    locked.extend(
+        inventory_selected_in(&view, &ecosystems)
+            .await
+            .into_iter()
+            .map(|entry| PurlKey::new(&entry.purl)),
+    );
     locked
 }
 
@@ -471,7 +504,7 @@ pub(crate) async fn stale_by_lock(
     common: &GlobalArgs,
     candidates: &[String],
 ) -> (Vec<StalePatch>, Vec<String>) {
-    let locked = locked_releases(common, any_gem(candidates.iter())).await;
+    let locked = locked_releases(common, candidates).await;
     classify(candidates, &locked, Evidence::Lockfile)
 }
 
@@ -503,7 +536,7 @@ pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> Has
             cwd: dir,
             ..common.clone()
         };
-        let locked = locked_releases(&below, false).await;
+        let locked = locked_releases(&below, &unresolved).await;
         // What this lock holds at another version only, and what it says
         // nothing of. The rest it resolves at the record's own version.
         let (other_version, unnamed) = classify(&unresolved, &locked, Evidence::Lockfile);
@@ -613,6 +646,26 @@ mod tests {
 
     fn candidates(purls: &[&str]) -> Vec<String> {
         purls.iter().map(|purl| (*purl).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_locks_keep_gem_platforms_and_non_registry_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        std::fs::write(tmp.path().join("Gemfile.lock"), "PATH\n  remote: .\n  specs:\n    local (2.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    native (2.0.0-arm64-darwin)\n").unwrap();
+        std::fs::write(tmp.path().join("requirements.txt"), "httpx==0.28.1\n").unwrap();
+        let gems = candidates(&["pkg:gem/native@1.0.0", "pkg:gem/local@1.0.0"]);
+        let mut locked = locked_releases(&args, &gems).await;
+        locked.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(
+            locked,
+            keys(&["pkg:gem/local@2.0.0", "pkg:gem/native@2.0.0"])
+        );
+        let mut all = gems;
+        all.push("pkg:pypi/httpx@0.27.0".into());
+        let (stale, unknown) = stale_by_lock(&args, &all).await;
+        assert!(unknown.is_empty());
+        assert_eq!(stale.len(), all.len());
     }
 
     #[test]

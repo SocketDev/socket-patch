@@ -1490,7 +1490,7 @@ async fn optional_only_leg(leg: &Leg) {
 /// 1.0.5, before which `vlt ci` leaves it absent). The mixed project's
 /// warm tree is the hosted `vlt ci`; the optional-only one's is the
 /// registry install whose optional copy the hosted heal kept (`vlt ci`
-/// would install nothing there before 1.0.5). 0.0.0-19 … 0.0.0-29 already
+/// would install nothing there before 1.0.5). 0.0.0-19 … 0.0.0-29 and >= 1.4.0
 /// relink the vendored dir on the plain install.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real vlt: SOCKET_PATCH_VLT_E2E_JS"]
@@ -1565,10 +1565,10 @@ async fn vlt_pinned_matrix_hosted_then_vendored_optional_takeover() {
         };
         leg.vlt_ok(&proj, &["install"]);
         let installed_link = link(&proj);
-        if takeover_install_relinks(leg.version()) {
+        if !keeps_optional_link(leg.version()) {
             assert!(
                 installed_link.contains(".socket/vendor/npm/"),
-                "{kind}: 0.0.0-19 … 0.0.0-29 relink on a plain install: {installed_link}"
+                "{kind}: a plain install relinks the vendored directory: {installed_link}"
             );
         } else {
             assert!(

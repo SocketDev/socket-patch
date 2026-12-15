@@ -1632,10 +1632,12 @@ fn bun_vendored_install_proof() {
         pristine,
         "{LEG}: the reinstalled bytes equal the PRISTINE registry bytes"
     );
-    let manifest: serde_json::Value =
-        serde_json::from_str(&read(&fresh.join(".socket/manifest.json"))).unwrap();
-    let record = manifest["patches"][NPM_PURL].clone();
-    bun_manifestless_vex_production(&fresh, &record, "vendored", &lock_before, LEG);
+    assert!(!fresh.join(".socket/manifest.json").exists());
+    let ledger: serde_json::Value =
+        serde_json::from_str(&read(&fresh.join(".socket/vendor/state.json"))).unwrap();
+    let record = &ledger["entries"][NPM_PURL]["record"];
+    assert_eq!(record["uuid"], NPM_UUID);
+    bun_manifestless_vex_production(&fresh, record, "vendored", &lock_before, LEG);
 
     let env2 = scan_vendored(&proj, &[]);
     assert_eq!(
@@ -1663,7 +1665,7 @@ fn bun_vendored_install_proof() {
 
 /// Manifest-less VEX over a PRODUCTION bun checkout (`checkout` holds the
 /// committed state plus a real frozen install of the patched bytes):
-/// with `.socket/manifest.json` deleted, standalone `vex` against the public
+/// without `.socket/manifest.json`, standalone `vex` against the public
 /// patch API attests minimist under the ledger record's uuid with `marker`
 /// (`redirected` / `vendored`) and exactly the record's vulnerability ids;
 /// with both ledgers deleted as well it still attests (lockfile discovery +
@@ -1737,7 +1739,6 @@ fn bun_manifestless_vex_production(
                 .then(|| e["errorCode"].as_str().unwrap_or_default().to_string())
         })
     };
-    let _ = std::fs::remove_file(checkout.join(".socket/manifest.json"));
     let (code, env, doc) = vex(&[]);
     assert_eq!(code, Some(0), "{leg}: manifest-less vex: {env:#}");
     assert_eq!(attested(&doc), want, "{leg}: manifest-less vex: {env:#}");

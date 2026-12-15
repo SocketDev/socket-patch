@@ -1200,15 +1200,15 @@ unchanged specifiers).
 
 On pnpm >=11 a repointed lock does not install under Rush's default flow: `rush install`
 either fails (`ERR_PNPM_TARBALL_URL_MISMATCH` /
-`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11, exits 0 after silently
+`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11 and on pnpm 12 with subspaces, exits 0 after silently
 re-resolving the patched entries to the upstream registry. Rush runs pnpm in `common/temp`
 with a `pnpm-workspace.yaml` it generates, so neither the registry route nor
 `trustLockfile` are written in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives
 the Rush remedy instead
-(verified with Rush 5.180.0):
+(verified with Rush 5.180.0 and 5.182.1):
 
-- pnpm 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
-- pnpm 11: also set `"usePnpmFrozenLockfileForRushInstall": true` in
+- pnpm 11 and 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
+- On pnpm 11 and on pnpm 12 with subspaces, first set `"usePnpmFrozenLockfileForRushInstall": true` in
   `common/config/rush/experiments.json`, so `rush install` stops passing
   `--no-prefer-frozen-lockfile`.
 - pnpm <=10: nothing extra.
@@ -1220,7 +1220,7 @@ upstream files, then verify with `socket-patch vex`. Don't rebuild the lock
 ## npm: vlt notes
 
 [vlt](https://www.vlt.sh) is supported in agent and hosted mode on every release from
-0.0.0-1 to 1.2.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
+0.0.0-1 to 1.10.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
 `lockfileVersion`; older locks are refused with `vendor_lockfile_version_unsupported`),
 excluding the broken and never-published releases listed in
 [vlt compatibility](testing/vlt-compatibility.md#releases). vlt's lock is
@@ -1240,7 +1240,7 @@ reads all of them:
 | C | rc.15 … rc.32 | `1` | tilde (`~npm~name@ver`), 3-tuples |
 | D | rc.33 … 1.0.7 | `1` | tilde, the registry URL in slot [3] |
 | E | 1.0.8 … 1.1.1 | `1` | tilde, hashed peer extras (`~peer.<hex>`) |
-| F | 1.2.0 | `1` | as E, plus the global store |
+| F | 1.2.0 … 1.10.0 | `1` | as E, plus the global store |
 
 A lock socket-patch cannot read exactly as vlt does (a UTF-8 BOM, another
 `lockfileVersion`, a `nodes` section outside vlt's one-node-per-line layout) is refused:
@@ -1334,14 +1334,15 @@ workspace member's a `~peer.N` one from rc.15): vendored mode writes its `file` 
 without the extra, exactly as vlt writes a `file:` dependency, keeps its peer edges, and
 `vendor --revert` restores the extra. vlt 0.0.0-31 … rc.5 cannot reinstall a vendored
 `file:` dependency without the lock (`vendor_vlt_legacy_lockfile` on era-A locks: `··` ids,
-or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. From 0.0.0-30 a
+or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. On 0.0.0-30 … 1.3.8 a
 plain `vlt install` keeps an optional dependency's installed upstream copy after
 vendoring; `vendor_vlt_reinstall_required` says to run `vlt ci` (or delete `node_modules`
 and run `vlt install`) to link the vendored directory, and to upgrade to vlt 1.0.5 first
 when every dependency is optional (0.0.0-30 … 1.0.4 install none from the lock). The same advisory names any dependency whose
 `node_modules` link still resolves to vlt's store, and `vendor --revert` repeats it for an
 optional dependency (a plain `vlt install` keeps the link to the removed vendored
-directory) or a link still into the vendored directory.
+directory) or a link still into the vendored directory. On vlt 1.4.0 and later, a plain
+`vlt install` relinks optional dependencies after both vendoring and reverting.
 
 `vendor --revert` undoes every recorded surface or none, and removes the directory only
 when nothing the project installs from still names it. A lock edge the ledger never
@@ -2681,7 +2682,10 @@ versions below the base, a user `exclusiveContent` rule claiming the group, a lo
 coordinates. Each refusal has its own `redirect_gradle_*` code and is followed by
 `redirect_gradle_manual_snippet`, a paste-able snippet in the build's DSL that applies
 the owned script's rules (it adds no dependency, and versions above the base still
-resolve).
+resolve). The snippet reads the granted Maven registry URL from the Gradle property
+`socketPatchRepo_<patch UUID>`. Put the full URL in your user Gradle home's
+`gradle.properties` and supply the same property privately in CI. The URL contains
+a grant token. Keep it out of build scripts and logs.
 
 `rollback` and `remove` restore without the network, using only the index. `list`,
 `vex` and the other readers re-run the planner's build-level checks, so a build changed
@@ -4101,11 +4105,15 @@ sharing a `CARGO_HOME` each build their own copy. `apply`, `apply --check`, `vex
 attesting the patch.
 
 Nothing deletes a crate from the cache when the project stops using it, so the
-manifest record stays the only way to restore that copy: `rollback` (and `remove`)
-also restore it after the crate was moved to vendored mode, and `scan --prune` /
-`--sync` keep the record of a crate the lock no longer resolves while its cache copy
-is still patched (`cargo_cache_patch_kept`; `socket-patch rollback <purl>` restores
-the copy and drops the record).
+patch record stays the only way to restore that copy. `scan --mode vendored` moves the
+record to the vendor ledger and leaves the cache copy as it is. `rollback`, `remove`
+and `vendor --revert` restore that copy before they undo the vendored patch
+(`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
+no longer holds them. When the files can't be had (`--offline`, or the patch API is
+unreachable) the undo fails and leaves the vendored patch in place: run it again
+online. `scan --prune` / `--sync` keep the record of a crate the lock no longer
+resolves while its cache copy is still patched (`cargo_cache_patch_kept`;
+`socket-patch rollback <purl>` restores the copy and drops the record).
 
 Cargo never re-checks a registry or `cargo vendor` crate's source files: it reuses the
 crate's compiled artifacts while the package id is unchanged. So after `apply` or
@@ -5645,6 +5653,15 @@ from rubygems.org, and the files the patch changes are unpatched), it does not c
 its "keeps its patched bytes in installed trees" note or its `reinstall_required` warning:
 there is nothing to reinstall.
 
+When a lock lists only the ruby gem (`nokogiri (1.18.10)` under `PLATFORMS ruby`),
+Bundler can still install and load a precompiled gem for the machine. The scan refreshes
+that installed copy with the platform gem verified against the patch registry's SHA-256.
+`rollback` and `remove` restore the upstream platform gem after verifying its checksum.
+If the checksum is unavailable, the copy stays in place and the run warns. When Bundler
+forces the ruby platform, the scan leaves platform copies alone. A per-gem `force_ruby_platform: true`
+option applies only to that gem. Run `bundle cache` to refresh
+`vendor/cache` archives for builds the lock does not name.
+
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only
 says what it would replace. `--no-gem-install-refresh` (or `SOCKET_NO_GEM_INSTALL_REFRESH=1`)
@@ -6101,6 +6118,11 @@ and says which build is installed and which builds the manifest has a patch for.
 and CI install different builds, write the manifest with
 `socket-patch scan --mode agent --all-releases`: it records the patch of every build that has
 one, and each machine applies its own.
+
+If a platform patch becomes available after a rebuild from source, the next `apply` with
+both records switches to the verified platform patch. It undoes the source-only changes
+and restores the original prebuild before installing the new binary. A local edit to that
+binary blocks the switch. A rollback of both records restores the original install.
 
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.

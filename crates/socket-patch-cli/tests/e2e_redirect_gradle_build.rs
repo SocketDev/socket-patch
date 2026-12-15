@@ -1855,6 +1855,12 @@ fn gradle_hosted_pasted_snippet_not_attested() {
     assert_eq!(json["summary"]["applied"], 0, "{json}");
     assert!(has(&json, "redirect_gradle_classifier_declared"), "{json}");
     let snippet = snippet_code(&json);
+    assert!(!snippet.contains("<redacted>"));
+    std::fs::write(
+        c.home.join("gradle.properties"),
+        format!("socketPatchRepo_{UUID}={}\n", HOSTED.prod_index_url()),
+    )
+    .unwrap();
     let build = c.proj.join("build.gradle");
     let text = std::fs::read_to_string(&build).unwrap();
     std::fs::write(&build, format!("{text}\n{snippet}\n")).unwrap();
@@ -2003,6 +2009,12 @@ fn fallback_case(dsl: Dsl, kind: Request) {
     assert_eq!(code, Some(0), "{json}");
     assert!(has(&json, "redirect_gradle_classifier_declared"), "{json}");
     let snippet = snippet_code(&json);
+    assert!(!snippet.contains("<redacted>"));
+    std::fs::write(
+        c.home.join("gradle.properties"),
+        format!("socketPatchRepo_{UUID}={}\n", HOSTED.prod_index_url()),
+    )
+    .unwrap();
     let build = c.proj.join(dsl.build_file());
     // The classifier request the snippet's pin cannot serve goes; the
     // request of the base stays.

@@ -3132,14 +3132,17 @@ pub async fn revert_gem_opts(
         name: name.into_owned(),
         version: version.into_owned(),
     };
-    let mut files = RevertFiles::new(project_root);
+    let needle = PathNeedle::keep(&uuid_dir_rel);
+    let mut files = match RevertFiles::for_entry(project_root, &own, &needle).await {
+        Ok(files) => files,
+        Err(error) => return RevertOutcome::failed(error),
+    };
     // Whether either file still names the entry's copy dir, or a copy of
     // this gem under another patch uuid (a re-vendor that was interrupted,
     // a merge that kept an older ledger: this entry may hold the only
     // pre-vendor originals of that wiring), in any spelling and any case.
     // Read before any record is reverted, so that only the user's own edits
     // count. A file that cannot be read may name one.
-    let needle = PathNeedle::keep(&uuid_dir_rel);
     let mut referenced = false;
     for name in [GEMFILE_LOCK, GEMFILE] {
         referenced |= match files.text(name).await {
@@ -5116,6 +5119,8 @@ enum RecordRevert {
 /// Gemfile still names the `path:` copy, or the other way round.
 struct RevertFiles<'a> {
     root: &'a Path,
+    lock_name: &'static str,
+    manifest_name: &'static str,
     lock: Option<RevertFile>,
     gemfile: Option<RevertFile>,
 }
@@ -5135,25 +5140,68 @@ impl<'a> RevertFiles<'a> {
     fn new(root: &'a Path) -> Self {
         Self {
             root,
+            lock_name: GEMFILE_LOCK,
+            manifest_name: GEMFILE,
             lock: None,
             gemfile: None,
         }
+    }
+
+    // Ledger records name the original pair even after a project moves it.
+    async fn for_entry(
+        root: &'a Path,
+        own: &OwnGem<'_>,
+        needle: &PathNeedle,
+    ) -> Result<Self, String> {
+        use crate::crawlers::ruby_crawler::bundler_loaded_lock_diagnosed_in;
+        use crate::vendor::lock_inventory::ProjectView;
+
+        let mut moved = Self {
+            lock_name: "gems.locked",
+            manifest_name: "gems.rb",
+            ..Self::new(root)
+        };
+        let mut referenced = false;
+        let mut complete = true;
+        for name in [GEMFILE, GEMFILE_LOCK] {
+            if let Some(file) = moved.text(name).await? {
+                referenced |= needle.found_in(file.text())
+                    || names_a_vendored_copy_of(file.text(), &own.name, &own.version);
+            } else {
+                complete = false;
+            }
+        }
+        let mut original = Self::new(root);
+        if !referenced {
+            return Ok(original);
+        }
+        if !complete
+            || original.text(GEMFILE).await?.is_some()
+            || original.text(GEMFILE_LOCK).await?.is_some()
+            || bundler_loaded_lock_diagnosed_in(&ProjectView::Disk(root)).await? != moved.lock_name
+        {
+            return Err(format!(
+                "gems.rb or gems.locked still names a vendored copy of {}; keep one complete Bundler pair before reverting",
+                own.name
+            ));
+        }
+        Ok(moved)
     }
 
     /// The text of `name` (`GEMFILE` or `GEMFILE_LOCK`), reading it on
     /// first use; `Ok(None)` when it does not exist.
     async fn text(&mut self, name: &str) -> Result<Option<&mut RevertFile>, String> {
         let root = self.root;
-        let slot = if name == GEMFILE {
-            &mut self.gemfile
+        let (physical, slot) = if name == GEMFILE {
+            (self.manifest_name, &mut self.gemfile)
         } else {
-            &mut self.lock
+            (self.lock_name, &mut self.lock)
         };
         if slot.is_none() {
-            let text = match read_regular_to_string(&root.join(name)).await {
+            let text = match read_regular_to_string(&root.join(physical)).await {
                 Ok(t) => Some(t),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("unreadable {name}: {e}")),
+                Err(e) => return Err(format!("unreadable {physical}: {e}")),
             };
             let read = text.clone();
             let (eol, text) = match text {
@@ -5179,7 +5227,10 @@ impl<'a> RevertFiles<'a> {
     /// the pair is not left half reverted.
     async fn write_changed(&self) -> Result<(), String> {
         let mut written: Option<(&str, &str)> = None;
-        for (name, file) in [(GEMFILE_LOCK, &self.lock), (GEMFILE, &self.gemfile)] {
+        for (name, file) in [
+            (self.lock_name, &self.lock),
+            (self.manifest_name, &self.gemfile),
+        ] {
             let Some(RevertFile {
                 text: Some(text),
                 read,
@@ -7896,6 +7947,56 @@ mod tests {
             !root.join(format!(".socket/vendor/gem/{UUID}")).exists(),
             "uuid dir removed"
         );
+    }
+
+    #[tokio::test]
+    async fn revert_follows_the_pair_renamed_to_gems_rb() {
+        let lock = LOCK_DIRECT.replace('\n', "\r\n");
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, &lock).await;
+        let (_, entry, _) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        let entry = entry.unwrap();
+        let copy = root.join(format!(".socket/vendor/gem/{UUID}"));
+        for (from, to) in [(GEMFILE, "gems.rb"), (GEMFILE_LOCK, "gems.locked")] {
+            std::fs::rename(root.join(from), root.join(to)).unwrap();
+        }
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let before = (read("gems.rb"), read("gems.locked"));
+        assert!(revert_gem(&entry, &root, true).await.success);
+        assert_eq!((read("gems.rb"), read("gems.locked")), before);
+        assert!(copy.exists());
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(read("gems.rb"), GEMFILE_DIRECT);
+        assert_eq!(read("gems.locked"), lock);
+        assert!(!copy.exists());
+        assert!(!root.join(GEMFILE).exists());
+        assert!(!root.join(GEMFILE_LOCK).exists());
+    }
+
+    #[tokio::test]
+    async fn revert_keeps_a_copy_named_by_a_second_or_incomplete_pair() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (_, entry, _) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        let entry = entry.unwrap();
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let before = (read(GEMFILE), read(GEMFILE_LOCK));
+        std::fs::copy(root.join(GEMFILE), root.join("gems.rb")).unwrap();
+        std::fs::copy(root.join(GEMFILE_LOCK), root.join("gems.locked")).unwrap();
+        let copy = root.join(format!(".socket/vendor/gem/{UUID}"));
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(!outcome.success);
+        assert!(copy.exists());
+        assert_eq!((read(GEMFILE), read(GEMFILE_LOCK)), before);
+        assert_eq!((read("gems.rb"), read("gems.locked")), before);
+        for name in [GEMFILE, GEMFILE_LOCK, "gems.locked"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        assert!(!revert_gem(&entry, &root, false).await.success);
+        assert!(copy.exists());
+        assert_eq!(read("gems.rb"), before.0);
     }
 
     #[tokio::test]
@@ -15092,6 +15193,7 @@ mod tests {
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(["-c", &format!("core.autocrlf={autocrlf}")])
+                .args(["-c", "core.eol=lf"])
                 .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .output()

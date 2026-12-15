@@ -1956,7 +1956,36 @@ pub async fn revert_cargo_vendor_opts(
         )
         .await
         {
-            Ok(true) => {}
+            Ok(true) => {
+                use crate::crawlers::cargo_crawler::CargoCrawler;
+                use crate::formats::cargo::source_replacement::CratesIoSource;
+                if let CratesIoSource::Directory(dir) =
+                    CargoCrawler::crates_io_source_for(project_root)
+                {
+                    let mut available = false;
+                    for leaf in [name.to_owned(), format!("{name}-{version}")] {
+                        let path = dir.join(leaf);
+                        if let Some(rel) = path.to_str() {
+                            if path_crate_version(project_root, rel).await.as_deref()
+                                == Some(version)
+                                && path.join(".cargo-checksum.json").is_file()
+                            {
+                                available = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !available {
+                        out.warnings.push(VendorWarning::new(
+                            "cargo_vendor_source_missing",
+                            format!(
+                                "Cargo needs {name}@{version} after rollback. Refresh the directory {} with `cargo vendor` before building and commit the refreshed directory",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                }
+            }
             Ok(false) => out.warnings.push(VendorWarning::new(
                 "lock_restore_skipped",
                 format!(

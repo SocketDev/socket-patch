@@ -2,12 +2,14 @@
 //! hand-written `name==X` pin — and the normalized spelling
 //! (`normalize`) that uv.lock, wheel METADATA and PyPI record.
 //!
-//! No ordering is implemented: the writers that rewrite a pin need to know
-//! whether `==X` selects exactly the release being patched, and under PEP 440
+//! The writers that rewrite a pin need to know whether `==X` selects
+//! exactly the release being patched, and under PEP 440
 //! that ignores case, leading zeros, trailing `.0` release segments and the
 //! alternate pre/post/dev spellings (`1.16` == `1.16.0` == `01.16.0.0`,
 //! `1.0RC1` == `1.0rc1` == `1.0-c1`). Arbitrary equality (`===`) is plain
 //! string equality and is not handled here.
+
+use std::cmp::Ordering;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -122,6 +124,86 @@ pub(crate) fn versions_equal(a: &str, b: &str) -> bool {
     }
 }
 
+fn numeric_key(digits: &str) -> (usize, &str) {
+    (digits.len(), digits)
+}
+
+impl Version {
+    fn release_cmp(&self, other: &Self, len: usize) -> Ordering {
+        fn segment(v: &Version, i: usize) -> &str {
+            v.release.get(i).map_or("0", String::as_str)
+        }
+        numeric_key(&self.epoch)
+            .cmp(&numeric_key(&other.epoch))
+            .then_with(|| {
+                (0..len)
+                    .map(|i| numeric_key(segment(self, i)).cmp(&numeric_key(segment(other, i))))
+                    .find(|order| !order.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            })
+    }
+
+    fn suffix_cmp(&self, other: &Self) -> Ordering {
+        // A dev release without a pre/post segment precedes even alpha.
+        fn pre_key(v: &Version) -> (u8, &str, (usize, &str)) {
+            match &v.pre {
+                None if v.post.is_none() && v.dev.is_some() => (0, "", numeric_key("0")),
+                Some((tag, n)) => (1, tag, numeric_key(n)),
+                None => (2, "", numeric_key("0")),
+            }
+        }
+        let post = self.post.as_deref().map(numeric_key);
+        let other_post = other.post.as_deref().map(numeric_key);
+        let dev = (self.dev.is_none(), self.dev.as_deref().map(numeric_key));
+        let other_dev = (other.dev.is_none(), other.dev.as_deref().map(numeric_key));
+        (pre_key(self), post, dev).cmp(&(pre_key(other), other_post, other_dev))
+    }
+
+    fn matches_clause(&self, clause: &str) -> bool {
+        let Some(op) = ["==", "!=", "~=", "<=", ">=", "<", ">"]
+            .into_iter()
+            .find(|op| clause.starts_with(op))
+        else {
+            return false;
+        };
+        let text = &clause[op.len()..];
+        let prefix = text.strip_suffix(".*");
+        let Some(bound) = parse(prefix.unwrap_or(text)) else {
+            return false;
+        };
+        if prefix.is_some() {
+            let same = self.release_cmp(&bound, bound.release.len()).is_eq();
+            return matches!(op, "==" | "!=") && (same == (op == "=="));
+        }
+        let release = self.release_cmp(&bound, self.release.len().max(bound.release.len()));
+        let order = release.then_with(|| self.suffix_cmp(&bound));
+        let pre = |v: &Self| v.pre.is_some() || v.dev.is_some();
+        match op {
+            "==" => order.is_eq(),
+            "!=" => !order.is_eq(),
+            ">=" => order.is_ge(),
+            "<=" => order.is_le(),
+            "<" => order.is_lt() && !(release.is_eq() && pre(self) && !pre(&bound)),
+            ">" => {
+                order.is_gt()
+                    && !(release.is_eq()
+                        && (self.post.is_some() && bound.post.is_none() || !self.local.is_empty()))
+            }
+            "~=" => {
+                bound.release.len() >= 2
+                    && order.is_ge()
+                    && self.release_cmp(&bound, bound.release.len() - 1).is_eq()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Check a restored pin against the public version clauses uv can respell.
+pub(crate) fn admits_version(clauses: &[String], version: &str) -> bool {
+    parse(version).is_some_and(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
+}
+
 /// Whether `text` is a valid PEP 440 version.
 pub(crate) fn is_valid(text: &str) -> bool {
     parse(text).is_some()
@@ -210,6 +292,40 @@ pub(crate) fn equivalent_release_spellings(version: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_restored_version_against_uv_clauses() {
+        for (version, spec, accepted) in [
+            ("1.16.0", ">=1.15,<2", true),
+            ("1.16.0", ">=1.17,<2", false),
+            ("1.16.0", "!=1.16", false),
+            ("1.16", "==1.16.0.*", true),
+            ("1.16.0", "!=1.16.*", false),
+            ("1.16.0", "==1.1.*", false),
+            ("1.16.0", "~=1.15", true),
+            ("1.16.0", "~=1.15.0", false),
+            ("1.16.0+cpu", "==1.16", true),
+            ("1.16.dev0", "<1.16a1", true),
+            ("1.16rc1", "<1.16", false),
+            ("1.16b12", ">1.16b9", true),
+            ("1.16.post1", ">1.16", false),
+            ("1.16.post1", ">1.16.post0", true),
+            ("1.16.post1.dev1", "<=1.16.post1", true),
+            ("1!1.2", "==1.*", false),
+            (
+                "1234567891234567890123456789",
+                ">999999999999999999999",
+                true,
+            ),
+        ] {
+            let clauses: Vec<_> = spec.split(',').map(str::to_string).collect();
+            assert_eq!(
+                admits_version(&clauses, version),
+                accepted,
+                "{version} {spec}"
+            );
+        }
+    }
 
     #[test]
     fn equal_spellings_of_one_release() {

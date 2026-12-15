@@ -788,6 +788,40 @@ async fn migrate_legacy_manifest_records(
             .cloned()
             .collect();
         for k in keys {
+            let previous = &manifest.patches[&k];
+            if k.starts_with("pkg:cargo/") && previous.uuid != entry.uuid {
+                let client = crate::args::RunApiClient::new();
+                let restored = crate::ecosystem_dispatch::boxed(|| {
+                    crate::commands::cargo_cache_restore::restore(
+                        common, &k, previous, false, &client,
+                    )
+                })
+                .await;
+                match restored {
+                    Err(why) => {
+                        push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, why);
+                        continue;
+                    }
+                    Ok(Some(restored)) => {
+                        let note = restored.note(&k, false);
+                        push_run_warning(
+                            env,
+                            common,
+                            crate::commands::cargo_cache_restore::RESTORED,
+                            note.detail,
+                        );
+                        for warning in restored.stale_builds {
+                            push_run_warning(
+                                env,
+                                common,
+                                socket_patch_core::utils::cargo_build_cache::STALE_WARNING,
+                                warning.detail,
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                }
+            }
             manifest.patches.remove(&k);
             dropped.push(k);
         }

@@ -4329,6 +4329,10 @@ impl ArchiveFixture {
     /// compiled extension in the rake-compiler layout and installed with
     /// no `sp_portile` and no source archive beside it.
     fn new(abi: &str, precompiled: bool) -> ArchiveFixture {
+        Self::with_base(abi, precompiled, 1)
+    }
+
+    fn with_base(abi: &str, precompiled: bool, base: u32) -> ArchiveFixture {
         let tmp = tempfile::tempdir().unwrap();
         let scratch = tmp.path().to_path_buf();
         let portile = scratch.join("sp_portile");
@@ -4353,7 +4357,7 @@ impl ArchiveFixture {
         std::fs::create_dir_all(src.join("patches")).unwrap();
         std::fs::create_dir_all(src.join("ports")).unwrap();
         std::fs::write(src.join("ext/sp_archive/extconf.rb"), ARCHIVE_EXTCONF).unwrap();
-        std::fs::write(src.join(ARCHIVE_C_KEY), archive_c(1)).unwrap();
+        std::fs::write(src.join(ARCHIVE_C_KEY), archive_c(base)).unwrap();
         std::fs::write(src.join("lib/sp_archive.rb"), ARCHIVE_LIB).unwrap();
         std::fs::write(src.join("patches/0001-base.patch"), BASE_PATCH).unwrap();
         std::fs::write(src.join("ports/value.txt"), "40\n").unwrap();
@@ -4427,7 +4431,7 @@ impl ArchiveFixture {
         )
         .unwrap();
         std::fs::write(pre.join("lib/sp_archive.rb"), ARCHIVE_LIB).unwrap();
-        std::fs::write(pre.join(ARCHIVE_C_KEY), archive_c(1)).unwrap();
+        std::fs::write(pre.join(ARCHIVE_C_KEY), archive_c(base)).unwrap();
         std::fs::write(
             pre.join("sp_archive.gemspec"),
             format!(
@@ -4535,6 +4539,90 @@ impl ArchiveFixture {
     fn run(&self, args: &[&str], registry: &str) -> (i32, String, String) {
         common::run_with_env(&self.proj, args, &[("SOCKET_RUBYGEMS_URL", registry)])
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "host capstone: builds and loads two native platform gems with RubyGems"]
+fn a_platform_record_is_applied_over_the_build_of_the_ruby_gems_record() {
+    let Some(abi) = toolchain() else {
+        return;
+    };
+    let fx = ArchiveFixture::new(&abi, true);
+    let replacement = ArchiveFixture::with_base(&abi, true, 3);
+    let (original, feature) = fx.loaded();
+    assert_eq!(original, ORIGINAL_BUILD);
+    assert_eq!(
+        replacement.loaded().0,
+        ORIGINAL_BUILD.replace("base=1", "base=3")
+    );
+    std::fs::copy(&fx.source_gem, fx.home.join("cache/sp_archive-1.0.0.gem")).unwrap();
+    gem(
+        fx._tmp.path(),
+        &fx.proj,
+        &[
+            "install",
+            "--local",
+            "--no-document",
+            "--install-dir",
+            fx.home.to_str().unwrap(),
+            fx.portile_gem.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let tree = walk_files(&fx.proj.join("vendor"));
+    let platform = fx
+        .gem_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("sp_archive-1.0.0-")
+        .unwrap();
+    let own = format!("{ARCHIVE_PURL}?platform={platform}");
+    let socket = fx.proj.join(".socket");
+    let path = socket.join("manifest.json");
+    let files = [ARCHIVE_C_KEY, &feature].map(|file| {
+        let before = std::fs::read(fx.gem_dir.join(file)).unwrap();
+        let after = std::fs::read(replacement.gem_dir.join(file)).unwrap();
+        (file, before, after)
+    });
+    let run = |args: &[&str]| fx.run(args, NO_REGISTRY);
+    fx.write_full_record();
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded().0, PATCHED_BUILD);
+    let source_tree = walk_files(&fx.proj.join("vendor"));
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut record = manifest["patches"][ARCHIVE_PURL].clone();
+    record["uuid"] = serde_json::json!("29962996-2996-4996-8996-299629962996");
+    record["files"] = serde_json::json!({});
+    for (file, before, after) in files {
+        write_blob(&socket, &git_sha256(&before), &before);
+        write_blob(&socket, &git_sha256(&after), &after);
+        record["files"][file] = serde_json::json!({
+            "beforeHash": git_sha256(&before),
+            "afterHash": git_sha256(&after),
+        });
+    }
+    manifest["patches"][&own] = record;
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--dry-run", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_tree(&fx.proj.join("vendor"), &source_tree, "dry run");
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded(), replacement.loaded());
+    assert!(!fx.gem_dir.join("patches/0100-CVE-test.patch").exists());
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--check"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(vex_attests(run));
+    let (code, stdout, stderr) = run(&["rollback", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded().0, ORIGINAL_BUILD);
+    assert_tree(&fx.proj.join("vendor"), &tree, "rollback");
 }
 
 fn archive_event_action(stdout: &str) -> String {

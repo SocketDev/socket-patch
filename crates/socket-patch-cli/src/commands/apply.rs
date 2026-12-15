@@ -1467,6 +1467,26 @@ async fn variant_is_installed(
     if variant_matches_installed(Some(&verified.status)) {
         return true;
     }
+    if verified.status == VerifyStatus::HashMismatch
+        && variants.len() > 1
+        && variant.starts_with("pkg:gem/")
+    {
+        let ruby = gem_ext::RubyRecord::beside(
+            variant,
+            variants.iter().filter_map(|key| {
+                let record = earlier.manifest.patches.get(key)?;
+                Some((key.as_str(), &record.files))
+            }),
+        );
+        if let Some(ruby) = ruby {
+            if ruby
+                .matches_graft(pkg_path, variant, telling, &verified)
+                .await
+            {
+                return true;
+            }
+        }
+    }
     if !matches!(
         earlier.policy,
         MismatchPolicy::SocketContent | MismatchPolicy::Warn
@@ -4709,6 +4729,17 @@ async fn apply_patches_inner(
                         // Boxed: the gem future is the largest this loop
                         // awaits, and this frame is under its whole
                         // rebuild (see `boxed`).
+                        // A precompiled copy patched through the ruby
+                        // gem's record before its own platform's patch
+                        // was published has that record undone first
+                        // (#2512).
+                        let ruby_record = gem_ext::RubyRecord::beside(
+                            variant_purl,
+                            variants.iter().filter_map(|key| {
+                                let record = manifest.patches.get(key)?;
+                                Some((key.as_str(), &record.files))
+                            }),
+                        );
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),
@@ -4719,6 +4750,7 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                                 &ruby_env,
+                                ruby_record,
                             )
                         })
                         .await;

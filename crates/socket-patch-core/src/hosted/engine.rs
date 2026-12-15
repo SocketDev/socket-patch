@@ -1909,13 +1909,25 @@ pub async fn read_candidate_files_in(
         .files
         .keys()
         .any(|path| path == "uv.lock" || crate::utils::python_lock::is_script_lock_name(path));
-    // A PEP 751 lock is installed with `uv pip`, which refuses the patched
-    // wheel under the `no-binary` settings of the root's `uv.toml` (#1603).
-    let pylock_lane = out
-        .files
-        .keys()
-        .any(|path| crate::utils::python_lock::is_pep751_lock_name(path));
-    if uv_lane || pylock_lane {
+    // `uv pip` reads options from included files even when the package
+    // being patched is pinned directly in the root requirements file.
+    if let Some(text) = out.files.get(PYPI_REQUIREMENTS) {
+        if !crate::vendor::pypi_requirements::requirements_includes(PYPI_REQUIREMENTS, text)
+            .is_empty()
+        {
+            let options = crate::vendor::pypi_requirements::included_no_binary_options(*view).await;
+            if !options.is_empty() {
+                out.files.insert(
+                    crate::patch::redirect::requirements::INCLUDED_NO_BINARY.to_string(),
+                    serde_json::to_string(&options).expect("pairs of strings serialize"),
+                );
+            }
+        }
+    }
+    let uv_pip_lane = out.files.keys().any(|path| {
+        path == PYPI_REQUIREMENTS || crate::utils::python_lock::is_pep751_lock_name(path)
+    });
+    if uv_lane || uv_pip_lane {
         let rel = crate::utils::python_script::UV_TOML;
         if let Some(text) = read_advisory(view, unreadable, rel).await {
             out.files.insert(rel.to_string(), text);
@@ -1924,7 +1936,7 @@ pub async fn read_candidate_files_in(
     // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
     // PEP 751 lock (#1603) also takes uv's settings from above the root
     // when the root holds none; only a disk view has an above.
-    if (uv_lane || pylock_lane)
+    if (uv_lane || uv_pip_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
             out.files
@@ -8908,6 +8920,33 @@ snapshots:
         let detail = pnpm_trust_detail(&done);
         assert!(detail.contains("--store-dir"), "{detail}");
         assert!(detail.contains(PNPM_TRUST_RUSH_MIXED_NOTE), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn pnpm_12_rush_subspaces_need_frozen_installs_even_in_mixed_repos() {
+        let mut repo = MemoryProject::new();
+        repo.insert_text(
+            "rush.json",
+            r#"{"rushVersion":"5.182.1","pnpmVersion":"12.29.0"}"#,
+        );
+        let lock = "common/config/subspaces/team-b/pnpm-lock.yaml";
+        repo.insert_text(lock, LEFT_PAD_V9_LOCK);
+        for mixed in [false, true] {
+            if mixed {
+                repo.insert_text("pnpm-lock.yaml", LEFT_PAD_V9_LOCK);
+            }
+            let (_, done) = npm_rewrite(&ProjectView::Memory(&repo), &BTreeSet::new()).await;
+            assert!(done.rewrite.files.contains_key(lock));
+            let detail = pnpm_trust_detail(&done);
+            for remedy in [
+                "pnpm_config_trust_lockfile=true rush install",
+                "pnpm 12 with subspaces",
+                "usePnpmFrozenLockfileForRushInstall",
+                "common/config/rush/experiments.json",
+            ] {
+                assert!(detail.contains(remedy), "{detail}");
+            }
+        }
     }
 
     /// Hosted pins the Rush locks lockfile discovery reads
