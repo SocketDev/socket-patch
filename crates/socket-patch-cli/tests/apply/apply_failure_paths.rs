@@ -352,6 +352,43 @@ fn corrupt_manifest_under_pnp_layout_reports_manifest_error_not_refusal() {
     }
 }
 
+/// The yarn-PnP gate asks for the project's `nodeLinker` however `--cwd`
+/// spells the project. A folder inside it with its own `.yarnrc.yml` is
+/// not the project: from that folder `--cwd ..` refuses like the absolute
+/// path (#2859). Past the gate `--check` reads the patch as not installed
+/// and reports the project in sync.
+#[test]
+fn pnp_refusal_holds_under_every_cwd_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    let nested = app.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    write_pnp_npm_project(&app);
+    std::fs::write(nested.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+
+    let absolute = app.to_str().unwrap();
+    let mut rows = Vec::new();
+    for (from, cwd) in [
+        (tmp.path(), absolute),
+        (tmp.path(), "app"),
+        (app.as_path(), "."),
+        (nested.as_path(), ".."),
+    ] {
+        for extra in [None, Some("--check")] {
+            let mut args = vec!["--offline", "--json", "--cwd", cwd];
+            args.extend(extra);
+            let (code, stdout, _) = run_apply(from, &args, &[]);
+            let env = parse_json_envelope(stdout.trim());
+            let refused = envelope_error_code(&env) == Some("yarn_pnp_unsupported");
+            rows.push((cwd == absolute, cwd, extra, code, refused));
+        }
+    }
+    for (is_absolute, cwd, extra, code, refused) in rows {
+        let cwd = if is_absolute { "<absolute>" } else { cwd };
+        assert_eq!((code, refused), (1, true), "--cwd {cwd} {extra:?}");
+    }
+}
+
 // ═══════════ 4. apply-loop wiring ═══════════
 
 /// A vendored release-variant base WITH its installed tree present must be

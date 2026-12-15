@@ -255,8 +255,7 @@ impl YarnEnv {
     /// at or above the project that sets it, else the home rc file's,
     /// else `.env.yarn`), a later file winning.
     pub(crate) fn with_env_files(mut self, project_root: &Path, env_list: Option<&str>) -> Self {
-        let start =
-            std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let start = crate::utils::relpath::absolute_lexically(project_root);
         self.env_files = EnvFiles {
             run: Some((start, env_list.map(str::to_string))),
             vars: Default::default(),
@@ -462,7 +461,7 @@ pub(crate) fn yarn_node_linker_in(project_root: &Path, env: &YarnEnv) -> Option<
     if let Some(linker) = &env.node_linker {
         return Some(env.resolve_linker(linker));
     }
-    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let start = crate::utils::relpath::absolute_lexically(project_root);
     let bound = crate::utils::repo_root::upward_bound(env.scope, &start);
     start
         .ancestors()
@@ -498,7 +497,7 @@ pub(crate) fn yarn_pnpm_store_folder_in(project_root: &Path, env: &YarnEnv) -> O
             .ok()
             .filter(|v| !v.is_empty())
     };
-    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let start = crate::utils::relpath::absolute_lexically(project_root);
     if let Some(raw) = &env.pnpm_store_folder {
         return Some(start.join(expand(raw)?));
     }
@@ -1135,6 +1134,37 @@ mod tests {
         assert_eq!(store(&env), None, "empty nearest setting");
         env.pnpm_store_folder = Some("from-env".into());
         assert_eq!(store(&env), Some(member.join("from-env")), "environment");
+    }
+
+    /// A project reached through `..` (`--cwd ..` from a folder inside
+    /// it): yarn run in the project reads the rc files at and above it,
+    /// never the nested folder's, whose linker, store folder and env
+    /// files are that folder's own (#2859).
+    #[test]
+    fn a_start_through_dotdot_reads_no_rc_below_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        let nested = app.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join(".yarnrc.yml"),
+            "nodeLinker: \"${L:-node-modules}\"\npnpmStoreFolder: nested-store\n\
+             injectEnvironmentFiles: [linker.env]\n",
+        )
+        .unwrap();
+        std::fs::write(nested.join("linker.env"), "L=pnpm\n").unwrap();
+        let spelled = nested.join("..");
+
+        assert_eq!(yarn_node_linker_in(&spelled, &bare_env(None)), None);
+        assert_eq!(
+            yarn_pnpm_store_folder_in(&spelled, &bare_env(None)),
+            Some(app.join("node_modules").join(".store"))
+        );
+        // The project's own rc file reads no variable the nested folder's
+        // env file injects.
+        std::fs::write(app.join(".yarnrc.yml"), "nodeLinker: \"${L:-pnp}\"\n").unwrap();
+        let env = bare_env(None).with_env_files(&spelled, None);
+        assert_eq!(yarn_node_linker_in(&spelled, &env).as_deref(), Some("pnp"));
     }
 
     /// A [`YarnEnv`] with no home folder and the default rc file name.

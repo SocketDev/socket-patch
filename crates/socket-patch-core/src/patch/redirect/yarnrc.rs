@@ -708,9 +708,11 @@ pub const MEMBER_SEARCH_DIR_BUDGET: usize = 20_000;
 /// [`resolve_outer_yarn_mirror`] for this process, reading regular files
 /// only, with [`OuterYarnMirror::member`] from the project's yarn classic
 /// workspace members. A relative `project` is taken against the process
-/// cwd, as yarn run there would (its ancestors must be walkable).
+/// cwd, as yarn run there would (its ancestors must be walkable), with
+/// `..` folded: under `--cwd ..` the folder the run started in is below
+/// the project, not above it.
 pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror {
-    let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+    let project = crate::utils::relpath::absolute_lexically(project);
     let env = NpmConfigEnv::from_process();
     let root_user = process_is_root_user();
     let read = |path: &Path| crate::utils::fs::read_regular_to_string_sync(path).ok();
