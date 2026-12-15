@@ -126,6 +126,8 @@ pub enum LockIntegrity {
     /// SRI string (`sha512-<b64>`, possibly multi-hash space-separated) —
     /// npm family; verified against the raw tarball bytes.
     Sri(String),
+    /// pnpm's SHA-512 of the uncompressed tar stream.
+    TarSri(String),
     /// yarn classic `resolved "...#<sha1>"` fragment (40-hex) — verified
     /// against the raw tarball bytes.
     Sha1Hex(String),

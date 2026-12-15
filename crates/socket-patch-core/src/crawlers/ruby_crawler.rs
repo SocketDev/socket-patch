@@ -2256,37 +2256,60 @@ async fn gemfile_lockfile_call_in(
     view: &ProjectView<'_>,
     manifest: &str,
 ) -> Option<crate::formats::gem::manifest::GemfileLockfile> {
-    use crate::formats::gem::manifest::{eval_gemfile_paths, gemfile_lockfile};
-    use crate::utils::relpath::{is_anchored, resolve_rel};
-    const MAX_FILES: usize = 32;
-    let mut queue = std::collections::VecDeque::from([manifest.to_string()]);
-    let mut seen: HashSet<String> = HashSet::new();
+    use crate::formats::gem::manifest::gemfile_lockfile;
     let mut found: Option<crate::formats::gem::manifest::GemfileLockfile> = None;
-    while let Some(rel) = queue.pop_front() {
-        if seen.len() >= MAX_FILES || !seen.insert(rel.clone()) {
-            continue;
-        }
-        let Ok(bytes) = view.read_bytes(&rel).await else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(call) = gemfile_lockfile(&text) {
+    visit_gemfiles(view, manifest, |text| {
+        if let Some(call) = gemfile_lockfile(text) {
             found = Some(match found.take() {
                 None => call,
                 Some(prev) => prev.merge(call),
             });
         }
+    })
+    .await;
+    found
+}
+
+/// Visit the readable literal includes. Return false when some part of
+/// the manifest could not be inspected.
+async fn visit_gemfiles(
+    view: &ProjectView<'_>,
+    manifest: &str,
+    mut visit: impl FnMut(&str),
+) -> bool {
+    use crate::formats::gem::manifest::eval_gemfile_paths;
+    use crate::utils::relpath::{is_anchored, resolve_rel};
+    const MAX_FILES: usize = 32;
+    let mut queue = std::collections::VecDeque::from([manifest.to_string()]);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut complete = true;
+    while let Some(rel) = queue.pop_front() {
+        if !seen.insert(rel.clone()) {
+            continue;
+        }
+        if seen.len() > MAX_FILES {
+            return false;
+        }
+        let Ok(bytes) = view.read_bytes(&rel).await else {
+            complete = false;
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        visit(&text);
         let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-        for path in eval_gemfile_paths(&text) {
+        let (paths, literal) = eval_gemfile_paths(&text);
+        complete &= literal;
+        for path in paths {
             if is_anchored(&path) {
-                continue;
-            }
-            if let Some(next) = resolve_rel(dir, &path, 0) {
+                complete = false;
+            } else if let Some(next) = resolve_rel(dir, &path, 0) {
                 queue.push_back(next);
+            } else {
+                complete = false;
             }
         }
     }
-    found
+    complete
 }
 
 /// The ONE lockfile bundler reads for the project `view` shows: the lock of
@@ -2590,23 +2613,157 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
     }
 }
 
-/// Whether Bundler certainly installs and loads the ruby-platform gem of
-/// each gem of `names` in the project at `root`, never a precompiled
-/// platform gem. Element `i` answers `names[i]`. Two things say so:
+/// Why an installed prebuild could neither be selected nor ruled out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BundlerPlatformUncertainty {
+    Manifest,
+    Include,
+    DynamicName,
+    Declaration,
+}
+
+/// The per-gem settings observed without executing any Ruby.
+#[derive(Default)]
+pub struct BundlerRubyPlatforms {
+    choices: HashMap<String, Option<bool>>,
+    unattributed: Option<BundlerPlatformUncertainty>,
+}
+
+impl BundlerRubyPlatforms {
+    fn record(&mut self, name: String, choice: Option<bool>) {
+        // A second declaration, including in an eval_gemfile, can only
+        // settle the same choice when both declarations agree.
+        self.choices
+            .entry(name)
+            .and_modify(|existing| {
+                if *existing != choice {
+                    *existing = None;
+                }
+            })
+            .or_insert(choice);
+    }
+
+    pub fn uncertainty(&self, name: &str) -> Option<BundlerPlatformUncertainty> {
+        self.unattributed.or_else(|| {
+            (self.choices.get(name) == Some(&None))
+                .then_some(BundlerPlatformUncertainty::Declaration)
+        })
+    }
+
+    /// `None` means the installed prebuild might be loaded. A scan can
+    /// neither replace it safely nor assume the project runs the ruby gem.
+    pub fn forces_ruby(&self, name: &str) -> Option<bool> {
+        if self.unattributed.is_some() {
+            None
+        } else {
+            self.choices.get(name).copied().unwrap_or(Some(false))
+        }
+    }
+}
+
+/// Whether Bundler may load an implicit platform build of a gem listed
+/// only as its ruby version. A global force setting or a specific locked
+/// platform rules it out. Keep indeterminate choices separate so callers
+/// can report them without overwriting a different project's install.
+pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms> {
+    if bundler_forces_ruby_platform_with_env(
+        root,
+        bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
+        bundle_env("BUNDLE_APP_CONFIG").as_deref(),
+        bundler_ignores_config(),
+        ambient_bundler_global_config_file(root).as_deref(),
+    )
+    .await
+    {
+        return None;
+    }
+    let view = ProjectView::Disk(root);
+    let Some(lock) = bundler_loaded_lock_in(&view).await else {
+        // Combining declarations from both candidates can treat an
+        // option on the inactive manifest as a definite setting.
+        return Some(BundlerRubyPlatforms {
+            unattributed: Some(BundlerPlatformUncertainty::Manifest),
+            ..Default::default()
+        });
+    };
+    // Bundler's LazySpecification materializes the exact locked spec
+    // when the most specific locked platform is non-generic. Even a
+    // foreign specific platform outranks a generic ruby entry.
+    if let Ok(text) = view.read_text(lock).await {
+        if crate::formats::gem::locked_platforms(&text)
+            .iter()
+            .any(|p| *p != "ruby")
+        {
+            return None;
+        }
+    }
+    let manifest = crate::formats::gem::bundler_manifest_for(lock);
+    let mut forced = BundlerRubyPlatforms::default();
+    let complete = visit_gemfiles(&view, manifest, |text| {
+        let local = forced_ruby_declarations(text);
+        for (name, choice) in local.choices {
+            forced.record(name, choice);
+        }
+        forced.unattributed = forced.unattributed.or(local.unattributed);
+    })
+    .await;
+    if !complete {
+        forced.unattributed = Some(BundlerPlatformUncertainty::Include);
+    }
+    Some(forced)
+}
+
+fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
+    declaration_choices(text, crate::formats::gem::declarations::declarations(text))
+}
+
+fn declaration_choices(
+    text: &str,
+    calls: crate::formats::gem::declarations::Declarations,
+) -> BundlerRubyPlatforms {
+    let mut forced = BundlerRubyPlatforms {
+        unattributed: calls
+            .dynamic_may_force_ruby
+            .then_some(BundlerPlatformUncertainty::DynamicName),
+        ..Default::default()
+    };
+    for decl in calls.literal {
+        let choice = decl.force_ruby_platform(text);
+        forced.record(decl.name, choice);
+    }
+    forced
+}
+
+/// Bundler reads the app config, then the environment, then global
+/// config. An explicit empty value is false and shadows lower tiers.
+async fn bundler_forces_ruby_platform_with_env(
+    root: &Path,
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> bool {
+    const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
+    let in_file = |text: Option<String>| {
+        text.and_then(|text| bundle_config_setting_including_empty(&text, KEY))
+    };
+    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
+        .or_else(|| setting_env.map(|value| value.to_string_lossy().into_owned()))
+        .or(in_file(
+            read_global_config(global_config, ignore_config).await,
+        ));
+    setting.as_deref().is_some_and(bundler_truthy)
+}
+
+/// Compatibility query for explicit ruby-platform settings, in the order
+/// of `names`. A global force setting counts for all gems. Otherwise each
+/// default manifest present must declare the gem unconditionally with
+/// `force_ruby_platform: true` and contain no computed gem names.
 ///
-/// * Bundler's `force_ruby_platform` setting, read in `Bundler::Settings`
-///   priority (the app config file, then `BUNDLE_FORCE_RUBY_PLATFORM`,
-///   then the global config file; the first tier that sets it decides).
-///   It holds for every gem.
-/// * The gem's own declaration: every manifest the project holds
-///   (`Gemfile`, `gems.rb`) declares it once, unconditionally, with
-///   `force_ruby_platform: true`
-///   ([`forces_ruby_platform`](crate::formats::gem::declarations::forces_ruby_platform)).
-///
-/// The answer is for a caller that leaves a platform copy unjudged, so it
-/// is `true` only where that is certain: a manifest that merely mentions
-/// the option, sets it conditionally, or cannot be read says nothing, and
-/// the caller then judges the platform copy as well as the ruby one.
+/// This checks the top-level files without selecting a manifest, following
+/// includes or interpreting the lock. A `false` answer includes uncertainty.
+/// Use [`bundler_ruby_platforms`] before judging or replacing an installed
+/// prebuild. It preserves unknown settings and follows the loaded manifest.
 pub async fn gems_forced_to_ruby_platform(root: &Path, names: &[String]) -> Vec<bool> {
     gems_forced_to_ruby_platform_with_env(
         root,
@@ -2629,42 +2786,35 @@ pub async fn gems_forced_to_ruby_platform_with_env(
     ignore_config: bool,
     global_config: Option<&Path>,
 ) -> Vec<bool> {
-    const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
-    let in_file = |text: Option<String>| text.and_then(|text| bundle_config_setting(&text, KEY));
-    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
-        .or_else(|| {
-            setting_env
-                .filter(|value| !value.is_empty())
-                .map(|value| value.to_string_lossy().into_owned())
-        })
-        .or(in_file(
-            read_global_config(global_config, ignore_config).await,
-        ));
-    if setting.as_deref().is_some_and(bundler_truthy) {
+    if bundler_forces_ruby_platform_with_env(
+        root,
+        setting_env,
+        app_config_env,
+        ignore_config,
+        global_config,
+    )
+    .await
+    {
         return vec![true; names.len()];
     }
-    // The manifests the project holds. Which one Bundler loads depends on
-    // the Bundler that runs, so each must say it; one that is there and
-    // cannot be read as text says nothing for any gem.
-    let mut manifests: Vec<Option<String>> = Vec::new();
+    let mut manifests = Vec::new();
     for manifest in ["Gemfile", "gems.rb"] {
         let path = root.join(manifest);
-        // Guarded: a FIFO or device squatting the path must not block.
-        match crate::utils::fs::read_regular_to_string(&path).await {
-            Ok(text) => manifests.push(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => manifests.push(None),
+        let text = match crate::utils::fs::read_regular_to_string(&path).await {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return vec![false; names.len()],
+        };
+        let calls = crate::formats::gem::declarations::declarations(&text);
+        if calls.dynamic {
+            return vec![false; names.len()];
         }
+        manifests.push(declaration_choices(&text, calls));
     }
     names
         .iter()
         .map(|name| {
-            !manifests.is_empty()
-                && manifests.iter().all(|text| {
-                    text.as_deref().is_some_and(|text| {
-                        crate::formats::gem::declarations::forces_ruby_platform(text, name)
-                    })
-                })
+            !manifests.is_empty() && manifests.iter().all(|m| m.forces_ruby(name) == Some(true))
         })
         .collect()
 }
@@ -6746,6 +6896,349 @@ mod tests {
         }
     }
 
+    /// Only an unconditional, fully readable, single top-level declaration
+    /// with the literal `true` says that Bundler installs the ruby gem.
+    #[test]
+    fn force_ruby_platform_counts_only_where_it_is_certain() {
+        let yes = [
+            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "group(:development) do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
+            "group :test, :development do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
+            "gem 'nokogiri', force_ruby_platform: true\ngem 'nokogiri', force_ruby_platform: true\n",
+            "gem \"nokogiri\", force_ruby_platform: true\n",
+            "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
+            "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
+            "gem \"nokogiri\",\n    \"1.18.10\",\n    force_ruby_platform: true\n",
+        ];
+        for text in yes {
+            let choices = forced_ruby_declarations(text);
+            assert_eq!(choices.forces_ruby("nokogiri"), Some(true), "{text}");
+            assert_eq!(choices.forces_ruby("rack"), Some(false), "{text}");
+        }
+        let no = [
+            "gem \"nokogiri\"\n",
+            "# force_ruby_platform\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\" # force_ruby_platform: true\n",
+            "gem \"nokogiri\", require: \"force_ruby_platform: true\"\n",
+            "gem \"nokogiri\", force_ruby_platform: false\n",
+            "gem \"nokogiri\", force_ruby_platform: FORCE\n",
+            "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
+            "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "if use_test?\n  group :test do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group :test do\n  platforms :ruby do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group :test do\n  install_if -> { true } do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group_by do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
+            "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
+            "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",
+            "gem \"rack\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "x = 1; gem \"nokogiri\", force_ruby_platform: true\n",
+        ];
+        for text in no {
+            assert_ne!(
+                forced_ruby_declarations(text).forces_ruby("nokogiri"),
+                Some(true),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn force_ruby_platform_is_per_gem_and_ignores_comments_and_false() {
+        let text = r#"
+            gem "rack" # force_ruby_platform: true
+            gem "rake", force_ruby_platform: false
+            gem "ffi", :force_ruby_platform => false
+            gem "tzinfo", force_ruby_platform: nil
+            gem "nokogiri", force_ruby_platform: true
+            gem "sqlite3", :force_ruby_platform => true
+        "#;
+        let choices = forced_ruby_declarations(text);
+        for name in ["nokogiri", "sqlite3"] {
+            assert_eq!(choices.forces_ruby(name), Some(true), "{name}");
+        }
+        for name in ["rack", "rake", "ffi", "tzinfo"] {
+            assert_eq!(choices.forces_ruby(name), Some(false), "{name}");
+        }
+    }
+
+    #[test]
+    fn incomplete_gem_calls_leave_only_the_named_platform_unknown() {
+        for text in [
+            "gem 'nokogiri', require: ENV['X'] ||\n  'nokogiri', force_ruby_platform: true",
+            "gem 'nokogiri', require:\n  false, force_ruby_platform: true",
+            "gem 'nokogiri', force_ruby_platform: false, require:\n  false",
+        ] {
+            let choices = forced_ruby_declarations(text);
+            assert_eq!(choices.forces_ruby("nokogiri"), None, "{text}");
+            assert_eq!(
+                choices.uncertainty("nokogiri"),
+                Some(BundlerPlatformUncertainty::Declaration)
+            );
+            assert_eq!(choices.forces_ruby("rack"), Some(false), "{text}");
+        }
+    }
+
+    #[test]
+    fn dynamic_gem_options_may_force_any_platform_without_naming_the_key() {
+        for text in [
+            "YAML.load_file('gems.yml').each { |name, opts| gem name, **opts }",
+            "gem name, opts",
+            "gem(name, *args)",
+            "gem(*args)",
+            "gem name, { **opts }",
+            "gem name,\n  **opts",
+            "gem \"#{name}\", OPTS",
+            "gem deps.fetch(:name), options.fetch(:gem)",
+            "opts[:force_ruby_platform] = false\ngem name, **opts",
+        ] {
+            let choices = forced_ruby_declarations(text);
+            assert_eq!(choices.forces_ruby("rack"), None, "{text}");
+            assert_eq!(
+                choices.uncertainty("rack"),
+                Some(BundlerPlatformUncertainty::DynamicName),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn evaluating_ruby_source_leaves_the_platform_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Gemfile.lock"), "PLATFORMS\n  ruby\n").unwrap();
+        std::fs::write(root.join("Gemfile"), "eval_gemfile 'nested.rb'").unwrap();
+        for call in [
+            "instance_eval(File.read('native.rb'))",
+            "eval File.read('native.rb')",
+            "self.instance_eval(File.read('native.rb'))",
+            "Kernel.eval(File.read('native.rb'), binding)",
+        ] {
+            std::fs::write(root.join("nested.rb"), call).unwrap();
+            let choices = bundler_ruby_platforms(root).await.unwrap();
+            assert_eq!(choices.forces_ruby("rack"), None, "{call}");
+            assert_eq!(
+                choices.uncertainty("rack"),
+                Some(BundlerPlatformUncertainty::Include),
+                "{call}"
+            );
+        }
+        // A mention inside a literal, comment, symbol or another
+        // identifier loads no code. A block is visible in the Gemfile.
+        for text in [
+            "# instance_eval(File.read('native.rb'))",
+            "message = \"eval File.read('native.rb')\"",
+            "gem 'rack', require: :eval",
+            "eval = false",
+            "pre_eval File.read('example.txt')",
+            "instance_eval do\n  gem 'rack'\nend",
+            "log = <<~NOTE\neval File.read('example.rb')\nNOTE",
+        ] {
+            std::fs::write(root.join("nested.rb"), text).unwrap();
+            let choices = bundler_ruby_platforms(root).await.unwrap();
+            assert_eq!(choices.forces_ruby("rack"), Some(false), "{text}");
+        }
+    }
+
+    #[test]
+    fn dynamic_gem_names_only_affect_unattributed_platform_settings() {
+        let choices = forced_ruby_declarations(
+            r#"
+            gem name
+            gem "ffi",
+                force_ruby_platform: true
+            gem "rake", force_ruby_platform: false
+            gem "pg", force_ruby_platform: ENV["FORCE"] == "1"
+            gem "rack", force_ruby_platform: true if enabled
+            if enabled
+              gem "branch", force_ruby_platform: true
+            end
+        "#,
+        );
+        assert_eq!(choices.forces_ruby("ffi"), Some(true));
+        for name in ["pg", "rack", "branch"] {
+            assert_eq!(choices.forces_ruby(name), None, "{name}");
+        }
+        for name in ["rake", "nokogiri"] {
+            assert_eq!(choices.forces_ruby(name), Some(false), "{name}");
+        }
+        for text in [
+            "gem name, force_ruby_platform: false",
+            "gem name, '1.2.3'",
+            "gem(name, require: false)",
+            "gem name, require: '**opts'",
+            "gem name, platforms: [:ruby]",
+            "names.each { |name| gem name }",
+            "gem name, VERSION, require: false",
+            "gem name, :force_ruby_platform => nil",
+            "gem name # force_ruby_platform: true",
+            "gem name\ngem 'ffi', :force_ruby_platform => true",
+        ] {
+            assert_eq!(
+                forced_ruby_declarations(text).forces_ruby("pg"),
+                Some(false),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_gem_options_do_not_authorize_prebuild_refresh() {
+        assert_eq!(
+            forced_ruby_declarations("gem name, force_ruby_platform: true").forces_ruby("ffi"),
+            None
+        );
+        for opts in ["**opts", "{ force_ruby_platform: true }", "OPTS"] {
+            let choices = forced_ruby_declarations(&format!("gem 'ffi', {opts}"));
+            assert_eq!(choices.forces_ruby("ffi"), None, "{opts}");
+            assert_eq!(choices.forces_ruby("rack"), Some(false), "{opts}");
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_platforms_follow_the_loaded_manifest_and_its_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Gemfile"), "eval_gemfile 'native.rb'").unwrap();
+        std::fs::write(
+            root.join("native.rb"),
+            "gem 'ffi', force_ruby_platform: true",
+        )
+        .unwrap();
+        let known = bundler_ruby_platforms(root).await.unwrap();
+        assert_eq!(known.forces_ruby("ffi"), Some(true));
+        assert_eq!(known.forces_ruby("pg"), Some(false));
+
+        std::fs::write(root.join("Gemfile"), "gem 'ffi'\neval_gemfile 'native.rb'").unwrap();
+        let conflict = bundler_ruby_platforms(root).await.unwrap();
+        assert_eq!(conflict.forces_ruby("ffi"), None);
+        assert_eq!(conflict.forces_ruby("pg"), Some(false));
+
+        // Either manifest could be active. A declaration in one cannot
+        // establish what the other loads.
+        std::fs::write(root.join("gems.rb"), "gem 'pg', force_ruby_platform: true").unwrap();
+        let twin = bundler_ruby_platforms(root).await.unwrap();
+        for name in ["ffi", "pg", "rack"] {
+            assert_eq!(twin.forces_ruby(name), None, "{name}");
+        }
+
+        std::fs::remove_file(root.join("gems.rb")).unwrap();
+        std::fs::create_dir(root.join(".bundle")).unwrap();
+        std::fs::write(root.join(".bundle/config"), "BUNDLE_GEMFILE: custom.rb\n").unwrap();
+        let custom = bundler_ruby_platforms(root).await.unwrap();
+        assert_eq!(custom.forces_ruby("ffi"), None);
+        assert_eq!(custom.forces_ruby("rack"), None);
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_computed_includes_leave_the_platform_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for call in [
+            "eval_gemfile 'missing.rb'",
+            "eval_gemfile '/outside.rb'",
+            "eval_gemfile '../outside.rb'",
+            "eval_gemfile File.expand_path('native.rb', __dir__)",
+            "eval_gemfile \"#{directory}/native.rb\"",
+        ] {
+            std::fs::write(root.join("Gemfile"), format!("gem 'rack'\n{call}")).unwrap();
+            let choices = bundler_ruby_platforms(root).await.unwrap();
+            assert_eq!(choices.forces_ruby("rack"), None, "{call}");
+        }
+
+        // Every path exists but the final declaration exceeds the visit bound.
+        std::fs::write(root.join("Gemfile"), "eval_gemfile '1.rb'").unwrap();
+        for i in 1..=31 {
+            std::fs::write(
+                root.join(format!("{i}.rb")),
+                format!("eval_gemfile '{}.rb'", i + 1),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("32.rb"), "gem 'rack', force_ruby_platform: true").unwrap();
+        assert_eq!(
+            bundler_ruby_platforms(root)
+                .await
+                .unwrap()
+                .forces_ruby("rack"),
+            None
+        );
+    }
+
+    #[test]
+    fn computed_options_and_conflicting_calls_leave_the_platform_unknown() {
+        for value in ["true", "enabled?"] {
+            let choices = forced_ruby_declarations(&format!(
+                "opts[:force_ruby_platform] = {value}\ngem name, **opts"
+            ));
+            assert_eq!(choices.forces_ruby("rack"), None, "{value}");
+        }
+        let choices =
+            forced_ruby_declarations("gem 'rack', force_ruby_platform: true\ngem 'rack', **opts");
+        assert_eq!(choices.forces_ruby("rack"), None);
+    }
+
+    #[tokio::test]
+    async fn a_specific_locked_platform_rules_out_implicit_prebuilds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Gemfile"), "gem 'rack'").unwrap();
+        for platforms in ["  x86_64-linux", "  ruby\n  x86_64-linux"] {
+            std::fs::write(
+                root.join("Gemfile.lock"),
+                format!("PLATFORMS\n{platforms}\n"),
+            )
+            .unwrap();
+            assert!(bundler_ruby_platforms(root).await.is_none(), "{platforms}");
+        }
+        std::fs::write(root.join("Gemfile.lock"), "PLATFORMS\n  ruby\n").unwrap();
+        assert_eq!(
+            bundler_ruby_platforms(root)
+                .await
+                .unwrap()
+                .forces_ruby("rack"),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn force_ruby_platform_is_read_by_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        let global = tmp.path().join("global-config");
+        let forced = |env: Option<&'static str>, global: Option<PathBuf>| {
+            let root = root.clone();
+            async move {
+                bundler_forces_ruby_platform_with_env(
+                    &root,
+                    env.map(OsStr::new),
+                    None,
+                    false,
+                    global.as_deref(),
+                )
+                .await
+            }
+        };
+        assert!(!forced(None, None).await);
+        assert!(forced(Some("true"), None).await);
+        assert!(!forced(Some("false"), None).await);
+        assert!(!forced(Some(""), None).await);
+
+        std::fs::write(&global, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert!(forced(None, Some(global.clone())).await);
+        assert!(!forced(Some("false"), Some(global.clone())).await);
+
+        assert!(!forced(Some(""), Some(global.clone())).await);
+        let app = root.join(".bundle").join("config");
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"\"\n").unwrap();
+        assert!(!forced(Some("true"), Some(global.clone())).await);
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"false\"\n").unwrap();
+        assert!(!forced(Some("true"), Some(global.clone())).await);
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert!(forced(Some("false"), None).await);
+    }
+
     /// `force_ruby_platform`, by tier and by declaration: the app config
     /// decides before the environment, the environment before the global
     /// config, a falsy value at a higher tier shadows a truthy one below.
@@ -6794,6 +7287,10 @@ mod tests {
         let declared = "gem \"nokogiri\", force_ruby_platform: true\ngem \"rack\"\n";
         std::fs::write(&gemfile, declared).unwrap();
         assert_eq!(forced(None, None).await, [true, false]);
+        // The compatibility API makes no positive claim if any name is
+        // computed, even when a bare dynamic call supplies no options.
+        std::fs::write(&gemfile, format!("gem name\n{declared}")).unwrap();
+        assert_eq!(forced(None, None).await, none);
         // A mention of the word is no setting.
         std::fs::write(&gemfile, "# force_ruby_platform\ngem \"nokogiri\"\n").unwrap();
         assert_eq!(forced(None, None).await, none);
