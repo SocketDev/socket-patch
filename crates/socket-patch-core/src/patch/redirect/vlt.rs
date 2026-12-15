@@ -253,6 +253,9 @@ fn is_scalar_registry_ignored(version: Option<u64>, options: Option<&Map<String,
 }
 
 /// Which of [`DISCARDING_LOCK_CODES`] hold, in that order.
+/// `legacy_default` is true only for a lock whose version is not 1 and
+/// which contains a node matching [`is_legacy_default`]. Both callers
+/// check the version first to avoid probing nodes in version 1 locks.
 pub(crate) fn discarding_lock_codes(
     version: Option<u64>,
     options: Option<&Map<String, Value>>,

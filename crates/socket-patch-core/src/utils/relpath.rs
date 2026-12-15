@@ -166,6 +166,48 @@ pub(crate) fn absolute_lexically(path: &Path) -> PathBuf {
     normalize_lexically_keeping_escapes(&abs)
 }
 
+/// `path` relative to `dir` when it is `dir` or below it, else `None`.
+/// The two are compared as absolute paths ([`absolute_lexically`]), so
+/// the answer does not depend on how their shared base is spelled.
+/// Folded as they stand, two relative paths compare wrongly at both
+/// ends: under `--cwd ..` or `--cwd ../app` each starts with `..`,
+/// which [`normalize_lexically`] refuses, and under `--cwd .` the
+/// directory folds to the empty path, which every path starts with.
+///
+/// When the working directory cannot be read (it is gone, or a parent
+/// directory denies it while relative paths still open), a relative
+/// `dir` has no absolute form, and the spellings decide what they can
+/// ([`spelled_inside`]).
+pub(crate) fn relative_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let absolute = absolute_lexically(dir);
+    if !absolute.is_absolute() {
+        return spelled_inside(dir, path);
+    }
+    absolute_lexically(path)
+        .strip_prefix(absolute)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// [`relative_inside`] by the two spellings alone, for a relative `dir`.
+/// An anchored `path` is not decided (the empty path, which `.` folds
+/// to, is a prefix of every path), and a `path` that climbs higher than
+/// `dir` is outside it though it starts with it (`../../a` under `..`).
+fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let anchored = matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    );
+    if anchored {
+        return None;
+    }
+    let path = normalize_lexically_keeping_escapes(path);
+    let rest = path
+        .strip_prefix(normalize_lexically_keeping_escapes(dir))
+        .ok()?;
+    (rest.components().next() != Some(Component::ParentDir)).then(|| rest.to_path_buf())
+}
+
 /// The directories at and above `dir`, nearest first, each as its
 /// absolute path ([`absolute_lexically`]) paired with a spelling in
 /// `dir`'s own terms, for an upward walk whose finds are reported the
@@ -198,6 +240,7 @@ pub(crate) fn ancestors_keeping_spelling(dir: &Path) -> impl Iterator<Item = (Pa
 #[cfg(test)]
 mod tests {
     #[test]
+    #[serial_test::serial]
     fn ancestors_keeping_spelling_climbs_past_the_working_directory() {
         let cwd = absolute_lexically(Path::new("."));
         let walk = |dir: &str| -> Vec<(PathBuf, PathBuf)> {
@@ -235,6 +278,83 @@ mod tests {
     }
 
     use super::*;
+
+    // The working directory decides both sides: not beside a test that
+    // changes it.
+    #[test]
+    #[serial_test::serial]
+    fn relative_inside_gives_one_answer_for_every_spelling_of_the_base() {
+        let cwd = absolute_lexically(Path::new("."));
+        let name = cwd.file_name().unwrap();
+        let inside = |dir: &str, path: &str| relative_inside(Path::new(dir), Path::new(path));
+        let p = |s: &str| Some(PathBuf::from(s));
+        // `.`, the empty path, a `..` spelling and the absolute path are
+        // one directory.
+        for (dir, path) in [
+            ("", "a/b"),
+            (".", "./a/b"),
+            (".", "a/x/../b"),
+            ("..", "../a/b"),
+            ("../..", "../../a/b"),
+            ("../x", "../x/a/b"),
+            ("../x/../y", "../y/a/b"),
+        ] {
+            assert_eq!(inside(dir, path), p("a/b"), "{path} in {dir}");
+        }
+        assert_eq!(relative_inside(&cwd, &cwd.join("a/b")), p("a/b"));
+        assert_eq!(relative_inside(&cwd, Path::new("a/b")), p("a/b"));
+        assert_eq!(relative_inside(Path::new("."), &cwd.join("a/b")), p("a/b"));
+        // The directory itself is inside it.
+        assert_eq!(inside("..", ".."), p(""));
+        assert_eq!(inside(".", ""), p(""));
+        // A climb out starts with the same `..` as the base does.
+        assert_eq!(inside("..", "../../a"), None);
+        assert_eq!(inside("..", "../x/../../a"), None);
+        assert_eq!(inside("../x", "../y/a"), None);
+        assert_eq!(inside(".", "../a"), None);
+        // The working directory is below `..`, under its own name.
+        assert_eq!(
+            relative_inside(Path::new(".."), Path::new("a")),
+            Some(Path::new(name).join("a"))
+        );
+        // Every path starts with the empty path; an absolute one is not
+        // inside the working directory for that.
+        let elsewhere = cwd.parent().unwrap().join("elsewhere-than-the-cwd");
+        assert_eq!(relative_inside(Path::new(""), &elsewhere), None);
+        assert_eq!(relative_inside(Path::new("."), &elsewhere), None);
+    }
+
+    /// What [`relative_inside`] answers when the working directory
+    /// cannot be read: every spelling that shares the base's leading
+    /// `..` is decided, the default `--cwd .` among them.
+    #[test]
+    fn spelled_inside_decides_what_the_spellings_can() {
+        let inside = |dir: &str, path: &str| spelled_inside(Path::new(dir), Path::new(path));
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            inside(".", "./vendor/composer/../psr/log"),
+            p("vendor/psr/log")
+        );
+        assert_eq!(inside("", "a/b"), p("a/b"));
+        assert_eq!(inside("app", "app/x/../a"), p("a"));
+        assert_eq!(
+            inside("..", "../vendor/composer/../psr/log"),
+            p("vendor/psr/log")
+        );
+        assert_eq!(inside("../app", "../app/a"), p("a"));
+        assert_eq!(inside("..", ".."), p(""));
+        assert_eq!(inside("app", "lib/a"), None);
+        assert_eq!(inside("../app", "../lib/a"), None);
+        // A climb out starts with the directory it leaves.
+        assert_eq!(inside(".", "../a"), None);
+        assert_eq!(inside("..", "../../a"), None);
+        assert_eq!(inside("..", "../x/../../a"), None);
+        assert_eq!(inside("../..", "../a"), None);
+        // Every path starts with the empty path.
+        let anchored = if cfg!(windows) { "C:\\a" } else { "/a" };
+        assert_eq!(inside(".", anchored), None);
+        assert_eq!(inside("", anchored), None);
+    }
 
     #[test]
     fn resolve_rel_folds_against_base_with_a_floor() {

@@ -1318,6 +1318,226 @@ async fn hosted_to_vendored_ejects_the_hosted_pin_over_a_hosted_venv() {
     }
 }
 
+/// six's patch record as the service names it: a PyPI record's purl names
+/// the artifact its patch was made from. A lock names the release, [`PURL`].
+const QUALIFIED: &str = "pkg:pypi/six@1.16.0?artifact_id=py2-py3-none-any-whl";
+
+/// Discovery answering patch `uuid` for six under the release's purl, and
+/// the record of `uuid` under [`QUALIFIED`]. It outranks the discovery of
+/// [`mount_hosted_api`] and the records of `prebuilt_common::mount_project`.
+async fn mount_qualified_patch(server: &MockServer, uuid: &str, patched: &[u8]) {
+    use base64::Engine as _;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [{ "purl": PURL, "patches": [{
+                "uuid": uuid, "purl": PURL, "tier": "free", "cveIds": [], "ghsaIds": [],
+                "severity": "high", "title": "pypi eject fixture"
+            }]}],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(2)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/v0/orgs/{ORG}/patches/by-package/.+$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": [{
+                "uuid": uuid, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(2)
+        .mount(server)
+        .await;
+    for view in [
+        format!("/v0/orgs/{ORG}/patches/view/{uuid}"),
+        format!("/patch/view/{uuid}"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(view))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "uuid": uuid,
+                "purl": QUALIFIED,
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "files": { "six.py": {
+                    "beforeHash": compute_git_sha256_from_bytes(ORIG),
+                    "afterHash": compute_git_sha256_from_bytes(patched),
+                    "blobContent": encode(patched),
+                    "beforeBlobContent": encode(ORIG),
+                }},
+                "vulnerabilities": {},
+                "description": "pypi eject fixture",
+                "license": "MIT",
+                "tier": "free"
+            })))
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+}
+
+/// Serve the prebuilt artifact of patch `uuid` (patched `six.py`:
+/// `patched`) from `server`, leaving the project with no agent manifest:
+/// a hosted or vendored project holds none.
+async fn mount_prebuilt(server: &MockServer, root: &Path, uuid: &str, patched: &[u8]) {
+    stage_manifest_with(root, uuid, patched);
+    prebuilt_common::mount_project(server, root).await;
+    std::fs::remove_file(root.join(".socket/manifest.json")).unwrap();
+    std::fs::remove_dir_all(root.join(".socket/blobs")).unwrap();
+    // A hosted project has no `.socket/` at all.
+    let _ = std::fs::remove_dir(root.join(".socket"));
+}
+
+/// `(key, patch uuid)` of every vendor ledger entry, sorted.
+fn vendor_ledger(root: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = std::fs::read(root.join(".socket/vendor/state.json")) else {
+        return Vec::new();
+    };
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut entries: Vec<(String, String)> = state["entries"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, entry)| (key.clone(), entry["uuid"].as_str().unwrap().to_string()))
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// #2828: the eject filed six under the release's purl, as the lock names
+/// it, and the next patch update filed it again under the purl the patch
+/// record names ([`QUALIFIED`]), beside the first entry. `vendor --check`
+/// failed from then on, over an entry nothing wires any more, and no
+/// remedy it named changed that. The update replaces the eject's entry,
+/// whether this release filed it or an earlier one did, and `rollback`
+/// still restores the registry lock.
+#[tokio::test]
+async fn a_newer_patch_after_the_eject_replaces_the_ejects_entry() {
+    let lanes: [(&str, StageFn); 3] = [
+        ("uv", stage_uv_with_sibling),
+        ("poetry", stage_poetry),
+        ("requirements", stage_requirements),
+    ];
+    for (lane, stage) in lanes {
+        for earlier in [true, false] {
+            let tag = format!(
+                "{lane}, ejected {}",
+                if earlier {
+                    "by an earlier release"
+                } else {
+                    "now"
+                }
+            );
+            let (_tmp, root) = project();
+            let files = stage(&root);
+            let originals: Vec<Vec<u8>> = files
+                .iter()
+                .map(|f| std::fs::read(root.join(f)).unwrap())
+                .collect();
+            let venv = root.join("../hosted-venv");
+            let venv_var = ("VIRTUAL_ENV", venv.to_str().unwrap());
+
+            // Hosted at A, installed, then ejected.
+            let server = MockServer::start().await;
+            let uri = server.uri();
+            mount_hosted_api(&server, true).await;
+            let (code, env) = hosted_scan(&root, &server);
+            assert_eq!(code, 0, "{tag}: hosted scan at A: {env:#}");
+            venv_installed_from_patch_a(&venv);
+            mount_prebuilt(&server, &root, UUID, PATCHED).await;
+            mount_qualified_patch(&server, UUID, PATCHED).await;
+            mount_pypi_json(&server).await;
+            let pypi = format!("{uri}/pypi");
+            let extra = [venv_var, ("SOCKET_PYPI_JSON_API", pypi.as_str())];
+            let mut eject = vec!["vendor", "--yes", "--patch-server-url", &uri];
+            eject.extend(["--vendor-url", &uri]);
+            eject.extend(api_args(&uri));
+            let (code, env) = run_cli(&root, &eject, &extra);
+            assert_eq!(code, 0, "{tag}: the eject: {env:#}");
+            if earlier {
+                // The ledger as the eject wrote it before it filed a record
+                // under the purl its patch names: under the lock's.
+                let path = root.join(".socket/vendor/state.json");
+                let mut state: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let entries = state["entries"].as_object_mut().unwrap();
+                if let Some(entry) = entries.remove(QUALIFIED) {
+                    entries.insert(PURL.to_string(), entry);
+                }
+                std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+            }
+            let filed = if earlier { PURL } else { QUALIFIED };
+            assert_eq!(
+                vendor_ledger(&root),
+                [(filed.to_string(), UUID.to_string())],
+                "{tag}: the eject's entry"
+            );
+
+            // The service publishes B. Its prebuilt answers come from a
+            // second server, which holds A's record too.
+            let newer = MockServer::start().await;
+            let uri = newer.uri();
+            mount_prebuilt(&newer, &root, UUID_B, PATCHED_B).await;
+            mount_qualified_patch(&newer, UUID_B, PATCHED_B).await;
+            mount_qualified_patch(&newer, UUID, PATCHED).await;
+            mount_pypi_json(&newer).await;
+            let pypi = format!("{uri}/pypi");
+            let extra = [venv_var, ("SOCKET_PYPI_JSON_API", pypi.as_str())];
+            let service = [
+                "--patch-server-url",
+                uri.as_str(),
+                "--vendor-url",
+                uri.as_str(),
+            ];
+            let mut scan = vec!["scan", "--mode", "vendored", "--yes"];
+            scan.extend(service);
+            scan.extend(api_args(&uri));
+            let (code, env) = run_cli(&root, &scan, &extra);
+            assert_eq!(code, 0, "{tag}: scan --mode vendored at B: {env:#}");
+            assert_eq!(
+                vendor_ledger(&root),
+                [(QUALIFIED.to_string(), UUID_B.to_string())],
+                "{tag}: B's entry replaces the eject's"
+            );
+            let wired: String = files
+                .iter()
+                .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
+                .collect();
+            assert!(
+                wired.contains(&format!(".socket/vendor/pypi/{UUID_B}/")) && !wired.contains(UUID),
+                "{tag}: wired to B alone:\n{wired}"
+            );
+            assert!(
+                !root.join(format!(".socket/vendor/pypi/{UUID}")).exists(),
+                "{tag}: A's copy is swept"
+            );
+            let mut check = vec!["vendor", "--check"];
+            check.extend(service);
+            check.extend(api_args(&uri));
+            let (code, env) = run_cli(&root, &check, &extra);
+            assert_eq!(code, 0, "{tag}: vendor --check: {env:#}");
+
+            let mut rollback = vec!["rollback", "--yes"];
+            rollback.extend(service);
+            rollback.extend(api_args(&uri));
+            let (code, env) = run_cli(&root, &rollback, &extra);
+            assert_eq!(code, 0, "{tag}: rollback: {env:#}");
+            for (file, original) in files.iter().zip(&originals) {
+                assert_eq!(
+                    std::fs::read(root.join(file)).unwrap(),
+                    *original,
+                    "{tag}: rollback restores {file} byte for byte"
+                );
+            }
+        }
+    }
+}
+
 const UV_LOCK: &str = r#"version = 1
 revision = 2
 requires-python = ">=3.9"
@@ -4662,8 +4882,9 @@ fn stage_uv_workspace_member(ws: &Path, member: &[(&str, &str)]) -> std::path::P
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    // The venv `run_raw` points at (beside the member) holds six 1.16.0.
-    let site = dir.join("../empty-venv").join(if cfg!(windows) {
+    // The workspace root's `.venv`, the env uv syncs a member into and the
+    // one a run from the member reads (#2308), holds six 1.16.0.
+    let site = ws.join(".venv").join(if cfg!(windows) {
         "Lib/site-packages"
     } else {
         "lib/python3.11/site-packages"

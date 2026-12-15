@@ -1037,7 +1037,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "urls": [
                     { "filename": "six-1.16.0-py2.py3-none-any.whl",
-                      "url": "https://files.example/six-1.16.0-py2.py3-none-any.whl",
+                      "url": "https://files.pythonhosted.org/six-1.16.0-py2.py3-none-any.whl",
                       "digests": { "sha256": SIX_WHEEL } },
                     { "filename": "six-1.16.0.tar.gz",
                       "url": "https://files.example/six-1.16.0.tar.gz",
@@ -1074,6 +1074,210 @@ mod tests {
             "{:?}",
             outcome.pins
         );
+    }
+
+    // pnpm 12 selects wheels for the locked environments. The list of
+    // interpreter tags here is abridged from the generated file.
+    fn pnpm_lock() -> String {
+        format!(
+            r#"lock-version = "1.0"
+created-by = "pnpm"
+environments = ["python_version == '3.14'"]
+requires-python = ">=3.10"
+
+[[packages]]
+name = "six"
+version = "1.16.0"
+
+[[packages.wheels]]
+name = "six-1.16.0-py2.py3-none-any.whl"
+url = "https://files.pythonhosted.org/six-1.16.0-py2.py3-none-any.whl"
+
+[packages.wheels.hashes]
+sha256 = "{SIX_WHEEL}"
+
+[tool.pnpm]
+requirements = ["six==1.16.0"]
+tags = ["py3-none-any"]
+index = "https://pypi.org/simple/"
+
+[tool.pnpm.environment]
+python_version = "3.14"
+"#
+        )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pnpm_pylock_changes_only_the_selected_wheel_and_restores_it_without_siblings() {
+        use crate::utils::python_lock::{rewrite_python_lock, ArtifactSource};
+        let server = pypi_json().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pylock.toml");
+        let pins = [HostedPin {
+            purl: "pkg:pypi/six@1.16.0".into(),
+            uuid: SIX_UUID.into(),
+            files: vec!["pylock.toml".into()],
+        }];
+        for original in [pnpm_lock(), pnpm_lock().replace('\n', "\r\n")] {
+            let rewrite = |lock: &str| {
+                rewrite_python_lock(
+                    lock,
+                    "Six",
+                    "1.16.0",
+                    ArtifactSource::Url(&six_url()),
+                    SIX_PATCHED,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let next = rewrite(&original);
+            assert_eq!(
+                next,
+                original
+                    .replace(
+                        "https://files.pythonhosted.org/six-1.16.0-py2.py3-none-any.whl",
+                        &six_url()
+                    )
+                    .replace(SIX_WHEEL, SIX_PATCHED)
+            );
+            assert_eq!(rewrite(&next), next);
+            std::fs::write(&path, &next).unwrap();
+            std::env::set_var("SOCKET_PYPI_JSON_API", format!("{}/pypi", server.uri()));
+            let outcome = restore_upstream(tmp.path(), &pins, &RestoreOptions::default()).await;
+            std::env::remove_var("SOCKET_PYPI_JSON_API");
+            assert_restored(&outcome);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn pnpm_pylock_keeps_requirements_inputs_in_sync_across_scan_and_unwind() {
+        use crate::patch::redirect::{rewrite_registry_redirect, DepOverride, Integrity};
+        let server = pypi_json().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let url = six_url();
+        let deps = [DepOverride {
+            ecosystem: "pypi".into(),
+            name: "six".into(),
+            version: "1.16.0".into(),
+            patch_uuid: SIX_UUID.into(),
+            namespace: None,
+            token: String::new(),
+            artifact_url: url.clone(),
+            npm_registry_url: None,
+            registry_override: None,
+            integrity: Integrity {
+                sha256: Some(SIX_PATCHED.to_string()),
+                ..Default::default()
+            },
+        }];
+        let marker = " ; python_version >= '3.9'";
+        let normalized = " ; python_full_version >= '3.9'";
+        let lock = pnpm_lock().replace("six==1.16.0", &format!("six[test]==1.16.0{normalized}"));
+        let original = BTreeMap::from([
+            ("pylock.toml".to_string(), lock.clone()),
+            (
+                "requirements.txt".to_string(),
+                format!("six[test]==1.16.0{marker}\n"),
+            ),
+        ]);
+        let input = format!("six[test] @ {url}#sha256={SIX_PATCHED}");
+        let first = rewrite_registry_redirect(&original, &deps);
+        assert_eq!(
+            first.files["requirements.txt"],
+            format!("{input}{marker}\n")
+        );
+        assert!(first.files["pylock.toml"].contains(&format!("{input}{normalized}")));
+        assert!(
+            first.confirmed_python_lock_uuids.contains(SIX_UUID),
+            "{:?}",
+            first.warnings
+        );
+        let again = rewrite_registry_redirect(&first.files, &deps);
+        assert!(
+            again.edits.is_empty()
+                && again.confirmed_python_lock_uuids.contains(SIX_UUID)
+                && again.confirmed_requirements_uuids.contains(SIX_UUID),
+            "{:?}",
+            again.warnings
+        );
+        for (path, bytes) in &first.files {
+            std::fs::write(tmp.path().join(path), bytes).unwrap();
+        }
+        let pins = [HostedPin {
+            purl: "pkg:pypi/six@1.16.0".into(),
+            uuid: SIX_UUID.into(),
+            files: original.keys().cloned().collect(),
+        }];
+        std::env::set_var("SOCKET_PYPI_JSON_API", format!("{}/pypi", server.uri()));
+        let outcome = restore_upstream(tmp.path(), &pins, &RestoreOptions::default()).await;
+        std::env::remove_var("SOCKET_PYPI_JSON_API");
+        assert_restored(&outcome);
+        for (path, bytes) in &original {
+            assert_eq!(
+                &std::fs::read_to_string(tmp.path().join(path)).unwrap(),
+                bytes
+            );
+        }
+        let mut with_project = original.clone();
+        with_project.insert(
+            "pyproject.toml".into(),
+            "[project]\nname='my-project'\n".into(),
+        );
+        let from_project = rewrite_registry_redirect(&with_project, &deps);
+        assert!(
+            from_project.files["pylock.toml"].contains(&format!("six[test]==1.16.0{normalized}"))
+        );
+        let mut unsupported = original;
+        unsupported.insert(
+            "pylock.toml".into(),
+            lock.replace("files.pythonhosted.org", "example.org"),
+        );
+        assert!(rewrite_registry_redirect(&unsupported, &deps)
+            .edits
+            .is_empty());
+    }
+
+    #[test]
+    fn pnpm_pylock_rejects_mixed_sources_unrestorable_wheels_and_local_archives() {
+        use crate::utils::python_lock::{rewrite_python_lock, ArtifactSource};
+        let lock = pnpm_lock();
+        let patch =
+            |s: &str, artifact| rewrite_python_lock(s, "six", "1.16.0", artifact, SIX_PATCHED);
+        let url = six_url();
+        let mismatched = url.replace("py2.py3", "py3");
+        assert!(patch(
+            &lock,
+            ArtifactSource::Path("vendor/six-1.16.0-py2.py3-none-any.whl")
+        )
+        .is_err());
+        assert!(patch(&lock, ArtifactSource::Url(&mismatched)).is_err());
+        for other in [
+            lock.replace("pypi.org/simple", "private.example/simple"),
+            lock.replace(
+                "[tool.pnpm]",
+                "[tool.pnpm]\nextra-indexes = ['https://other.example/simple']",
+            ),
+            lock.replace("six==1.16.0", "six @ https://example.org/six.whl"),
+            lock.replace("files.pythonhosted.org", "example.org"),
+            lock.replace("[tool.pnpm]", "[[packages.wheels]]\n[tool.pnpm]"),
+            lock.replace("[tool.pnpm]", "[packages.sdist]\n[tool.pnpm]"),
+            lock.replace(
+                "[[packages.wheels]]",
+                "[[packages.wheels]]\npath = 'local.whl'",
+            ),
+            lock.replace(
+                "[[packages]]",
+                "[[packages]]\nindex = 'https://example.org/'",
+            ),
+            lock.replace("\"six==1.16.0\"", "42"),
+            lock.replace("[[packages.wheels]]", "[packages.wheels]"),
+            lock.replace(SIX_WHEEL, "invalid"),
+        ] {
+            assert!(patch(&other, ArtifactSource::Url(&url)).is_err(), "{other}");
+        }
     }
 
     /// #410: a file whose only requirement is the hosted pin restores. The

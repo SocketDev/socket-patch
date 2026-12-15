@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::api::client::{ApiError, ApiFuture, PatchApi};
 use crate::api::ranking::cmp_search_results;
 use crate::api::types::{BatchPackagePatches, PackageVendorResult, SearchResponse};
-use crate::hosted::npm_manifest::HostedClassicArtifact;
+use crate::hosted::npm_manifest::HostedNpmArtifact;
 use crate::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use crate::utils::purl_key::PurlKey;
 
@@ -426,25 +426,23 @@ pub(crate) async fn fetch_npm_manifests(
         .collect()
 }
 
-/// The served npm tarballs a yarn classic pin reads (sha1 and
-/// package.json), once per distinct `(url, sha512)`: the disk flow's
-/// `fetch_hosted_classic_artifact` over the provider.
-pub(crate) async fn fetch_classic_artifacts(
+/// Download once for every distinct URL and grant digest.
+pub(crate) async fn fetch_npm_artifacts(
     provider: &Provider,
-    wanted: &BTreeSet<(String, String)>,
+    wanted: &BTreeMap<(String, String), crate::hosted::npm_manifest::NpmArtifactNeeds>,
     max_bytes: u64,
-) -> BTreeMap<String, Result<HostedClassicArtifact, String>> {
-    let ordered: Vec<&(String, String)> = wanted.iter().collect();
+) -> BTreeMap<(String, String), Result<HostedNpmArtifact, String>> {
+    let ordered: Vec<_> = wanted.iter().collect();
     let futures: Vec<BoxFuture<'_, _>> = ordered
         .iter()
         .map(
-            |(url, sha512)| -> BoxFuture<'_, Result<HostedClassicArtifact, String>> {
+            |&((url, sha512), needs)| -> BoxFuture<'_, Result<HostedNpmArtifact, String>> {
                 Box::pin(async move {
                     let bytes = provider
                         .download_artifact(url, max_bytes)
                         .await
                         .map_err(|error| format!("cannot fetch the hosted tarball: {error}"))?;
-                    crate::hosted::npm_manifest::decode_hosted_classic_artifact(&bytes, sha512)
+                    crate::hosted::npm_manifest::decode_hosted_npm_artifact(&bytes, sha512, *needs)
                 })
             },
         )
@@ -452,7 +450,7 @@ pub(crate) async fn fetch_classic_artifacts(
     let results = join_bounded(futures, provider.concurrency).await;
     ordered
         .into_iter()
-        .map(|(url, _)| url.clone())
+        .map(|(key, _)| key.clone())
         .zip(results)
         .collect()
 }

@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(
             shown,
             "Removed 2 pnpm registry entries that no lockfile uses any more:\n  \
-             - namedRegistries entry `socket-11111111` of pnpm-workspace.yaml\n  \
+             - registry declaration `socket-11111111` of pnpm-workspace.yaml\n  \
              - overrides entry `left-pad@1.3.0` of pnpm-workspace.yaml"
         );
         // One artifact-level event per entry, counted by no summary field.

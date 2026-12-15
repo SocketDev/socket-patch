@@ -114,7 +114,7 @@
 //! `[patch.<source>]` table counts (inline, sub-table, or
 //! `[patch] crates-io = { … }` forms). The path must be root-anchored
 //! ([`vendor_ref`]: a `../` or absolute spelling consumes some OTHER
-//! checkout's copy), the leaf a single `<name>-<version>` directory for the
+//! checkout's copy), the leaf (optionally under `.pnpm/`) a single `<name>-<version>` directory for the
 //! entry's crate. The lock is the liveness truth source (the prune GC's
 //! in-use verdict, `Discovery::vendor_entry_in_use`, reads it from these
 //! refs): when a `Cargo.lock` parses, it
@@ -164,6 +164,7 @@ use crate::vendor::cargo_config::{
 use crate::vendor::cargo_manifest::{crates_io_url_alias_tables, is_crates_io_url_alias};
 use crate::vendor::cargo_tag;
 use crate::vendor::lock_inventory::LockIntegrity;
+use crate::vendor::path::cargo_copy_leaf;
 
 const CARGO_LOCK: &str = "Cargo.lock";
 const CARGO_TOML: &str = "Cargo.toml";
@@ -353,7 +354,10 @@ fn unattributed_tags(lock: &Lock, wired: &[VendorRef], out: &mut Discovery) {
             continue;
         };
         let leaf = format!("{}-{version}", pkg.name);
-        if wired.iter().any(|v| v.uuid == uuid && v.leaf == leaf) {
+        if wired
+            .iter()
+            .any(|v| v.uuid == uuid && cargo_copy_leaf(&v.leaf) == Some(&leaf))
+        {
             continue;
         }
         out.diag(
@@ -1407,9 +1411,9 @@ fn unpatched_twins(ctx: &DiscoverCtx<'_>, lock: &Lock, out: &mut Discovery) {
 /// (no exact version to attest), and malformed `socket-patch-*` names. One
 /// diagnostic per crate and patch, naming every manifest that pins it.
 ///
-/// With NO `Cargo.lock` at all (a library that gitignores it; `rewrite_cargo`
-/// supports that state — `LockCommit::Absent` — and writes only the pin and
-/// the registry definition) a pin is still live wiring for the crate: no
+/// With NO `Cargo.lock` at all (a library that gitignores it; a pin
+/// written while there was a lock stays in the manifest, and the rewriter
+/// leaves it there, unconfirmed) a pin is still live wiring for the crate: no
 /// declaration routes it to another Socket registry, the project config
 /// defines that registry on the Socket host for the same `U`, and that
 /// registry serves only the patched version. It is recorded as ONE
@@ -2032,11 +2036,8 @@ async fn vendored_from_patches(
             continue;
         };
         // One `<name>-<version>` directory, named for THIS entry's crate.
-        let version = if vref.leaf.contains('/') {
-            None
-        } else {
-            vref.leaf.strip_prefix(&format!("{name}-"))
-        };
+        let version =
+            cargo_copy_leaf(&vref.leaf).and_then(|leaf| leaf.strip_prefix(&format!("{name}-")));
         let Some((version, purl)) =
             version.and_then(|v| simple_purl("cargo", name, v).map(|purl| (v, purl)))
         else {
@@ -3846,10 +3847,9 @@ mod tests {
                 vec![DIAG_REF_UNATTRIBUTABLE],
                 "{with_lock}"
             );
-            // With NO lock the pin is `rewrite_cargo`'s own `LockCommit::Absent`
-            // output (a library that gitignores Cargo.lock): live wiring for a
-            // ledger record whose version satisfies the requirement. A lock
-            // resolving crates.io positively says otherwise.
+            // An existing pin outlives a missing lock when the ledger
+            // version satisfies the declaration. A lock that resolves
+            // the crate through crates.io contradicts that pin.
             assert_eq!(
                 out.hosted_claim("pkg:cargo/serde@1.0.1", UUID_A),
                 Some(!with_lock),

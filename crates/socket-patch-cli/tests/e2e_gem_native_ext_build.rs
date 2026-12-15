@@ -1430,6 +1430,93 @@ fn opted_out_native_patch_writes_sources_without_a_build() {
     }
 }
 
+/// A copy built from the source gem is the `ruby` build, and takes the
+/// ruby-platform record alone beside a platform record that changes the
+/// same Ruby file (#2545). That holds when the build removed an input the
+/// ruby record replaces: the missing file does not say the copy is another
+/// gem, so it does not hand the copy to every record that matches it by
+/// content.
+#[test]
+fn built_copy_without_a_build_input_is_still_the_ruby_records() {
+    const GONE: &str = "ext/sp_native/gone.c";
+    const LIB: &str = "lib/sp_native.rb";
+    let ruby = format!("{PURL}?platform=ruby");
+    let darwin = format!("{PURL}?platform=arm64-darwin");
+    let patched = |build: &str| format!("{LIB_RB}# fixed for {build}\n");
+
+    let (_tmp, proj, gem_dir) = fake_native_gem(true);
+    assert!(!gem_dir.join(GONE).exists());
+    let socket = proj.join(".socket");
+    std::fs::create_dir_all(&socket).unwrap();
+    let entry = |before: &str, after: &str| {
+        write_blob(&socket, &git_sha256(before.as_bytes()), before.as_bytes());
+        write_blob(&socket, &git_sha256(after.as_bytes()), after.as_bytes());
+        serde_json::json!({
+            "beforeHash": git_sha256(before.as_bytes()),
+            "afterHash": git_sha256(after.as_bytes()),
+        })
+    };
+    let record = |uuid: &str, files: serde_json::Value| {
+        serde_json::json!({
+            "uuid": uuid,
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "files": files,
+            "vulnerabilities": {},
+            "description": "synthetic test patch",
+            "license": "MIT",
+            "tier": "free",
+        })
+    };
+    let manifest = serde_json::json!({ "patches": {
+        ruby.as_str(): record(UUID, serde_json::json!({
+            GONE: entry("int gone = 1;\n", "int gone = 2;\n"),
+            LIB: entry(LIB_RB, &patched("ruby")),
+        })),
+        darwin.as_str(): record(
+            "25452545-2545-4545-8545-254525452545",
+            serde_json::json!({ LIB: entry(LIB_RB, &patched("arm64-darwin")) }),
+        ),
+    }});
+    std::fs::write(
+        socket.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // With the rebuild opted out nothing can add the input the build
+    // removed, so the ruby record itself is refused here. What this pins
+    // is whose record it is: the platform record is not installed, and
+    // its bytes are not written.
+    let (_, stdout, stderr) =
+        run_without_ruby(&proj, &["apply", "--json", "--no-gem-native-rebuild"]);
+    assert_ne!(
+        std::fs::read_to_string(gem_dir.join(LIB)).unwrap(),
+        patched("arm64-darwin"),
+        "{stdout}\n{stderr}"
+    );
+    let envelope = parse_json_envelope(&stdout);
+    let events: Vec<(&str, &str, &str)> = envelope["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e["purl"].as_str()?,
+                e["action"].as_str()?,
+                e["errorCode"].as_str().unwrap_or(""),
+            ))
+        })
+        .collect();
+    assert!(
+        events.contains(&(darwin.as_str(), "skipped", "package_not_installed")),
+        "the platform record is not this copy's: {stdout}"
+    );
+    assert!(
+        events.iter().any(|(purl, ..)| *purl == ruby),
+        "the ruby record is the one tried: {stdout}"
+    );
+}
+
 // ── the opt-out through `scan` / `get --mode agent` (#2069) ───────────
 
 #[cfg(unix)]

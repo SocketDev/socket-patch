@@ -839,20 +839,32 @@ async fn serve_variants(
     darwin_uuid: &str,
     darwin_files: serde_json::Value,
 ) {
+    serve_records(
+        server,
+        &[
+            (UUID_INSTALLED, PLATFORM_INSTALLED, linux_files.clone()),
+            (darwin_uuid, PLATFORM_OTHER, darwin_files),
+        ],
+    )
+    .await;
+}
+
+/// Make the mock serve one patch per `(uuid, platform, files)` of
+/// `records` for the base PURL, replacing whatever it served before.
+async fn serve_records(server: &MockServer, records: &[(&str, &str, serde_json::Value)]) {
     server.reset().await;
-    let listing = |uuid: &str, platform: &str| {
-        serde_json::json!({
-            "uuid": uuid, "purl": qualified(platform),
-            "tier": "free", "cveIds": [], "ghsaIds": [],
-            "severity": "high", "title": platform,
-            "publishedAt": "2024-01-01T00:00:00Z", "description": platform,
-            "license": "MIT", "vulnerabilities": {}
+    let patches: Vec<serde_json::Value> = records
+        .iter()
+        .map(|(uuid, platform, _)| {
+            serde_json::json!({
+                "uuid": uuid, "purl": qualified(platform),
+                "tier": "free", "cveIds": [], "ghsaIds": [],
+                "severity": "high", "title": platform,
+                "publishedAt": "2024-01-01T00:00:00Z", "description": platform,
+                "license": "MIT", "vulnerabilities": {}
+            })
         })
-    };
-    let patches = serde_json::json!([
-        listing(UUID_INSTALLED, PLATFORM_INSTALLED),
-        listing(darwin_uuid, PLATFORM_OTHER),
-    ]);
+        .collect();
     Mock::given(method("POST"))
         .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -871,10 +883,7 @@ async fn serve_variants(
         })))
         .mount(server)
         .await;
-    for (uuid, platform, files) in [
-        (UUID_INSTALLED, PLATFORM_INSTALLED, linux_files.clone()),
-        (darwin_uuid, PLATFORM_OTHER, darwin_files),
-    ] {
+    for (uuid, platform, files) in records {
         Mock::given(method("GET"))
             .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -889,6 +898,85 @@ async fn serve_variants(
             })))
             .mount(server)
             .await;
+    }
+}
+
+/// A gem installed as its `ruby` build (a `PLATFORMS ruby` lock,
+/// `force_ruby_platform`), with a fix that has a record per build and
+/// changes a Ruby file every build packs with the same bytes (#2545).
+/// The file alone matches the copy to every record. The copy's gemspec
+/// says it is the `ruby` build, so the narrow scan stores and applies
+/// the `ruby` record alone, every run.
+#[tokio::test]
+#[serial]
+async fn narrow_scan_of_a_ruby_build_keeps_the_ruby_record_alone() {
+    const UUID_RUBY: &str = "55555555-5555-4555-8555-eeeeeeeeeeee";
+    let after =
+        |platform: &str| [ORIGINAL_BYTES, format!("# FIX {platform}\n").as_bytes()].concat();
+    let entry = |platform: &str| {
+        serde_json::json!({ "lib/nokogiri.rb": {
+            "beforeHash": git_sha256(ORIGINAL_BYTES),
+            "afterHash": git_sha256(&after(platform)),
+            "blobContent": b64(&after(platform)),
+            "beforeBlobContent": b64(ORIGINAL_BYTES),
+        }})
+    };
+
+    for _ in 0..3 {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // `install_platform_gem` names the dir `<name>-<version>-<platform>`;
+        // the `ruby` build's has no platform.
+        let home = tmp.path().join("vendor/bundle/ruby/3.0.0");
+        let lib = home.join(format!("gems/{GEM_NAME}-{GEM_VERSION}/lib"));
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        let gem_file = lib.join(format!("{GEM_NAME}.rb"));
+        std::fs::write(&gem_file, ORIGINAL_BYTES).unwrap();
+        std::fs::write(
+            home.join(format!("specifications/{GEM_NAME}-{GEM_VERSION}.gemspec")),
+            format!(
+                "Gem::Specification.new do |s|\n  s.name = \"{GEM_NAME}\".freeze\n  \
+                 s.version = \"{GEM_VERSION}\".freeze\nend\n"
+            ),
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        serve_records(
+            &server,
+            &[
+                (
+                    UUID_INSTALLED,
+                    PLATFORM_INSTALLED,
+                    entry(PLATFORM_INSTALLED),
+                ),
+                (UUID_OTHER, PLATFORM_OTHER, entry(PLATFORM_OTHER)),
+                (UUID_RUBY, "ruby", entry("ruby")),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            scan_run(scan_args(tmp.path(), server.uri(), false)).await,
+            0
+        );
+        assert_eq!(manifest_keys(tmp.path()), [qualified("ruby")]);
+        assert_variant_record(
+            tmp.path(),
+            &qualified("ruby"),
+            UUID_RUBY,
+            ORIGINAL_BYTES,
+            &after("ruby"),
+        );
+        assert_eq!(read_file(&gem_file), after("ruby"));
+
+        // A second scan finds that patch in place and adds no record.
+        assert_eq!(
+            scan_run(scan_args(tmp.path(), server.uri(), false)).await,
+            0
+        );
+        assert_eq!(manifest_keys(tmp.path()), [qualified("ruby")]);
+        assert_eq!(read_file(&gem_file), after("ruby"));
     }
 }
 

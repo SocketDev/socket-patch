@@ -2023,6 +2023,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pnpm_pylock_refuses_local_wheels_before_vendoring() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let lock = format!("lock-version = '1.0'\ncreated-by='pnpm'\n[[packages]]\nname='two'\nversion='2'\n\
+            [[packages.wheels]]\nname='two-2-py3-none-any.whl'\nurl='https://files.pythonhosted.org/two-2-py3-none-any.whl'\n\
+            [packages.wheels.hashes]\nsha256='{}'\n[tool.pnpm]\nrequirements=['two==2']\n", "a".repeat(64));
+        std::fs::write(root.join("pylock.toml"), &lock).unwrap();
+        std::fs::write(root.join("requirements.txt"), "two==2\n").unwrap();
+        let Err((_, detail)) =
+            load_python_locks(root, "two", "2", "11111111-1111-4111-8111-111111111111").await
+        else {
+            panic!("pnpm cannot install a wheel path");
+        };
+        assert!(detail.contains("--mode hosted"), "{detail}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("pylock.toml")).unwrap(),
+            lock
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("requirements.txt")).unwrap(),
+            "two==2\n"
+        );
+    }
+
+    #[tokio::test]
     async fn vendor_probe_reports_the_writers_refusal_without_modifying_the_lock() {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("pylock.toml");
