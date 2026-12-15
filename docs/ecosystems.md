@@ -4163,8 +4163,9 @@ another dependency also builds an unpatched copy. An explicit `get` reports
 the registry definition is missing, Cargo cannot load the manifest to generate
 the lock. Run `get <uuid> --mode hosted` for that same patch to restore its
 `[registries.socket-patch-<uuid>]` block or a missing `index` in that block.
-A different patch cannot restore this registry. Without a lock, `get` leaves
-an existing index, dotted keys and inline tables unchanged. If Cargo still
+In a workspace, all existing Socket pins for this crate must name that
+patch. Any unpinned declarations stay unpinned. Without a lock, `get`
+leaves an existing index, dotted keys and inline tables unchanged. If Cargo still
 cannot use the registry, restore the matching Cargo config entry from the
 project before running `cargo generate-lockfile`.
 

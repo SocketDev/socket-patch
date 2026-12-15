@@ -2456,7 +2456,7 @@ fn rewrite_cargo_with(
         }
         let lock_model = cargo_lock.as_ref().and_then(CargoHostedLock::model);
         let other_versions = cargo_lock_other_versions(lock_model, &dep.name, &dep.version);
-        let (toml_plans, excluded) =
+        let (mut toml_plans, excluded) =
             match plan_cargo_tomls(&manifests, &dep.name, &dep.version, &other_versions, &reg) {
                 Ok(planned) => planned,
                 Err((path, reason)) => {
@@ -2619,15 +2619,12 @@ fn rewrite_cargo_with(
                 });
                 continue;
             }
-            let pins: Vec<(&String, String)> = manifests
-                .iter()
-                .filter_map(|(path, t)| Some((path, CargoRegistryPins::of(t).pin_for(&dep.name)?)))
-                .collect();
-            let holders: Vec<String> = pins.iter().map(|(path, _)| (*path).clone()).collect();
-            if !pins.is_empty()
-                && pins.iter().all(|(_, pin)| *pin == reg)
-                && toml_plans.iter().all(|(_, plan)| !plan.changed)
-            {
+            // Recovery must never apply a proposed pin, even if a new
+            // workspace member declares this crate without a registry.
+            toml_plans.clear();
+            let (holders, other_pin) =
+                lockless_cargo_pins(&manifests, &dep.name, &reg).unwrap_or_default();
+            if !holders.is_empty() && !other_pin {
                 // Every pin is to this patch. Cargo cannot load a manifest
                 // whose registry the config does not define, so not even
                 // `cargo generate-lockfile` would run: the definition is
@@ -2657,12 +2654,7 @@ fn rewrite_cargo_with(
                         version = dep.version
                     )
                 } else {
-                    let status = if pins.iter().any(|(_, pin)| *pin != reg) {
-                        LocklessRegistry::OtherPin
-                    } else {
-                        LocklessRegistry::Manual
-                    };
-                    cargo_lockless_pin_detail(&dep.name, &holders, status)
+                    cargo_lockless_pin_detail(&dep.name, &holders, LocklessRegistry::OtherPin)
                 };
                 result.warnings.push(RewriteWarning {
                     code: "redirect_cargo_no_lockfile".into(),
@@ -3175,6 +3167,39 @@ enum LocklessRegistry {
     Restored,
     InPlace,
     Manual,
+}
+
+/// Read every existing Socket pin for this crate from the original
+/// dependency tables. A second declaration can name a different patch in
+/// the same file. A sample declaration inside a TOML string is not a pin.
+/// If any original fails to parse, no manifest can authorize a repair.
+fn lockless_cargo_pins(
+    manifests: &[(String, String)],
+    crate_name: &str,
+    registry: &str,
+) -> Option<(Vec<String>, bool)> {
+    let mut holders = Vec::new();
+    let mut other_pin = false;
+    for (path, text) in manifests {
+        let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+        let mut pinned = false;
+        for (deps, _) in cargo_dependency_tables(&doc) {
+            for (key, entry) in deps.iter() {
+                let field = |k: &str| entry.get(k).and_then(toml_edit::Item::as_str);
+                if field("package").unwrap_or(key) != crate_name {
+                    continue;
+                }
+                if let Some(pin) = field("registry").filter(|r| is_socket_patch_registry_name(r)) {
+                    pinned = true;
+                    other_pin |= pin != registry;
+                }
+            }
+        }
+        if pinned {
+            holders.push(path.clone());
+        }
+    }
+    Some((holders, other_pin))
 }
 
 /// With no lock a matching pin can recover a missing definition. An absent
@@ -3958,6 +3983,23 @@ fn validate_cargo_toml_pins(
             (!is_pinned).then(|| key.to_string())
         })
     };
+    for (dependencies, is_workspace) in cargo_dependency_tables(&document) {
+        if let Some(key) = unpinned(dependencies) {
+            let scope = if is_workspace { "workspace " } else { "" };
+            return Err(format!(
+                "{scope}dependency declaration {key} was not pinned"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The dependency tables Cargo reads, paired with whether their entries
+/// are workspace defaults. Recovery and pin validation must agree on these.
+fn cargo_dependency_tables(
+    document: &toml_edit::DocumentMut,
+) -> Vec<(&dyn toml_edit::TableLike, bool)> {
+    let mut tables = Vec::new();
     let mut scopes: Vec<&dyn toml_edit::TableLike> = vec![document.as_table()];
     if let Some(targets) = document
         .get("target")
@@ -3977,27 +4019,20 @@ fn validate_cargo_toml_pins(
             "dev_dependencies",
             "build_dependencies",
         ] {
-            if let Some(key) = scope
-                .get(kind)
-                .and_then(toml_edit::Item::as_table_like)
-                .and_then(&unpinned)
-            {
-                return Err(format!("dependency declaration {key} was not pinned"));
+            if let Some(deps) = scope.get(kind).and_then(toml_edit::Item::as_table_like) {
+                tables.push((deps, false));
             }
         }
     }
-    if let Some(key) = document
+    if let Some(deps) = document
         .get("workspace")
         .and_then(toml_edit::Item::as_table_like)
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml_edit::Item::as_table_like)
-        .and_then(unpinned)
     {
-        return Err(format!(
-            "workspace dependency declaration {key} was not pinned"
-        ));
+        tables.push((deps, true));
     }
-    Ok(())
+    tables
 }
 
 pub(crate) struct CargoTomlPlan {
@@ -23534,6 +23569,45 @@ source = { registry = "https://pypi.org/simple" }
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
+    }
+
+    #[test]
+    fn cargo_lockless_recovery_checks_actual_pins_across_the_workspace() {
+        let pin = format!("serde = {{ version = '1', registry = '{}' }}", cargo_reg());
+        let mut files = BTreeMap::from([
+            (
+                "Cargo.toml".to_string(),
+                "[workspace]\nmembers = ['b']\n[workspace.dependencies]\nserde = '1'\n".to_string(),
+            ),
+            (
+                "b/Cargo.toml".to_string(),
+                format!("[package]\nname = 'b'\nversion = '0.1.0'\n[dependencies]\n{pin}\n"),
+            ),
+        ]);
+        let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert_eq!(r.files.len(), 1, "{:?}", r.warnings);
+        assert_eq!(r.edits.len(), 1);
+        assert_eq!(r.edits[0].path, ".cargo/config.toml");
+        assert!(r.files[".cargo/config.toml"].contains(&cargo_index_url()));
+        assert!(r.confirmed_cargo_uuids.is_empty());
+        assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
+        assert!(r.warnings[0].detail.contains("pin already in b/Cargo.toml"));
+
+        // A differently pinned alias blocks repair. A pin shown only in
+        // the package description cannot authorize it either.
+        let member = "[package]\nname = 'b'\nversion = '0.1.0'\n";
+        for body in [
+            format!(
+                "[dependencies]\n{pin}\n[dev-dependencies]\nother = {{ package = 'serde', \
+                 version = '1', registry = 'socket-patch-{CARGO_UUID_2}' }}\n"
+            ),
+            format!("description = '''\n[dependencies]\n{pin}\n'''\n"),
+        ] {
+            files.insert("b/Cargo.toml".into(), format!("{member}{body}"));
+            let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{body}");
+            assert!(r.confirmed_cargo_uuids.is_empty());
+        }
     }
 
     fn cargo_lock_with(name: &str, version: &str) -> String {

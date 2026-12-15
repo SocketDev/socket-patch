@@ -2105,6 +2105,27 @@ async fn existing_wiring_survives_a_missing_lock() {
         "the definition is back as it was: {stdout}"
     );
     assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
+
+    // A new member also declares the crate, without the pin. Recovery
+    // still restores the root's registry without wiring the member.
+    let root = format!("{}\n[workspace]\nmembers = [\"member\"]\n", pinned.0);
+    let member = format!(
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\n[dependencies]\n{DEP} = \"1\"\n"
+    );
+    std::fs::create_dir_all(proj.join("member/src")).unwrap();
+    std::fs::write(proj.join("member/src/lib.rs"), "").unwrap();
+    std::fs::write(proj.join("Cargo.toml"), &root).unwrap();
+    std::fs::write(proj.join("member/Cargo.toml"), &member).unwrap();
+    std::fs::remove_file(proj.join(".cargo/config.toml")).unwrap();
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert_eq!(code, 0, "get, new member: {stdout}\n{stderr}");
+    let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+    assert!(stdout.contains("was put back"), "{stdout}");
+    assert_eq!(hosted_pinned(&env), 0, "not confirmed: {stdout}");
+    assert_eq!(read(&proj, ".cargo/config.toml"), pinned.1);
+    assert_eq!(read(&proj, "Cargo.toml"), root);
+    assert_eq!(read(&proj, "member/Cargo.toml"), member);
+    assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
 }
 
 /// An agent-mode patch leaves the crate's copy in the shared registry cache
