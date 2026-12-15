@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub wall: Duration,
     /// User + system CPU time (`None` where `wait4` is unavailable).
@@ -26,29 +26,70 @@ pub struct Outcome {
     pub stderr: Vec<u8>,
 }
 
-/// Run `cmd` to completion with stdout/stderr captured to files under
-/// `capture_dir` (files, not pipes: a pipe the harness does not drain
-/// would stall a chatty child and bill the stall to the CLI).
-pub fn run(mut cmd: Command, capture_dir: &Path) -> std::io::Result<Outcome> {
-    let out_path = capture_dir.join("stdout");
-    let err_path = capture_dir.join("stderr");
+/// Each prepared command has a clean environment and an absolute capture
+/// directory. Only the CLI writes to the two capture files.
+pub fn run(cmd: Command, capture_dir: &Path) -> std::io::Result<Outcome> {
+    #[cfg(target_os = "linux")]
+    let (code, usage) = isolated(cmd, capture_dir)?;
+    #[cfg(not(target_os = "linux"))]
+    let (code, usage) = measure(cmd, capture_dir)?;
+    Ok(Outcome {
+        code,
+        usage,
+        stdout: std::fs::read(capture_dir.join("stdout"))?,
+        stderr: std::fs::read(capture_dir.join("stderr"))?,
+    })
+}
+
+// On Linux a child's peak includes the memory inherited before exec.
+// After building several fixtures the harness can be larger than every
+// CLI it launches. Have a fresh copy of the harness spawn and time just
+// the CLI. Its own startup and the transfer of the result stay untimed.
+#[cfg(target_os = "linux")]
+fn isolated(cmd: Command, capture_dir: &Path) -> std::io::Result<(Option<i32>, Usage)> {
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker
+        .arg("__measure")
+        .arg(capture_dir)
+        .arg(cmd.get_program())
+        .arg("--")
+        .args(cmd.get_args());
+    if let Some(cwd) = cmd.get_current_dir() {
+        worker.current_dir(cwd);
+    }
+    // Prepared::command explicitly sets the entire fixture environment.
+    worker
+        .env_clear()
+        .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+    let result = worker.output()?;
+    if !result.status.success() {
+        return Err(std::io::Error::other(format!(
+            "measurement worker {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+/// Capture the CLI's streams in files. An undrained pipe could stall a
+/// chatty child and bill the stall to the CLI.
+pub fn measure(mut cmd: Command, capture_dir: &Path) -> std::io::Result<(Option<i32>, Usage)> {
     cmd.stdin(Stdio::null())
-        .stdout(std::fs::File::create(&out_path)?)
-        .stderr(std::fs::File::create(&err_path)?);
+        .stdout(std::fs::File::create(capture_dir.join("stdout"))?)
+        .stderr(std::fs::File::create(capture_dir.join("stderr"))?);
     let start = Instant::now();
     let child = cmd.spawn()?;
     let (code, cpu, max_rss_kib) = reap(child)?;
     let wall = start.elapsed();
-    Ok(Outcome {
+    Ok((
         code,
-        usage: Usage {
+        Usage {
             wall,
             cpu,
             max_rss_kib,
         },
-        stdout: std::fs::read(&out_path)?,
-        stderr: std::fs::read(&err_path)?,
-    })
+    ))
 }
 
 #[cfg(unix)]
@@ -109,12 +150,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
-        let o = run(cmd, tmp.path()).unwrap();
-        assert_eq!(o.code, Some(3));
-        assert_eq!(o.stdout, b"out\n");
-        assert_eq!(o.stderr, b"err\n");
-        assert!(o.usage.cpu.is_some());
-        assert!(o.usage.max_rss_kib.unwrap() > 0);
+        let (code, usage) = measure(cmd, tmp.path()).unwrap();
+        assert_eq!(code, Some(3));
+        assert_eq!(std::fs::read(tmp.path().join("stdout")).unwrap(), b"out\n");
+        assert_eq!(std::fs::read(tmp.path().join("stderr")).unwrap(), b"err\n");
+        assert!(usage.cpu.is_some());
+        assert!(usage.max_rss_kib.unwrap() > 0);
     }
 
     #[test]
@@ -123,13 +164,13 @@ mod tests {
         // A busy child burns CPU; the harness's own CPU must not leak in.
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done"]);
-        let o = run(cmd, tmp.path()).unwrap();
-        let cpu = o.usage.cpu.unwrap();
+        let (_, usage) = measure(cmd, tmp.path()).unwrap();
+        let cpu = usage.cpu.unwrap();
         assert!(cpu > Duration::from_millis(5), "{cpu:?}");
         assert!(
-            cpu <= o.usage.wall + Duration::from_millis(50),
+            cpu <= usage.wall + Duration::from_millis(50),
             "{cpu:?} vs {:?}",
-            o.usage.wall
+            usage.wall
         );
     }
 }
