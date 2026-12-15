@@ -3131,12 +3131,12 @@ async fn hosted_pin_does_not_take_the_pinned_crates_copy_for_the_records() {
 
     // The manifest still records patch A, whose file is byte for byte the
     // pinned patch's.
-    std::fs::write(&manifest, recorded).unwrap();
+    std::fs::write(&manifest, &recorded).unwrap();
     let config = proj.join(".cargo/config.toml");
     let pinned_config = std::fs::read_to_string(&config).unwrap();
+    let source = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+                  registry = \"sparse+http://127.0.0.1:9/mirror/\"\n";
     for mirrored in [true, false] {
-        let source = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
-                      registry = \"sparse+http://127.0.0.1:9/mirror/\"\n";
         let text = if mirrored {
             format!("{pinned_config}{source}")
         } else {
@@ -3179,5 +3179,33 @@ async fn hosted_pin_does_not_take_the_pinned_crates_copy_for_the_records() {
                 assert_eq!(dropped.len(), 1, "{tag}: {stdout}");
             }
         }
+    }
+
+    // Behind a mirror, a copy that cannot be judged is no proof that the
+    // patch is gone: with a link where the crate's directory was, the
+    // record stays.
+    #[cfg(unix)]
+    {
+        std::fs::write(&manifest, &recorded).unwrap();
+        std::fs::write(&config, format!("{pinned_config}{source}")).unwrap();
+        let pinned_dir = pinned_lib.parent().unwrap().parent().unwrap();
+        let moved = tmp.path().join("moved-crate");
+        std::fs::rename(pinned_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, pinned_dir).unwrap();
+        let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &scan);
+        assert_eq!(code, 0, "linked copy: {stdout}");
+        assert!(
+            fx.recorded(&proj),
+            "linked copy: the record stays: {stdout}"
+        );
+        let kept = warning_details(&envelope, "cargo_cache_patch_kept");
+        assert!(
+            kept.len() == 1 && kept[0].contains("linked crate"),
+            "linked copy: the warning says what could not be checked: {stdout}"
+        );
+        assert!(
+            warning_details(&envelope, "hosted_manifest_record_dropped").is_empty(),
+            "linked copy: {stdout}"
+        );
     }
 }

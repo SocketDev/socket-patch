@@ -258,7 +258,9 @@ async fn recorded_copies(
     // copy exists. Listing order cannot tell us which copy it chose.
     if !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await {
         for root in other_indexes {
-            if let Ok(Some(path)) = crawler.recorded_copy(&root, purl).await {
+            // A copy that cannot be read is no proof that the patch is
+            // gone, here as in the crates.io directories above.
+            if let Some(path) = crawler.recorded_copy(&root, purl).await? {
                 copies.push(CargoCopy {
                     path,
                     source: Source::UnverifiedRegistry,
