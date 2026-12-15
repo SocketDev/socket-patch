@@ -1,7 +1,7 @@
 //! Shared pnpm vendor/revert lifecycle, with dialect-specific lock splices.
 //! Legacy lockfileVersion 5.4/6.0 splices live in [`super::pnpm_lock_legacy`];
 //! both dialects use this module's preflight, staging, commit, ledger and
-//! revert drivers. The v13 editor in [`v13`] updates the JSON project and
+//! revert drivers. The v13 editor updates the JSON project and
 //! the workspace override. The v9 wiring is described below.
 //!
 //! pnpm vendor backend: `package.json` + `pnpm-workspace.yaml` +

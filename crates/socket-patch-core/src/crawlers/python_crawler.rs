@@ -715,11 +715,10 @@ pub async fn inherited_same_release(site: &Path, name: &str, version: &str) -> O
 /// Find local virtual environment `site-packages` directories.
 ///
 /// Checks (in order):
-/// 0. The env the project's package manager records for it, which that
-///    manager uses ahead of an activated venv or a stray `./.venv` (see
-///    [`package_manager_recorded_site_packages`]): pnpm's `.venv`, PDM's `.pdm-python`
-///    interpreter (its venv, or `__pypackages__` for PEP 582) and uv's
-///    `UV_PROJECT_ENVIRONMENT`
+/// 0. The environment the project's package manager selects ahead of an
+///    activated venv or a stray `./.venv`. This includes pnpm's `.venv`,
+///    PDM's `.pdm-python` interpreter (its venv, or `__pypackages__` for
+///    PEP 582) and uv's `UV_PROJECT_ENVIRONMENT`.
 /// 1. `VIRTUAL_ENV` environment variable (for a Pipenv, Poetry or PDM
 ///    project, only when that tool itself would use it; Poetry also takes a
 ///    conda `CONDA_PREFIX`)
