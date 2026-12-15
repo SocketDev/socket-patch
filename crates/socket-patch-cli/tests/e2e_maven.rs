@@ -201,6 +201,81 @@ async fn scan_discovers_maven_artifacts() {
     assert_proxy_served_scans(&server, 2).await;
 }
 
+/// #2796: a reactor's modules are read under a `--cwd` that starts with
+/// `..` (`scan --cwd ..` from a subdirectory, `--cwd ../project` from a
+/// sibling directory) as under any other spelling. Every module used to
+/// read as outside the project there, so the scan found no packages and
+/// exited 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scan_reads_a_reactor_under_a_cwd_that_starts_with_dotdot() {
+    let server = start_proxy().await;
+    let proxy_url = server.uri();
+    let dir = tempfile::tempdir().unwrap();
+
+    let m2_repo = dir.path().join("m2-repo");
+    let lang_dir = m2_repo.join("org/apache/commons/commons-lang3/3.12.0");
+    std::fs::create_dir_all(&lang_dir).unwrap();
+    std::fs::write(
+        lang_dir.join("commons-lang3-3.12.0.pom"),
+        "<project><groupId>org.apache.commons</groupId>\
+         <artifactId>commons-lang3</artifactId><version>3.12.0</version></project>",
+    )
+    .unwrap();
+
+    // A root pom of packaging `pom` whose one module declares the
+    // dependency: nothing is found unless the module is read.
+    let project_dir = dir.path().join("project");
+    let (scripts, sibling) = (project_dir.join("scripts"), dir.path().join("sibling"));
+    for made in [&project_dir.join("svc"), &scripts, &sibling] {
+        std::fs::create_dir_all(made).unwrap();
+    }
+    std::fs::write(
+        project_dir.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
+         <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
+         <modules><module>svc</module></modules></project>",
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir.join("svc/pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+         <artifactId>parent</artifactId><version>1</version></parent>\
+         <artifactId>svc</artifactId><dependencies><dependency>\
+         <groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>\
+         <version>3.12.0</version></dependency></dependencies></project>",
+    )
+    .unwrap();
+
+    let absolute = project_dir.to_str().unwrap();
+    let spellings: [(&Path, &str); 3] = [
+        (&project_dir, absolute),
+        (&scripts, ".."),
+        (&sibling, "../project"),
+    ];
+    for (from, cwd) in spellings {
+        let output = run(
+            &["scan", "--json", "--cwd", cwd],
+            from,
+            &m2_repo,
+            &proxy_url,
+        )
+        .await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "scan --cwd {cwd} should exit 0:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("scan --json must emit JSON ({e}):\n{stdout}"));
+        assert_eq!(
+            json["scannedPackages"], 1,
+            "scan --cwd {cwd} must find the module's dependency:\n{json:#}"
+        );
+    }
+    assert_proxy_served_scans(&server, 3).await;
+}
+
 /// Verify that `socket-patch scan` discovers Gradle project artifacts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_discovers_gradle_project_artifacts() {

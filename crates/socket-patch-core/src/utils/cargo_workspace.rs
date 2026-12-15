@@ -612,13 +612,9 @@ impl Walked {
     }
 }
 
-/// Whether a `members` entry is a glob rather than a literal path: some
-/// segment holds `*`, `?` or a `[..]` class that closes. A `[` that never
+/// Whether a segment of a `members` entry is a glob rather than a literal
+/// name: it holds `*`, `?` or a `[..]` class that closes. A `[` that never
 /// closes is not a class.
-pub(crate) fn is_member_pattern(pattern: &str) -> bool {
-    pattern.split('/').any(segment_is_pattern)
-}
-
 fn segment_is_pattern(seg: &str) -> bool {
     seg.contains(['*', '?'])
         // The first `[` decides: a `]` that closes a later one closes it
@@ -1259,10 +1255,10 @@ mod tests {
             "x[^]",
             "[]]",
         ] {
-            assert!(is_member_pattern(pattern), "{pattern}");
+            assert!(pattern.split('/').any(segment_is_pattern), "{pattern}");
         }
         for pattern in ["crates/a", "odd[dir", "x[]", "x[!]", "a]b["] {
-            assert!(!is_member_pattern(pattern), "{pattern}");
+            assert!(!pattern.split('/').any(segment_is_pattern), "{pattern}");
         }
     }
 
@@ -1295,8 +1291,8 @@ mod tests {
         std::thread::spawn(move || {
             let run = "[".repeat(1_000_000);
             let _ = answer.send((
-                is_member_pattern(&run),
-                is_member_pattern(&format!("{run}]")),
+                segment_is_pattern(&run),
+                segment_is_pattern(&format!("{run}]")),
             ));
         });
         let answers = wait
