@@ -5,7 +5,9 @@
 //! `[tool.uv.workspace] members` globs (minus its `exclude` globs). A run
 //! from a member reads only the member, so rewriting it would leave the
 //! root `uv.lock` stale; both modes refuse the layout instead, as they
-//! refuse a run from the workspace root itself.
+//! refuse a run from the workspace root itself. Agent mode reads the
+//! environment uv syncs the member into, the workspace root's
+//! ([`governing_uv_workspace`]).
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +26,8 @@ use crate::utils::workspace_globs::glob_matches;
 /// or examples). A member's own lock files do not make it standalone: uv
 /// installs a listed member from the workspace root's `uv.lock` and never
 /// reads a `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock` or pylock
-/// left in the member directory.
-#[cfg(test)]
+/// left in the member directory. Agent mode reads the root's environment
+/// for such a member.
 pub(crate) async fn governing_uv_workspace(dir: &Path) -> Option<PathBuf> {
     match walk(dir).await {
         Walk::Governed(root) => Some(root),
