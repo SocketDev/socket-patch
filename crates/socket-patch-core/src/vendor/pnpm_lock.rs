@@ -406,6 +406,7 @@ impl NpmLockBackend for PnpmBackend {
         // ([`ImporterManifest`]): the replaced uuid's directory is swept
         // once the new wiring is recorded.
         let to = SavedLineMove {
+            name: ctx.name,
             leaf: &leaf,
             uuid: cx
                 .coords
@@ -4560,7 +4561,10 @@ struct SavedLine {
     artifact: VendorPathParts,
     /// The path is machine-absolute, as pnpm 8 and 9.0.0 to 9.0.4 save it,
     /// not anchored at this project's root from the importer's directory.
-    /// Only its uuid then says whose store it names.
+    /// Such a path can name another checkout's store, under the same uuid
+    /// (a patch has one uuid everywhere), so it is this project's only on
+    /// further evidence: the ledger's record of the dependency, or the
+    /// lock's override.
     absolute: bool,
 }
 
@@ -4725,16 +4729,16 @@ impl SavedLineRestores {
             let Some(manifest) = ImporterManifest::read(project_root, importer).await else {
                 continue;
             };
-            // The entry's uuid and its tarball's name bind a line to the
-            // artifact in either spelling.
+            // A line that names the release's tarball in this project's
+            // store is the entry's, under its uuid or one it replaced (a
+            // line an earlier release left behind a re-vendor).
             let lines: Vec<SavedLine> = manifest
                 .saved_lines()
                 .into_iter()
                 .filter(|line| {
-                    line.artifact.uuid.eq_ignore_ascii_case(&entry.uuid)
-                        && artifact
-                            .as_ref()
-                            .is_some_and(|a| a.leaf == line.artifact.leaf)
+                    artifact
+                        .as_ref()
+                        .is_some_and(|a| a.leaf == line.artifact.leaf)
                 })
                 .collect();
             if lines.is_empty() {
@@ -4745,6 +4749,11 @@ impl SavedLineRestores {
             let mut restores = Vec::new();
             for line in lines {
                 let recorded = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
+                // An absolute path is the entry's only where the ledger
+                // recorded this very dependency as wired.
+                if line.absolute && recorded.is_none() {
+                    continue;
+                }
                 match recorded.filter(|_| !linked) {
                     Some(specifier) => restores.push(LineRestore {
                         map: line.map,
@@ -4815,13 +4824,15 @@ pub(super) struct ManifestWrite {
     original: Vec<u8>,
 }
 
-/// What a re-vendor moves saved lines by: the release's tarball name, the
-/// uuid of the patch being wired, and the uuid of the patch it replaces.
+/// What a re-vendor moves saved lines by.
 struct SavedLineMove<'a> {
+    /// The package, and its release's tarball name.
+    name: &'a str,
     leaf: &'a str,
+    /// The uuid of the patch being wired.
     uuid: &'a str,
     /// The uuid the lock's `overrides:` entry named for the release until
-    /// this run ([`overridden_tarball_uuid`]).
+    /// this run ([`overridden_tarball_uuid`]): the patch being replaced.
     replaced: Option<String>,
 }
 
@@ -4842,24 +4853,27 @@ fn overridden_tarball_uuid(lines: &[String], key: &str, leaf: &str) -> Option<St
 }
 
 /// Move the dependency lines of the parsed manifest `doc` of `importer`
-/// that install from a vendored tarball of this release under another
-/// patch's uuid onto the patch being wired: the same move the lock's
-/// importer `specifier:` they mirror gets. A line anchored at this
-/// project's root is in its store; a machine-absolute one is taken as this
-/// project's only when it names the very tarball the lock's override named
-/// until this run. The spelling pnpm saved is kept; only the uuid level
-/// changes. Returns whether a line moved.
+/// that install from the tarball this run replaces onto the patch being
+/// wired: the same move the lock's importer `specifier:` they mirror
+/// gets. Only a line that names the tarball the lock's override named
+/// until this run moves, and a machine-absolute one only where it is the
+/// package's own dependency line. The spelling pnpm saved is kept; only
+/// the uuid level changes. Returns whether a line moved.
+///
+/// A line under any other uuid is left to the undo, which puts the range
+/// back: a run that moved such a line with nothing else to write would
+/// record an entry with no wiring.
 fn move_saved_lines(doc: &mut Value, importer: &str, to: &SavedLineMove<'_>) -> bool {
+    let Some(replaced) = to.replaced.as_deref() else {
+        return false;
+    };
     let mut moved = false;
     for line in saved_lines(doc, importer) {
         let stale = &line.artifact.uuid;
-        let replaced = to
-            .replaced
-            .as_deref()
-            .is_some_and(|replaced| replaced.eq_ignore_ascii_case(stale));
         if line.artifact.leaf != to.leaf
+            || !stale.eq_ignore_ascii_case(replaced)
             || stale.eq_ignore_ascii_case(to.uuid)
-            || (line.absolute && !replaced)
+            || (line.absolute && line.dep != to.name)
         {
             continue;
         }
@@ -13491,6 +13505,33 @@ snapshots:
         }
     }
 
+    /// A line still names the tarball of a patch that was replaced (an
+    /// earlier release re-vendored around it, or a merge kept it). The
+    /// vendor run is in sync and leaves it; the undo puts the range back,
+    /// in either spelling of the path.
+    #[tokio::test]
+    async fn revert_restores_a_saved_line_left_at_a_replaced_patch() {
+        for root in ["", "/home/ci/checkout/"] {
+            let mut fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+            let prev = vendored(&fx).await;
+            fx.record.uuid = NEWER_UUID.to_string();
+            let mut entry = vendored(&fx).await;
+            crate::vendor::state::carry_forward_wiring(&prev, &mut entry);
+            let stale = format!("file:{root}{}", fx.rel_tgz());
+            save_tarball_path(&fx, PACKAGE_JSON, "1.3.0", &stale).await;
+            let saved = fx.read(PACKAGE_JSON).await;
+
+            let (rerun, none, _) = expect_done(fx.vendor(false).await);
+            assert!(rerun.success && none.is_none(), "{stale}: in sync");
+            assert_eq!(fx.read(PACKAGE_JSON).await, saved, "{stale}");
+
+            let outcome = revert_pnpm(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{stale}: {:?}", outcome.error);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG, "{stale}");
+            assert_eq!(fx.read(PNPM_LOCK).await, P1_BEFORE_LOCK, "{stale}");
+        }
+    }
+
     /// The lock is gone when the revert runs (deleted, to be regenerated),
     /// which only warns. The member the entry wired is still read, and its
     /// saved line goes back before the artifact does.
@@ -13519,11 +13560,12 @@ snapshots:
     }
 
     /// A line that names a tarball of another release of the package,
-    /// another project's vendor store (a sibling checkout's, or the
-    /// member's own under this entry's very uuid), or an absolute path
-    /// under a uuid the lock never named is not this entry's: neither the
-    /// vendor run nor the revert touches it, and the revert is not refused
-    /// over it.
+    /// another project's vendor store (a sibling checkout's by a relative
+    /// path, the member's own under this entry's very uuid), or an
+    /// absolute path the ledger recorded no dependency for (a sibling
+    /// checkout that vendored the same patch has the same uuid) is not
+    /// this entry's: neither the vendor run nor the revert touches it, and
+    /// the revert is not refused over it.
     #[tokio::test]
     async fn a_dependency_line_of_another_tarball_is_left_alone() {
         let fx = p7_fixture().await;
@@ -13538,7 +13580,9 @@ snapshots:
                 "\"left-pad\": \"^1.3.0\",\n    \"left-pad-old\": \"{other_release}\",\n    \
                  \"left-pad-elsewhere\": \"{other_store}\",\n    \
                  \"left-pad-absolute\": \"{other_patch}\",\n    \
-                 \"left-pad-own-store\": \"file:{}\"",
+                 \"left-pad-own-store\": \"file:{}\",\n    \
+                 \"left-pad-mirror\": \"file:/srv/other/{}\"",
+                fx.rel_tgz(),
                 fx.rel_tgz()
             ),
         );
