@@ -760,6 +760,37 @@ fn what_a_profile_may_change_is_undetermined() {
     );
 }
 
+#[test]
+fn duplicate_pom_paths_keep_the_first_answer_in_all_queries() {
+    let module = |pom: &str, unknown| Module {
+        pom: pom.to_string(),
+        picks: HashMap::new(),
+        unknown,
+        uncached: None,
+    };
+    let selection = MavenSelection::from_modules(
+        vec![
+            module("z/pom.xml", None),
+            module("a/pom.xml", None),
+            module("a/pom.xml", Some((0, "shadowed".to_string()))),
+        ],
+        None,
+    );
+    assert_eq!(
+        selection.modules().collect::<Vec<_>>(),
+        ["a/pom.xml", "a/pom.xml", "z/pom.xml"]
+    );
+    assert_eq!(selection.verdict("a/pom.xml", G, A, "1"), Verdict::Absent);
+    assert_eq!(selection.undetermined_in(G, A, "1"), None);
+    assert_eq!(selection.standing(G, A, "1"), Standing::NotSelected(vec![]));
+    for missing in ["0", "m/pom.xml", "zz"] {
+        assert_eq!(
+            selection.verdict(missing, G, A, "1"),
+            Verdict::Undetermined(format!("{missing} was not read as a module of the build"))
+        );
+    }
+}
+
 /// The table's V3: each module of a reactor has its own answer, and a
 /// dependency on a sibling module reads the sibling's pom.
 #[test]
@@ -1219,12 +1250,14 @@ fn a_file_rewritten_to_the_same_length_is_read_again() {
     f.app(&deps(&[x(A, "2.7.9.2")]));
     assert_eq!(f.verdict("2.7.9.2"), Verdict::Selected);
     f.app(&deps(&[x(A, "2.7.9.3")]));
-    assert_eq!(f.verdict("2.7.9.2"), other("2.7.9.3"));
+    let prior = f.select();
+    assert_eq!(prior.verdict("pom.xml", G, A, "2.7.9.2"), other("2.7.9.3"));
     rewrite_within_the_tick(
         &f.cwd.join("pom.xml"),
         &pom("com.example", "app", "1", &deps(&[x(A, "2.7.9.2")])),
     );
     assert_eq!(f.verdict("2.7.9.2"), Verdict::Selected);
+    assert_eq!(prior.verdict("pom.xml", G, A, "2.7.9.2"), other("2.7.9.3"));
 
     // A pom of the local repository.
     let f = Fixture::new();
