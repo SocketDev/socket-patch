@@ -2940,6 +2940,24 @@ async fn run_redirect_selected_untracked(
                 .push(socket_patch_core::patch::redirect::RewriteWarning { code, detail });
         }
     }
+    // Another lock resolved from the Gemfile this run wired (a dual
+    // boot's `Gemfile.next.lock`) is not written: name each one that does
+    // not hold the patch sources yet, with the command that updates it
+    // (#2715).
+    {
+        use socket_patch_core::formats::gem::other_locks::{details, Step, HOSTED_CODE};
+        let gem_uuids: Vec<&str> = confirmed
+            .iter()
+            .filter(|(purl, _)| purl.starts_with("pkg:gem/"))
+            .map(|(_, uuid)| uuid.as_str())
+            .collect();
+        for detail in details(&common.cwd, &gem_uuids, Step::Wired).await {
+            engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
+                code: HOSTED_CODE.into(),
+                detail,
+            });
+        }
+    }
     // A run that took the lock may have removed a vendored Go copy (a
     // takeover). One that took none may write no file (`socket.yml`).
     let ignored = match &lock {

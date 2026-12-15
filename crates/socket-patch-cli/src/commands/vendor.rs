@@ -861,6 +861,16 @@ fn advisory_line(
             "Note: When vendored, {krate} also builds without `--cap-lints allow`."
         ));
     }
+    // One line per lock: every gem vendored from the Gemfile names the
+    // same other lock, in the same words.
+    if warning.code == socket_patch_core::formats::gem::other_locks::VENDORED_CODE
+        && env.events.iter().any(|e| {
+            e.error_code.as_deref() == Some(warning.code)
+                && e.reason.as_deref() == Some(warning.detail.as_str())
+        })
+    {
+        return None;
+    }
     format_advisory(warning.code, &warning.detail, verbose)
 }
 
