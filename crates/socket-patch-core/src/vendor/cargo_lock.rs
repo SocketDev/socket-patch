@@ -613,20 +613,60 @@ pub async fn restore_lock_entry(
 
 /// Parse `<root>/Cargo.lock` into `name -> {resolved versions}`. Returns
 /// `None` when the lockfile is absent, unreadable, unparseable, or missing the
-/// `[[package]]` array — in every such case the caller's version cross-check
-/// is skipped (a malformed lock would itself break a real `cargo build`).
+/// `[[package]]` array. Callers that distinguish a missing lock from a
+/// broken one use `checked_locked_versions`.
 /// Multi-version aware: a v4 lock may resolve the same name at several
 /// versions. A Socket-tagged vendored entry counts as its untagged version.
 /// Reads only the project lockfile: no registry, no network.
 pub async fn read_locked_versions(project_root: &Path) -> Option<HashMap<String, HashSet<String>>> {
-    let (_path, doc, _) = read_lock(project_root).await.ok()?;
-    doc.get("package")?.as_array_of_tables()?;
+    checked_locked_versions(project_root).await.ok()
+}
+
+/// A hosted or vendored scan and a direct vendor request need the same
+/// evidence of a usable lock. A missing lock can be generated on the next
+/// build, while a broken one would fail the lock edit even on a re-run.
+pub(crate) async fn checked_locked_versions(
+    project_root: &Path,
+) -> Result<HashMap<String, HashSet<String>>, LockEditError> {
+    let packages = project_packages(project_root)
+        .await?
+        .ok_or_else(|| LockEditError::Parse("missing [[package]] array".into()))?;
     let mut map: HashMap<String, HashSet<String>> = HashMap::new();
-    for pkg in locked_packages(&doc) {
+    for pkg in packages.iter() {
         let version = cargo_tag::strip_tag(&pkg.version).to_string();
-        map.entry(pkg.name).or_default().insert(version);
+        map.entry(pkg.name.clone()).or_default().insert(version);
     }
-    Some(map)
+    Ok(map)
+}
+
+/// The resolved packages for a project crawl or vendor check. Valid TOML
+/// without a package array returns `Ok(None)`. Such a file cannot guide
+/// vendoring, but still scopes the agent crawl to an empty package set.
+pub(crate) async fn project_packages(
+    project_root: &Path,
+) -> Result<Option<Arc<Vec<LockedPackage>>>, LockEditError> {
+    let (_, doc, content) = match read_lock(project_root).await {
+        // Opening a dangling symlink also returns NotFound. Cargo.lock
+        // exists in this case, so do not treat it as safe to generate.
+        Err(LockEditError::NoLockfile)
+            if tokio::fs::symlink_metadata(project_root.join("Cargo.lock"))
+                .await
+                .is_ok_and(|m| m.is_symlink()) =>
+        {
+            return Err(LockEditError::Io("dangling Cargo.lock symlink".into()));
+        }
+        result => result?,
+    };
+    if doc
+        .get("package")
+        .and_then(Item::as_array_of_tables)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        PACKAGES_MEMO.parse_infallible(content.as_bytes(), || locked_packages(&doc)),
+    ))
 }
 
 /// The crate name `<root>/Cargo.lock` spells `name` with: the `name` of a

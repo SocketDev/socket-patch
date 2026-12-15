@@ -46,6 +46,16 @@ pub(crate) fn parse(text: &str) -> Option<Value> {
 /// `/* */` comments and a comma before a closing `}` or `]`, all outside
 /// strings. Everything else, strings included, is kept byte for byte.
 pub(crate) fn strip_jsonc(text: &str) -> String {
+    strip_json_extensions(text, true)
+}
+
+/// The JSON variant of pnpm-lock.yaml allows trailing commas but
+/// rejects comments. Keep comment markers inside URLs in both cases.
+pub(crate) fn strip_trailing_commas(text: &str) -> String {
+    strip_json_extensions(text, false)
+}
+
+fn strip_json_extensions(text: &str, comments: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -66,12 +76,12 @@ pub(crate) fn strip_jsonc(text: &str) -> String {
                 in_string = true;
                 out.push(c);
             }
-            '/' if chars.peek() == Some(&'/') => {
+            '/' if comments && chars.peek() == Some(&'/') => {
                 while chars.peek().is_some_and(|&n| n != '\n') {
                     chars.next();
                 }
             }
-            '/' if chars.peek() == Some(&'*') => {
+            '/' if comments && chars.peek() == Some(&'*') => {
                 chars.next();
                 let mut prev = '\0';
                 for n in chars.by_ref() {

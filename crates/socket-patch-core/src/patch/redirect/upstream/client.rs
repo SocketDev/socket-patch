@@ -238,14 +238,14 @@ pub(crate) fn expand_packagist_versions(versions: &[Value], minified: bool) -> V
 pub(crate) const OFFLINE: &str =
     "the upstream entry must be re-resolved from the registry, and this run is offline";
 
-type Cache<T> = Mutex<HashMap<(String, String), Result<T, String>>>;
+type Cache<T, K = (String, String)> = Mutex<HashMap<K, Result<T, String>>>;
 
 /// A compact-index `info/<name>` document with the URL it was read from
 /// (credentials redacted), or why it could not be read.
 type GemInfo = Result<(String, String), String>;
 
 /// [`Cache`] keyed by (registry base, `Authorization` sent, name, version).
-type RegistryCache<T> = Mutex<HashMap<(String, Option<String>, String, String), Result<T, String>>>;
+type RegistryCache<T> = Cache<T, (String, Option<String>, String, String)>;
 
 /// One client per restore run; every lookup is cached (success and
 /// failure alike) so a pin wired in several files costs one request.
@@ -266,6 +266,8 @@ pub(crate) struct UpstreamClient {
     permits: Semaphore,
     offline: bool,
     npm: RegistryCache<NpmDist>,
+    /// Pin the result to both the archive URL and its registry checksums.
+    npm_tar: Cache<String, (String, Option<String>, Option<String>)>,
     /// The patch service's upstream metadata of a version, checked for
     /// shape: the checksum yarn berry writes for the registry archive, and
     /// that archive's sha512 SRI.
@@ -299,6 +301,7 @@ impl UpstreamClient {
             permits: Semaphore::new(limit.max(1)),
             offline,
             npm: Mutex::default(),
+            npm_tar: Mutex::default(),
             npm_berry: Mutex::default(),
             npm_berry_default: Mutex::default(),
             cargo: Mutex::default(),
@@ -448,6 +451,43 @@ impl UpstreamClient {
         })
     }
 
+    /// Download only the archive a registry version document names.
+    /// Neither the URL nor the verifier comes from the patched lock.
+    async fn verified_npm_archive(&self, dist: &NpmDist) -> Result<Vec<u8>, String> {
+        if self.offline {
+            return Err(OFFLINE.into());
+        }
+        if dist.integrity.is_none() && dist.shasum.is_none() {
+            return Err("the registry supplied no archive integrity".into());
+        }
+        let bytes = self.download(&dist.tarball).await?;
+        if let Some(sri) = dist.integrity.as_deref() {
+            crate::vendor::registry_fetch::verify_sri(&bytes, sri)?;
+        } else if dist.shasum.as_deref() != Some(&crate::utils::digest::sha1_hex_of(&bytes)) {
+            return Err("registry archive checksum mismatch".into());
+        }
+        Ok(bytes)
+    }
+
+    /// A pnpm lock may pin the uncompressed tar. Verify the registry's
+    /// resource digest before deriving that different checksum.
+    pub(crate) async fn npm_tar_sri(&self, dist: &NpmDist) -> Result<String, String> {
+        let key = (
+            dist.tarball.clone(),
+            dist.integrity.clone(),
+            dist.shasum.clone(),
+        );
+        if let Some(hit) = self.npm_tar.lock().await.get(&key) {
+            return hit.clone();
+        }
+        let result = self
+            .verified_npm_archive(dist)
+            .await
+            .and_then(|bytes| crate::utils::digest::tar_sha512_sri(&bytes));
+        self.npm_tar.lock().await.insert(key, result.clone());
+        result
+    }
+
     /// The checksum yarn berry writes for the registry archive of
     /// `name@version`: the one the patch service's upstream metadata
     /// supplies, once a registry vouches for the archive that metadata
@@ -536,17 +576,8 @@ impl UpstreamClient {
         let result = async {
             let dist = self.npm_dist(name, version).await?;
             if !dist.carries_integrity(integrity) {
-                let bytes = self.download(&dist.tarball).await?;
+                let bytes = self.verified_npm_archive(&dist).await?;
                 crate::vendor::registry_fetch::verify_sri(&bytes, integrity)?;
-                if let Some(sri) = dist.integrity.as_deref() {
-                    crate::vendor::registry_fetch::verify_sri(&bytes, sri)?;
-                } else if let Some(sha1) = dist.shasum.as_deref() {
-                    if crate::utils::digest::sha1_hex_of(&bytes) != sha1 {
-                        return Err("registry archive checksum mismatch".into());
-                    }
-                } else {
-                    return Err("the registry supplied no archive integrity".into());
-                }
             }
             Ok(())
         }
@@ -714,6 +745,18 @@ impl UpstreamClient {
         };
         self.rubygems.lock().await.insert(key, result.clone());
         result
+    }
+
+    /// After an exact lookup missed, check the same cached index for the
+    /// other spelling of an implicitly installed Linux prebuild.
+    pub(crate) async fn rubygems_alias(&self, name: &str, token: &str) -> Option<(String, String)> {
+        let documents = self.rubygems_info.lock().await;
+        let (_, index) = documents.get(name)?.as_ref().ok()?;
+        let listed = crate::formats::gem::implicit_index_token(index, token)?;
+        if listed == token {
+            return None;
+        }
+        Some((listed.to_owned(), compact_index_checksum(index, listed)?))
     }
 
     /// The compact-index `info/<name>` document of the registry at `base`
@@ -1011,6 +1054,30 @@ pub(crate) mod peak_server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pnpm_tar_restore_reuses_only_the_same_registry_pin() {
+        use crate::utils::digest::sha512_sri_of;
+        let server = peak_server::PeakServer::start("archive", std::time::Duration::ZERO).await;
+        let client = UpstreamClient::new(false);
+        let expected = sha512_sri_of(b"archive");
+        let mut dist = NpmDist {
+            tarball: format!("{}/pkg.tgz", server.base),
+            integrity: Some(expected.clone()),
+            shasum: None,
+            bin: Default::default(),
+            node_gyp: false,
+        };
+        for _ in 0..2 {
+            assert_eq!(client.npm_tar_sri(&dist).await.unwrap(), expected);
+        }
+        assert_eq!(server.requests(), 1);
+        dist.integrity = Some(sha512_sri_of(b"another release"));
+        for _ in 0..2 {
+            assert!(client.npm_tar_sri(&dist).await.is_err());
+        }
+        assert_eq!(server.requests(), 2);
+    }
 
     /// #2287: a JSON lookup's error names the URL it asked without the
     /// credentials a mirror variable or a project's registry put in it:

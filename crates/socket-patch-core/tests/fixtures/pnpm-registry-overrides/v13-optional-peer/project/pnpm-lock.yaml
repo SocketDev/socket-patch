@@ -1,0 +1,78 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"addMissingPeerTypes": true,
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {},
+
+		"packages/a": {
+			"dependencies": {
+				"host": "1.0.0",
+				"opt-peers": "1.0.0",
+			},
+		},
+
+		"packages/b": {
+			"dependencies": {
+				"opt-peers": "1.0.0",
+				"other": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"host@1.0.0": {
+			"integrity": "sha512-+JyhDCb2D1u3QyQFoDWHQDaRLNC3WqMDR7yAy7uz3jR3kN8x62ig4ZEAD8So05cK97wiF83NN1vv8Z95FeVpTw==",
+		},
+
+		"opt-peers@1.0.0": {
+			"integrity": "sha512-g8XurAjKJCz5w5+XDTD5EVwV609LWDx/FwYC2/mJbCnCWtYI1FN3i1fH3AtzCM346SvIf9nPmkE/TAauZBNtPg==",
+			"peerDependencies": {
+				"@types/host": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"@types/other": {
+					"specifier": "*",
+					"optional": true,
+				},
+				"host": {
+					"specifier": "^1.0.0",
+					"optional": true,
+				},
+				"other": {
+					"specifier": "^1.0.0",
+					"optional": true,
+				},
+			},
+			"snapshots": [
+				{
+					"peerDependencies": {
+						"host": {
+							"version": "1.0.0",
+						},
+					},
+				},
+				{
+					"peerDependencies": {
+						"other": {
+							"version": "1.0.0",
+						},
+					},
+				},
+			],
+		},
+
+		"other@1.0.0": {
+			"integrity": "sha512-xHnSAbJF4ryxPDMX7+xocyTzv/SXhQ52Jd8kvReD3cYCwJvHDTHlLszgHzS69s0UZcHLtS55pIle/9oXvJytHQ==",
+		},
+	},
+}

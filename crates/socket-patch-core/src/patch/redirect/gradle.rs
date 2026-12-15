@@ -1579,10 +1579,13 @@ fn refuse(
 /// version above the base (a newer upstream fix) still resolves. It adds
 /// no dependency of its own, so it pastes into any project. For a same-GAV
 /// grant it can only route the base version (not fail-closed).
+/// The user supplies the grant privately as a Gradle property.
+/// The index URL argument is retained for source compatibility. Only a
+/// property name is passed to the renderer.
 #[allow(clippy::too_many_arguments)]
 pub fn fallback_snippet(
     dsls: &[Dsl],
-    index_url: &str,
+    _index_url: &str,
     group: &str,
     artifact: &str,
     base: &str,
@@ -1590,8 +1593,24 @@ pub fn fallback_snippet(
     uuid: &str,
     locks: bool,
 ) -> String {
-    let mut out = String::from(
-        "Gradle build: socket-patch did not wire this patch; add the following to the build \
+    property_snippet(dsls, group, artifact, base, suffixed, uuid, locks)
+}
+
+pub(crate) fn property_snippet(
+    dsls: &[Dsl],
+    group: &str,
+    artifact: &str,
+    base: &str,
+    suffixed: Option<&str>,
+    uuid: &str,
+    locks: bool,
+) -> String {
+    let property = format!("socketPatchRepo_{}", uuid.replace('-', "_"));
+    let mut out = format!(
+        "Set {property} in your user Gradle home gradle.properties to the full Maven registry URL granted for patch {uuid}. Use registryOverride.indexUrl from the patch API package response. Set ORG_GRADLE_PROJECT_{property} privately in CI. Set it before resolving the patch. Clear the Gradle configuration cache when rotating or removing the grant. Keep the URL private. "
+    );
+    out.push_str(
+        "Gradle build: socket-patch did not wire this patch. If settings enforce central repositories, put the repositories block in dependencyResolutionManagement in settings.gradle or settings.gradle.kts and keep any configurations block in the project build script. Otherwise add the following to the build \
          script of every project that resolves it",
     );
     match suffixed {
@@ -1600,8 +1619,8 @@ pub fn fallback_snippet(
              the build on any other version at or below it)",
         ),
         None => out.push_str(
-            " (served at the original version, so a Socket-repository failure falls back to \
-             the unpatched artifact)",
+            " (this only routes the original version to the patch repository. It cannot fail \
+             closed or confirm which artifact was installed from the version alone)",
         ),
     }
     out.push(':');
@@ -1614,7 +1633,7 @@ pub fn fallback_snippet(
         }
         out.push('\n');
         out.push_str(&snippet(
-            *dsl, index_url, group, artifact, base, suffixed, uuid,
+            *dsl, &property, group, artifact, base, suffixed, uuid,
         ));
     }
     if locks && suffixed.is_some() {
@@ -1632,9 +1651,30 @@ pub fn fallback_snippet(
 /// it pins exactly what the owned script pins.
 const STRATEGY: &str = "org.gradle.api.internal.artifacts.ivyservice.ivyresolve.strategy";
 
+// A settings plugin or init script can read repo.url immediately. Gradle
+// before 7.4 requires an explicit opt-in for that read. Gradle 9 removed
+// the method, so the statically compiled Kotlin DSL looks it up only on
+// versions which need it. Use the API type, not an internal implementation.
+pub(crate) fn grant_url(dsl: Dsl, property: &str) -> String {
+    match dsl {
+        Dsl::Groovy => format!(
+            r#"def grant = providers.gradleProperty('{property}')
+            def legacy = org.gradle.util.GradleVersion.current() < org.gradle.util.GradleVersion.version('7.4')
+            setUrl(legacy ? grant.forUseAtConfigurationTime() : grant)"#
+        ),
+        Dsl::Kotlin => format!(
+            r#"val grant = providers.gradleProperty("{property}")
+            val legacy = org.gradle.util.GradleVersion.current() < org.gradle.util.GradleVersion.version("7.4")
+            setUrl(if (legacy) {{
+                org.gradle.api.provider.Provider::class.java.getMethod("forUseAtConfigurationTime").invoke(grant)
+            }} else grant)"#
+        ),
+    }
+}
+
 fn snippet(
     dsl: Dsl,
-    url: &str,
+    property: &str,
     g: &str,
     a: &str,
     base: &str,
@@ -1642,19 +1682,20 @@ fn snippet(
     uuid: &str,
 ) -> String {
     let routed = suffixed.unwrap_or(base);
+    let grant = grant_url(dsl, property);
     match (dsl, suffixed) {
         (Dsl::Groovy, None) => format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url '{url}' }} }}\n        filter {{ includeVersion('{g}', '{a}', '{routed}') }}\n    }}\n}}"
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion('{g}', '{a}', '{routed}') }}\n    }}\n}}"
         ),
         (Dsl::Kotlin, None) => format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url = uri(\"{url}\") }} }}\n        filter {{ includeVersion(\"{g}\", \"{a}\", \"{routed}\") }}\n    }}\n}}"
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion(\"{g}\", \"{a}\", \"{routed}\") }}\n    }}\n}}"
         ),
         (Dsl::Groovy, Some(s)) => format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url '{url}' }} }}\n        filter {{ includeVersion('{g}', '{a}', '{s}') }}\n    }}\n}}\n\
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion('{g}', '{a}', '{s}') }}\n    }}\n}}\n\
              configurations.configureEach {{\n    resolutionStrategy.dependencySubstitution.all {{ DependencySubstitution ds ->\n        def r = ds.requested\n        if (r instanceof org.gradle.api.artifacts.component.ModuleComponentSelector && r.group == '{g}' && r.module == '{a}') {{\n            def vc = r.versionConstraint\n            def sel = [vc.strictVersion, vc.requiredVersion, vc.preferredVersion].find {{ it }}\n            if (sel && sel != '{s}') {{\n                def p = new {STRATEGY}.VersionParser()\n                def vs = new {STRATEGY}.DefaultVersionSelectorScheme(new {STRATEGY}.DefaultVersionComparator(), p).parseSelector(sel)\n                if (!vs.requiresMetadata() && vs.accept('{base}')) {{\n                    ds.useTarget('{g}:{a}:{s}', 'socket-patch hosted patch {uuid}')\n                }}\n            }}\n        }}\n    }}\n    resolutionStrategy.eachDependency {{ DependencyResolveDetails d ->\n        def sel = d.requested.version\n        if (d.requested.group == '{g}' && d.requested.name == '{a}' && sel && sel != '{s}') {{\n            def p = new {STRATEGY}.VersionParser()\n            def vs = new {STRATEGY}.DefaultVersionSelectorScheme(new {STRATEGY}.DefaultVersionComparator(), p).parseSelector(sel)\n            if (!vs.requiresMetadata() && vs.accept('{base}')) {{\n                d.useVersion('{s}')\n                d.because('socket-patch hosted patch {uuid}')\n            }}\n        }}\n    }}\n    resolutionStrategy.componentSelection.all {{ ComponentSelection selection ->\n        def c = selection.candidate\n        def p = new {STRATEGY}.VersionParser()\n        def order = new {STRATEGY}.DefaultVersionComparator().asVersionComparator()\n        if (c.group == '{g}' && c.module == '{a}' && c.version != '{s}' && order.compare(p.transform(c.version), p.transform('{base}')) <= 0) {{\n            selection.reject('socket-patch: only {s} (hosted patch {uuid}) may resolve at or below {base}')\n        }}\n    }}\n}}"
         ),
         (Dsl::Kotlin, Some(s)) => format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url = uri(\"{url}\") }} }}\n        filter {{ includeVersion(\"{g}\", \"{a}\", \"{s}\") }}\n    }}\n}}\n\
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion(\"{g}\", \"{a}\", \"{s}\") }}\n    }}\n}}\n\
              configurations.configureEach {{\n    resolutionStrategy.dependencySubstitution.all {{\n        val r = requested\n        if (r is org.gradle.api.artifacts.component.ModuleComponentSelector && r.group == \"{g}\" && r.module == \"{a}\") {{\n            val vc = r.versionConstraint\n            val sel = listOf(vc.strictVersion, vc.requiredVersion, vc.preferredVersion).firstOrNull {{ !it.isNullOrEmpty() }}\n            if (sel != null && sel != \"{s}\") {{\n                val vs = {STRATEGY}.DefaultVersionSelectorScheme({STRATEGY}.DefaultVersionComparator(), {STRATEGY}.VersionParser()).parseSelector(sel)\n                if (!vs.requiresMetadata() && vs.accept(\"{base}\")) {{\n                    useTarget(\"{g}:{a}:{s}\", \"socket-patch hosted patch {uuid}\")\n                }}\n            }}\n        }}\n    }}\n    resolutionStrategy.eachDependency {{\n        val sel = requested.version\n        if (requested.group == \"{g}\" && requested.name == \"{a}\" && !sel.isNullOrEmpty() && sel != \"{s}\") {{\n            val p = {STRATEGY}.VersionParser()\n            val vs = {STRATEGY}.DefaultVersionSelectorScheme({STRATEGY}.DefaultVersionComparator(), p).parseSelector(sel)\n            if (!vs.requiresMetadata() && vs.accept(\"{base}\")) {{\n                useVersion(\"{s}\")\n                because(\"socket-patch hosted patch {uuid}\")\n            }}\n        }}\n    }}\n    resolutionStrategy.componentSelection.all {{\n        val p = {STRATEGY}.VersionParser()\n        val order = {STRATEGY}.DefaultVersionComparator().asVersionComparator()\n        if (candidate.group == \"{g}\" && candidate.module == \"{a}\" && candidate.version != \"{s}\" && order.compare(p.transform(candidate.version), p.transform(\"{base}\")) <= 0) {{\n            reject(\"socket-patch: only {s} (hosted patch {uuid}) may resolve at or below {base}\")\n        }}\n    }}\n}}"
         ),
     }
@@ -2229,7 +2270,7 @@ mod tests {
     #[test]
     fn the_fallback_snippet_substitutes_on_the_version_constraint() {
         for dsl in [Dsl::Groovy, Dsl::Kotlin] {
-            let text = snippet(dsl, "https://x", G, A, "1.10.0", Some(SFX), UUID);
+            let text = snippet(dsl, "socketPatchRepo_qa", G, A, "1.10.0", Some(SFX), UUID);
             assert!(
                 text.contains("dependencySubstitution.all")
                     && text.contains("vc.strictVersion, vc.requiredVersion, vc.preferredVersion")
@@ -2452,6 +2493,7 @@ mod tests {
 
     #[test]
     fn fallback_goldens_carry_the_pin_and_the_reject_block() {
+        let property = format!("socketPatchRepo_{}", UUID.replace('-', "_"));
         let groovy = fallback_snippet(
             &[Dsl::Groovy],
             &url(UUID),
@@ -2462,10 +2504,12 @@ mod tests {
             UUID,
             true,
         );
+        let grant = grant_url(Dsl::Groovy, &property);
+        assert!(grant.contains(&property) && grant.contains("forUseAtConfigurationTime"));
         let want_groovy = format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url '{u}' }} }}\n        filter {{ includeVersion('{G}', '{A}', '{SFX}') }}\n    }}\n}}\n",
-            u = url(UUID)
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion('{G}', '{A}', '{SFX}') }}\n    }}\n}}\n"
         );
+        assert!(!groovy.contains(TOKEN));
         assert!(groovy.contains(&want_groovy), "{groovy}");
         // #646 review: the owned script's rules, not a blanket pin. Only
         // a selector admitting the base is rewritten, only candidates at
@@ -2484,7 +2528,7 @@ mod tests {
             assert!(!groovy.contains(unwanted), "{unwanted}: {groovy}");
         }
         assert!(groovy.contains("--write-locks"));
-        // #348: the Kotlin DSL assigns the url with `uri(…)`.
+        // Kotlin must compile even when the legacy Provider method is absent.
         let kotlin = fallback_snippet(
             &[Dsl::Kotlin],
             &url(UUID),
@@ -2495,9 +2539,10 @@ mod tests {
             UUID,
             false,
         );
+        let grant = grant_url(Dsl::Kotlin, &property);
+        assert!(grant.contains(&property) && grant.contains("forUseAtConfigurationTime"));
         let want_kotlin = format!(
-            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{ url = uri(\"{u}\") }} }}\n        filter {{ includeVersion(\"{G}\", \"{A}\", \"{SFX}\") }}\n    }}\n}}\n",
-            u = url(UUID)
+            "repositories {{\n    exclusiveContent {{\n        forRepository {{ maven {{\n            {grant}\n        }} }}\n        filter {{ includeVersion(\"{G}\", \"{A}\", \"{SFX}\") }}\n    }}\n}}\n"
         );
         for want in [
             format!("vs.accept(\"{BASE}\")"),
@@ -2509,15 +2554,15 @@ mod tests {
         for unwanted in ["strictly", "implementation(", "substitute("] {
             assert!(!kotlin.contains(unwanted), "{unwanted}: {kotlin}");
         }
+        assert!(!kotlin.contains(TOKEN));
         assert!(kotlin.contains(&want_kotlin), "{kotlin}");
         assert!(
             !kotlin.contains("url '"),
             "no Groovy spelling in the Kotlin snippet"
         );
         assert!(!kotlin.contains("--write-locks"));
-        let both = fallback_snippet(
+        let both = property_snippet(
             &[Dsl::Groovy, Dsl::Kotlin],
-            &url(UUID),
             G,
             A,
             BASE,
