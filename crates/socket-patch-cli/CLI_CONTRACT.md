@@ -1417,6 +1417,16 @@ lookup of `get` / `scan` do not judge the ruby-platform record on that copy eith
 other installed copy to match, that record is `package_not_installed` in `apply` and in
 `apply --check` alike, and `vex` omits it as not installed.
 
+The same holds for a copy installed as the `ruby` build (a `PLATFORMS ruby` lock,
+`force_ruby_platform`, a gem with no precompiled build for the machine) whose gemspec names its
+release: when the ruby-platform record matches the copy, it is the copy's only record. The builds
+of a version pack the same Ruby sources, so a platform record that changes a Ruby file matches
+such a copy by content. It is not applied on top, and `apply --check`, `vex`, `rollback` and the
+lookup of `get` / `scan` do not count it there: with no other installed copy to match, it is
+`package_not_installed`, and `vex` attests the installed gem through the ruby-platform record's
+patch alone. An unqualified record beside a `?platform=ruby` one is the `ruby` build's as well.
+With no ruby-platform record among the matches, the records are matched by content as before.
+
 **A record written for another build of the gem.** A copy's gemspec names its platform
 (`s.platform`; none for the source gem, which is `ruby`). A record whose `platform` qualifier
 names another one (`?platform=arm64-darwin` on an `x86_64-linux` copy, a musl record on a glibc
