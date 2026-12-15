@@ -484,6 +484,37 @@ fn maven_config_is_found_above_a_module_and_interpolated() {
     );
 }
 
+/// #2859: a `.mvn` below the project is not the project's. A path that
+/// reaches the project through `..` (`--cwd ..` from a nested project) has
+/// that nested directory as a lexical parent; Maven run in the project
+/// never reads it.
+#[test]
+fn maven_config_below_the_project_is_not_read_through_dotdot() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested");
+    maven_build(root.path());
+    maven_build(&nested);
+    write(
+        &nested.join(".mvn").join("maven.config"),
+        "-Dmaven.repo.local=/nested/repository\n",
+    );
+    let e = env(&[("HOME", home.path())]);
+    let users = Some(home.path().join(".m2").join("repository"));
+    assert_eq!(m2_repo_in(&e, root.path()), users);
+    assert_eq!(m2_repo_in(&e, &nested.join("..")), users);
+    // The project's own `.mvn` is still the one found through `..`, and
+    // a relative value is taken from the project, not from the spelling.
+    write(
+        &root.path().join(".mvn").join("maven.config"),
+        "-Dmaven.repo.local=.repo\n",
+    );
+    assert_eq!(
+        m2_repo_in(&e, &nested.join("..")),
+        Some(root.path().join(".repo"))
+    );
+}
+
 /// Maven before 3.9 splits `maven.config` on whitespace and interpolates
 /// nothing; 3.9 and later take a line as one argument, so a value runs to
 /// the end of its line. The Maven Wrapper says which Maven reads the file;

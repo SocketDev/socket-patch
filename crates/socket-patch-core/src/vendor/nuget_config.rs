@@ -209,7 +209,8 @@ pub(crate) async fn inherited_source_keys_traced(
 pub(crate) struct SettingsChain(Vec<(std::path::PathBuf, crate::formats::nuget::NugetConfig)>);
 
 /// [`SettingsChain`] for `start`. A relative `start` (the default `--cwd`
-/// is `.`) is made absolute first, so its parents' configs are read. A file
+/// is `.`) is made absolute first, so its parents' configs are read, and
+/// folded, so a `..` in it never makes a directory below it a parent. A file
 /// that cannot be read or parsed is skipped, as in
 /// [`inherited_source_keys_traced`]. `None` reads the user config alone
 /// (global mode: no project directory takes part).
@@ -219,7 +220,7 @@ pub(crate) async fn settings_chain(start: Option<&std::path::Path>) -> SettingsC
         let text = crate::utils::fs::read_regular_to_string(path).await.ok()?;
         parse_config(crate::formats::text::strip_bom(&text))
     }
-    let start = start.map(|s| std::path::absolute(s).unwrap_or_else(|_| s.to_path_buf()));
+    let start = start.map(crate::utils::relpath::absolute_lexically);
     let mut chain = Vec::new();
     for dir in start.iter().flat_map(|s| s.ancestors()) {
         for name in CONFIG_NAMES {
@@ -317,6 +318,29 @@ mod settings_tests {
         assert_eq!(super::expand_env_vars("100%%"), "100%%");
         assert_eq!(super::expand_env_vars("50%"), "50%");
         std::env::remove_var("SP_NUGET_TEST_ROOT");
+    }
+
+    /// #2859: a config below the start is not one NuGet merges for it. A
+    /// start that reaches the project through `..` (`--cwd ..` from a
+    /// nested project) has that nested directory as a lexical parent.
+    #[tokio::test]
+    async fn a_start_through_dotdot_reads_no_config_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("nuget.config"),
+            r#"<configuration><config><add key="globalPackagesFolder" value="pkgs" /></config></configuration>"#,
+        )
+        .unwrap();
+        let chain = super::settings_chain(Some(&nested.join(".."))).await;
+        assert_eq!(chain.folder("globalPackagesFolder"), None);
+        // The nested project itself still reads it.
+        let chain = super::settings_chain(Some(&nested)).await;
+        assert_eq!(
+            chain.folder("globalPackagesFolder"),
+            Some(nested.join("pkgs"))
+        );
     }
 
     /// The default `--cwd .` still reads its parents' configs.
