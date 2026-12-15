@@ -1398,13 +1398,14 @@ pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>
 
 /// Of the manifest's records for one gem version (`variants`), the one
 /// written for the copy at `pkg_path` itself: the record whose `platform`
-/// qualifier names the platform of that (platform gem) copy, when it
+/// qualifier names the platform of a platform gem's copy, or the
+/// ruby-platform record for a `ruby`-platform copy (#2545), when it
 /// matches what is installed there or the copy holds an earlier patch of
-/// its platform's record ([`variant_is_installed`]), or under `--force`,
-/// which asks no file. That record alone is then applied to the copy. `None`: the copy
-/// is the `ruby` platform's, no record names its platform, or the one that
-/// does is for other bytes; every matching record is applied, as for any
-/// other package.
+/// that record ([`variant_is_installed`]), or under `--force`, which asks
+/// no file. That record alone is then applied to the copy. `None`: the
+/// copy's gemspec does not say which build it is, no record is for its
+/// build, or the one that is is for other bytes; every matching record
+/// is applied, as for any other package.
 async fn own_platform_variant<'v>(
     pkg_path: &Path,
     variants: &'v [String],
@@ -4588,12 +4589,13 @@ async fn apply_patches_inner(
                 // that copy is a real on-disk gem some bundler loads.
                 let mut attempted = false;
 
-                // A platform gem's copy takes the record written for its
-                // own platform, when the manifest has one that matches
-                // it, and only that one. The ruby-platform record of the
-                // same version can match such a copy too (its sources are
-                // what the copy's binary was built from) and must not be
-                // applied on top.
+                // A gem copy takes the record written for its own build,
+                // when the manifest has one that matches it, and only
+                // that one. The ruby-platform record of the same version
+                // can match a platform gem's copy too (its sources are
+                // what the copy's binary was built from), and a platform
+                // record that changes a Ruby file matches a
+                // `ruby`-platform copy: neither is applied on top.
                 let only_variant = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
                     own_platform_variant(pkg_path, &variants, &manifest, args.force, &earlier_patch)
                         .await
