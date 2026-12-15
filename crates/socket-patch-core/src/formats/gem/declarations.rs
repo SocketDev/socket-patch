@@ -87,6 +87,7 @@ pub(crate) struct Declaration {
     /// Why the call cannot be edited in place; `None` when an argument can
     /// be appended at [`Self::args_end`].
     pub(crate) problem: Option<String>,
+    marker: Marker,
 }
 
 impl Declaration {
@@ -182,6 +183,8 @@ impl Declaration {
 /// Every `gem` call of a manifest.
 #[derive(Debug, Default)]
 pub(crate) struct Declarations {
+    /// Whether an added line at EOF would be outside Ruby code.
+    pub(crate) non_code_tail: bool,
     /// The calls naming their gem with a plain string literal, in file
     /// order.
     pub(crate) literal: Vec<Declaration>,
@@ -189,6 +192,9 @@ pub(crate) struct Declarations {
     /// `gem *args`, `gem "#{prefix}-core"`): a declaration no reader can
     /// attribute to a gem.
     pub(crate) dynamic: bool,
+    /// A call with a computed name has, or could have, a truthy
+    /// `force_ruby_platform` option. A bare `gem name` has no options.
+    pub(crate) dynamic_may_force_ruby: bool,
 }
 
 impl Declarations {
@@ -198,52 +204,52 @@ impl Declarations {
     }
 }
 
-/// Whether the manifest `text` certainly makes Bundler install the
-/// ruby-platform gem of `name`: its one declaration of the gem is an
-/// unconditional top-level call whose every argument can be read and which
-/// carries `force_ruby_platform: true`.
-///
-/// Anything short of that is `false`: the word in a comment or a string,
-/// another value than the literal `true`, a second declaration of the gem,
-/// a declaration inside a block (`group`, `platforms`, `if`) or with a
-/// statement modifier, a splat, a hash or a trailing positional that may
-/// hold options, a `gem` call whose gem cannot be read, or a call the
-/// reader cannot follow. A caller that then judges the platform copy as
-/// well as the ruby one covers whichever Bundler loads; one that skipped a
-/// platform copy on a wrong `true` would leave the loaded build unjudged.
-pub(crate) fn forces_ruby_platform(text: &str, name: &str) -> bool {
-    let all = declarations(text);
-    if all.dynamic {
-        return false;
-    }
-    let mut of_gem = all.of(name);
-    let (Some(decl), None) = (of_gem.next(), of_gem.next()) else {
-        return false;
-    };
-    if decl.problem.is_some() || decl.dynamic(text).is_some() || decl.opaque_last(text).is_some() {
-        return false;
-    }
-    // Top level, and nothing but a comment after the call on its line.
-    let line_start = text[..decl.start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = text[decl.end..]
-        .find('\n')
-        .map_or(text.len(), |at| decl.end + at);
-    let after = super::gemfile::code_of(&text[decl.end..line_end]);
-    if !text[line_start..decl.start].trim().is_empty()
-        || !after.is_some_and(|code| code.trim().is_empty())
-        || !block_stack(text, line_start).is_empty()
+/// The option a complete call supplies. A splat, a hash or an opaque
+/// final positional can carry options even when no key is visible.
+fn ruby_platform_option(text: &str, args: &[Arg]) -> Option<bool> {
+    if args.iter().any(|arg| arg.kind == ArgKind::Dynamic)
+        || args.last().is_some_and(|arg| arg.kind == ArgKind::Opaque)
     {
-        return false;
+        return None;
     }
-    let mut forced = decl.args.iter().filter_map(|arg| match &arg.kind {
+    let mut values = args.iter().filter_map(|arg| match &arg.kind {
         ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
-            // `:key => v` spells its key without the `=>`.
-            let value = text[arg.start..arg.end][spelling.len()..].trim_start();
-            Some(value.strip_prefix("=>").unwrap_or(value).trim() == "true")
+            let value = text[arg.start + spelling.len()..arg.end].trim_start();
+            Some(value.strip_prefix("=>").unwrap_or(value).trim())
         }
         _ => None,
     });
-    matches!((forced.next(), forced.next()), (Some(true), None))
+    match (values.next(), values.next()) {
+        (None | Some("false" | "nil"), None) => Some(false),
+        (Some("true"), None) => Some(true),
+        _ => None,
+    }
+}
+
+impl Declaration {
+    /// A literal false or absent option cannot force the ruby gem when
+    /// the whole declaration was read. A computed value or a conditional
+    /// true leaves the choice unknown. Bundler evaluates source and group
+    /// blocks when reading the Gemfile, even for groups omitted at install.
+    pub(crate) fn force_ruby_platform(&self, text: &str) -> Option<bool> {
+        if self.problem.is_some() {
+            return None;
+        }
+        if !ruby_platform_option(text, &self.args)? {
+            return Some(false);
+        }
+        let line_start = text[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = text[self.end..]
+            .find('\n')
+            .map_or(text.len(), |at| self.end + at);
+        let after = super::gemfile::code_of(&text[self.end..line_end]);
+        (text[line_start..self.start].trim().is_empty()
+            && after.is_some_and(|code| code.trim().is_empty())
+            && block_stack(text, line_start)
+                .iter()
+                .all(|frame| frame.source.is_some() || frame.group))
+        .then_some(true)
+    }
 }
 
 /// Words that end a `gem` call's arguments as a statement modifier.
@@ -259,8 +265,11 @@ const BREAKERS: [&str; 17] = [
 
 /// Read every `gem` call of `text` (see the module docs).
 pub(crate) fn declarations(text: &str) -> Declarations {
-    let masked = masked_source(text);
-    let mut out = Declarations::default();
+    let (masked, non_code_tail) = super::ruby::masked_source_with_tail(text);
+    let mut out = Declarations {
+        non_code_tail,
+        ..Default::default()
+    };
     // A `gem` word inside a call already read (`gem "x", require: gem`) is
     // part of that call.
     let mut resume = 0;
@@ -273,7 +282,10 @@ pub(crate) fn declarations(text: &str) -> Declarations {
                 resume = decl.end;
                 out.literal.push(decl);
             }
-            Some(Call::Dynamic) => out.dynamic = true,
+            Some(Call::Dynamic { may_force_ruby }) => {
+                out.dynamic = true;
+                out.dynamic_may_force_ruby |= may_force_ruby;
+            }
             None => {}
         }
     }
@@ -282,7 +294,7 @@ pub(crate) fn declarations(text: &str) -> Declarations {
 
 enum Call {
     Literal(Declaration),
-    Dynamic,
+    Dynamic { may_force_ruby: bool },
 }
 
 /// The `gem` word at `start..end` of `masked` as a call: `None` when it is
@@ -302,29 +314,44 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     {
         p += 1;
     }
-    let quote = match m.get(p) {
-        Some(q @ (b'"' | b'\'')) => *q,
+    let (name, args_at) = match m.get(p) {
+        Some(q @ (b'"' | b'\'')) => {
+            // A masked literal's body holds no quote, so the next one closes it.
+            let Some(close) = masked[p + 1..].find(*q as char).map(|i| p + 1 + i) else {
+                return Some(Call::Dynamic {
+                    may_force_ruby: true,
+                });
+            };
+            let name = &text[p + 1..close];
+            let interpolated = *q == b'"' && name.contains("#{");
+            let plain = !name.contains('\\') && !interpolated && is_plain_gem_token(name);
+            (plain.then_some(name), close + 1)
+        }
+        // A splat or forwarded argument list can supply both name and options.
+        Some(b'*') => {
+            return Some(Call::Dynamic {
+                may_force_ruby: true,
+            })
+        }
+        Some(b'.') if masked[p..].starts_with("...") => {
+            return Some(Call::Dynamic {
+                may_force_ruby: true,
+            })
+        }
         // The end of the line, or an operator: `gem` is a local variable.
         None
         | Some(
             b'\r' | b'\n' | b'=' | b'.' | b'|' | b'&' | b'+' | b'-' | b'/' | b'<' | b'>' | b'!'
             | b'?' | b'^' | b'~' | b',' | b')' | b']' | b'}' | b';',
         ) => return None,
-        Some(_) => return Some(Call::Dynamic),
+        // Follow the name expression to its first top-level comma, then
+        // read the arguments exactly as for a literal name.
+        Some(_) => (None, p),
     };
-    // A masked literal's body holds no quote, so the next one closes it.
-    let Some(close) = masked[p + 1..].find(quote as char).map(|i| p + 1 + i) else {
-        return Some(Call::Dynamic);
-    };
-    let name = &text[p + 1..close];
-    let interpolated = quote == b'"' && name.contains("#{");
-    if name.contains('\\') || interpolated || !is_plain_gem_token(name) {
-        return Some(Call::Dynamic);
-    }
 
     let line_start = masked[..start].rfind('\n').map_or(0, |i| i + 1);
     let lead = masked[line_start..start].trim();
-    let mut problem: Option<String> = (!lead.is_empty() && !lead.ends_with(';'))
+    let mut problem: Option<String> = (name.is_some() && !lead.is_empty() && !lead.ends_with(';'))
         .then(|| "it shares its line with other code".to_string());
 
     // The argument list: top-level commas split it, brackets nest, and it
@@ -335,9 +362,9 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     let mut closed = false;
     // The last code byte read: a line ending on `,` or `\` carries the
     // call on to the next line.
-    let mut last = quote;
-    let mut i = close + 1;
-    let mut call_end = close + 1;
+    let mut last = m[args_at - 1];
+    let mut i = args_at;
+    let mut call_end = args_at;
     while i < m.len() {
         let b = m[i];
         match b {
@@ -441,6 +468,8 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                 let s = span.map_or(i, |(s, _)| s);
                 *span = Some((s, i + len));
             }
+            // Still inside a computed name.
+            None if name.is_none() => {}
             // Code right after the name with no comma (`gem "a" "b"`).
             None => {
                 problem.get_or_insert_with(|| "unexpected code follows the gem name".into());
@@ -467,7 +496,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         }
         args.pop();
     }
-    if paren && closed {
+    if name.is_some() && paren && closed {
         // Only a modifier or a statement end may follow the `)`.
         let line_end = masked[call_end..]
             .find('\n')
@@ -491,8 +520,8 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
             kind: classify(&text[s..e], &masked[s..e]),
         })
         .collect();
-    let args_end = args.last().map_or(close + 1, |arg| arg.end);
-    let call = &masked[close + 1..call_end];
+    let args_end = args.last().map_or(args_at, |arg| arg.end);
+    let call = &masked[args_at..call_end];
     if call.contains("<<") {
         problem.get_or_insert_with(|| "it takes a heredoc argument".into());
     }
@@ -507,6 +536,11 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     if nests_code_in_interpolation(&text[start..call_end], &masked[start..call_end]) {
         problem.get_or_insert_with(|| "a string in it interpolates quoted code".into());
     }
+    let Some(name) = name else {
+        return Some(Call::Dynamic {
+            may_force_ruby: problem.is_some() || ruby_platform_option(text, &args) != Some(false),
+        });
+    };
     Some(Call::Literal(Declaration {
         name: name.to_string(),
         start,
@@ -514,6 +548,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         args_end,
         args,
         problem,
+        marker: marker_on_call(text, masked, start, call_end.max(args_end)),
     }))
 }
 
@@ -715,35 +750,95 @@ fn line_span(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Whether `decl` is a line the hosted rewriter added: a call alone on its
-/// line, followed by [`ADDED_LINE_MARKER`].
-pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> bool {
-    let (start, end) = line_span(text, decl.start);
-    decl.end <= end
-        && text[start..decl.start].trim().is_empty()
-        && text[decl.end..end].trim() == ADDED_LINE_MARKER
+/// A marker anywhere on a call keeps a run of added lines together. Only
+/// one that opens a comment on a line of the call establishes ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Marker {
+    Absent,
+    Placed,
+    Ambiguous,
 }
 
-/// Whether the line `content` (no line ending) carries the marker.
-fn is_marked(content: &str) -> bool {
-    content.trim_end().ends_with(ADDED_LINE_MARKER)
+fn marker_on_call(text: &str, masked: &str, start: usize, end: usize) -> Marker {
+    let (first, _) = line_span(text, start);
+    let (_, mut last) = line_span(text, end);
+    // If the reader stopped at a label or operator, the value on the
+    // next code line can carry the marker. Do not lose it and report a
+    // successful undo of just the source option.
+    if leaves_expression_open(&masked[start..end]) {
+        let value = masked.len() - masked[last..].trim_start().len();
+        last = line_span(text, value).1;
+    }
+    let mut marker = Marker::Absent;
+    for (offset, _) in text[first..last].match_indices(ADDED_LINE_MARKER) {
+        let at = first + offset;
+        // Strings are `x` in the mask. A comment is spaces from its `#`
+        // on, so no earlier text of the comment may precede the marker.
+        if masked.as_bytes()[at] != b' ' {
+            continue;
+        }
+        let (line, _) = line_span(text, at);
+        let lead = text[line..at].trim_end();
+        let opens = lead.is_empty() || masked.as_bytes()[line + lead.len() - 1] != b' ';
+        let rest = &text[at + ADDED_LINE_MARKER.len()..last];
+        // A method chain can continue after a newline, even past a
+        // comment. Dropping the receiver would leave a dangling dot.
+        let next = masked[last..].trim_start();
+        if opens
+            && (rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
+            && text[first..start].trim().is_empty()
+            && masked[end..last].trim().is_empty()
+            && !next.starts_with('.')
+            && !next.starts_with("&.")
+        {
+            return Marker::Placed;
+        }
+        marker = Marker::Ambiguous;
+    }
+    marker
+}
+
+/// A formatter may wrap a call and a linter directive may follow the
+/// marker (#2781). Refuse a marked call we cannot remove whole. Removing
+/// only its `source:` would leave a transitive gem pinned. The user's own
+/// declaration only needs its source option read, even when the reader
+/// cannot follow the rest of the call.
+pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> Result<bool, &'static str> {
+    if decl.marker == Marker::Absent {
+        let (start, _) = line_span(text, decl.start);
+        let (_, end) = line_span(text, decl.end);
+        let detached = |line: &str| line.trim_start().starts_with(ADDED_LINE_MARKER);
+        if !text[..start].lines().next_back().is_some_and(detached)
+            && !text[end..].lines().next().is_some_and(detached)
+        {
+            return Ok(false);
+        }
+    } else if decl.problem.is_some() {
+        return Err("cannot safely read the whole `gem` call. Restore the original call and retry");
+    } else if decl.marker == Marker::Placed {
+        return Ok(true);
+    }
+    Err(
+        "the added-line marker is ambiguous. Restore the original call on its own line with the \
+         marker immediately after it and retry",
+    )
 }
 
 /// `text` with `line` added as its last line. The file keeps its line
 /// ending and whether it ends on one, and one blank line separates the
 /// added lines from what the user wrote (always written, so that removing
 /// the last added line can take it back out).
-pub(crate) fn append_line(text: &str, line: &str) -> String {
+pub(crate) fn append_line(text: &str, line: &str, decls: &Declarations) -> String {
     let eol = line_endings::terminator(text);
     if text.is_empty() {
         return format!("{line}{eol}");
     }
     let terminated = text.ends_with('\n');
-    // The file's last line: an added one takes the next right below it.
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    let last = body.rsplit('\n').next().unwrap_or_default();
-    let separator = if is_marked(last) { "" } else { eol };
+    // A marked call at the end takes the next right below it.
+    let in_run = decls.literal.last().is_some_and(|last| {
+        line_span(text, last.end).1 == text.len() && last.marker != Marker::Absent
+    });
+    let separator = if in_run { "" } else { eol };
     if terminated {
         format!("{text}{separator}{line}{eol}")
     } else {
@@ -751,24 +846,37 @@ pub(crate) fn append_line(text: &str, line: &str) -> String {
     }
 }
 
-/// `text` without the added line `decl` ([`is_added_line`]): the line goes,
-/// and with the last added line of its run the blank line
+/// `text` without the added line `decl` ([`is_added_line`]): every line of
+/// the call goes, and with the last added line of its run the blank line
 /// [`append_line`] wrote before it. A file that did not end on a line
 /// ending still does not.
 pub(crate) fn without_added_line(text: &str, decl: &Declaration) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
-    let mut offset = 0;
-    let Some(k) = lines.iter().position(|line| {
-        offset += line.len();
-        decl.start < offset
-    }) else {
+    // The line that holds byte `at`.
+    let line_of = |at: usize| {
+        let mut offset = 0;
+        lines.iter().position(|line| {
+            offset += line.len();
+            at < offset
+        })
+    };
+    let Some(first) = line_of(decl.start) else {
         return text.to_string();
     };
-    let content = |line: &str| line.trim_end_matches(['\r', '\n']).to_string();
-    remove_line(&mut lines, k);
-    let run_goes_on = lines.get(k).is_some_and(|next| is_marked(&content(next)));
-    if k >= 1 && content(&lines[k - 1]).is_empty() && !run_goes_on {
-        remove_line(&mut lines, k - 1);
+    // A call that ends the file ends on its last line.
+    let last = line_of(decl.end).unwrap_or(lines.len() - 1);
+    // The run goes on when another added line starts right below.
+    let below: usize = lines[..=last].iter().map(String::len).sum();
+    let run_goes_on = declarations(text)
+        .literal
+        .iter()
+        .any(|next| line_span(text, next.start).0 == below && next.marker != Marker::Absent);
+    for k in (first..=last).rev() {
+        remove_line(&mut lines, k);
+    }
+    let blank = |line: &str| line.trim_end_matches(['\r', '\n']).is_empty();
+    if first >= 1 && blank(&lines[first - 1]) && !run_goes_on {
+        remove_line(&mut lines, first - 1);
     }
     lines.concat()
 }
@@ -927,42 +1035,6 @@ pub(crate) fn top_level_source_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Only an unconditional, fully readable, single top-level declaration
-    /// with the literal `true` says that Bundler installs the ruby gem.
-    #[test]
-    fn force_ruby_platform_counts_only_where_it_is_certain() {
-        let yes = [
-            "gem \"nokogiri\", force_ruby_platform: true\n",
-            "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
-            "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
-            "gem \"nokogiri\",\n    \"1.18.10\",\n    force_ruby_platform: true\n",
-        ];
-        for text in yes {
-            assert!(forces_ruby_platform(text, "nokogiri"), "{text}");
-            assert!(!forces_ruby_platform(text, "rack"), "{text}");
-        }
-        let no = [
-            "gem \"nokogiri\"\n",
-            "# force_ruby_platform\ngem \"nokogiri\"\n",
-            "gem \"nokogiri\" # force_ruby_platform: true\n",
-            "gem \"nokogiri\", require: \"force_ruby_platform: true\"\n",
-            "gem \"nokogiri\", force_ruby_platform: false\n",
-            "gem \"nokogiri\", force_ruby_platform: FORCE\n",
-            "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
-            "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
-            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
-            "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
-            "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
-            "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",
-            "gem \"rack\", force_ruby_platform: true\ngem \"nokogiri\"\n",
-            "gem name\ngem \"nokogiri\", force_ruby_platform: true\n",
-            "x = 1; gem \"nokogiri\", force_ruby_platform: true\n",
-        ];
-        for text in no {
-            assert!(!forces_ruby_platform(text, "nokogiri"), "{text}");
-        }
-    }
 
     const URL: &str = "https://patch.test/patch-registry/gem/tok/uuid/";
 
@@ -1364,6 +1436,10 @@ mod tests {
         }
     }
 
+    fn append(text: &str, line: &str) -> String {
+        append_line(text, line, &declarations(text))
+    }
+
     /// The added line is recognized by its marker, and removing it restores
     /// the file, whatever its line ending and final-newline state.
     #[test]
@@ -1383,8 +1459,8 @@ mod tests {
             } else {
                 "\n"
             };
-            let one_added = append_line(original, &line("rack"));
-            let two_added = append_line(&one_added, &line("tiny-dep"));
+            let one_added = append(original, &line("rack"));
+            let two_added = append(&one_added, &line("tiny-dep"));
             if original.is_empty() {
                 assert_eq!(one_added, format!("{}\n", line("rack")));
             } else if original.ends_with('\n') {
@@ -1411,7 +1487,7 @@ mod tests {
             let find = |text: &str, name: &str| {
                 let decls = declarations(text);
                 let decl = decls.of(name).next().unwrap().clone();
-                assert!(is_added_line(text, &decl), "{text:?}");
+                assert_eq!(is_added_line(text, &decl), Ok(true), "{text:?}");
                 decl
             };
             // Either order of removal ends on the original bytes.
@@ -1432,7 +1508,195 @@ mod tests {
         }
         // The user's own declaration with the option appended is no added line.
         let text = format!("gem \"rack\", \"1.0.0\"{}\n", source_option(URL));
-        assert!(!is_added_line(&text, &one(&text)));
+        assert_eq!(is_added_line(&text, &one(&text)), Ok(false));
+    }
+
+    /// #2781: an added line stays the rewriter's own after the edits that
+    /// get it past a line-length linter: more comment text after the
+    /// marker, and the call wrapped over several lines. Removing it takes
+    /// every line of the call and gives the file back byte for byte,
+    /// beside another added line and in either order of removal.
+    #[test]
+    fn an_added_line_a_linter_fix_edited_round_trips() {
+        let plain = added_line("parser", "3.3.14.0", URL);
+        let other = added_line("rainbow", "3.1.1", URL);
+        let later = added_line("prism", "2.3.0", URL);
+        let wrapped = format!(
+            "gem 'parser', '3.3.14.0',\n    source: '{URL}',\n    require: false {ADDED_LINE_MARKER}"
+        );
+        let edits = [
+            format!("{plain} # rubocop:disable Layout/LineLength"),
+            format!("{plain}\t# rubocop:disable Layout/LineLength"),
+            wrapped.clone(),
+            format!("{wrapped} # rubocop:disable Layout/LineLength"),
+            format!(
+                "gem(\n  'parser',\n  '3.3.14.0',\n  source: '{URL}',\n  require: false\n) {ADDED_LINE_MARKER}"
+            ),
+            format!(
+                "gem 'parser', '3.3.14.0', \\\n  source: '{URL}', require: false {ADDED_LINE_MARKER}"
+            ),
+            // Wrapped by hand, the comment left on the first line.
+            format!(
+                "gem 'parser', '3.3.14.0', {ADDED_LINE_MARKER}\n    source: '{URL}',\n    require: false"
+            ),
+        ];
+        for original in [
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\n",
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"",
+            "source \"https://rubygems.org\"\r\n\r\ngem \"sinatra\"\r\n",
+            "source \"https://rubygems.org\"\r\n\r\ngem \"sinatra\"",
+            "gem \"sinatra\"\n\n",
+        ] {
+            let eol = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            for edit in &edits {
+                let edit = edit.replace('\n', eol);
+                for names in [
+                    vec!["parser"],
+                    vec!["parser", "rainbow"],
+                    vec!["rainbow", "parser"],
+                ] {
+                    // What the rewriter wrote, then the linter fix.
+                    let mut written = original.to_string();
+                    for name in &names {
+                        let line = if *name == "parser" { &plain } else { &other };
+                        written = append(&written, line);
+                    }
+                    let edited = written.replace(&plain, &edit);
+                    assert_ne!(edited, written);
+                    // A later scan adds its line where it would have
+                    // without the edit: right below an added line that
+                    // ends the file.
+                    assert_eq!(
+                        append(&edited, &later),
+                        append(&written, &later).replace(&plain, &edit),
+                        "after {edited:?}"
+                    );
+                    for order in [names.clone(), names.iter().rev().copied().collect()] {
+                        let mut text = edited.clone();
+                        for name in order {
+                            let decls = declarations(&text);
+                            let decl = decls.of(name).next().unwrap().clone();
+                            assert_eq!(is_added_line(&text, &decl), Ok(true), "{name} in {text:?}");
+                            text = without_added_line(&text, &decl);
+                        }
+                        assert_eq!(text, original, "from {edited:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_incomplete_added_line_is_never_removed_in_part() {
+        let start = format!("gem 'rack', '1.0.0',\n    source: '{URL}', require:");
+        for text in [
+            format!("{start} {ADDED_LINE_MARKER}\n    false\n"),
+            format!("{start}\n    false {ADDED_LINE_MARKER}\n"),
+            format!("{start} <<~NAME {ADDED_LINE_MARKER}\n  rack\nNAME\n"),
+        ] {
+            let decl = one(&text);
+            assert!(decl.problem.is_some(), "{text:?}");
+            assert!(is_added_line(&text, &decl).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn separate_linter_comments_around_an_added_line_are_preserved() {
+        let before = "gem 'sinatra'\n\n# rubocop:disable Layout/LineLength\n";
+        let after = "# rubocop:enable Layout/LineLength\n";
+        let line = added_line("rack", "1.0.0", URL);
+        let text = format!("{before}{line}\n{after}");
+        let decls = declarations(&text);
+        let decl = decls.of("rack").next().unwrap();
+        assert_eq!(is_added_line(&text, decl), Ok(true));
+        assert_eq!(without_added_line(&text, decl), format!("{before}{after}"));
+    }
+
+    #[test]
+    fn an_edited_marker_keeps_the_separator_between_the_user_and_the_added_lines() {
+        let original = "gem 'sinatra'\n";
+        let first = added_line("rack", "1.0.0", URL);
+        for second in [
+            added_line("tiny-dep", "1.0.0", URL).replace(
+                ADDED_LINE_MARKER,
+                &format!("# rubocop:disable Layout/LineLength {ADDED_LINE_MARKER}"),
+            ),
+            format!(
+                "gem 'tiny-dep', '1.0.0', {ADDED_LINE_MARKER}\n  source: '{URL}', require: false"
+            ),
+        ] {
+            let both = append(&append(original, &first), &second);
+            let decls = declarations(&both);
+            let one_left = without_added_line(&both, decls.of("rack").next().unwrap());
+            assert_eq!(one_left, format!("{original}\n{second}\n"));
+            assert_eq!(append(&one_left, &first), format!("{one_left}{first}\n"));
+        }
+    }
+
+    #[test]
+    fn a_call_without_a_marker_comment_on_its_lines_is_not_an_added_line() {
+        let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
+        for text in [
+            format!("{call}\n"),
+            format!("{call}, require: \"{ADDED_LINE_MARKER}\"\n"),
+            format!("{call}, \\\n  require: \"{ADDED_LINE_MARKER}\"\n"),
+            format!("{call}, require: '{ADDED_LINE_MARKER} in a string'\n"),
+            format!("# {ADDED_LINE_MARKER}\n{call}\n"),
+            format!("{call}\n\n{ADDED_LINE_MARKER}\n"),
+        ] {
+            assert_eq!(is_added_line(&text, &one(&text)), Ok(false), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn refuse_displaced_and_damaged_markers_or_code_sharing_the_calls_lines() {
+        let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
+        for text in [
+            format!("{call} # see {ADDED_LINE_MARKER}\n"),
+            format!("{call} {ADDED_LINE_MARKER}s\n"),
+            format!("{call} {ADDED_LINE_MARKER}# rubocop:disable Layout/LineLength\n"),
+            format!("{call} {ADDED_LINE_MARKER}, see docs\n"),
+            format!("{call}\n{ADDED_LINE_MARKER}\n"),
+            format!("  {ADDED_LINE_MARKER}\r\n{call}\r\n"),
+            format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
+            format!("{call}; puts 'keep' {ADDED_LINE_MARKER}\n"),
+            format!("gem('rack', '1.0.0', source: '{URL}') {ADDED_LINE_MARKER}\n  .to_s\n"),
+            format!(
+                "gem('rack', '1.0.0', source: '{URL}') {ADDED_LINE_MARKER}\n  # link\n  &.to_s\n"
+            ),
+            format!("gem 'rack', '1.0.0', {ADDED_LINE_MARKER}\n  source: '{URL}'; puts 'keep'\n"),
+        ] {
+            assert!(is_added_line(&text, &one(&text)).is_err(), "{text:?}");
+        }
+        // The marker of another statement on the line is not this call's:
+        // removing the line would take that statement with it.
+        let added = added_line("tiny-dep", "1.0.0", URL);
+        let text = format!("{call}; {added}\n");
+        let decls = declarations(&text);
+        for name in ["rack", "tiny-dep"] {
+            let decl = decls.of(name).next().unwrap();
+            assert!(is_added_line(&text, decl).is_err(), "{name} in {text:?}");
+        }
+        // A call the reader cannot follow to its end has no lines to
+        // remove: one that stops in the middle of an expression, and one
+        // whose `(` never closes.
+        for text in [
+            format!(
+                "gem 'rack', '1.0.0', source: '{URL}', {ADDED_LINE_MARKER}\n    require:\n      false\n"
+            ),
+            format!(
+                "gem('rack', '1.0.0', source: '{URL}' {ADDED_LINE_MARKER}\ngem 'sinatra'\n"
+            ),
+        ] {
+            let decls = declarations(&text);
+            let decl = decls.of("rack").next().unwrap();
+            assert!(decl.problem.is_some(), "{text:?}");
+            assert!(is_added_line(&text, decl).is_err(), "{text:?}");
+        }
     }
 
     /// Only a block-less `source` call outside every construct is a

@@ -7,7 +7,6 @@ use std::path::Path;
 use crate::crawlers::ruby_crawler::{bundler_loaded_lock_diagnosed_in, bundler_loaded_lock_in};
 pub(super) use crate::formats::gem::gem_download_url;
 use crate::formats::gem::GemfileLock;
-use crate::utils::fs::read_regular_to_string;
 
 use super::view::ProjectView;
 use super::{dedup_prefer_integrity, LockfileEntry, UnsupportedNpmLayout};
@@ -205,7 +204,7 @@ pub(super) async fn gem_remotes(project_root: &Path) -> Vec<String> {
     let Some(lock) = bundler_loaded_lock_in(&ProjectView::Disk(project_root)).await else {
         return Vec::new();
     };
-    let Ok(text) = read_regular_to_string(&project_root.join(lock)).await else {
+    let Ok(text) = crate::utils::fs::read_regular_to_string(&project_root.join(lock)).await else {
         return Vec::new();
     };
     GemfileLock::parse(&text)
