@@ -548,7 +548,7 @@ impl<R: Seek> Seek for Veiled<R> {
     }
 }
 
-/// End records [`admit`] passes over before it gives the archive up.
+/// End records [`admit`] may examine in addition to the selected record.
 const MAX_RECORDS_PASSED_OVER: usize = 64;
 
 const END: &[u8; 4] = b"PK\x05\x06";
@@ -723,15 +723,18 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(u64, u64), JarErro
                 floor = Some(start.min(at));
                 archive_end = comment_end;
             }
-            Some(_) => {}
-            // Each record passed over costs a search of the file, here and
-            // in the reader: an archive strewn with them is not a jar.
-            None => {
+            // A fallback can cost another scan of the directory or the
+            // zip64 records even when it points to a valid directory.
+            _ => {
                 passed_over += 1;
                 if passed_over > MAX_RECORDS_PASSED_OVER {
+                    let kind = if floor.is_some() {
+                        "alternative end records"
+                    } else {
+                        "end records that lead to no central directory"
+                    };
                     return Err(JarError::Unreadable(format!(
-                        "it holds more than {MAX_RECORDS_PASSED_OVER} end records that lead to \
-                         no central directory"
+                        "it holds more than {MAX_RECORDS_PASSED_OVER} {kind}"
                     )));
                 }
             }
@@ -1292,10 +1295,26 @@ mod tests {
         assert_eq!(Digests::of_bytes(&real).unwrap().len(), 1);
     }
 
-    /// The same for a real archive of 200,001 entries, which the reader
-    /// would parse whole: with bytes after it, the check before the parse
-    /// still refuses it (the count after the parse would too, having paid
-    /// for the parse).
+    #[test]
+    fn the_end_record_limit_counts_repeated_lookups_of_the_same_directory() {
+        let mut bytes = jar(&[("a/B.class", b"class")]);
+        let end = bytes[bytes.len() - 22..].to_vec();
+        assert!(end.starts_with(END));
+        let check = |bytes: &[u8]| admit(&mut std::io::Cursor::new(bytes), bytes.len() as u64);
+
+        // The selected record and every alternative point to the same
+        // directory. Each lookup costs a search even when it succeeds.
+        bytes.extend_from_slice(&end.repeat(MAX_RECORDS_PASSED_OVER));
+        check(&bytes).unwrap();
+        bytes.extend_from_slice(&end);
+        assert_eq!(
+            check(&bytes).unwrap_err().to_string(),
+            "it holds more than 64 alternative end records"
+        );
+    }
+
+    /// The preflight refuses a real archive of 200,001 entries before the
+    /// reader parses the directory, even with bytes after the archive.
     #[test]
     fn an_archive_past_the_limit_is_refused_unparsed_with_bytes_after_it() {
         let members: Vec<(String, &[u8])> = (0..=MAX_ENTRIES)
