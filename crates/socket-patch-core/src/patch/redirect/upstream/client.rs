@@ -716,6 +716,18 @@ impl UpstreamClient {
         result
     }
 
+    /// After an exact lookup missed, check the same cached index for the
+    /// other spelling of an implicitly installed Linux prebuild.
+    pub(crate) async fn rubygems_alias(&self, name: &str, token: &str) -> Option<(String, String)> {
+        let documents = self.rubygems_info.lock().await;
+        let (_, index) = documents.get(name)?.as_ref().ok()?;
+        let listed = crate::formats::gem::implicit_index_token(index, token)?;
+        if listed == token {
+            return None;
+        }
+        Some((listed.to_owned(), compact_index_checksum(index, listed)?))
+    }
+
     /// The compact-index `info/<name>` document of the registry at `base`
     /// ([`rubygems_secure_base`]: its URL, or why it is not asked), with
     /// the URL it was read from. Uncached. The base may carry a mirror's

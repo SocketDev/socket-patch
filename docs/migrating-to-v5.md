@@ -76,7 +76,7 @@ one release, use a versioned PURL such as `pkg:npm/lodash@4.17.20`.
 | --- | --- |
 | Package name, such as `lodash` or `@babel/core` | Every installed version for `get`; every recorded version for `remove` / `rollback`, including vendor records and hosted pins |
 | Versionless PURL, such as `pkg:npm/lodash` | Select the package across versions, with an explicit ecosystem |
-| Versioned PURL, such as `pkg:npm/lodash@4.17.20` | Select that release; an unqualified PURL covers its release variants, while a qualified PURL selects one variant |
+| Versioned PURL, such as `pkg:npm/lodash@4.17.20` | Select that release; an unqualified PURL covers its release variants, while a qualified PURL selects one variant (for `remove` / `rollback`, a hosted pin carries no qualifier, so a qualified PURL selects the hosted pin of its release) |
 | Patch UUID | Select one patch; `socket-patch <UUID>` is shorthand for `get <UUID>`, including after root flags such as `--json` |
 | CVE or GHSA ID | Search by advisory with `get`; these IDs do not select records for `remove` / `rollback`, so use the package PURL or patch UUID there |
 

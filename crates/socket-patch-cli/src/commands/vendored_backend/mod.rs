@@ -384,28 +384,22 @@ impl<'a> VendoredBackend<'a> {
                 out[*index].gem_install_upstream = true;
             }
         }
-        let report = refresh.report;
-        if self.common.json {
-            for (code, detail) in report.warnings {
-                // Each detail starts with the purl it is about.
-                let index = unwound
-                    .iter()
-                    .find(|(_, purl)| {
-                        detail
-                            .strip_prefix(purl.as_str())
-                            .is_some_and(|rest| rest.starts_with([' ', ':']))
-                    })
-                    .map_or(first, |(index, _)| *index);
-                out[index].warnings.push(VendorWarning::new(code, detail));
-            }
-            return;
+        let mut report = refresh.report;
+        if !self.common.json {
+            out[last].progress = std::mem::take(&mut report.progress);
         }
-        out[last].progress = report.progress;
-        if let Some(summary) = &report.summary {
-            out[first].warnings.push(VendorWarning::new(
-                crate::commands::gem_refresh::Direction::Upstream.stale_code(),
-                summary.paragraph(),
-            ));
+        for (code, detail) in report.into_unwind_warnings(self.common.json) {
+            // Per-gem details start with their purl. The human summary
+            // covers all remaining installs and goes on the first entry.
+            let index = unwound
+                .iter()
+                .find(|(_, purl)| {
+                    detail
+                        .strip_prefix(purl.as_str())
+                        .is_some_and(|rest| rest.starts_with([' ', ':']))
+                })
+                .map_or(first, |(index, _)| *index);
+            out[index].warnings.push(VendorWarning::new(code, detail));
         }
     }
 
