@@ -34,7 +34,8 @@ fn worker_excludes_the_parents_memory_and_captures_only_the_cli() {
 
 #[test]
 fn run_uses_the_worker_and_propagates_a_failed_cli() {
-    let report = tempfile::tempdir().unwrap();
+    // The system temporary directory may be mounted noexec.
+    let report = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // A direct launch would charge the benchmark's fixture to the CLI.
     // Record who launched the CLI through the normal run command.
     let cli = report.path().join("cli");
