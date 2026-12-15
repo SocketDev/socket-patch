@@ -9021,6 +9021,17 @@ fn plan_gem_redirect(
             });
         }
         GemWiring::Option
+    } else if let Some(project) = crate::formats::gem::loaded_project::locking(files, name) {
+        // No declaration in this manifest, and the manifest loads another
+        // project's, whose lock locks the gem too (#2715). The scan of that
+        // project gives the gem its patch source in the loaded manifest:
+        // on its declaration there, or on a line it adds. Either is part
+        // of this manifest as well, so a line added here would declare the
+        // gem a second time. This lock follows with `bundle install`.
+        return Err(refuse(
+            crate::formats::gem::loaded_project::HOSTED_CODE,
+            project.hosted_detail(name, gemfile_name, lock_name),
+        ));
     } else if entry.is_some() {
         // Not declared where the rewriter can see it, yet bundler resolved
         // it as a DIRECT dependency: the Gemfile declares it out of sight
@@ -29045,6 +29056,126 @@ source = { registry = "https://pypi.org/simple" }
             ),
             "{out}"
         );
+    }
+
+    /// #2715: a nested project's Gemfile loads the root one, and each has
+    /// a lock. The root project's scan gives a gem its patch source in the
+    /// root Gemfile, which is part of the nested one, so the nested
+    /// project adds no line for a gem the root lock locks too: neither for
+    /// a transitive gem (the line would be a second declaration once the
+    /// root has its own), nor for one the root declares.
+    #[test]
+    fn gem_a_loaded_project_locks_gets_no_second_declaration() {
+        use crate::formats::gem::loaded_project::{self, LoadedProject};
+        let root_lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.8)\n    \
+                         sinatra (4.1.1)\n      rack (>= 3.0.0)\n      tilt (~> 2.0)\n    \
+                         tilt (2.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (~> 3.1)\n  \
+                         sinatra\n\nBUNDLED WITH\n   4.0.17\n";
+        let nested_lock = root_lock
+            .replace(
+                "    tilt (2.10.0)\n",
+                "    rake (13.2.1)\n    tilt (2.10.0)\n",
+            )
+            .replace("  rack (~> 3.1)\n", "  rack (~> 3.1)\n  rake\n");
+        let nested = |gemfile: &str, loaded: &[LoadedProject]| {
+            let mut files = BTreeMap::new();
+            files.insert("Gemfile".to_string(), gemfile.to_string());
+            files.insert("Gemfile.lock".to_string(), nested_lock.clone());
+            if !loaded.is_empty() {
+                loaded_project::record(&mut files, loaded);
+            }
+            files
+        };
+        let loads_root = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\n";
+        let root = LoadedProject::new("../../Gemfile", "../../Gemfile.lock".into(), root_lock);
+
+        // Transitive in both locks, then declared by the root Gemfile.
+        for (name, version) in [("tilt", "2.10.0"), ("rack", "3.1.8")] {
+            let files = nested(loads_root, std::slice::from_ref(&root));
+            let r = rewrite_registry_redirect(&files, &[gem_override(name, version)]);
+            assert!(
+                r.files.is_empty() && r.edits.is_empty(),
+                "{name}: files={:?} edits={:?}",
+                r.files,
+                r.edits
+            );
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_loaded_project_owns_gem"],
+                "{name}: {:?}",
+                r.warnings
+            );
+            let detail = &r.warnings[0].detail;
+            assert!(
+                detail.starts_with(&format!(
+                    "Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock \
+                     locks {name} too:"
+                )),
+                "{detail}"
+            );
+        }
+
+        // The root lock locks another version: still the root's gem. The
+        // line the root gets pins its version for both locks.
+        let files = nested(
+            loads_root,
+            &[LoadedProject::new(
+                "../../Gemfile",
+                "../../Gemfile.lock".into(),
+                &root_lock.replace("tilt (2.10.0)", "tilt (2.11.0)"),
+            )],
+        );
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        assert!(r.files.is_empty(), "{:?}", r.files);
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_gem_loaded_project_owns_gem"]
+        );
+
+        // A gem of the nested project alone is wired as ever: one the
+        // nested Gemfile declares, and one only its lock resolves.
+        let files = nested(loads_root, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("rake", "13.2.1")]);
+        let out = r
+            .files
+            .get("Gemfile")
+            .expect("the nested project's own gem");
+        assert!(
+            out.contains("gem \"rake\", source: \"https://patch.test/gem/tok/uuid/\"\n"),
+            "{out}"
+        );
+        let unlocked = LoadedProject::new(
+            "../../Gemfile",
+            "../../Gemfile.lock".into(),
+            &root_lock.replace("    tilt (2.10.0)\n", ""),
+        );
+        let files = nested(loads_root, &[unlocked]);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r
+            .files
+            .get("Gemfile")
+            .expect("a gem the root lock does not lock");
+        assert!(out.contains("gem \"tilt\", \"2.10.0\", source:"), "{out}");
+
+        // A declaration this Gemfile holds is edited where it stands, also
+        // for a gem the root lock locks.
+        let declares = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\ngem \"tilt\"\n";
+        let mut files = nested(declares, std::slice::from_ref(&root));
+        let declared = nested_lock.replace("  sinatra\n\n", "  sinatra\n  tilt\n\n");
+        files.insert("Gemfile.lock".to_string(), declared);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("the visible declaration");
+        assert!(
+            out.contains("gem \"tilt\", source: \"https://patch.test/gem/tok/uuid/\"\n"),
+            "{out}"
+        );
+
+        // No loaded project was read (a loaded file with no lock of its
+        // own): the transitive gem gets its line in this Gemfile.
+        let files = nested(loads_root, &[]);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("no loaded project");
+        assert!(out.contains("gem \"tilt\", \"2.10.0\", source:"), "{out}");
     }
 
     /// #2303: what is left of a hosted pin is told apart from a declaration

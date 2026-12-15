@@ -2087,6 +2087,7 @@ pub async fn read_candidate_files_in(
     if candidates.iter().any(|c| c.dep.ecosystem == "gem") {
         keep_bundler_loaded_gem_files(view, candidates, &mut out).await;
         read_gemspecs(view, unreadable, &mut out).await;
+        read_gem_loaded_projects(view, unreadable, &mut out).await;
         // In a Bazel workspace a rules_ruby hub can hold a gem of the lock
         // to a sha256 of its own (`gem_checksums`), which a redirect leaves
         // on the upstream archive. What the calls that may read the lock
@@ -2702,6 +2703,65 @@ async fn read_gemspecs(
         GEMSPECS_KEY.to_string(),
         serde_json::Value::Object(listing).to_string(),
     );
+}
+
+/// The projects whose manifest the Gemfile loads with `eval_gemfile`, for
+/// the gem rewriter ([`crate::formats::gem::loaded_project`]): each
+/// literal path that has the lock Bundler keeps for it beside it, with
+/// the gems that lock locks. Bundler reads a relative path against the
+/// Gemfile's directory, which is the project root. Advisory: a lock that
+/// cannot be read names no project, and a path the call computes is not
+/// followed. On disk the loaded manifest may be above the root (a
+/// monorepo's root Gemfile); in memory only a path inside the project is
+/// read.
+async fn read_gem_loaded_projects(
+    view: &ProjectView<'_>,
+    unreadable: &BTreeSet<String>,
+    out: &mut CandidateFiles,
+) {
+    use crate::formats::gem::loaded_project::{self, LoadedProject};
+    use crate::utils::relpath::{normalize_lexically, normalize_lexically_keeping_escapes};
+    use std::path::Path;
+    let Some((own_lock, gemfile)) = [("gems.rb", "gems.locked"), ("Gemfile", "Gemfile.lock")]
+        .iter()
+        .find_map(|(rel, lock)| Some((*lock, out.files.get(*rel)?)))
+    else {
+        return;
+    };
+    let (mut paths, _) = crate::formats::gem::manifest::eval_gemfile_paths(gemfile);
+    paths.sort();
+    paths.dedup();
+    let mut projects = Vec::new();
+    let mut touched = Vec::new();
+    for manifest in paths {
+        let lock = loaded_project::lock_beside(&manifest);
+        let text = match view.disk_root_reading(std::iter::empty::<&Path>()) {
+            Some(root) => {
+                let path = normalize_lexically_keeping_escapes(&root.join(&lock));
+                // The project's own lock is no other project's.
+                if path == normalize_lexically_keeping_escapes(&root.join(own_lock)) {
+                    continue;
+                }
+                let text = crate::utils::fs::read_regular_to_string(&path).await.ok();
+                touched.push(path);
+                text
+            }
+            None => match normalize_lexically(Path::new(&lock)) {
+                Some(rel) if rel.is_relative() && rel != Path::new(own_lock) => {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    read_advisory(view, unreadable, &rel).await
+                }
+                _ => None,
+            },
+        };
+        if let Some(text) = text {
+            projects.push(LoadedProject::new(&manifest, lock, &text));
+        }
+    }
+    view.disk_root_reading(&touched);
+    if !projects.is_empty() {
+        loaded_project::record(&mut out.files, &projects);
+    }
 }
 
 /// The compact-index documents the gem rewriter checks a lock of platform
@@ -7208,6 +7268,72 @@ mod tests {
     use super::*;
     use crate::constants::npm_family::RUSH_COMMON_LOCK_REL;
     use crate::vendor::lock_inventory::MemoryProject;
+
+    /// #2715: the projects whose manifest the Gemfile loads reach the gem
+    /// rewriter with the gems their lock locks. On disk a loaded manifest
+    /// may be above the project (a monorepo's root Gemfile); a loaded file
+    /// with no lock beside it, a computed path and the project's own lock
+    /// name no project.
+    #[tokio::test]
+    async fn gem_loaded_projects_are_the_loaded_manifests_with_a_lock() {
+        use crate::formats::gem::loaded_project::{locking, LOADED_PROJECTS_KEY};
+        let lock = |gem: &str| {
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    {gem} (1.0.0)\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {gem}\n\nBUNDLED WITH\n   4.0.17\n"
+            )
+        };
+        let gemfile = "eval_gemfile \"../../Gemfile\"\neval_gemfile \"Gemfile.common\"\n\
+                       eval_gemfile \"shared/gems.rb\"\neval_gemfile File.join(__dir__, \"x\")\n\
+                       eval_gemfile \"./Gemfile\"\n";
+        let read = |files: &BTreeMap<String, String>, gem: &str| {
+            locking(files, gem).map(|project| (project.manifest, project.lock))
+        };
+
+        // On disk: the root project two directories up, and one inside.
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("services/api");
+        std::fs::create_dir_all(nested.join("shared")).unwrap();
+        std::fs::write(tmp.path().join("Gemfile.lock"), lock("rack")).unwrap();
+        std::fs::write(nested.join("shared/gems.locked"), lock("rake")).unwrap();
+        std::fs::write(nested.join("Gemfile.common"), "gem \"puma\"\n").unwrap();
+        std::fs::write(nested.join("Gemfile.lock"), lock("own")).unwrap();
+        let mut out = CandidateFiles::default();
+        out.files.insert("Gemfile".into(), gemfile.into());
+        read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+        assert_eq!(
+            read(&out.files, "rack"),
+            Some(("../../Gemfile".into(), "../../Gemfile.lock".into()))
+        );
+        assert_eq!(
+            read(&out.files, "rake"),
+            Some(("shared/gems.rb".into(), "shared/gems.locked".into()))
+        );
+        assert_eq!(read(&out.files, "own"), None, "the project's own lock");
+        assert_eq!(read(&out.files, "puma"), None, "a loaded file with no lock");
+
+        // In memory only the project's own files are read.
+        let mut p = MemoryProject::new();
+        p.insert_text("shared/gems.locked", lock("rake"));
+        p.insert_text("Gemfile.lock", lock("own"));
+        let mut out = CandidateFiles::default();
+        out.files.insert("Gemfile".into(), gemfile.into());
+        read_gem_loaded_projects(&ProjectView::Memory(&p), &BTreeSet::new(), &mut out).await;
+        assert_eq!(
+            read(&out.files, "rake"),
+            Some(("shared/gems.rb".into(), "shared/gems.locked".into()))
+        );
+        assert_eq!(read(&out.files, "rack"), None, "a path above the project");
+        assert_eq!(read(&out.files, "own"), None, "the project's own lock");
+
+        // Nothing loaded, or nothing with a lock: no input at all.
+        for gemfile in ["gem \"rack\"\n", "eval_gemfile \"Gemfile.common\"\n"] {
+            let mut out = CandidateFiles::default();
+            out.files.insert("Gemfile".into(), gemfile.into());
+            read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+            assert!(!out.files.contains_key(LOADED_PROJECTS_KEY), "{gemfile}");
+        }
+    }
 
     /// In memory as on disk, a go.work go cannot parse reaches the
     /// rewriter as a workspace go refuses, never as module mode.
