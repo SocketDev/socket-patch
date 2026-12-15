@@ -192,6 +192,9 @@ pub(crate) struct Declarations {
     /// `gem *args`, `gem "#{prefix}-core"`): a declaration no reader can
     /// attribute to a gem.
     pub(crate) dynamic: bool,
+    /// A call with a computed name has, or could have, a truthy
+    /// `force_ruby_platform` option. A bare `gem name` has no options.
+    pub(crate) dynamic_may_force_ruby: bool,
 }
 
 impl Declarations {
@@ -201,52 +204,52 @@ impl Declarations {
     }
 }
 
-/// Whether the manifest `text` certainly makes Bundler install the
-/// ruby-platform gem of `name`: its one declaration of the gem is an
-/// unconditional top-level call whose every argument can be read and which
-/// carries `force_ruby_platform: true`.
-///
-/// Anything short of that is `false`: the word in a comment or a string,
-/// another value than the literal `true`, a second declaration of the gem,
-/// a declaration inside a block (`group`, `platforms`, `if`) or with a
-/// statement modifier, a splat, a hash or a trailing positional that may
-/// hold options, a `gem` call whose gem cannot be read, or a call the
-/// reader cannot follow. A caller that then judges the platform copy as
-/// well as the ruby one covers whichever Bundler loads; one that skipped a
-/// platform copy on a wrong `true` would leave the loaded build unjudged.
-pub(crate) fn forces_ruby_platform(text: &str, name: &str) -> bool {
-    let all = declarations(text);
-    if all.dynamic {
-        return false;
-    }
-    let mut of_gem = all.of(name);
-    let (Some(decl), None) = (of_gem.next(), of_gem.next()) else {
-        return false;
-    };
-    if decl.problem.is_some() || decl.dynamic(text).is_some() || decl.opaque_last(text).is_some() {
-        return false;
-    }
-    // Top level, and nothing but a comment after the call on its line.
-    let line_start = text[..decl.start].rfind('\n').map_or(0, |at| at + 1);
-    let line_end = text[decl.end..]
-        .find('\n')
-        .map_or(text.len(), |at| decl.end + at);
-    let after = super::gemfile::code_of(&text[decl.end..line_end]);
-    if !text[line_start..decl.start].trim().is_empty()
-        || !after.is_some_and(|code| code.trim().is_empty())
-        || !block_stack(text, line_start).is_empty()
+/// The option a complete call supplies. A splat, a hash or an opaque
+/// final positional can carry options even when no key is visible.
+fn ruby_platform_option(text: &str, args: &[Arg]) -> Option<bool> {
+    if args.iter().any(|arg| arg.kind == ArgKind::Dynamic)
+        || args.last().is_some_and(|arg| arg.kind == ArgKind::Opaque)
     {
-        return false;
+        return None;
     }
-    let mut forced = decl.args.iter().filter_map(|arg| match &arg.kind {
+    let mut values = args.iter().filter_map(|arg| match &arg.kind {
         ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
-            // `:key => v` spells its key without the `=>`.
-            let value = text[arg.start..arg.end][spelling.len()..].trim_start();
-            Some(value.strip_prefix("=>").unwrap_or(value).trim() == "true")
+            let value = text[arg.start + spelling.len()..arg.end].trim_start();
+            Some(value.strip_prefix("=>").unwrap_or(value).trim())
         }
         _ => None,
     });
-    matches!((forced.next(), forced.next()), (Some(true), None))
+    match (values.next(), values.next()) {
+        (None | Some("false" | "nil"), None) => Some(false),
+        (Some("true"), None) => Some(true),
+        _ => None,
+    }
+}
+
+impl Declaration {
+    /// A literal false or absent option cannot force the ruby gem when
+    /// the whole declaration was read. A computed value or a conditional
+    /// true leaves the choice unknown. Bundler evaluates source and group
+    /// blocks when reading the Gemfile, even for groups omitted at install.
+    pub(crate) fn force_ruby_platform(&self, text: &str) -> Option<bool> {
+        if self.problem.is_some() {
+            return None;
+        }
+        if !ruby_platform_option(text, &self.args)? {
+            return Some(false);
+        }
+        let line_start = text[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = text[self.end..]
+            .find('\n')
+            .map_or(text.len(), |at| self.end + at);
+        let after = super::gemfile::code_of(&text[self.end..line_end]);
+        (text[line_start..self.start].trim().is_empty()
+            && after.is_some_and(|code| code.trim().is_empty())
+            && block_stack(text, line_start)
+                .iter()
+                .all(|frame| frame.source.is_some() || frame.group))
+        .then_some(true)
+    }
 }
 
 /// Words that end a `gem` call's arguments as a statement modifier.
@@ -279,7 +282,10 @@ pub(crate) fn declarations(text: &str) -> Declarations {
                 resume = decl.end;
                 out.literal.push(decl);
             }
-            Some(Call::Dynamic) => out.dynamic = true,
+            Some(Call::Dynamic { may_force_ruby }) => {
+                out.dynamic = true;
+                out.dynamic_may_force_ruby |= may_force_ruby;
+            }
             None => {}
         }
     }
@@ -288,7 +294,7 @@ pub(crate) fn declarations(text: &str) -> Declarations {
 
 enum Call {
     Literal(Declaration),
-    Dynamic,
+    Dynamic { may_force_ruby: bool },
 }
 
 /// The `gem` word at `start..end` of `masked` as a call: `None` when it is
@@ -308,29 +314,44 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     {
         p += 1;
     }
-    let quote = match m.get(p) {
-        Some(q @ (b'"' | b'\'')) => *q,
+    let (name, args_at) = match m.get(p) {
+        Some(q @ (b'"' | b'\'')) => {
+            // A masked literal's body holds no quote, so the next one closes it.
+            let Some(close) = masked[p + 1..].find(*q as char).map(|i| p + 1 + i) else {
+                return Some(Call::Dynamic {
+                    may_force_ruby: true,
+                });
+            };
+            let name = &text[p + 1..close];
+            let interpolated = *q == b'"' && name.contains("#{");
+            let plain = !name.contains('\\') && !interpolated && is_plain_gem_token(name);
+            (plain.then_some(name), close + 1)
+        }
+        // A splat or forwarded argument list can supply both name and options.
+        Some(b'*') => {
+            return Some(Call::Dynamic {
+                may_force_ruby: true,
+            })
+        }
+        Some(b'.') if masked[p..].starts_with("...") => {
+            return Some(Call::Dynamic {
+                may_force_ruby: true,
+            })
+        }
         // The end of the line, or an operator: `gem` is a local variable.
         None
         | Some(
             b'\r' | b'\n' | b'=' | b'.' | b'|' | b'&' | b'+' | b'-' | b'/' | b'<' | b'>' | b'!'
             | b'?' | b'^' | b'~' | b',' | b')' | b']' | b'}' | b';',
         ) => return None,
-        Some(_) => return Some(Call::Dynamic),
+        // Follow the name expression to its first top-level comma, then
+        // read the arguments exactly as for a literal name.
+        Some(_) => (None, p),
     };
-    // A masked literal's body holds no quote, so the next one closes it.
-    let Some(close) = masked[p + 1..].find(quote as char).map(|i| p + 1 + i) else {
-        return Some(Call::Dynamic);
-    };
-    let name = &text[p + 1..close];
-    let interpolated = quote == b'"' && name.contains("#{");
-    if name.contains('\\') || interpolated || !is_plain_gem_token(name) {
-        return Some(Call::Dynamic);
-    }
 
     let line_start = masked[..start].rfind('\n').map_or(0, |i| i + 1);
     let lead = masked[line_start..start].trim();
-    let mut problem: Option<String> = (!lead.is_empty() && !lead.ends_with(';'))
+    let mut problem: Option<String> = (name.is_some() && !lead.is_empty() && !lead.ends_with(';'))
         .then(|| "it shares its line with other code".to_string());
 
     // The argument list: top-level commas split it, brackets nest, and it
@@ -341,9 +362,9 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     let mut closed = false;
     // The last code byte read: a line ending on `,` or `\` carries the
     // call on to the next line.
-    let mut last = quote;
-    let mut i = close + 1;
-    let mut call_end = close + 1;
+    let mut last = m[args_at - 1];
+    let mut i = args_at;
+    let mut call_end = args_at;
     while i < m.len() {
         let b = m[i];
         match b {
@@ -447,6 +468,8 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                 let s = span.map_or(i, |(s, _)| s);
                 *span = Some((s, i + len));
             }
+            // Still inside a computed name.
+            None if name.is_none() => {}
             // Code right after the name with no comma (`gem "a" "b"`).
             None => {
                 problem.get_or_insert_with(|| "unexpected code follows the gem name".into());
@@ -473,7 +496,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         }
         args.pop();
     }
-    if paren && closed {
+    if name.is_some() && paren && closed {
         // Only a modifier or a statement end may follow the `)`.
         let line_end = masked[call_end..]
             .find('\n')
@@ -497,8 +520,8 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
             kind: classify(&text[s..e], &masked[s..e]),
         })
         .collect();
-    let args_end = args.last().map_or(close + 1, |arg| arg.end);
-    let call = &masked[close + 1..call_end];
+    let args_end = args.last().map_or(args_at, |arg| arg.end);
+    let call = &masked[args_at..call_end];
     if call.contains("<<") {
         problem.get_or_insert_with(|| "it takes a heredoc argument".into());
     }
@@ -513,6 +536,11 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
     if nests_code_in_interpolation(&text[start..call_end], &masked[start..call_end]) {
         problem.get_or_insert_with(|| "a string in it interpolates quoted code".into());
     }
+    let Some(name) = name else {
+        return Some(Call::Dynamic {
+            may_force_ruby: problem.is_some() || ruby_platform_option(text, &args) != Some(false),
+        });
+    };
     Some(Call::Literal(Declaration {
         name: name.to_string(),
         start,
@@ -1007,42 +1035,6 @@ pub(crate) fn top_level_source_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Only an unconditional, fully readable, single top-level declaration
-    /// with the literal `true` says that Bundler installs the ruby gem.
-    #[test]
-    fn force_ruby_platform_counts_only_where_it_is_certain() {
-        let yes = [
-            "gem \"nokogiri\", force_ruby_platform: true\n",
-            "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
-            "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
-            "gem \"nokogiri\",\n    \"1.18.10\",\n    force_ruby_platform: true\n",
-        ];
-        for text in yes {
-            assert!(forces_ruby_platform(text, "nokogiri"), "{text}");
-            assert!(!forces_ruby_platform(text, "rack"), "{text}");
-        }
-        let no = [
-            "gem \"nokogiri\"\n",
-            "# force_ruby_platform\ngem \"nokogiri\"\n",
-            "gem \"nokogiri\" # force_ruby_platform: true\n",
-            "gem \"nokogiri\", require: \"force_ruby_platform: true\"\n",
-            "gem \"nokogiri\", force_ruby_platform: false\n",
-            "gem \"nokogiri\", force_ruby_platform: FORCE\n",
-            "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
-            "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
-            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
-            "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
-            "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
-            "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",
-            "gem \"rack\", force_ruby_platform: true\ngem \"nokogiri\"\n",
-            "gem name\ngem \"nokogiri\", force_ruby_platform: true\n",
-            "x = 1; gem \"nokogiri\", force_ruby_platform: true\n",
-        ];
-        for text in no {
-            assert!(!forces_ruby_platform(text, "nokogiri"), "{text}");
-        }
-    }
 
     const URL: &str = "https://patch.test/patch-registry/gem/tok/uuid/";
 

@@ -3689,12 +3689,20 @@ pub(crate) async fn rollback_patches_inner(
             let sibling_matched = chosen
                 .iter()
                 .any(|(other, _)| *other != path && other.parent() == path.parent());
-            if sibling_matched && purls.iter().all(|p| p.starts_with("pkg:gem/")) {
+            //
+            // The same holds for a copy with no matching sibling, such as a
+            // `ruby` build that an earlier version patched with a platform
+            // record's bytes: the records that wrote a file there are its
+            // rollback, and the rest are another build's.
+            if purls.iter().all(|p| p.starts_with("pkg:gem/")) {
                 let written = other_platform_records_written(path, &candidates, &[]).await;
                 if !written.is_empty() {
                     chosen.push((path, written.iter().map(|&i| candidates[i].0).collect()));
+                    continue;
                 }
-                continue;
+                if sibling_matched {
+                    continue;
+                }
             }
             // No variant matches the installed distribution (e.g. a
             // locally-modified file). Fall back to attempting every

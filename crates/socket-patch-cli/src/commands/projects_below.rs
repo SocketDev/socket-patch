@@ -68,20 +68,20 @@ impl RepoPolicy {
 pub(crate) fn dir_markers(dir: &Path) -> Vec<String> {
     let mut markers = lock_markers(dir);
     if markers.is_empty() {
-        // No lockfile: the manifests say what the project is. Every name
-        // here, JVM build files included, must be a regular file: the
-        // root-marker report lists files, so it deliberately keeps
-        // `is_file` rather than `layout::marker_present` (which lets a
-        // directory named like a build file mark a JVM build).
-        markers = MANIFEST_MARKERS
-            .iter()
-            .chain(socket_patch_core::vendor::jvm::layout::JVM_PROJECT_MARKERS)
-            .filter(|name| dir.join(name).is_file())
-            .map(|name| name.to_string())
-            .collect();
+        markers = manifest_markers(dir).map(str::to_owned).collect();
     }
     markers.sort();
     markers
+}
+
+/// The manifests that mark a project even without a lock. The report
+/// lists files, so a directory named like a JVM build file does not count.
+pub(crate) fn manifest_markers(dir: &Path) -> impl Iterator<Item = &'static str> + '_ {
+    MANIFEST_MARKERS
+        .iter()
+        .chain(socket_patch_core::vendor::jvm::layout::JVM_PROJECT_MARKERS)
+        .copied()
+        .filter(move |name| dir.join(name).is_file())
 }
 
 /// The lockfile markers in `dir` (unsorted): what makes a directory a
