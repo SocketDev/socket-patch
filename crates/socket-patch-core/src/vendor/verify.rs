@@ -884,7 +884,7 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // reader streams from it.
     let (file, metadata) = crate::utils::fs::open_regular_file_sync(whl)
         .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-    read_zip_to_map(file, metadata.len(), false)
+    read_zip_to_map(&file, metadata.len(), false)
 }
 
 /// [`read_wheel_to_map`] over in-memory zip bytes — the same entry and
@@ -937,7 +937,7 @@ impl ZipError {
 /// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`),
 /// for an archive of `archive_len` bytes. The error is the routing tag;
 /// [`archive_limit_exceeded`] says which limit a too-large archive is past.
-fn read_zip_to_map<R: Read + std::io::Seek>(
+fn read_zip_to_map<R: Read + std::io::Seek + Clone>(
     reader: R,
     archive_len: u64,
     strict: bool,
@@ -947,12 +947,20 @@ fn read_zip_to_map<R: Read + std::io::Seek>(
 }
 
 /// [`read_zip_to_map`] within `budget`.
-fn read_zip_within<R: Read + std::io::Seek>(
+fn read_zip_within<R: Read + std::io::Seek + Clone>(
     reader: R,
     budget: &Budget,
     strict: bool,
 ) -> Result<HashMap<String, Vec<u8>>, ZipError> {
-    let mut zip = zip::ZipArchive::new(reader).map_err(|_| ZipError::Unreadable)?;
+    let mut zip = crate::utils::zip_entry::package_archive(reader).map_err(|e| match e {
+        zip::result::ZipError::Io(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+            ZipError::TooLarge(err.to_string())
+        }
+        _ => ZipError::Unreadable,
+    })?;
+    if strict && zip.has_duplicate_names() {
+        return Err(ZipError::NonCanonical);
+    }
     let limits = budget.limits();
     if zip.len() > limits.max_entries {
         return Err(ZipError::TooLarge(limits.too_many_entries(Some(zip.len()))));
@@ -1637,6 +1645,45 @@ mod tests {
         assert_eq!(
             read_zip_bytes_to_map(b"not a zip").unwrap_err(),
             "vendor_artifact_unreadable"
+        );
+    }
+
+    #[test]
+    fn package_readers_agree_on_unicode_path_fields() {
+        use crate::utils::zip_entry::testing::with_unicode_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let whl = dir.path().join("test.whl");
+        for (path, stale, readable) in [
+            (b"alias.txt".as_slice(), false, false),
+            (b"before.txt", true, true),
+            (b"note.txt", false, true),
+            (b"\xff.txt", false, true),
+        ] {
+            let bytes = with_unicode_path(path, stale);
+            std::fs::write(&whl, &bytes).unwrap();
+            for result in [
+                read_wheel_to_map(&whl),
+                read_zip_bytes_to_map(&bytes),
+                read_zip_bytes_to_map_strict(&bytes),
+            ] {
+                assert_eq!(result.is_ok(), readable);
+                if let Ok(files) = result {
+                    assert_eq!(files["note.txt"], b"notes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_strict_inventory_refuses_duplicate_header_names() {
+        use crate::patch::jar_members::testing::{jar, rename_raw};
+
+        let bytes = jar(&[("one.txt", b"a"), ("two.txt", b"b")]);
+        let bytes = rename_raw(bytes, "two.txt", b"one.txt");
+        assert_eq!(
+            read_zip_bytes_to_map_strict(&bytes).unwrap_err(),
+            "vendor_artifact_non_canonical"
         );
     }
 

@@ -573,10 +573,7 @@ const END64: &[u8; 4] = b"PK\x06\x06";
 const LOCATOR: &[u8; 4] = b"PK\x06\x07";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 
-/// The JVM uses the name in the central header. The zip reader can replace
-/// it with a Unicode Path field even in its raw index, merging entries
-/// before we can inspect them. Check the directory in one buffered pass,
-/// including duplicate names, without visiting any local headers.
+/// Check all entries, including duplicates, inside the preflight bounds.
 fn check_directory_names<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -584,44 +581,17 @@ fn check_directory_names<R: Read + Seek>(
 ) -> Result<(), JarError> {
     let unread = |e| JarError::Unreadable(format!("cannot read the jar directory ({e})"));
     reader.seek(SeekFrom::Start(start)).map_err(unread)?;
-    let mut input = std::io::BufReader::new(reader.take(end.saturating_sub(start)));
-    let mut fields = Vec::new();
-    let mut left = MAX_CENTRAL_DIRECTORY_BYTES;
-    for _ in 0..MAX_ENTRIES {
-        let mut header = [0; 46];
-        input.read_exact(&mut header[..4]).map_err(unread)?;
-        if !header.starts_with(CENTRAL) {
-            break;
+    crate::utils::zip_entry::check_directory_names(
+        reader.take(end.saturating_sub(start)),
+        MAX_CENTRAL_DIRECTORY_BYTES,
+    )
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::FileTooLarge {
+            JarError::TooLarge(err.to_string())
+        } else {
+            unread(err)
         }
-        input.read_exact(&mut header[4..]).map_err(unread)?;
-        let name = le(&header[28..30]) as usize;
-        let extra = le(&header[30..32]) as usize;
-        let comment = le(&header[32..34]) as usize;
-        let len = name + extra + comment;
-        left = left
-            .checked_sub((header.len() + len) as u64)
-            .ok_or_else(|| {
-                JarError::TooLarge("its central directory exceeds the byte limit".to_owned())
-            })?;
-        fields.resize(len, 0);
-        input.read_exact(&mut fields).map_err(unread)?;
-        let mut rest = &fields[name..name + extra];
-        while rest.len() >= 4 {
-            let id = le(&rest[..2]);
-            let size = le(&rest[2..4]) as usize;
-            let Some(value) = rest.get(4..4 + size) else {
-                break;
-            };
-            // One version byte and four CRC bytes precede the UTF-8 name.
-            if id == 0x7075 && value.get(5..) != Some(&fields[..name]) {
-                return Err(JarError::Unreadable(
-                    "a Unicode Path field disagrees with the jar member name".to_owned(),
-                ));
-            }
-            rest = &rest[4 + size..];
-        }
-    }
-    Ok(())
+    })
 }
 
 fn le(bytes: &[u8]) -> u64 {
@@ -1409,25 +1379,31 @@ mod tests {
 
     #[test]
     fn a_unicode_path_alias_cannot_replace_a_header_name() {
-        use std::io::{Cursor, Write as _};
+        use crate::utils::zip_entry::{by_exact_name, testing::with_unicode_path};
 
         for (path, agrees) in [("alias.txt", false), ("note.txt", true)] {
-            let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            let mut options = zip::write::FullFileOptions::default();
-            // Info-ZIP Unicode Path version 1 and the CRC32 of "note.txt".
-            let mut field = vec![1];
-            field.extend_from_slice(&0xbf47_b85cu32.to_le_bytes());
-            field.extend_from_slice(path.as_bytes());
-            options.add_extra_field(0x7075, field, false).unwrap();
-            writer.start_file("note.txt", options).unwrap();
-            writer.write_all(b"notes").unwrap();
-            let bytes = writer.finish().unwrap().into_inner();
-
-            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            let bytes = with_unicode_path(path.as_bytes(), false);
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
             assert_eq!(archive.index_for_name_raw(path.as_bytes()), Some(0));
-            let member = crate::utils::zip_entry::by_exact_name(&mut archive, path);
-            assert_eq!(member.is_ok(), agrees);
+            assert_eq!(by_exact_name(&mut archive, path).is_ok(), agrees);
             assert_eq!(Jar::of_bytes(&bytes).is_ok(), agrees);
+        }
+    }
+
+    #[test]
+    fn an_ignored_unicode_path_keeps_the_header_name() {
+        use crate::utils::zip_entry::testing::with_unicode_path;
+
+        for bytes in [
+            with_unicode_path(b"before.txt", true),
+            with_unicode_path(b"\xff.txt", false),
+        ] {
+            let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(archive.index_for_name_raw(b"note.txt"), Some(0));
+            assert_eq!(
+                Digests::of_bytes(&bytes).unwrap(),
+                Digests::of_bytes(&jar(&[("note.txt", b"notes")])).unwrap()
+            );
         }
     }
 

@@ -422,7 +422,7 @@ fn plan_zip(
         entry_bytes: max_entry_bytes,
         total_bytes: max_total_bytes,
     } = extract_caps();
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    let mut archive = zip_entry::package_archive(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable zip: {e}"))?;
     if archive.len() > max_entries {
         return Err(format!("zip exceeds {max_entries} entries"));
@@ -823,7 +823,7 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
         total_bytes: max_total_bytes,
     } = extract_caps();
     use std::io::Read as _;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    let mut archive = zip_entry::package_archive(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable module zip: {e}"))?;
     if archive.len() > max_entries {
         return Err(format!("module zip exceeds {max_entries} entries"));
@@ -931,7 +931,7 @@ pub(crate) fn extract_zip_with_prefix_skipping(
         total_bytes: max_total_bytes,
     } = extract_caps();
     use std::io::Read as _;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    let mut archive = zip_entry::package_archive(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable module zip: {e}"))?;
     if archive.len() > max_entries {
         return Err(format!("module zip exceeds {max_entries} entries"));
@@ -1730,6 +1730,25 @@ mod tests {
         let err =
             extract_zip_with_prefix(&zip_bytes, tmp.path(), "github.com/OTHER@v1/").unwrap_err();
         assert!(err.contains("outside"), "{err}");
+    }
+
+    #[test]
+    fn zip_extraction_and_hashing_use_the_header_name() {
+        use crate::utils::zip_entry::testing::with_unicode_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alias = with_unicode_path(b"alias.txt", false);
+        assert!(extract_zip(&alias, dir.path(), false).is_err());
+        assert!(go_h1_of_zip(&alias).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let stale = with_unicode_path(b"before.txt", true);
+        extract_zip(&stale, dir.path(), false).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("note.txt")).unwrap(),
+            b"notes"
+        );
+        assert!(go_h1_of_zip(&stale).is_ok());
     }
 
     /// Build a zip with the given `(path, bytes)` entries.

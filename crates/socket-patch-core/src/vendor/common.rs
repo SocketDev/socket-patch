@@ -309,7 +309,8 @@ pub(crate) fn zip_bytes_match_after_hashes(
     files: &HashMap<String, PatchFileInfo>,
 ) -> bool {
     use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
-    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+    let Ok(mut archive) = crate::utils::zip_entry::package_archive(std::io::Cursor::new(bytes))
+    else {
         return false;
     };
     for (file_name, info) in files {

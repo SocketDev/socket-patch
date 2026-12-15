@@ -26,9 +26,102 @@
 //! decoding agrees on ASCII bytes, and none turns another byte into an
 //! ASCII character.
 
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use zip::read::ZipFile;
+
+/// The JVM and wheel installers use the name in the central header. Even
+/// the zip reader's raw index can use a Unicode Path in its place and
+/// coalesce entries. Inspect the original directory in one buffered pass,
+/// without seeking to local headers or inflating any members.
+pub(crate) fn check_directory_names(reader: impl Read, mut remaining: u64) -> io::Result<()> {
+    use crate::patch::archive_limits::MAX_ENTRIES;
+
+    let mut input = io::BufReader::new(reader);
+    let mut fields = Vec::new();
+    for index in 0..=MAX_ENTRIES {
+        let mut header = [0; 46];
+        input.read_exact(&mut header[..4])?;
+        if !header.starts_with(b"PK\x01\x02") {
+            return Ok(());
+        }
+        if index == MAX_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("it holds more than {MAX_ENTRIES} entries"),
+            ));
+        }
+        input.read_exact(&mut header[4..])?;
+        let name = usize::from(u16::from_le_bytes([header[28], header[29]]));
+        let extra = usize::from(u16::from_le_bytes([header[30], header[31]]));
+        let comment = usize::from(u16::from_le_bytes([header[32], header[33]]));
+        let len = name + extra + comment;
+        remaining = remaining
+            .checked_sub((header.len() + len) as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "its central directory exceeds the byte limit",
+                )
+            })?;
+        fields.resize(len, 0);
+        input.read_exact(&mut fields)?;
+        if replaces_name(&fields[..name], &fields[name..name + extra]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a Unicode Path field disagrees with the member name",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Info-ZIP records the CRC32 of the original header name so a rename
+/// leaves a harmless stale field. Match zip's two checks before treating
+/// the extra field as a replacement. Compute the CRC at most once per name.
+fn replaces_name(name: &[u8], mut extra: &[u8]) -> bool {
+    let mut crc = None;
+    while let [id0, id1, lo, hi, rest @ ..] = extra {
+        let size = usize::from(u16::from_le_bytes([*lo, *hi]));
+        let Some((value, next)) = rest.split_at_checked(size) else {
+            break;
+        };
+        extra = next;
+        if u16::from_le_bytes([*id0, *id1]) != 0x7075 || value.len() < 5 {
+            continue;
+        }
+        // A version byte and a little-endian CRC precede the UTF-8 name.
+        let path = &value[5..];
+        if path == name || std::str::from_utf8(path).is_err() {
+            continue;
+        }
+        let expected = crc.get_or_insert_with(|| {
+            let mut crc = flate2::Crc::new();
+            crc.update(name);
+            crc.sum().to_le_bytes()
+        });
+        if value[1..5] == *expected {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate the directory chosen by the reader before using any of its
+/// names. The inputs here are a borrowed file handle or a cursor over a
+/// slice, so cloning never copies the archive into memory.
+pub(crate) fn package_archive<R: Read + Seek + Clone>(
+    mut reader: R,
+) -> zip::result::ZipResult<zip::ZipArchive<R>> {
+    let archive = zip::ZipArchive::new(reader.clone())?;
+    if !archive.is_empty() {
+        let start = archive.central_directory_start();
+        let end = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(start))?;
+        check_directory_names(reader, end.saturating_sub(start))?;
+    }
+    Ok(archive)
+}
 
 /// Open a member by the exact bytes of its name and decompress its contents.
 /// In zip 9.9, `by_name` can fall back to a decoded CP437 alias, while
@@ -119,6 +212,23 @@ pub(crate) fn is_symlink<R: Read + ?Sized>(entry: &ZipFile<'_, R>) -> bool {
 
 #[cfg(test)]
 pub(crate) mod testing {
+    /// An Info-ZIP Unicode Path for "note.txt". A stale field describes
+    /// the file before a rename, so its CRC no longer matches.
+    pub(crate) fn with_unicode_path(path: &[u8], stale: bool) -> Vec<u8> {
+        use std::io::{Cursor, Write as _};
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut options = zip::write::FullFileOptions::default();
+        let crc: u32 = if stale { 0 } else { 0xbf47_b85c };
+        let mut field = vec![1];
+        field.extend_from_slice(&crc.to_le_bytes());
+        field.extend_from_slice(path);
+        options.add_extra_field(0x7075, field, false).unwrap();
+        writer.start_file("note.txt", options).unwrap();
+        writer.write_all(b"notes").unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
     /// `zip` with every entry's made-by host set to DOS in the central
     /// directory, as an archiver on Windows writes it, the external
     /// attributes left as they are. For archives whose member bytes do not
