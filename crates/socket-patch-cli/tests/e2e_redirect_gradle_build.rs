@@ -452,7 +452,10 @@ impl Cell {
         args.extend(api.iter().map(String::as_str));
         args.extend_from_slice(extra);
         let (code, json, stderr) = self.socket_in(dir, &args);
-        let _ = stderr;
+        if has(&json, "redirect_gradle_manual_snippet") {
+            assert!(!json.to_string().contains(TOKEN));
+            assert!(!stderr.contains(TOKEN));
+        }
         (code, json)
     }
 
@@ -1855,6 +1858,16 @@ fn gradle_hosted_pasted_snippet_not_attested() {
     assert_eq!(json["summary"]["applied"], 0, "{json}");
     assert!(has(&json, "redirect_gradle_classifier_declared"), "{json}");
     let snippet = snippet_code(&json);
+    assert!(!snippet.contains("<redacted>"));
+    std::fs::write(
+        c.home.join("gradle.properties"),
+        format!(
+            "socketPatchRepo_{}={}\n",
+            UUID.replace('-', "_"),
+            HOSTED.prod_index_url()
+        ),
+    )
+    .unwrap();
     let build = c.proj.join("build.gradle");
     let text = std::fs::read_to_string(&build).unwrap();
     std::fs::write(&build, format!("{text}\n{snippet}\n")).unwrap();
@@ -1866,11 +1879,11 @@ fn gradle_hosted_pasted_snippet_not_attested() {
 
 /// The code of the fallback snippet a refusal printed.
 fn snippet_code(json: &serde_json::Value) -> String {
+    assert!(!json.to_string().contains(TOKEN));
     let detail = json["warnings"]
         .as_array()
         .into_iter()
         .flatten()
-        .chain(json["warnings"].as_array().into_iter().flatten())
         .find(|w| w["code"] == "redirect_gradle_manual_snippet")
         .and_then(|w| w["detail"].as_str())
         .unwrap_or_else(|| panic!("no fallback snippet: {json}"))
@@ -2003,6 +2016,16 @@ fn fallback_case(dsl: Dsl, kind: Request) {
     assert_eq!(code, Some(0), "{json}");
     assert!(has(&json, "redirect_gradle_classifier_declared"), "{json}");
     let snippet = snippet_code(&json);
+    assert!(!snippet.contains("<redacted>"));
+    std::fs::write(
+        c.home.join("gradle.properties"),
+        format!(
+            "socketPatchRepo_{}={}\n",
+            UUID.replace('-', "_"),
+            HOSTED.prod_index_url()
+        ),
+    )
+    .unwrap();
     let build = c.proj.join(dsl.build_file());
     // The classifier request the snippet's pin cannot serve goes; the
     // request of the base stays.
@@ -2020,6 +2043,36 @@ fn fallback_case(dsl: Dsl, kind: Request) {
         c.assert_patched(&out, &format!("fallback snippet ({what})"));
     } else {
         c.assert_fails_loud(&out, &format!("fallback snippet ({what})"));
+    }
+    if kind == Request::Direct {
+        // Android and other centralized builds refuse project repositories.
+        // The repository must also work in settings, where there is no project.
+        let (repo, strategy) = snippet.split_once("configurations.configureEach").unwrap();
+        let settings = c.proj.join(dsl.settings_file());
+        let old = std::fs::read_to_string(&settings).unwrap();
+        std::fs::write(&settings, format!(
+            "{old}\ndependencyResolutionManagement {{\n    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n    repositories {{ mavenCentral() }}\n    {repo}\n}}\n"
+        )).unwrap();
+        let body = text.replace("repositories { mavenCentral() }\n", "");
+        std::fs::write(
+            &build,
+            format!("{body}\nconfigurations.configureEach{strategy}\n"),
+        )
+        .unwrap();
+        // Exercise the CI path with only the environment property.
+        std::fs::remove_file(c.home.join("gradle.properties")).unwrap();
+        let key = format!(
+            "ORG_GRADLE_PROJECT_socketPatchRepo_{}",
+            UUID.replace('-', "_")
+        );
+        let url = HOSTED.prod_index_url();
+        let out = c.gradle.run_env(
+            &c.proj,
+            &c.home,
+            &[&c.init[0], &c.init[1], "printRuntimeClasspath"],
+            &[(&key, std::ffi::OsStr::new(&url))],
+        );
+        c.assert_patched(&out, "fallback repository in settings with CI property");
     }
 }
 
