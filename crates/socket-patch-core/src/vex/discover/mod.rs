@@ -199,7 +199,7 @@ use crate::vendor::lock_inventory::{
 use crate::vendor::path::{ecosystem_dir_for_purl, ECOSYSTEM_DIRS, VENDOR_DIR};
 use crate::vendor::state::VendorEntry;
 
-use crate::origin::OriginPolicy;
+use crate::origin::{HostedPatch, OriginPolicy};
 // The origin helpers the extractors use, re-exported so they import every
 // identity helper from here (the architecture guard below bans
 // `crate::origin::` in extractor files: hosted identity comes only from
@@ -2346,9 +2346,9 @@ impl<'a> DiscoverCtx<'a> {
         crate::origin::on_patch_server_origin(origin, self.origin.origins())
     }
 
-    /// [`OriginPolicy::hosted_served_path`] under this run's origins.
-    pub(crate) fn hosted_served_path(&self, url: &str) -> Option<Vec<String>> {
-        self.origin.hosted_served_path(url)
+    /// [`OriginPolicy::hosted_patch`] under this run's origins.
+    pub(crate) fn hosted_patch(&self, url: &str) -> Option<HostedPatch<'_>> {
+        self.origin.hosted_patch(url)
     }
 
     /// [`OriginPolicy::locate`] under this run's origins.

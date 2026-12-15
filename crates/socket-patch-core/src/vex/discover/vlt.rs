@@ -344,11 +344,11 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
     let Some((name, version)) = node.dep_id.registry_identity() else {
         return Classified::Other;
     };
-    let hosted = node.location.as_deref().and_then(|url| {
-        let uuid = ctx.hosted_uuid(url)?;
-        Some((url, uuid))
-    });
-    let Some((url, uuid)) = hosted else {
+    let hosted = node
+        .location
+        .as_deref()
+        .and_then(|url| ctx.hosted_patch(url).map(|patch| (url, patch)));
+    let Some((url, patch)) = hosted else {
         return match npm_purl(name, version) {
             Some(purl) if node.name == name => Classified::Registry(purl),
             _ => Classified::Other,
@@ -364,7 +364,11 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
             node.name
         ));
     }
-    if !hosted_url_names(url, name, version) || !embedded_identity_agrees(ctx, url, name, version) {
+    if !hosted_url_names(url, name, version)
+        || !patch
+            .served_path()
+            .is_some_and(|segments| embedded_identity_agrees(&segments, name, version))
+    {
         return invalid(format!(
             "{key}: {url:?} is not an artifact of {name}@{version} (its leaf must be the \
              package's own <name>-<version>.tgz and its path must embed that name and \
@@ -388,7 +392,7 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
     };
     Classified::Hosted {
         purl,
-        uuid,
+        uuid: patch.uuid,
         url: url.to_string(),
         integrity: integrity.to_string(),
     }
@@ -400,22 +404,21 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
 /// `/patch/npm/<token>/<uuid>/<leaf>` shape embeds neither and agrees; any
 /// other path does not. The path is the one the patch server serves, read
 /// below a patch mirror's base or a deployment's path prefix
-/// ([`DiscoverCtx::hosted_served_path`]).
-fn embedded_identity_agrees(ctx: &DiscoverCtx<'_>, url: &str, name: &str, version: &str) -> bool {
-    let Some(segments) = ctx.hosted_served_path(url) else {
+/// ([`DiscoverCtx::hosted_patch`]).
+fn embedded_identity_agrees(segments: &[String], name: &str, version: &str) -> bool {
+    let [root, ecosystem, rest @ ..] = segments else {
         return false;
     };
-    let Some(rest) = segments
-        .strip_prefix(&["patch".to_string(), "npm".to_string()])
-        .filter(|rest| rest.len() == 3 || rest.len() >= 5)
-    else {
+    if root != "patch" || ecosystem != "npm" {
         return false;
-    };
-    if rest.len() == 3 {
-        return true;
     }
-    let (embedded_name, tail) = rest.split_at(rest.len() - 4);
-    embedded_name.join("/") == name && tail[0] == version
+    match rest {
+        [_, _, _] => true,
+        [embedded_name @ .., release, _, _, _] if !embedded_name.is_empty() => {
+            release == version && embedded_name.join("/") == name
+        }
+        _ => false,
+    }
 }
 
 fn classify_file(node: &VltLockNode) -> Classified {

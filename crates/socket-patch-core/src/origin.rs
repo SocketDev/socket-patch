@@ -30,6 +30,7 @@
 //! test bans it). The readers that apply a model to a project apply this
 //! module. See `docs/design/lock-model-unification.md`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -64,10 +65,9 @@ pub const SOCKET_PATCH_SERVER_HOST: &str = "patch.socket.dev";
 ///   drops tabs and newlines; libcurl and PHP read
 ///   `https://patch.socket.dev\@evil.example/…` as host `evil.example`), so
 ///   the host such a url names depends on the client that fetches it;
-/// * the path is one the patch server serves a patch under
-///   ([`served_tail`]): `patch/<eco>/…`, `patch-registry/<eco>/…` or
-///   `gopatch/…`, with no percent-encoded `/` or `\`, which a server may
-///   decode into a path that leaves the patch;
+/// * the server serves the path under `patch/<eco>/…`,
+///   `patch-registry/<eco>/…` or `gopatch/…`. The path must have no
+///   percent-encoded `/` or `\` that could take it outside the patch;
 /// * the uuid is the LAST segment of that path passing the canonical-uuid
 ///   grammar: hosted URLs carry the grant token in the level before the
 ///   uuid (`…/patch/npm/<name>/<ver>/<token>/<uuid>/<leaf>`,
@@ -82,19 +82,67 @@ pub const SOCKET_PATCH_SERVER_HOST: &str = "patch.socket.dev";
 /// surrounding whitespace is trimmed. Path segments are percent-decoded
 /// AFTER splitting, so an encoded `/` can never manufacture a segment.
 pub fn hosted_patch_uuid(url: &str, extra_origins: &[String]) -> Option<String> {
-    use crate::utils::purl::percent_decode_purl_component;
+    Some(HostedPatch::parse(url, extra_origins)?.uuid)
+}
 
-    let (parsed, socket_host) = accepted_hosted_url(url, extra_origins)?;
-    let path = parsed.path().to_ascii_lowercase();
-    if path.contains("%2f") || path.contains("%5c") {
-        return None;
+/// A recognized hosted reference. Its UUID can be valid even when a
+/// mirror serves no artifact at this path.
+#[derive(Debug)]
+pub(crate) struct HostedPatch<'a> {
+    pub(crate) uuid: String,
+    parsed: reqwest::Url,
+    root: usize,
+    origins: &'a [String],
+}
+
+impl<'a> HostedPatch<'a> {
+    fn parse(url: &str, origins: &'a [String]) -> Option<Self> {
+        use crate::utils::purl::percent_decode_purl_component;
+
+        let (parsed, socket_host) = accepted_hosted_url(url, origins)?;
+        if parsed.path().contains('%') {
+            let path = parsed.path().to_ascii_lowercase();
+            if path.contains("%2f") || path.contains("%5c") {
+                return None;
+            }
+        }
+        let segments: Vec<_> = parsed.path_segments()?.collect();
+        let (root, start) = served_level(&segments, !socket_host)?;
+        let uuid = segments[start..]
+            .iter()
+            .rev()
+            .map(|segment| percent_decode_purl_component(segment))
+            .find(|segment| is_canonical_uuid(segment))?
+            .into_owned();
+        Some(Self {
+            uuid,
+            parsed,
+            root,
+            origins,
+        })
     }
-    let segments: Vec<&str> = parsed.path_segments()?.collect();
-    served_tail(&segments, !socket_host)?
-        .iter()
-        .rev()
-        .map(|segment| percent_decode_purl_component(segment).into_owned())
-        .find(|segment| is_canonical_uuid(segment))
+
+    /// Read the decoded path from the serve level. A mirror may have a
+    /// serve-level name in its own base, so only the level immediately
+    /// below the deepest matching base counts.
+    pub(crate) fn served_path(&self) -> Option<Vec<String>> {
+        use crate::utils::purl::percent_decode_purl_component;
+
+        let segments: Vec<_> = self.parsed.path_segments()?.collect();
+        let root = match mirror_base_depth(&self.parsed, self.origins) {
+            Some(depth) => {
+                served_level(segments.get(depth..)?, false)?;
+                depth
+            }
+            None => self.root,
+        };
+        Some(
+            segments[root..]
+                .iter()
+                .map(|segment| percent_decode_purl_component(segment).into_owned())
+                .collect(),
+        )
+    }
 }
 
 /// The path levels under which the patch server serves a patch's artifacts
@@ -105,21 +153,9 @@ const SERVE_ROOTS: [&str; 2] = ["patch", "patch-registry"];
 /// ([`crate::vendor::go_mod_edit::HOSTED_GO_MODULE_PREFIX`]).
 const GO_SERVE_ROOT: &str = "gopatch";
 
-/// The path segments below the level a patch is served under —
-/// `patch/<eco>/`, `patch-registry/<eco>/` (`<eco>` one of
-/// [`ECOSYSTEM_DIRS`]) or `gopatch/` — or `None` when the path has no such
-/// level: any other path of the host (another endpoint, a uuid that merely
-/// appears in it) names no patch. Socket's own server serves these levels
-/// first in the path; an operator's deployment may sit under a path prefix
-/// (`prefixed`), where the first such level counts.
-fn served_tail<'a>(segments: &'a [&'a str], prefixed: bool) -> Option<&'a [&'a str]> {
-    let (_, start) = served_level(segments, prefixed)?;
-    segments.get(start..)
-}
-
-/// Where [`served_tail`]'s level sits in `segments`: the index of its root
-/// (`patch`, `patch-registry`, `gopatch`) and the index of the first segment
-/// below it.
+/// The root and first segment below a served path. Socket serves
+/// `patch/<eco>`, `patch-registry/<eco>` and `gopatch` at the root.
+/// A deployment with a path prefix uses the first such level.
 fn served_level(segments: &[&str], prefixed: bool) -> Option<(usize, usize)> {
     let tail_at = |i: usize| {
         let root = *segments.get(i)?;
@@ -138,51 +174,28 @@ fn served_level(segments: &[&str], prefixed: bool) -> Option<(usize, usize)> {
     }
 }
 
-/// The path of a Socket-HOSTED `url` as the patch server itself serves it:
-/// its percent-decoded segments from the serve level on (`patch`, `npm`,
-/// `<name>`, …), with the path prefix of an operator's deployment or of a
-/// patch mirror's base dropped. `None` for a url [`hosted_patch_uuid`]
-/// does not accept. A reader that checks what a hosted path embeds reads
-/// this, never the url's own path, which under a mirror starts with the
-/// mirror's base (`/artifactory/socket-patch/patch/npm/…`).
-///
-/// Under a mirror the serve level is the first segment below the base, so
-/// a base that itself holds a `gopatch` or `patch/<eco>` segment is never
-/// read as the level.
-pub(crate) fn hosted_served_path(url: &str, extra_origins: &[String]) -> Option<Vec<String>> {
-    use crate::utils::purl::percent_decode_purl_component;
-
-    hosted_patch_uuid(url, extra_origins)?;
-    let (parsed, socket_host) = accepted_hosted_url(url, extra_origins)?;
-    let segments: Vec<&str> = parsed.path_segments()?.collect();
-    let root = match mirror_base_depth(&parsed, extra_origins) {
-        Some(depth) => {
-            let below = segments.get(depth..)?;
-            depth + served_level(below, false)?.0
-        }
-        None => served_level(&segments, !socket_host)?.0,
-    };
-    Some(
-        segments[root..]
-            .iter()
-            .map(|segment| percent_decode_purl_component(segment).into_owned())
-            .collect(),
-    )
-}
-
 /// `url` normalized the way [`hosted_patch_url_uuids`] reads it: `\/`
 /// unescaped, a percent-encoded `http(s)://` url decoded, and a Cargo
 /// `sparse+` / `registry+` source prefix stripped. `None` without a
 /// `://`, and for a url holding a backslash, whitespace or a control
 /// character once normalized: no two url parsers read those alike (see
 /// [`hosted_patch_uuid`]), so the url is refused before any parser sees it.
-fn normalized_hosted_url(url: &str) -> Option<String> {
+fn normalized_hosted_url(url: &str) -> Option<Cow<'_, str>> {
     use crate::utils::purl::percent_decode_purl_component;
 
-    let unescaped = url.trim().replace("\\/", "/");
-    let lower = unescaped.to_ascii_lowercase();
-    let decoded = if lower.starts_with("https%3a%2f%2f") || lower.starts_with("http%3a%2f%2f") {
-        percent_decode_purl_component(&unescaped).into_owned()
+    let url = url.trim();
+    let unescaped = if url.contains("\\/") {
+        Cow::Owned(url.replace("\\/", "/"))
+    } else {
+        Cow::Borrowed(url)
+    };
+    let starts_with = |prefix: &str| {
+        unescaped
+            .get(..prefix.len())
+            .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+    };
+    let decoded = if starts_with("https%3a%2f%2f") || starts_with("http%3a%2f%2f") {
+        Cow::Owned(percent_decode_purl_component(&unescaped).into_owned())
     } else {
         unescaped
     };
@@ -196,7 +209,7 @@ fn normalized_hosted_url(url: &str) -> Option<String> {
     let (scheme, _) = decoded.split_once("://")?;
     Some(match scheme.rsplit_once('+') {
         Some((kind, _)) if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphabetic()) => {
-            decoded[kind.len() + 1..].to_string()
+            Cow::Owned(decoded[kind.len() + 1..].to_string())
         }
         _ => decoded,
     })
@@ -206,7 +219,7 @@ fn normalized_hosted_url(url: &str) -> Option<String> {
 /// ([`hosted_patch_uuid`]'s grammar with the url's origin taken as
 /// configured): what a lock entry on an origin a run was not given claims
 /// to resolve from. Only a url in a Socket patch server's path shape
-/// ([`served_tail`], under any path prefix) counts: any other url merely
+/// ([`served_level`], under any path prefix) counts: any other url merely
 /// ending in the uuid (an artifact store's blob path) resolves from
 /// elsewhere. Userinfo is dropped first: Socket never writes one, so
 /// `https://patch.socket.dev@evil.example/patch/…` is a look-alike on the
@@ -249,8 +262,7 @@ fn accepted_hosted_url(url: &str, extra_origins: &[String]) -> Option<(reqwest::
     let socket_host = parsed.scheme() == "https"
         && parsed.host_str() == Some(SOCKET_PATCH_SERVER_HOST)
         && parsed.port_or_known_default() == Some(443);
-    let configured = on_configured_origin(&parsed, extra_origins);
-    (socket_host || configured).then_some((parsed, socket_host))
+    (socket_host || on_configured_origin(&parsed, extra_origins)).then_some((parsed, socket_host))
 }
 
 /// Whether `origin` (`http(s)://host[:port]`) is a patch server's: Socket's
@@ -274,8 +286,9 @@ pub fn hosted_patch_url_uuids(url: &str, extra_origins: &[String]) -> Option<Vec
     Some(
         parsed
             .path_segments()?
-            .map(|segment| percent_decode_purl_component(segment).into_owned())
+            .map(percent_decode_purl_component)
             .filter(|segment| is_canonical_uuid(segment))
+            .map(Cow::into_owned)
             .collect(),
     )
 }
@@ -385,13 +398,7 @@ pub fn bare_origin(url: &str) -> Option<String> {
 fn hosted_base_path(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(&normalized_hosted_url(url)?).ok()?;
     let segments: Vec<&str> = parsed.path_segments()?.collect();
-    let level = (0..segments.len()).find(|&i| {
-        segments[i] == GO_SERVE_ROOT
-            || (SERVE_ROOTS.contains(&segments[i])
-                && segments
-                    .get(i + 1)
-                    .is_some_and(|eco| ECOSYSTEM_DIRS.contains(eco)))
-    })?;
+    let (level, _) = served_level(&segments, true)?;
     (level > 0).then(|| format!("/{}/", segments[..level].join("/")))
 }
 
@@ -424,7 +431,7 @@ pub(crate) fn same_hosted_base(existing: &str, current: &str) -> bool {
 /// parse would call its host (no decoding, IDNA mapping or IP-address
 /// reading applies to such a name). `None` for anything else, which takes
 /// the full parse.
-fn plain_url_domain(url: &str) -> Option<String> {
+fn plain_url_domain(url: &str) -> Option<Cow<'_, str>> {
     let url = url.trim();
     if !url
         .bytes()
@@ -461,7 +468,14 @@ fn plain_url_domain(url: &str) -> Option<String> {
         && !host
             .split('.')
             .any(|label| label.len() >= 4 && label[..4].eq_ignore_ascii_case("xn--"));
-    plain.then(|| host.to_ascii_lowercase())
+    if !plain {
+        return None;
+    }
+    Some(if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    })
 }
 
 /// The host policy one run classifies under: Socket's patch server plus the
@@ -517,25 +531,23 @@ impl<'a> OriginPolicy<'a> {
         })
     }
 
-    /// The patch uuid of a Socket-HOSTED url, or `None` for anything else
-    /// (see [`hosted_patch_uuid`] for the accepted
-    /// spellings and the host allowlist).
+    /// Read a hosted reference under the same rules as [`hosted_patch_uuid`].
     ///
     /// A plain url ([`plain_url_domain`]) on any other host is answered
     /// without parsing it: every lock entry's registry url comes through
     /// here.
-    pub(crate) fn hosted_uuid(&self, url: &str) -> Option<String> {
+    pub(crate) fn hosted_patch(&self, url: &str) -> Option<HostedPatch<'a>> {
         if let Some(host) = plain_url_domain(url) {
-            if !self.hosts().contains(&host) {
+            if !self.hosts().contains(host.as_ref()) {
                 return None;
             }
         }
-        hosted_patch_uuid(url, self.origins)
+        HostedPatch::parse(url, self.origins)
     }
 
-    /// [`hosted_served_path`] under this policy's origins.
-    pub(crate) fn hosted_served_path(&self, url: &str) -> Option<Vec<String>> {
-        hosted_served_path(url, self.origins)
+    /// The patch UUID under this policy's origins.
+    pub(crate) fn hosted_uuid(&self, url: &str) -> Option<String> {
+        Some(self.hosted_patch(url)?.uuid)
     }
 
     /// Classify `s` (see [`Located`]).
@@ -869,6 +881,8 @@ mod hosted_patch_uuid_tests {
             url.replace('/', "\\/"),
             // yarn berry's percent-encoded `__archiveUrl=` binding value.
             url.replace(':', "%3A").replace('/', "%2F"),
+            url.replace("https://", "HtTPs%3a%2F%2f")
+                .replace('/', "%2f"),
             format!("  {url}  "),
         ] {
             assert_eq!(
@@ -1533,6 +1547,11 @@ mod tests {
     /// serve-level name itself, and the patch server's path is read as is.
     #[test]
     fn hosted_served_path_starts_below_the_mirror_base() {
+        let hosted_served_path = |url: &str, origins: &[String]| {
+            let patch = OriginPolicy::new(origins).hosted_patch(url)?;
+            assert_eq!(patch.uuid, UUID);
+            patch.served_path()
+        };
         let tail = format!("patch/npm/left-pad/1.3.0/tok/{UUID}/left-pad-1.3.0.tgz");
         let want: Vec<String> = tail.split('/').map(str::to_string).collect();
         assert_eq!(
@@ -1552,13 +1571,14 @@ mod tests {
                 "{base}"
             );
         }
-        // Below a mirror's base, the serve level must come first.
+        // The URL still names a hosted UUID, even though an intervening
+        // segment below the mirror base makes the artifact path invalid.
         let base = "http://art.example/artifactory/socket-patch";
         let origins = [mirror_entry(base)];
-        assert_eq!(
-            hosted_served_path(&format!("{base}/extra/{tail}"), &origins),
-            None
-        );
+        let url = format!("{base}/extra/{tail}");
+        let patch = OriginPolicy::new(&origins).hosted_patch(&url).unwrap();
+        assert_eq!(patch.uuid, UUID);
+        assert!(patch.served_path().is_none());
         // Not under the base: not hosted at all.
         assert_eq!(
             hosted_served_path(&format!("http://art.example/other/{tail}"), &origins),
