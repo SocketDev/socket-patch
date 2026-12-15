@@ -36,11 +36,17 @@ pub fn run(cmd: Command, capture_dir: &Path) -> std::io::Result<Outcome> {
     let (code, usage) = isolated(cmd, capture_dir)?;
     #[cfg(not(target_os = "linux"))]
     let (code, usage) = measure(cmd, capture_dir)?;
+    let read = |stream: &str| {
+        let path = capture_dir.join(stream);
+        std::fs::read(&path).map_err(|err| {
+            std::io::Error::new(err.kind(), format!("reading {}: {err}", path.display()))
+        })
+    };
     Ok(Outcome {
         code,
         usage,
-        stdout: std::fs::read(capture_dir.join("stdout"))?,
-        stderr: std::fs::read(capture_dir.join("stderr"))?,
+        stdout: read("stdout")?,
+        stderr: read("stderr")?,
     })
 }
 
@@ -75,6 +81,12 @@ fn isolated(cmd: Command, capture_dir: &Path) -> std::io::Result<(Option<i32>, U
         // Linux can run without procfs. Still measure wall and CPU time,
         // but never report the harness's inherited pages as the CLI peak.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| {
+                crate::log(
+                    "warning: /proc/self/exe unavailable, peak RSS cannot be measured or gated",
+                );
+            });
             let (code, mut usage) = measure(cmd, capture_dir)?;
             usage.max_rss_kib = None;
             return Ok((code, usage));
@@ -180,6 +192,21 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("stderr")).unwrap(), b"err\n");
         assert!(usage.cpu.is_some());
         assert!(usage.max_rss_kib.unwrap() > 0);
+    }
+
+    // On Linux the integration tests use the actual benchmark binary.
+    // A unit test executable does not implement the worker protocol.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn run_returns_the_captured_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear()
+            .args(["-c", "echo out; echo err >&2; exit 3"]);
+        let out = run(cmd, tmp.path()).unwrap();
+        assert_eq!(out.code, Some(3));
+        assert_eq!(out.stdout, b"out\n");
+        assert_eq!(out.stderr, b"err\n");
     }
 
     #[test]

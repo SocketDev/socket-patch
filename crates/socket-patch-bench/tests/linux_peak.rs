@@ -132,6 +132,12 @@ exit 2
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let results: Value =
+        serde_json::from_slice(&fs::read(root.join("results.json")).unwrap()).unwrap();
+    let reason = results["scenarios"][0]["binaries"]["base"]["invalid"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("capture/stdout"), "{reason}");
     assert!(!root.join("bench").exists(), "{out:?}");
     assert_eq!(fs::read(root.join("checked")).unwrap(), b"restored\n");
 }
