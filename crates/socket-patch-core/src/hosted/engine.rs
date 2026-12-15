@@ -1789,6 +1789,15 @@ pub async fn read_candidate_files_in(
     // unsatisfiable. Keyed `<dir>/Cargo.toml` for the cargo rewriter.
     let cargo = candidates.iter().any(|c| c.dep.ecosystem == "cargo");
     if out.files.contains_key("Cargo.toml") && cargo {
+        // Preserve the distinction between a missing lock and one that needs repair.
+        if !out.files.contains_key("Cargo.lock")
+            && (unreadable.contains("Cargo.lock") || view.exists_no_follow("Cargo.lock").await)
+        {
+            out.files.insert(
+                crate::patch::redirect::CARGO_LOCK_UNREADABLE_KEY.to_string(),
+                String::new(),
+            );
+        }
         for rel in crate::utils::cargo_workspace::member_manifests_in(view).await {
             out.read(view, unreadable, &rel).await;
         }
@@ -3595,10 +3604,12 @@ async fn constraints_link_warnings(
 /// the confirmed candidates whose pin would be contested wiring, a
 /// [`REDIRECT_PIN_LOCKLESS`] warning per lockless pin, and a
 /// [`REDIRECT_COPY_UNPATCHED`] warning per pnpm or yarn copy a pin's own
-/// lock installs beside it. A lockless NuGet /
-/// Cargo pin ([`UnlockedPin`]) is written as before — whether such a pin
-/// may be written at all is the open hosted-rollback decision (E45) — but
-/// the run says that nothing can manage it until a lockfile exists.
+/// lock installs beside it. A lockless NuGet pin ([`UnlockedPin`]) is
+/// written as before — whether such a pin may be written at all is the
+/// open hosted-rollback decision (E45) — but the run says that nothing can
+/// manage it until a lockfile exists. A Cargo pin is not written or
+/// confirmed without a `Cargo.lock` (the rewriter's
+/// `redirect_cargo_no_lockfile`, #2577), so none reaches this warning.
 ///
 /// A deliberate partial redirect keeps its behavior too: a dep whose
 /// bundled or user-patched copy the rewriters knowingly left on the
@@ -3709,8 +3720,9 @@ async fn unattributed_pins(
         })
         .map(|pin| {
             let create = match pin.ecosystem.as_str() {
+                // A Cargo pin is never confirmed without a `Cargo.lock`
+                // (`redirect_cargo_no_lockfile`), so none reaches here.
                 "nuget" => "create packages.lock.json (`dotnet restore --use-lock-file`)",
-                "cargo" => "create Cargo.lock (`cargo generate-lockfile`)",
                 _ => "create the lockfile",
             };
             warning(
@@ -13898,14 +13910,13 @@ snapshots:
     }
 
     /// A refused Gradle build is never confirmed by a snippet pasted into a
-    /// build script, though it names the suffixed version and the index url.
+    /// build script or by pasting the literal registry URL.
     #[tokio::test]
     async fn a_pasted_gradle_snippet_is_not_confirmed() {
         let c = gradle_candidate();
         let ov = c.dep.registry_override.as_ref().unwrap();
-        let snippet = crate::patch::redirect::gradle::fallback_snippet(
+        let snippet = crate::patch::redirect::gradle::property_snippet(
             &[crate::gradle::dsl::Dsl::Groovy],
-            &ov.index_url,
             "com.socketfixture",
             "victim",
             "1.10.0",
@@ -13913,15 +13924,27 @@ snapshots:
             GRADLE_UUID,
             false,
         );
-        let mut p = MemoryProject::new();
-        p.insert_text("settings.gradle", "");
-        p.insert_text(
-            "build.gradle",
-            format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+        let property = format!("socketPatchRepo_{}", GRADLE_UUID.replace('-', "_"));
+        let with_url = snippet.replace(
+            &crate::patch::redirect::gradle::grant_url(crate::gradle::dsl::Dsl::Groovy, &property),
+            &format!("url = '{}'", ov.index_url),
         );
-        let (_, done) = gradle_rewrite(&p).await;
-        assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
-        assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        assert!(with_url.contains(&ov.index_url) && !with_url.contains("gradleProperty("));
+        for snippet in [
+            snippet,
+            with_url,
+            format!("repositories {{ maven {{ url '{}' }} }}", ov.index_url),
+        ] {
+            let mut p = MemoryProject::new();
+            p.insert_text("settings.gradle", "");
+            p.insert_text(
+                "build.gradle",
+                format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+            );
+            let (_, done) = gradle_rewrite(&p).await;
+            assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
+            assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        }
     }
 
     /// A pom.xml beside a Gradle build: both must pin the patch.
