@@ -117,7 +117,7 @@ use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::utils::digest::{sha256_hex, sha256_prefixed};
 use crate::utils::python_lock::{
     is_script_lock_name, lock_package_collection, package_artifacts, paired_metadata_rel,
-    pipenv_reads_pylock, script_of_lock, uv_source_location, LockArtifact, UvSource,
+    pipenv_reads_pylock, pnpm, script_of_lock, uv_source_location, LockArtifact, UvSource,
 };
 use crate::utils::requirements::url_sha256_fragment;
 use crate::vendor::lock_inventory::LockIntegrity;
@@ -368,7 +368,7 @@ async fn extract_python_lock(ctx: &DiscoverCtx<'_>, file: &str, out: &mut Discov
     };
     for package in packages.iter() {
         if pep751 {
-            pylock_candidates(ctx, file, package, out, &mut candidates);
+            pylock_candidates(ctx, file, &doc, package, out, &mut candidates);
         } else if let Some(c) = uv_candidate(ctx, file, package, out) {
             candidates.push(c);
         } else if uv_resolves_elsewhere(ctx, package) {
@@ -612,6 +612,7 @@ fn uv_candidate<'t>(
 fn pylock_candidates<'t>(
     ctx: &DiscoverCtx<'_>,
     file: &str,
+    doc: &Table,
     package: &'t Table,
     out: &mut Discovery,
     candidates: &mut Vec<Candidate<'t>>,
@@ -659,6 +660,13 @@ fn pylock_candidates<'t>(
             ),
         );
         return;
+    }
+    if pnpm::is_pnpm(doc) {
+        let name = canonicalize_pypi_name(name.unwrap_or_default());
+        if let Err(reason) = pnpm::wheel(doc, package, &name, version.unwrap_or_default()) {
+            out.diag(DIAG_REF_INVALID, file, format!("{file}: {reason}"));
+            return;
+        }
     }
     if matches!(first, Wired::Hosted(_)) {
         let integrity = agreed_pin(socket.iter().filter_map(|(a, _, _)| a.sha256.clone()));
@@ -1588,8 +1596,34 @@ mod tests {
         }
     }
 
-    /// Hand-written `wheels` lists: all-Socket is a ref; a Socket wheel
-    /// beside a registry wheel is ambiguous and diagnosed.
+    #[tokio::test]
+    async fn pnpm_pylock_requires_a_replayable_wheel_for_vex() {
+        let lock = format!("lock-version = '1.0'\ncreated-by = 'pnpm'\n[[packages]]\nname='click'\nversion='8.1.7'\n\
+            [[packages.wheels]]\nname='{CLICK_WHEEL}'\nurl='{}'\n[packages.wheels.hashes]\nsha256='{SHA}'\n\
+            [tool.pnpm]\nindex='https://pypi.org/simple/'\nrequirements=['click==8.1.7']\n", click_url(UUID_A));
+        let p = Project::new();
+        p.write("pylock.toml", &lock);
+        let out = run(&p).await;
+        assert_refs(&out, &[(CLICK, UUID_A, WiringMode::Hosted)]);
+        assert_eq!(out.refs[0].locked_integrity, sha_pin());
+        for invalid in [
+            lock.replace("lock-version = '1.0'", "lock-version = '2.0'"),
+            lock.replace(
+                "[[packages.wheels]]",
+                "[[packages.wheels]]\npath='local.whl'",
+            ),
+            lock.replace(&format!("name='{CLICK_WHEEL}'"), "name='other.whl'"),
+            lock.replace("[[packages.wheels]]", "[packages.archive]")
+                .replace("packages.wheels.hashes", "packages.archive.hashes"),
+        ] {
+            p.write("pylock.toml", invalid);
+            let out = run(&p).await;
+            assert_refs(&out, &[]);
+            assert_eq!(diag_codes(&out), vec![DIAG_REF_INVALID]);
+        }
+    }
+
+    /// A hand-written list with a registry wheel beside a Socket wheel is ambiguous.
     #[tokio::test]
     async fn pylock_wheel_lists_must_be_all_socket() {
         let a = click_url(UUID_A);

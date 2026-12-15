@@ -51,6 +51,19 @@
     ],
     "live_claims": []
   },
+  "pnpm-hosted/13.0.0-alpha.0": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "file": "pnpm-lock.yaml"
+      }
+    ],
+    "live_claims": []
+  },
   "pnpm-hosted/2.25.7": {
     "refs": [],
     "diagnostics": [],

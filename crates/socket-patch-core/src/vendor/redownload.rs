@@ -437,6 +437,9 @@ pub async fn restore(
             return Err(error.to_string());
         }
     }
+    restore_cargo_uuid_metadata(entry, root)
+        .await
+        .map_err(|e| format!("cannot restore Git metadata for the pnpm crate: {e}"))?;
     restore_npm_uuid_metadata(entry, root)
         .await
         .map_err(|e| format!("cannot restore the vendored dir's git metadata: {e}"))?;
@@ -466,6 +469,23 @@ pub async fn restore(
         super::maven_repo::restore_hub_files(root, entry).await?;
     }
     Ok(warnings)
+}
+
+/// Keep pnpm's vendored Cargo copy visible to git even when the project
+/// ignores .pnpm directories elsewhere.
+pub async fn restore_cargo_uuid_metadata(
+    entry: &VendorEntry,
+    root: &Path,
+) -> std::io::Result<bool> {
+    if entry.ecosystem != "cargo"
+        || super::path::vendor_dir_symlink(root, "cargo", Some(&entry.uuid)).is_some()
+    {
+        return Ok(false);
+    }
+    let Some(dir) = super::path::vendor_uuid_dir_rel("cargo", &entry.uuid) else {
+        return Err(std::io::Error::other("invalid vendored Cargo patch UUID"));
+    };
+    super::cargo::pnpm_metadata(&root.join(dir), &root.join(&entry.artifact.path)).await
 }
 
 /// Rewrite an npm-family entry's `<uuid>/.gitignore` and
@@ -512,8 +532,8 @@ pub async fn restore_gem_uuid_metadata(entry: &VendorEntry, root: &Path) -> std:
     super::gem::restore_uuid_metadata(&root.join(uuid_dir)).await
 }
 
-/// Would git commit an npm-family entry's artifact and its uuid-dir
-/// metadata? Asked after repair rewrote them, since a rule the
+/// Would git commit an npm-family artifact or a pnpm vendored crate
+/// and its uuid-dir metadata? Asked after repair rewrote them, since a rule the
 /// `<uuid>/.gitignore` cannot override (`.socket/`) still drops them from
 /// the next commit. `Err((code, detail))` is the `vendor_artifact_gitignored`
 /// refusal `vendor` gives; `Ok(Some(warning))` means git could not answer.
@@ -523,14 +543,23 @@ pub async fn npm_artifact_commit_check(
 ) -> Result<Option<VendorWarning>, (&'static str, String)> {
     // git cannot answer past a symlinked vendor dir, which `vendor`
     // refuses anyway (`vendor_dir_symlink_unsupported`).
-    if entry.ecosystem != "npm"
-        || super::path::vendor_dir_symlink(root, "npm", Some(&entry.uuid)).is_some()
+    let eco = entry.ecosystem.as_str();
+    if !matches!(eco, "npm" | "cargo")
+        || super::path::vendor_dir_symlink(root, eco, Some(&entry.uuid)).is_some()
     {
         return Ok(None);
     }
-    let Some(uuid_dir) = super::path::vendor_uuid_dir_rel("npm", &entry.uuid) else {
+    let Some(uuid_dir) = super::path::vendor_uuid_dir_rel(eco, &entry.uuid) else {
         return Ok(None);
     };
+    if eco == "cargo"
+        && !entry
+            .artifact
+            .path
+            .starts_with(&format!("{uuid_dir}/.pnpm/"))
+    {
+        return Ok(None);
+    }
     // A directory artifact (vlt) is probed as a directory, so a rule that
     // ignores it whole is seen.
     let artifact = if super::verify::is_vlt_dir_entry(entry)
