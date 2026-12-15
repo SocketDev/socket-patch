@@ -1,0 +1,4 @@
+registries:
+  'https://npm.corp.example/': {prefix: socket}
+  'https://npm.work.example/':
+    prefix: socket-11111111

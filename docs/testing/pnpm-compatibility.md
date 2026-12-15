@@ -1,4 +1,4 @@
-# pnpm hosted compatibility
+# pnpm compatibility
 
 Hosted mode changes the locked artifact URL and integrity while keeping the
 package's name and version. Installing that artifact, verifying its files,
@@ -25,14 +25,14 @@ discovery and tarball endpoints are local test servers.
 | 8.0.0, 8.15.9 | 16.20.2 | 6.0, per-peer package resolutions |
 | 9.0.0, 9.15.9 | 24.11.1 | 9.0, packages/snapshots split |
 | 10.0.0, 10.33.0, 10.34.5 | 24.11.1 | 9.0 |
-| 11.0.0, 11.0.3, 11.27.0, 11.29.0, 12.0.0, 12.4.2, 12.25.1 | 24.11.1 | 9.0, hosted URLs require lockfile trust or the registry route |
+| 11.0.0, 11.0.3, 11.27.0, 11.29.0, 12.0.0, 12.4.2, 12.25.1, 12.29.0 | 24.11.1 | 9.0, plus opt-in 13.0 on 12.25.1 and 12.29.0 |
+| 13.0.0-alpha.0 | 24.11.1 | 13.0 JSON project, optionally preceded by a 9.0 YAML environment document |
 
-This samples each released major from 1 through 12 and important major
-boundaries; it is not an exhaustive test of every historical patch release or
-future release. Pre-lockfile releases cannot use hosted lockfile redirection.
+The matrix samples pnpm 1 through 12 and the first pnpm 13 alpha.
+Pre-lockfile releases cannot use hosted lockfile redirection.
 Vendored mode has a separate compatibility contract in `docs/ecosystems.md`.
 
-The 27 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
+The 29 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
 warm installs, verified VEX, a clean reinstall, a fresh frozen install with a
 dead registry and empty store, an ordinary install, byte-exact rollback,
 lock-only discovery, and rejection of tampered hosted tarballs. pnpm >=6 also
@@ -67,18 +67,93 @@ LF/CRLF, nested peer suffixes, quoted keys and URLs, unrelated versions,
 malformed mappings, and refusal across multiple locks. A CLI regression test
 ensures a hosted URL in one instance cannot confirm a partially patched package.
 
+## Lockfile version 13
+
+The [pnpm 13 alpha release notes](https://github.com/pnpm/pnpm/releases/tag/v13.0.0-alpha.0) describe
+the format change. The file is still named `pnpm-lock.yaml`. The project
+document is JSON with trailing commas. It places overrides and native
+patches under `settings`, importers under `projects`, integrity beside the
+optional `resolution`, and peer variants inside each package. Both the
+project and its optional YAML bootstrap document may contain the same
+release. Tests check that the bootstrap copy keeps its registry bytes.
+The installed store's `lock.yaml` still uses peer-suffixed YAML keys.
+The offline tests also check that a registry `revision` on a v13 package
+or in a v9 resolution prevents a partial rewrite across locks.
+
+The pinned pnpm 13 suite exercises a registry route through a fresh frozen
+install, a lockfile-only install, `add`, `update`, `dedupe`, and rollback.
+It also checks the `trustLockfile` fallback and vendored tarballs. On
+12.25.1 and 12.29.0 it installs both v9 YAML and v13 JSON locks with
+`lockfile.integrityTarget: tar` from an empty store. The 13.0.0-alpha.0
+case runs the same test on its native v13 JSON lock. This setting hashes
+the uncompressed archive, so the CLI verifies the downloaded resource
+before computing the digest pnpm checks. The test compares the rolled-back
+lock with the original byte for byte.
+
+On these versions, a frozen install of pnpm's own tar-integrity lock for a
+vendored transitive dependency can fail with `ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`
+when only `child@version` is overridden. The suite checks that adding
+`parent@version>child` for each exact registry parent works on an empty
+store. The unit tests cover mixed child versions and user overrides that
+would make this unsafe.
+
+The catalog and local-directory case checks the project's original frozen
+install, an offline path refresh in a different checkout, the next frozen
+install, and rollback. The catalog fixtures cover named and default
+catalogs. On pnpm 12 with peer deduplication, overriding a package used
+as an optional peer can reintroduce its original registry copy. The hosted
+planner falls back to editing the resolution and vendored mode refuses
+a move it cannot reproduce.
+
+To regenerate just the v13 registry fixtures, run
+`node scripts/gen-pnpm-registry-override-golden.mjs --v13 /path/to/pnpm-13`.
+The tests compare the rewriter's output with pnpm's own lock for each
+fixture, including peer variants, optional peers, a local directory
+dependency, existing user registries, and separate locks per workspace member.
+When the parent is a local directory, pnpm records an absolute specifier
+for a vendored child. The CLI warns about the refresh needed after a move
+(`vendor_pnpm_directory_absolute_specifier`).
+
+## Cargo and Python
+
+The multi-ecosystem test in `e2e_redirect_pnpm_build` runs on the pinned
+pnpm versions starting at 12.4.2. It uses Python 3.12 and Cargo 1.95 in
+CI. Both are needed alongside Node and pnpm when running that test locally.
+The fixtures fetch public packages from npm, crates.io and PyPI and serve
+patches from local test servers.
+
+Two projects share a store. The agent test applies a Cargo patch and a
+Python patch together while the other project's virtual environment is
+active, builds and runs Rust offline, and imports the patched Python
+module. It checks the second project's original behavior,
+the shared source and checksum file, a reinstall, reapply and rollback.
+The second project then takes a vendored crate and a hosted Python wheel.
+It checks Git visibility under a repository-wide `.pnpm/` ignore rule,
+repairs a missing Git metadata file and a corrupted source file, runs
+both programs after frozen and offline installs, and checks rollback
+against the original manifests and locks. The 12.29.0 and
+13.0.0-alpha.0 cases also install from a standalone `requirements.txt`
+with an environment marker.
+
+On pnpm 13 the test also checks npm agent patches. Both projects share
+one virtual store entry by default. The CLI refuses to write to it.
+A third project uses `virtualStoreType: project` and hardlinks to the same
+content store. Applying and rolling back the patch there leaves the
+other two installs unchanged.
+
 ## The registry route
 
 On pnpm 11.20 and newer, hosted mode can have pnpm verify the patched entries
 instead of trusting the whole lock. When the patch service gives every hosted
 pin a registry address (the directory the patch's tarball is served from) and
 every pnpm pin of the project proves pnpm 11.20 or newer, the scan declares
-one registry per patch under `namedRegistries` in `pnpm-workspace.yaml`
+one registry per patch in `pnpm-workspace.yaml` under `namedRegistries`
+for v9 or as a URL with a `prefix` under `registries` for v13
 (`socket-<first digits of the patch UUID>`), routes each patched release to
 its own under `overrides`, rewrites `pnpm-lock.yaml` to the shape pnpm writes
-for that, and writes no `trustLockfile` (see `docs/ecosystems.md`). The matrix
-above installs through `trustLockfile`: its fixture grants carry no registry
-address.
+for that, and writes no `trustLockfile` (see `docs/ecosystems.md`). The common
+matrix fixture also installs through `trustLockfile` because its grants
+carry no registry address.
 
 ### Why the registry is not only declared
 
@@ -190,7 +265,18 @@ no longer read by pnpm"), `resolutions` is ignored silently, the lock records no
 
 ### The pin rule
 
-A pin proves pnpm 11.20 when the lowest version it admits is 11.20 or higher
+With only v13 locks, a checkout without a pin can use the route. Every
+pnpm that reads that format understands registry prefixes and matches
+build approvals by package ID. Explicit pins still have to pass the version
+check.
+
+[pnpm 11.23](https://github.com/pnpm/pnpm/releases/tag/v11.23.0) added
+URL-keyed registry prefixes. A v9 project that admits pnpm 13 uses a
+prefix if every allowed release supports it. Ranges such as `>=11.20`
+and `^11.21.0 || ^13.0.0` have no common registry declaration syntax
+and use the resolution-only path with `trustLockfile`.
+
+For v9 locks a pin proves pnpm 11.20 when the lowest version it admits is 11.20 or higher
 (`11.28.13`, `^11.20.0`, `>=12`, `12 || 13`); `>=11`, an unreadable range, pins
 that disagree, or no pin leave the project on `trustLockfile`. With no pin at
 all, and a registry address for every hosted pin, the warning adds that
