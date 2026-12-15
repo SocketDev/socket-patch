@@ -82,8 +82,8 @@ pub use self::gem::{
     gem_platform_only_purls_in, gem_resolved_builds_in,
 };
 pub(crate) use self::npm::{
-    npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
-    NpmLockEntry, NpmLockNode, NpmLockSection,
+    npm_install_entries, npm_legacy_entries, npm_lock_entries, npm_lock_legacy_mirror_nodes,
+    npm_package_entries, NpmLockEntry, NpmLockNode, NpmLockSection,
 };
 pub use self::npm_family::npm_bundled_purls_in;
 #[cfg(test)]
@@ -126,6 +126,8 @@ pub enum LockIntegrity {
     /// SRI string (`sha512-<b64>`, possibly multi-hash space-separated) —
     /// npm family; verified against the raw tarball bytes.
     Sri(String),
+    /// pnpm's SHA-512 of the uncompressed tar stream.
+    TarSri(String),
     /// yarn classic `resolved "...#<sha1>"` fragment (40-hex) — verified
     /// against the raw tarball bytes.
     Sha1Hex(String),
@@ -472,8 +474,15 @@ mod architecture_tests {
         "hosted_patch_uuid",
     ];
 
+    // Some readers have test-only imports and helpers before the entry
+    // model. Stop at the test module so those do not hide production code.
+    fn before_tests(src: &str) -> &str {
+        src.split_once("#[cfg(test)]\nmod ")
+            .map_or(src, |(prod, _)| prod)
+    }
+
     fn check(name: &str, src: &str) {
-        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(src);
         let fs_at = prod.find(FILE_SELECTION);
         let view_at = prod.find(REGISTRY_VIEW);
         if let (Some(f), Some(v)) = (fs_at, view_at) {
@@ -483,11 +492,12 @@ mod architecture_tests {
             );
         }
         let model_end = fs_at.or(view_at).unwrap_or(prod.len());
-        // Skip the module docs and imports: the model starts after them.
+        // Imports can pull in I/O and host policy too. Keep those uses
+        // in the registry view.
         let model = &prod[..model_end];
         let model_code: String = model
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//") && !l.starts_with("use "))
+            .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         for needle in IMPURE {
@@ -506,6 +516,45 @@ mod architecture_tests {
                      and list (module docs)"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn a_test_only_import_does_not_hide_io_in_the_entry_model() {
+        check(
+            "example.rs",
+            "#[cfg(test)]\nuse std::path::Path;\nfn read() { std::fs::read(path); }\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn an_imported_filesystem_is_still_io() {
+        check(
+            "example.rs",
+            "use std::fs;\nfn read() { fs::read_to_string(path); }\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `crate::origin::`")]
+    fn imported_origin_policy_is_not_part_of_a_model() {
+        check(
+            "example.rs",
+            "use crate::origin::same_hosted_base;\nfn accepts() { same_hosted_base(a, b); }\n",
+        );
+    }
+
+    #[test]
+    fn named_and_external_test_modules_end_the_production_section() {
+        for module in ["mod reader_tests { async fn read() {} }", "mod cases;"] {
+            let src = format!("{PURE_READER}\nfn parse() {{}}\n#[cfg(test)]\n{module}");
+            assert_eq!(
+                before_tests(&src),
+                format!("{PURE_READER}\nfn parse() {{}}\n")
+            );
+            assert!(pure_reader_violations(&src).is_empty());
         }
     }
 
@@ -566,7 +615,7 @@ mod architecture_tests {
     /// The impure needles used inside `// ── pure reader ──` regions of
     /// `text`'s production part.
     fn pure_reader_violations(text: &str) -> Vec<&'static str> {
-        let prod = text.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(text);
         let mut found = Vec::new();
         let mut rest = prod;
         while let Some(at) = rest.find(PURE_READER) {

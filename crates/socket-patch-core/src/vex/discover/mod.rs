@@ -30,7 +30,7 @@
 //! lockfile supplement, the vendored fetch inventory) read each format
 //! through ONE shared reader that yields EVERY entry, Socket-owned ones
 //! included: the npm-family entry models in `lock_inventory`
-//! (`npm_lock_nodes`, `PnpmLock::packages`, `yarn::classic_entries` /
+//! (`npm_install_entries`, `PnpmLock::packages`, `yarn::classic_entries` /
 //! `berry_entries`, `BunLockb::parse_packages`, `vlt::vlt_lock_model`) and,
 //! for the other formats, the readers the writers own (`cargo_lock` /
 //! `cargo_config`, `go_mod_edit` / `go_sum_edit`, `formats::gem`,

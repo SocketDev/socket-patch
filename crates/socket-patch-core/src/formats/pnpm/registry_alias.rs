@@ -1,4 +1,6 @@
-//! The routed shape of a hosted pin in a lockfileVersion 9 `pnpm-lock.yaml`.
+//! The routed shape of a hosted pin in lockfileVersions 9 and 13.
+//! v13 stores overrides under settings and peer variants under each
+//! package. Its graph edits live in [`super::v13::graph`].
 //!
 //! Hosted mode can route a patched `name@version` through a pnpm named
 //! registry: pnpm-workspace.yaml declares the patch server's registry of
@@ -47,6 +49,7 @@ use super::lines::{
     unquote_value, yaml_key, yaml_value,
 };
 use super::named_registries::{HostedOverride, Owned, ALIAS_KEY_PREFIX, ALIAS_PREFIX};
+use super::v13::graph::{self, Direction, Graph, Move};
 use super::version::override_applies;
 use super::{lock_version_major, strip_pnpm_peer_suffix};
 use crate::utils::line_endings::LineEndings;
@@ -132,6 +135,9 @@ enum Specifier<'a> {
 pub(crate) struct OverrideLock {
     prefix: String,
     lines: Vec<String>,
+    /// v13 keeps references on the package itself. Its graph takes the
+    /// place of the v9 lines, with the same prefix, ownership and EOL.
+    graph: Option<Graph>,
     crlf: bool,
     /// Which registries a key may name are hosted mode's.
     owned: Owned,
@@ -302,10 +308,11 @@ impl OverrideLock {
             Cow::Borrowed(text)
         };
         let (prefix, project) = split_project_document(&lf)?;
-        if lock_version_major(project) != Some(9) {
-            return Err("is not a lockfileVersion 9 lock".to_string());
-        }
-        let lines = split_lines(project);
+        let (lines, graph) = match lock_version_major(project) {
+            Some(9) => (split_lines(project), None),
+            Some(13) => (Vec::new(), Some(Graph::parse(project)?)),
+            _ => return Err("is not a lockfileVersion 9 or 13 lock".to_string()),
+        };
         let [packages, snapshots] = SECTIONS.map(|section| section_bounds(&lines, section));
         if packages.is_some() && snapshots.is_none() {
             return Err("has `packages:` but no `snapshots:`".to_string());
@@ -333,6 +340,7 @@ impl OverrideLock {
         Ok(OverrideLock {
             prefix: prefix.to_string(),
             lines,
+            graph,
             crlf,
             owned: owned.clone(),
             changed: false,
@@ -346,7 +354,11 @@ impl OverrideLock {
         if !self.changed {
             return None;
         }
-        let text = format!("{}{}", self.prefix, self.lines.join("\n"));
+        let project = self
+            .graph
+            .as_ref()
+            .map_or_else(|| self.lines.join("\n"), Graph::render);
+        let text = format!("{}{project}", self.prefix);
         Some(if self.crlf {
             text.replace('\n', "\r\n")
         } else {
@@ -382,8 +394,13 @@ impl OverrideLock {
     /// Every release a `packages:` key routes through a registry of ours:
     /// the hosted pins this lock holds in the routed shape.
     pub(crate) fn aliased(&self) -> Vec<HostedOverride> {
-        self.blocks("packages")
-            .filter_map(|(_, _, key)| {
+        let json_keys = self
+            .graph
+            .iter()
+            .flat_map(|graph| graph.packages().map(|(key, _)| key.as_str()));
+        json_keys
+            .chain(self.blocks("packages").map(|(_, _, key)| key))
+            .filter_map(|key| {
                 let at = key.get(1..)?.find('@')? + 1;
                 let (registry, version) = key[at + 1..].split_once(':')?;
                 self.owned.alias(registry).then(|| HostedOverride {
@@ -415,6 +432,12 @@ impl OverrideLock {
 
     /// The lock's importers, as it keys them (`.`, `packages/a`).
     pub(crate) fn importers(&self) -> Vec<String> {
+        if let Some(graph) = &self.graph {
+            return graph
+                .declarations()
+                .map(|(path, _)| path.to_string())
+                .collect();
+        }
         self.blocks("importers")
             .map(|(_, _, key)| key.to_string())
             .collect()
@@ -422,6 +445,12 @@ impl OverrideLock {
 
     /// The `(key, value)` entries of the lock's `overrides:` section.
     pub(crate) fn overrides(&self) -> Vec<(String, String)> {
+        if let Some(graph) = &self.graph {
+            return graph
+                .overrides()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+        }
         let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
             return Vec::new();
         };
@@ -446,6 +475,38 @@ impl OverrideLock {
     /// caller that keeps earlier edits after an error must use [`Self::pin`].
     pub(crate) fn pin_in_place(&mut self, pin: &AliasPin<'_>) -> Result<Pinned, String> {
         let release = format!("{}@{}", pin.name, pin.version);
+        if let Some(graph) = &mut self.graph {
+            let mut entries = graph.packages().filter_map(|(key, package)| {
+                let (from, suffix) = release_token(key, pin.name, pin.version, &self.owned)?;
+                suffix.is_empty().then_some((key, from, package))
+            });
+            let Some((key, from, package)) = entries.next() else {
+                return Ok(Pinned::Absent);
+            };
+            if entries.next().is_some() {
+                return Err(format!("locks {release} under more than one packages key"));
+            }
+            drop(entries);
+            let to = format!("{}:{}", pin.alias, pin.version);
+            let new = graph::repoint(package, pin.integrity, pin.tarball, None)?;
+            if from == to && *package == new {
+                return Ok(Pinned::InPlace);
+            }
+            let key = key.clone();
+            let from = from.to_string();
+            graph.move_release(
+                &Move {
+                    name: pin.name,
+                    version: pin.version,
+                    from: &from,
+                    to: &to,
+                    direction: Direction::Override,
+                },
+                new,
+            )?;
+            self.changed = true;
+            return Ok(Pinned::Rewritten { from: key });
+        }
         let (header, end, key, from) = {
             let mut entries = self.blocks("packages").filter_map(|(header, end, key)| {
                 let (token, suffix) = release_token(key, pin.name, pin.version, &self.owned)?;
@@ -548,6 +609,26 @@ impl OverrideLock {
     ) -> Result<Self, String> {
         let mut edited = self.clone();
         for pin in pins {
+            if let Some(graph) = &mut edited.graph {
+                let from = pin.value();
+                let key = format!("{}@{from}", pin.name);
+                let entry = graph
+                    .package(&key)
+                    .ok_or_else(|| format!("has no entry for {key}"))?
+                    .clone();
+                graph.move_release(
+                    &Move {
+                        name: &pin.name,
+                        version: &pin.version,
+                        from: &from,
+                        to: &pin.version,
+                        direction: Direction::Restore(specifier),
+                    },
+                    entry,
+                )?;
+                edited.changed = true;
+                continue;
+            }
             edited.retoken(
                 &pin.name,
                 &pin.version,
@@ -662,6 +743,14 @@ impl OverrideLock {
                 };
                 if patched(key) {
                     return Err(format!("holds a patched copy of {release} (`{key}`)"));
+                }
+                // A peer can still have a plain package entry alongside
+                // the routed release. Restoring the alias would overwrite
+                // its key. Refuse the trial copy just as pin_in_place does.
+                if SECTIONS[section] == "packages" && token == to && suffix.is_empty() {
+                    return Err(format!(
+                        "locks {release} under more than one `packages:` key"
+                    ));
                 }
                 if token == from {
                     self.rekey(section, header, &format!("{name}@{to}{suffix}"));
@@ -823,6 +912,59 @@ impl OverrideLock {
         Ok(())
     }
 
+    /// After routing, a specifier still admitting the patched release would
+    /// make pnpm resolve another dependency through the workspace override.
+    /// This includes member locks that never held the patched version.
+    pub(crate) fn check_override_ranges(&self, wanted: &[HostedOverride]) -> Result<(), String> {
+        let mut versions = BTreeMap::<&str, Vec<&str>>::new();
+        for route in wanted {
+            versions
+                .entry(&route.name)
+                .or_default()
+                .push(&route.version);
+        }
+        let check = |project: &str, name: &str, spec: &str| -> Result<(), String> {
+            if let Some(version) = versions
+                .get(name)
+                .into_iter()
+                .flatten()
+                .find(|version| override_applies(spec, version) != Some(false))
+            {
+                return Err(format!(
+                    "would override {name}@{version} for project {project} with specifier {spec} locked to another version"
+                ));
+            }
+            Ok(())
+        };
+        if let Some(graph) = &self.graph {
+            for (project, importer) in graph.declarations() {
+                for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+                    if let Some(deps) = importer[group].as_object() {
+                        for (name, dep) in deps {
+                            if let Some(spec) = dep.as_str().or_else(|| dep["specifier"].as_str()) {
+                                check(project, name, spec)?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (header, end, project) in self.blocks("importers") {
+                let mut name = None;
+                for line in &self.lines[header + 1..end] {
+                    if let Some((key, _, "")) = parse_key_line(line, 6) {
+                        name = Some(key);
+                    } else if let (Some(name), Some(("specifier", _, spec))) =
+                        (name, parse_key_line(line, 8))
+                    {
+                        check(project, name, unquote_value(spec))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Make the `overrides:` section hold exactly `wanted` among the
     /// overrides of ours: entries of ours that are not wanted go, one
     /// spelled otherwise (another registry of ours) is rewritten in place,
@@ -832,6 +974,28 @@ impl OverrideLock {
     pub(crate) fn set_overrides(&mut self, wanted: &[HostedOverride]) {
         let wanted: BTreeMap<String, String> =
             wanted.iter().map(|o| (o.key(), o.value())).collect();
+        if let Some(graph) = &mut self.graph {
+            let mut remaining = wanted;
+            let mut next = Vec::new();
+            for (key, value) in graph.overrides() {
+                if self.owned.route(key, value).is_some() {
+                    if let Some(new) = remaining.remove(key) {
+                        next.push((key.to_owned(), new));
+                    }
+                } else {
+                    next.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            next.extend(remaining);
+            if graph
+                .overrides()
+                .ne(next.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            {
+                graph.set_overrides(next);
+                self.changed = true;
+            }
+            return;
+        }
         let entry = |key: &str, value: &str| format!("  {}: {}", yaml_key(key), yaml_value(value));
         let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
             if wanted.is_empty() {
@@ -904,6 +1068,15 @@ impl OverrideLock {
 
     /// Drop overrides of ours whose `name@version` no lock routes.
     pub(crate) fn prune_overrides(&mut self, keep: &BTreeSet<String>) {
+        if self.graph.is_some() {
+            let mut kept = self.routed_overrides();
+            let initial = kept.len();
+            kept.retain(|pin| keep.contains(&pin.key()));
+            if kept.len() != initial {
+                self.set_overrides(&kept);
+            }
+            return;
+        }
         let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
             return;
         };
@@ -1439,6 +1612,24 @@ mod tests {
     /// upstream registry's remark, which a routed entry does not carry and
     /// an unpinned one therefore lacks.
     fn trust_shape(lock: &str, patches: &[Patch], deprecated: bool) -> String {
+        if super::super::v13::is_json(lock) {
+            // The fixtures start with an implicit registry resolution.
+            let mut result = lock.to_string();
+            for patch in patches {
+                let key = format!(
+                    "\"{}@{}\": {{\n\t\t\t\"integrity\": ",
+                    patch.name, patch.version
+                );
+                if let Some(at) = result.find(&key) {
+                    let end = at + result[at..].find("\n\t\t\t\"integrity\": ").unwrap();
+                    let line_end = end + 1 + result[end + 1..].find('\n').unwrap();
+                    result.replace_range(end..line_end, &format!(
+                        "\n\t\t\t\"resolution\": {{\"tarball\": \"{}\"}},\n\t\t\t\"integrity\": \"{}\",",
+                        patch.artifact_url, patch.sha512));
+                }
+            }
+            return result;
+        }
         let mut lines: Vec<String> = lock.split('\n').map(str::to_string).collect();
         for patch in patches {
             let key = format!("{}@{}", patch.name, patch.version);
@@ -1545,8 +1736,12 @@ mod tests {
                 let owned = fixtures::owned(&case);
                 let mut lock = OverrideLock::parse(&expected, &owned).unwrap();
                 let held = lock.aliased().len();
+                // A local directory can also supply a declaration. Track
+                // which locks needed a manifest on the successful path.
+                let needed_manifest = std::cell::Cell::new(false);
                 let moved = lock
                     .unpin(&|_| true, &|importer, name| {
+                        needed_manifest.set(true);
                         fixtures::manifest_specifier(&case, &rel, importer, name)
                     })
                     .unwrap_or_else(|why| panic!("{case} {rel}: {why}"));
@@ -1560,9 +1755,7 @@ mod tests {
                 );
                 // An importer whose manifest cannot say what it asked for
                 // refuses, and the lock is left as it was.
-                let direct = expected
-                    .lines()
-                    .any(|line| line.starts_with("        specifier: socket"));
+                let direct = needed_manifest.get();
                 let mut lock = OverrideLock::parse(&expected, &owned).unwrap();
                 assert_eq!(
                     lock.unpin(&|_| true, &|_, _| None).is_err(),
@@ -1574,6 +1767,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unpin_preserves_the_lock_when_the_plain_package_key_already_exists() {
+        let case = "peers-both";
+        let text = fixtures::read(case, "expected/pnpm-lock.yaml")
+            .unwrap()
+            .replacen(
+                "packages:\n",
+                "packages:\n  host@1.0.0:\n    resolution: {integrity: sha512-AAAA}\n",
+                1,
+            );
+        let mut lock = OverrideLock::parse(&text, &fixtures::owned(case)).unwrap();
+        let before = lock.aliased();
+        let error = lock
+            .unpin(&|pin| pin.name == "host", &|_, _| Some("1.0.0".to_string()))
+            .unwrap_err();
+        assert!(error.contains("host@1.0.0"), "{error}");
+        lock.finish().unwrap();
+        assert_eq!(lock.aliased(), before);
+        assert_eq!(lock.render(), None);
     }
 
     #[test]
@@ -2016,7 +2230,7 @@ mod tests {
         ));
 
         for (text, why) in [
-            ("lockfileVersion: '6.0'\n", "not a lockfileVersion 9 lock"),
+            ("lockfileVersion: '6.0'\n", "not a lockfileVersion 9 or 13 lock"),
             (
                 "lockfileVersion: '9.0'\r\n\nimporters:\n",
                 "mixes CRLF and LF",

@@ -19,16 +19,6 @@ pub(crate) enum BlockSource {
 }
 
 impl BlockSource {
-    fn of(word: &str) -> Option<Self> {
-        match word {
-            "source" => Some(BlockSource::Source),
-            "git" => Some(BlockSource::Git),
-            "github" => Some(BlockSource::Github),
-            "path" => Some(BlockSource::Path),
-            _ => None,
-        }
-    }
-
     /// The call's name, as the Gemfile spells it.
     pub(crate) fn word(self) -> &'static str {
         match self {
@@ -40,6 +30,27 @@ impl BlockSource {
     }
 }
 
+/// A Bundler DSL block whose body is evaluated when the Gemfile is read.
+/// Only source-selecting blocks change the registry of their children.
+#[derive(Clone, Copy)]
+enum BlockCall {
+    Source(BlockSource),
+    Group,
+}
+
+impl BlockCall {
+    fn of(word: &str) -> Option<Self> {
+        match word {
+            "source" => Some(Self::Source(BlockSource::Source)),
+            "git" => Some(Self::Source(BlockSource::Git)),
+            "github" => Some(Self::Source(BlockSource::Github)),
+            "path" => Some(Self::Source(BlockSource::Path)),
+            "group" => Some(Self::Group),
+            _ => None,
+        }
+    }
+}
+
 /// A Ruby construct still open at some point of the manifest.
 pub(crate) struct Frame {
     /// The source-selecting call this block belongs to (`source … do`,
@@ -47,6 +58,8 @@ pub(crate) struct Frame {
     /// anything else Ruby closes with `end` or `}`: `group … do`, `if`,
     /// `case`, `def`, a hash, ….
     pub(crate) source: Option<BlockSource>,
+    /// A Bundler group affects membership, not declaration evaluation.
+    pub(crate) group: bool,
     /// Byte offset of the start of the line its statement began on.
     pub(crate) line: usize,
     /// Byte offset of the start of the line holding its opener (the `do`,
@@ -82,13 +95,13 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
     let mut depth = 0usize;
     // Each open `{`: a hash (counted in `depth`) or a block (a frame).
     let mut braces: Vec<bool> = Vec::new();
-    // A `source` call whose block has not opened yet: the number of brace
+    // A source or group call whose block has not opened yet: the number of brace
     // blocks open around it (a `}` closing one of them ends the call, and
     // only a `do` or `{` at that level is its block), and which call.
-    let mut source_pending: Option<(usize, BlockSource)> = None;
-    // The `source(` call's argument list: (it is open, it has closed or
+    let mut pending_call: Option<(usize, BlockCall)> = None;
+    // The call's argument list: (it is open, it has closed or
     // there is none).
-    let mut source_call = (false, true);
+    let mut call_args = (false, true);
     let mut statement_line = 0;
     let mut start = 0;
     for raw in text[..at].split_inclusive('\n') {
@@ -120,25 +133,24 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
         // block opener: elsewhere a bracket the masker missed (one in an
         // interpolation) must not swallow the rest of the file.
         let continues =
-            literal.is_some() || !carried.is_empty() || (depth > 0 && source_pending.is_some());
+            literal.is_some() || !carried.is_empty() || (depth > 0 && pending_call.is_some());
         let masked = masked_ruby_code(line, &mut literal, &mut locals);
         heredocs.extend(heredoc_openers(line, &masked, &locals, &text[start..]));
         let masked = masked.trim();
         if !continues {
             depth = 0;
             statement_line = line_start;
-            source_pending = None;
-            source_call = (false, true);
+            pending_call = None;
+            call_args = (false, true);
         }
         for (n, statement) in masked.split(';').enumerate() {
             let lead = if n == 0 { carried.as_str() } else { "" };
             // A top-level `;` starts a new statement, unless it sits in a
             // brace block of the `source` call's own arguments.
-            if n > 0 && depth == 0 && source_pending.is_none_or(|(level, _)| braces.len() <= level)
-            {
+            if n > 0 && depth == 0 && pending_call.is_none_or(|(level, _)| braces.len() <= level) {
                 statement_line = line_start;
-                source_pending = None;
-                source_call = (false, true);
+                pending_call = None;
+                call_args = (false, true);
             }
             // A `while`/`until`/`for` takes its optional `do` as part of
             // the loop, not as a block of its own.
@@ -146,39 +158,39 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
             // The word after `def` is the method's name (`def begin`).
             let mut method_name = false;
             // The last token closed the `source(…)` argument list.
-            let mut after_source_call = false;
+            let mut after_call = false;
             for (word, start, end) in ruby_tokens(statement) {
-                let closed_source_call = std::mem::take(&mut after_source_call);
+                let closed_call = std::mem::take(&mut after_call);
                 if is_ident_byte(word.as_bytes()[0]) && std::mem::take(&mut method_name) {
                     continue;
                 }
                 let expression = || starts_expression(&format!("{lead} {}", &statement[..start]));
-                let (opens, source) = match word {
+                let (opens, call) = match word {
                     // One in a brace block of an outer call's arguments
                     // does not replace that call.
-                    "source" | "git" | "github" | "path"
-                        if depth == 0 && source_pending.is_none() && expression() =>
+                    "source" | "git" | "github" | "path" | "group"
+                        if depth == 0 && pending_call.is_none() && expression() =>
                     {
                         if let (Some(parenthesized), Some(call)) =
-                            (source_call_args(&statement[end..]), BlockSource::of(word))
+                            (source_call_args(&statement[end..]), BlockCall::of(word))
                         {
-                            source_pending = Some((braces.len(), call));
-                            source_call = (false, !parenthesized);
+                            pending_call = Some((braces.len(), call));
+                            call_args = (false, !parenthesized);
                         }
                         (false, None)
                     }
                     "(" | "[" => {
-                        if depth == 0 && !source_call.1 {
-                            source_call.0 = true;
+                        if depth == 0 && !call_args.1 {
+                            call_args.0 = true;
                         }
                         depth += 1;
                         (false, None)
                     }
                     ")" | "]" => {
                         depth = depth.saturating_sub(1);
-                        if depth == 0 && std::mem::take(&mut source_call.0) {
-                            source_call.1 = true;
-                            after_source_call = true;
+                        if depth == 0 && std::mem::take(&mut call_args.0) {
+                            call_args.1 = true;
+                            after_call = true;
                         }
                         (false, None)
                     }
@@ -192,8 +204,8 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
                     // the one right after `source(…)` is the source's.
                     "{" => {
                         braces.push(false);
-                        let source = closed_source_call
-                            .then(|| take_source(&mut source_pending, braces.len() - 1))
+                        let source = closed_call
+                            .then(|| take_call(&mut pending_call, braces.len() - 1))
                             .flatten();
                         (true, source)
                     }
@@ -203,8 +215,8 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
                             Some(false) => {
                                 open.pop();
                                 // A `source` call inside the block ends with it.
-                                if source_pending.is_some_and(|(level, _)| braces.len() < level) {
-                                    source_pending = None;
+                                if pending_call.is_some_and(|(level, _)| braces.len() < level) {
+                                    pending_call = None;
                                 }
                             }
                             None => {}
@@ -214,7 +226,7 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
                     "do" => {
                         let opens = !std::mem::take(&mut loop_do);
                         let source = (opens && depth == 0)
-                            .then(|| take_source(&mut source_pending, braces.len()))
+                            .then(|| take_call(&mut pending_call, braces.len()))
                             .flatten();
                         (opens, source)
                     }
@@ -241,7 +253,11 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
                 };
                 if opens {
                     open.push(Frame {
-                        source,
+                        source: match call {
+                            Some(BlockCall::Source(kind)) => Some(kind),
+                            _ => None,
+                        },
+                        group: matches!(call, Some(BlockCall::Group)),
                         line: statement_line,
                         opener: line_start,
                     });
@@ -264,9 +280,9 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
     open
 }
 
-/// The pending `source` call (see [`block_stack`]) when it sits at brace
+/// The pending DSL call (see [`block_stack`]) when it sits at brace
 /// level `level`, in which case the block opening there is its block.
-fn take_source(pending: &mut Option<(usize, BlockSource)>, level: usize) -> Option<BlockSource> {
+fn take_call(pending: &mut Option<(usize, BlockCall)>, level: usize) -> Option<BlockCall> {
     pending.take_if(|(l, _)| *l == level).map(|(_, call)| call)
 }
 
@@ -763,6 +779,12 @@ fn heredoc_openers(line: &str, masked: &str, locals: &Locals, below: &str) -> Ve
 /// data section and a leading BOM are spaces. Line breaks stay, so a byte
 /// offset or a line of the result is the same offset or line of `text`.
 pub(crate) fn masked_source(text: &str) -> String {
+    masked_source_with_tail(text).0
+}
+
+/// Also report whether a line appended at EOF would be inside a literal,
+/// a block comment, a heredoc or the data section instead of Ruby code.
+pub(super) fn masked_source_with_tail(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut block_comment = false;
     let mut data_section = false;
@@ -827,7 +849,8 @@ pub(crate) fn masked_source(text: &str) -> String {
         out.extend(std::iter::repeat_n(' ', line.len() - bom - masked.len()));
         out.push_str(ending);
     }
-    out
+    let non_code_tail = data_section || block_comment || literal.is_some() || !heredocs.is_empty();
+    (out, non_code_tail)
 }
 
 #[cfg(test)]

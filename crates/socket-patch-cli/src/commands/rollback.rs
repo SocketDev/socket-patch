@@ -2286,7 +2286,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                         && (!ledgers.matching(t).is_empty()
                             || redirect_records
                                 .iter()
-                                .any(|(purl, uuid)| t.matches_patch(purl, uuid)))
+                                .any(|(purl, uuid)| t.matches_hosted_pin(purl, uuid)))
                 });
             match named {
                 Some(t) => identifiers.push(t),

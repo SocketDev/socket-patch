@@ -522,7 +522,10 @@ impl VendoredBackend<'_> {
                         vendor::redownload::restore_npm_uuid_metadata(&entry, &common.cwd).await?;
                     let gem =
                         vendor::redownload::restore_gem_uuid_metadata(&entry, &common.cwd).await?;
-                    Ok::<bool, std::io::Error>(npm || gem)
+                    let cargo =
+                        vendor::redownload::restore_cargo_uuid_metadata(&entry, &common.cwd)
+                            .await?;
+                    Ok::<_, std::io::Error>(npm || gem || cargo)
                 };
                 let written = match metadata.await {
                     Ok(written) => written,
@@ -532,7 +535,7 @@ impl VendoredBackend<'_> {
                             common.json,
                             purl,
                             "vendor_artifact_unrepairable",
-                            format!("cannot restore the vendored dir's git metadata: {e}"),
+                            format!("cannot restore the vendored directory's metadata: {e}"),
                         );
                         continue;
                     }
