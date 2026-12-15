@@ -240,6 +240,13 @@ fn report_refreshed_gems(
             println!("{line}");
         }
     }
+    out.warnings.extend(
+        report
+            .warnings
+            .iter()
+            .filter(|(code, _)| *code == GEM_STALE_CACHE)
+            .map(|(code, detail)| (code.to_string(), detail.clone())),
+    );
     if let Some(summary) = &report.summary {
         out.warnings.push((
             Direction::Upstream.stale_code().to_string(),
@@ -392,6 +399,21 @@ pub(crate) async fn run_hosted_leg(
                     "redirect_bun_patched_dependency_dropped".to_string(),
                     bun_lock::dropped_patch_detail(key),
                 ));
+            }
+        }
+        // Another lock resolved from the restored Gemfile (a dual boot's
+        // `Gemfile.next.lock`) is not written: name each one that still
+        // holds a patch source this restore took out (#2715).
+        {
+            use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+            let gem_uuids: Vec<&str> = pins
+                .iter()
+                .filter(|pin| pin.purl.starts_with("pkg:gem/"))
+                .filter(|pin| outcome.restored().any(|done| done.purl == pin.purl))
+                .map(|pin| pin.uuid.as_str())
+                .collect();
+            for detail in details(&common.cwd, &gem_uuids, Step::Unwired).await {
+                out.warnings.push((HOSTED_CODE.to_string(), detail));
             }
         }
         // pip, PDM, uv and Pipenv keep a same-version install through a

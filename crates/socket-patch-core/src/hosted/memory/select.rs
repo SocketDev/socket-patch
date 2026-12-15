@@ -2,8 +2,8 @@
 //! per root, the same root-relative candidate set the disk hosted flow
 //! reads (`REDIRECT_CANDIDATE_FILES`, Python lock / script pairs, Cargo
 //! member manifests, Rush locks, pnpm workspace members' own locks, the
-//! install-policy configs, the uv settings beside and above a uv or PEP 751
-//! lock, Bundler's app config, the
+//! install-policy configs, the uv settings beside and above a Python lock
+//! or requirements file, Bundler's app config, the
 //! Plug'n'Play markers, the files of a Bazel workspace beside a pnpm lock and the
 //! vendored ledger), plus one
 //! presence-only Maven / NuGet marker per ecosystem so a repo holding only
@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::constants::npm_family::{
     BUN_LOCKB, PNP_MARKERS, RUSH_COMMON_LOCK_REL, RUSH_SUBSPACES_DIR,
 };
+use crate::formats::governing_locks::PYPI_REQUIREMENTS;
 use crate::patch::redirect::npmrc::NPMRC_REL;
 use crate::utils::python_lock::is_python_lock_name;
 
@@ -169,12 +170,11 @@ fn is_rush_subspace_file(rel: &str, basename: &str) -> bool {
 /// What `rel` (relative to a root whose files are `root_files`) is needed
 /// for. `user_patches` says whether npm is selected, so the files only the
 /// npm user-patch walk reads ([`user_patch_need`]) are fetched at all, and
-/// `gems` whether gem is, for the files only the gem rewriter is handed,
-/// and `pypi` whether PyPI is, for the uv settings.
+/// `gems` whether gem is, for the files only the gem rewriter is handed.
 fn classify(
     rel: &str,
     root_files: &BTreeSet<&str>,
-    (user_patches, gems, pypi): (bool, bool, bool),
+    (user_patches, gems): (bool, bool),
 ) -> Option<Need> {
     if rel == BUN_LOCKB {
         return Some(Need::Binary);
@@ -187,9 +187,6 @@ fn classify(
     }
     if gems && rel == BUNDLE_CONFIG_REL && GEM_MANIFEST_FILES.iter().any(|f| root_files.contains(f))
     {
-        return Some(Need::Text);
-    }
-    if pypi && rel == crate::utils::python_script::UV_TOML && has_uv_lock(root_files) {
         return Some(Need::Text);
     }
     // Beside a gem lock, the files of a Bazel workspace at this root: they
@@ -386,6 +383,82 @@ fn selection_policy(
         })
 }
 
+/// A tree listing cannot follow `-r` directives before it has the file
+/// contents. Include common requirements layouts without fetching unrelated
+/// text files across the checkout. The policy reader follows actual includes
+/// only. It still reports any file the host did not supply.
+fn requirements_candidate(rel: &str) -> bool {
+    let Some((stem, extension)) = rel.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(extension, "txt" | "in") {
+        return false;
+    }
+    if let Some((dir, file)) = rel.split_once('/') {
+        return matches!(dir, "requirements" | "requirements.d")
+            && file.matches('/').count() <= 1
+            && !rel
+                .split('/')
+                .any(|part| EXCLUDED_ROOT_SEGMENTS.contains(&part));
+    }
+    // A root-level .in may be a build template (Makefile.in, MANIFEST.in).
+    stem.starts_with("requirements-")
+        || stem.starts_with("requirements_")
+        || stem.ends_with("_requirements")
+        || stem.starts_with("requirements.")
+        || stem.ends_with("-requirements")
+        || matches!(
+            stem,
+            "requirements"
+                | "flags"
+                | "constraints"
+                | "base"
+                | "common"
+                | "dev"
+                | "development"
+                | "prod"
+                | "production"
+                | "test"
+                | "testing"
+        )
+}
+
+/// Keep speculative includes separate from known manifests. A large fixture
+/// or generated requirements tree must not use up the whole scan budget.
+/// Size is optional in the listing. Reserve an equal share for unknown sizes.
+/// Use one budget across all roots, in path order, independent of tree order.
+fn select_possible_includes(
+    entries: &[TreeEntryInput],
+    mut candidates: BTreeMap<String, u64>,
+    needs: &mut BTreeMap<String, Need>,
+) {
+    const MAX_FILES: usize = 64;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    if candidates.is_empty() {
+        return;
+    }
+    for entry in entries {
+        if let Some(size) = candidates.get_mut(&entry.path) {
+            *size = entry.size.unwrap_or(MAX_BYTES / MAX_FILES as u64);
+        }
+    }
+    let mut remaining = MAX_BYTES;
+    let mut count = 0;
+    for (path, size) in candidates {
+        if count == MAX_FILES {
+            break;
+        }
+        if size > remaining {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = needs.entry(path) {
+            slot.insert(Need::Text);
+            remaining -= size;
+            count += 1;
+        }
+    }
+}
+
 /// `selectHostedScanPaths`: roots (detected, or `options.projectRoots`)
 /// that the repo's socket.yml path policy admits, plus the files to stream
 /// for them. Only `blob` entries are files; mode `120000` is a symbolic link
@@ -530,11 +603,25 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     };
     // The same for the files of a Bazel workspace, which only the gem
     // rewriter is handed.
-    let wanted = (selected("npm"), selected("gem"), selected("pypi"));
+    let wanted = (selected("npm"), selected("gem"));
+    let pypi = selected("pypi");
     let mut needs: BTreeMap<String, Need> = BTreeMap::new();
+    let mut includes = BTreeMap::new();
     for (root, files) in &per_root {
+        // A symlink is reported without content, so it cannot read includes.
+        let requirements = pypi
+            && files.contains(PYPI_REQUIREMENTS)
+            && blobs.get(&join_root(root, PYPI_REQUIREMENTS)) == Some(&false);
         for rel in files {
             let Some(need) = classify(rel, files, wanted) else {
+                if requirements && requirements_candidate(rel) {
+                    let path = join_root(root, rel);
+                    if blobs.get(&path) == Some(&true) {
+                        needs.entry(path).or_insert(Need::Present);
+                    } else {
+                        includes.insert(path, 0);
+                    }
+                }
                 continue;
             };
             let full = join_root(root, rel);
@@ -552,11 +639,11 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
                 }
             }
         }
-        // uv applies the settings file above a project that holds none
-        // (#1545). Which file holds settings is only known from content,
-        // so a nested root fetches every candidate above it.
-        if wanted.2 && has_uv_lock(files) {
-            for dir in strict_ancestors(root) {
+        // A requirements-only project can use `uv pip` too. Apply the
+        // same test to the project's own settings and its ancestors.
+        // Only the file contents tell us which directory governs (#1545).
+        if pypi && (requirements || has_uv_lock(files)) {
+            for dir in std::iter::once(*root).chain(strict_ancestors(root)) {
                 for name in UV_SETTINGS_NAMES {
                     let path = join_root(dir, name);
                     if blobs.contains_key(&path) {
@@ -616,6 +703,8 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
         }
     }
 
+    select_possible_includes(entries, includes, &mut needs);
+
     // The session reads the same policy text again.
     for name in &policy_paths {
         needs.entry(name.clone()).or_insert(Need::Text);
@@ -664,7 +753,7 @@ pub fn candidate_files() -> Vec<String> {
         "*.py (beside *.py.lock)",
         "pylock.toml",
         "pylock.*.toml",
-        "uv.toml (beside a uv or PEP 751 lock, and above one with pyproject.toml)",
+        crate::utils::python_script::UV_TOML,
         ".bundle/config (beside a gem manifest or lock)",
         "pnpm-lock.*.yaml (presence only)",
         "MODULE.bazel, **/*.MODULE.bazel and WORKSPACE files (beside pnpm-lock.yaml or \
@@ -687,6 +776,247 @@ mod tests {
             mode: "100644".into(),
             kind: "blob".into(),
             size: Some(10),
+        }
+    }
+
+    #[test]
+    fn selects_requirements_includes_only_for_requirements_projects() {
+        let mut entries = vec![
+            blob("app/requirements.txt"),
+            blob("app/uv.toml"),
+            blob("app/requirements/base.in"),
+            blob("app/requirements/dev/python.txt"),
+            blob("app/base.txt"),
+            blob("app/requirements-dev.txt"),
+            blob("app/flags.in"),
+            blob("app/docs/index.txt"),
+            blob("app/notes.txt"),
+            blob("app/requirements/test.json"),
+            blob("lib/flags.in"),
+            blob("lib/uv.lock"),
+        ];
+        let mut link = blob("app/requirements/link.txt");
+        link.mode = "120000".into();
+        entries.push(link);
+        let options = SelectOptions {
+            project_roots: Some(vec!["app".into(), "lib".into()]),
+            ..Default::default()
+        };
+        let selected = select_paths(&entries, &options);
+        let paths: Vec<_> = selected.fetch_text.iter().map(String::as_str).collect();
+        for wanted in [
+            "app/requirements/base.in",
+            "app/requirements/dev/python.txt",
+            "app/base.txt",
+            "app/requirements-dev.txt",
+            "app/flags.in",
+        ] {
+            assert!(paths.contains(&wanted), "{wanted} missing from {paths:?}");
+        }
+        for unwanted in [
+            "app/docs/index.txt",
+            "app/notes.txt",
+            "app/requirements/test.json",
+            "lib/flags.in",
+            "app/requirements/link.txt",
+        ] {
+            assert!(!paths.contains(&unwanted), "{unwanted} in {paths:?}");
+        }
+        let selected = select_paths(
+            &entries,
+            &SelectOptions {
+                ecosystems: Some(vec!["npm".into()]),
+                ..options
+            },
+        );
+        assert!(!selected.fetch_text.iter().any(|s| s.ends_with("base.in")));
+    }
+
+    #[test]
+    fn requirements_candidates_preserve_underscore_names_and_skip_oversize_or_deep_files() {
+        let mut entries = [
+            "requirements.txt",
+            "requirements_base.txt",
+            "dev_requirements.in",
+            "requirements/dev/nested/fixture.txt",
+            "test.txt",
+            "requirements/large.in",
+        ]
+        .map(blob);
+        entries[4].size = Some(25 * 1024 * 1024);
+        entries[5].size = Some(u64::MAX);
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(
+            selected.fetch_text,
+            [
+                "dev_requirements.in",
+                "requirements.txt",
+                "requirements_base.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn requirements_candidates_have_a_shared_budget_independent_of_listing_order() {
+        let mut entries = vec![
+            blob("app/requirements.txt"),
+            blob("lib/requirements.txt"),
+            blob("lib/uv.toml"),
+        ];
+        for root in ["app", "lib"] {
+            for i in 0..100 {
+                entries.push(blob(&format!("{root}/requirements/{i}.txt")));
+            }
+        }
+        let select =
+            |files: &[TreeEntryInput]| select_paths(files, &SelectOptions::default()).fetch_text;
+        let selected = select(&entries);
+        assert_eq!(selected.len(), 64 + 3);
+        entries.reverse();
+        assert_eq!(select(&entries), selected);
+        for entry in &mut entries {
+            if entry.path.contains("/requirements/") {
+                entry.size = Some(1024 * 1024);
+            }
+        }
+        let limited = select(&entries);
+        assert_eq!(limited.len(), 8 + 3);
+        for wanted in [
+            "app/requirements.txt",
+            "lib/requirements.txt",
+            "lib/uv.toml",
+        ] {
+            assert!(limited.iter().any(|path| path == wanted));
+        }
+    }
+
+    #[test]
+    fn requirements_includes_skip_unrelated_input_files() {
+        let entries = [
+            "requirements.txt",
+            "requirements.in",
+            "dev-requirements.in",
+            "requirements.test.in",
+            "flags.in",
+            "constraints.in",
+            "constraints.txt",
+            "requirements.d/extra.in",
+            "MANIFEST.in",
+            "Makefile.in",
+            "configure.in",
+            "input-23.in",
+        ]
+        .map(blob);
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(
+            selected.fetch_text,
+            [
+                "constraints.in",
+                "constraints.txt",
+                "dev-requirements.in",
+                "flags.in",
+                "requirements.d/extra.in",
+                "requirements.in",
+                "requirements.test.in",
+                "requirements.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_requirements_select_ancestor_settings_without_a_lock() {
+        let mut entries = [
+            "uv.toml",
+            "apps/pyproject.toml",
+            "apps/svc/requirements.txt",
+            "other/uv.toml",
+        ]
+        .map(blob);
+        let options = SelectOptions {
+            project_roots: Some(vec!["apps/svc".into()]),
+            ..Default::default()
+        };
+        let selected = select_paths(&entries, &options);
+        assert_eq!(
+            selected.fetch_text,
+            [
+                "apps/pyproject.toml",
+                "apps/svc/requirements.txt",
+                "uv.toml"
+            ]
+        );
+
+        entries[0].mode = "120000".into();
+        let selected = select_paths(&entries, &options);
+        assert_eq!(selected.symlinks, ["uv.toml"]);
+        assert_eq!(
+            selected.fetch_text,
+            ["apps/pyproject.toml", "apps/svc/requirements.txt"]
+        );
+
+        entries[2].mode = "120000".into();
+        let selected = select_paths(&entries, &options);
+        assert_eq!(selected.symlinks, ["apps/svc/requirements.txt"]);
+        assert!(selected.fetch_text.is_empty());
+    }
+
+    #[test]
+    fn a_mixed_root_skips_uv_settings_without_pypi() {
+        let entries = [
+            "uv.toml",
+            "app/package-lock.json",
+            "app/uv.lock",
+            "app/requirements.txt",
+            "app/uv.toml",
+        ]
+        .map(blob);
+        let options = SelectOptions {
+            project_roots: Some(vec!["app".into()]),
+            ecosystems: Some(vec!["npm".into()]),
+            ..Default::default()
+        };
+        let selected = select_paths(&entries, &options);
+        assert!(!selected.fetch_text.iter().any(|p| p.ends_with("uv.toml")));
+    }
+
+    #[test]
+    fn symlinked_requirements_do_not_request_includes_or_settings() {
+        let mut link = blob("app/requirements.txt");
+        link.mode = "120000".into();
+        let mut entries = vec![
+            link,
+            blob("app/uv.toml"),
+            blob("app/flags.in"),
+            blob("app/requirements/base.txt"),
+        ];
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(selected.symlinks, ["app/requirements.txt"]);
+        assert!(selected.fetch_text.is_empty(), "{:?}", selected.fetch_text);
+
+        entries.push(blob("app/uv.lock"));
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(selected.fetch_text, ["app/uv.lock", "app/uv.toml"]);
+    }
+
+    #[test]
+    fn selects_uv_settings_for_all_python_installer_inputs() {
+        assert!(candidate_files().contains(&"uv.toml".into()));
+        for name in [
+            "requirements.txt",
+            "uv.lock",
+            "job.py.lock",
+            "pylock.toml",
+            "pylock.dev.toml",
+        ] {
+            let options = SelectOptions {
+                project_roots: Some(vec![String::new()]),
+                ..Default::default()
+            };
+            let selected = select_paths(&[blob(name), blob("uv.toml")], &options);
+            assert!(
+                selected.fetch_text.iter().any(|rel| rel == "uv.toml"),
+                "{name}"
+            );
         }
     }
 

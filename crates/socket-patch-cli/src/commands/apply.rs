@@ -1396,34 +1396,44 @@ pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>
     }
 }
 
-/// Of the manifest's records for one gem version (`variants`), the one
-/// written for the copy at `pkg_path` itself: the record whose `platform`
-/// qualifier names the platform of that (platform gem) copy, when it
-/// matches what is installed there or the copy holds an earlier patch of
-/// its platform's record ([`variant_is_installed`]), or under `--force`,
-/// which asks no file. That record alone is then applied to the copy. `None`: the copy
-/// is the `ruby` platform's, no record names its platform, or the one that
-/// does is for other bytes; every matching record is applied, as for any
-/// other package.
-async fn own_platform_variant<'v>(
+/// Of the manifest's records for one gem version (`variants`), the ones
+/// written for the copy at `pkg_path` itself
+/// ([`gem_ext::own_platform_records`]): the record whose `platform`
+/// qualifier names the platform of a platform gem's copy, or the
+/// ruby-platform records for a `ruby`-platform copy (#2545). Each is kept
+/// when it matches what is installed there, by the files that can tell
+/// distributions apart ([`gem_ext::discriminating_files`]), or the copy
+/// holds an earlier patch of that record ([`variant_is_installed`]), or
+/// under `--force`, which asks no file. Those records alone are then
+/// applied to the copy. Empty: the copy's gemspec does not say which
+/// build it is, no record is for its build, or each that is is for other
+/// bytes; every matching record is applied, as for any other package.
+async fn own_platform_variants<'v>(
     pkg_path: &Path,
     variants: &'v [String],
     manifest: &PatchManifest,
     force: bool,
     earlier: &EarlierPatch<'_>,
-) -> Option<&'v String> {
+) -> Vec<&'v String> {
     if variants.len() < 2 {
-        return None;
+        return Vec::new();
     }
-    let own = gem_ext::own_platform_record(pkg_path, variants.iter().map(String::as_str)).await?;
-    let own = variants.iter().find(|variant| variant.as_str() == own)?;
-    if force {
-        return Some(own);
+    let own = gem_ext::own_platform_records(pkg_path, variants.iter().map(String::as_str)).await;
+    let mut kept = Vec::new();
+    for variant in variants.iter().filter(|v| own.contains(&v.as_str())) {
+        if force {
+            kept.push(variant);
+            continue;
+        }
+        let Some(patch) = manifest.patches.get(variant) else {
+            continue;
+        };
+        let telling = gem_ext::discriminating_files(pkg_path, variant, &patch.files).await;
+        if variant_is_installed(pkg_path, variant, variants, &telling, earlier).await {
+            kept.push(variant);
+        }
     }
-    let patch = manifest.patches.get(own)?;
-    variant_is_installed(pkg_path, own, variants, &patch.files, earlier)
-        .await
-        .then_some(own)
+    kept
 }
 
 /// What decides whether a copy that matches neither hash of a record may
@@ -1467,6 +1477,28 @@ async fn variant_is_installed(
     let verified = verify_file_patch(pkg_path, name, info).await;
     if variant_matches_installed(Some(&verified.status)) {
         return true;
+    }
+    if verified.status == VerifyStatus::HashMismatch
+        && variants.len() > 1
+        && Ecosystem::from_purl(variant) == Some(Ecosystem::Gem)
+    {
+        let ruby = gem_ext::RubyRecord::for_graft(
+            pkg_path,
+            variant,
+            variants.iter().filter_map(|key| {
+                let record = earlier.manifest.patches.get(key)?;
+                Some((key.as_str(), &record.files))
+            }),
+        )
+        .await;
+        if let Some(ruby) = ruby {
+            if ruby
+                .matches_graft(pkg_path, variant, telling, &verified)
+                .await
+            {
+                return true;
+            }
+        }
     }
     if !matches!(
         earlier.policy,
@@ -4070,7 +4102,7 @@ async fn apply_patches_inner(
     // first record with no patch file or failure that such a patch's
     // build would explain.
     let mut superseded = Superseded::new(&args.common);
-    let staged = match stage_patch_sources(
+    let mut staged = match stage_patch_sources(
         &args.common,
         applied_in_place.as_ref().unwrap_or(&manifest),
         &socket_dir,
@@ -4317,20 +4349,6 @@ async fn apply_patches_inner(
         });
     }
 
-    // Apply patches
-    let sources = staged.as_patch_sources();
-    let policy = mismatch_policy(
-        args.force,
-        args.common.strict,
-        args.common.allow_patch_conflicts,
-    );
-    let earlier_patch = EarlierPatch {
-        sources: &sources,
-        manifest: &manifest,
-        policy,
-    };
-    let mut has_errors = results.iter().any(|r| !r.success);
-
     // Group release-variant PURLs by base. PyPI (`?artifact_id=`),
     // RubyGems (`?platform=`), and Maven (`?classifier=&ext=`) carry
     // qualifiers distinguishing releases of one `package@version`; the
@@ -4347,6 +4365,65 @@ async fn apply_patches_inner(
             }
         }
     }
+
+    let original_failures = if !args.common.offline && partitioned.contains_key(&Ecosystem::Gem) {
+        let mut originals = HashSet::new();
+        for (base, variants) in &variant_qualified_groups {
+            if variants.len() < 2
+                || Ecosystem::from_purl(base) != Some(Ecosystem::Gem)
+                || vendored_bases.contains(base)
+                || variants.iter().any(|key| is_vendored(key))
+            {
+                continue;
+            }
+            // Apply discovers copies under the base PURL. Only the
+            // manifest keys carry the platform qualifier.
+            let Some(paths) = all_packages.get(base) else {
+                continue;
+            };
+            for key in variants {
+                let Some(patch) = manifest.patches.get(key) else {
+                    continue;
+                };
+                for path in paths {
+                    let records = variants.iter().filter_map(|other| {
+                        Some((other.as_str(), &manifest.patches.get(other)?.files))
+                    });
+                    if let Some(ruby) = gem_ext::RubyRecord::for_graft(path, key, records).await {
+                        originals.extend(
+                            ruby.missing_before_blobs(
+                                path,
+                                key,
+                                &patch.files,
+                                staged.as_patch_sources().blobs_path,
+                                gem_ext::UndoFor::Apply,
+                            )
+                            .await,
+                        );
+                    }
+                }
+            }
+        }
+        staged
+            .stage_gem_originals(&args.common, client, originals)
+            .await?
+    } else {
+        HashMap::new()
+    };
+
+    // Apply patches
+    let sources = staged.as_patch_sources();
+    let policy = mismatch_policy(
+        args.force,
+        args.common.strict,
+        args.common.allow_patch_conflicts,
+    );
+    let earlier_patch = EarlierPatch {
+        sources: &sources,
+        manifest: &manifest,
+        policy,
+    };
+    let mut has_errors = results.iter().any(|r| !r.success);
 
     let mut applied_base_purls: HashSet<String> = HashSet::new();
 
@@ -4521,17 +4598,24 @@ async fn apply_patches_inner(
                 // that copy is a real on-disk gem some bundler loads.
                 let mut attempted = false;
 
-                // A platform gem's copy takes the record written for its
-                // own platform, when the manifest has one that matches
-                // it, and only that one. The ruby-platform record of the
-                // same version can match such a copy too (its sources are
-                // what the copy's binary was built from) and must not be
-                // applied on top.
-                let only_variant = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                    own_platform_variant(pkg_path, &variants, &manifest, args.force, &earlier_patch)
-                        .await
+                // A gem copy takes the records written for its own build,
+                // when the manifest has one that matches it, and only
+                // those. The ruby-platform record of the same version
+                // can match a platform gem's copy too (its sources are
+                // what the copy's binary was built from), and a platform
+                // record that changes a Ruby file matches a
+                // `ruby`-platform copy: neither is applied on top.
+                let only_variants = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
+                    own_platform_variants(
+                        pkg_path,
+                        &variants,
+                        &manifest,
+                        args.force,
+                        &earlier_patch,
+                    )
+                    .await
                 } else {
-                    None
+                    Vec::new()
                 };
 
                 // A copy conda built is never a platform wheel, and takes
@@ -4578,7 +4662,7 @@ async fn apply_patches_inner(
                 }
 
                 for variant_purl in ordered_variants {
-                    if only_variant.is_some_and(|only| only != variant_purl) {
+                    if !only_variants.is_empty() && !only_variants.contains(&variant_purl) {
                         continue;
                     }
                     let patch = match manifest.patches.get(variant_purl) {
@@ -4714,13 +4798,16 @@ async fn apply_patches_inner(
                         // gem's record before its own platform's patch
                         // was published has that record undone first
                         // (#2512).
-                        let ruby_record = gem_ext::RubyRecord::beside(
+                        let ruby_record = gem_ext::RubyRecord::for_graft(
+                            pkg_path,
                             variant_purl,
                             variants.iter().filter_map(|key| {
                                 let record = manifest.patches.get(key)?;
                                 Some((key.as_str(), &record.files))
                             }),
-                        );
+                        )
+                        .await
+                        .map(|record| record.with_original_failures(&original_failures));
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),

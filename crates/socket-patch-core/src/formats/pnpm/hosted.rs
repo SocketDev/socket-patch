@@ -487,7 +487,7 @@ pub(crate) fn plan_hosted(
                 matched_any = true;
                 matched[idx] = true;
                 let original = &lock.text[resolution.range.clone()];
-                let rebuilt = resolution.rewrite(&sha512, &dep.artifact_url);
+                let rebuilt = resolution.rewrite(&sha512, Some(&dep.artifact_url));
                 let rel =
                     resolution.range.start - entry.offset..resolution.range.end - entry.offset;
                 let body = format!(

@@ -98,6 +98,15 @@ fn on_ci() -> bool {
     env_nonempty("CI").is_some_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
 }
 
+/// Cargo and socket-patch must agree on the fixture's build directories.
+/// In particular a cache restore must never invalidate a fingerprint
+/// in the target directory of the test runner itself.
+pub fn isolate_build_dirs(cmd: &mut Command) {
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+}
+
 /// A `cargo` child with the fixture's private `CARGO_HOME`, the pinned
 /// toolchain, and no ambient `CARGO_TARGET_DIR` (shared-build-cache setups
 /// would redirect child builds out of the fixture). On a [`required`] leg
@@ -106,9 +115,8 @@ fn on_ci() -> bool {
 /// offline machine still skips quickly.
 pub fn cargo_command(cwd: &Path, cargo_home: &Path) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(cwd)
-        .env("CARGO_HOME", cargo_home)
-        .env_remove("CARGO_TARGET_DIR");
+    cmd.current_dir(cwd).env("CARGO_HOME", cargo_home);
+    isolate_build_dirs(&mut cmd);
     if let Some(tc) = toolchain() {
         cmd.env("RUSTUP_TOOLCHAIN", tc);
     }
