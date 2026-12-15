@@ -741,9 +741,14 @@ pub(crate) fn prefixes(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The only declaration pnpm 11.20 through 11.22 can read.
+pub(crate) fn named(text: &str) -> Vec<(String, String)> {
+    pairs_of(text, MapKind::Registry)
+}
+
 /// All declared registry names, including a previous major's entries.
 pub(crate) fn declared(text: &str) -> Vec<(String, String)> {
-    let mut pairs = pairs_of(text, MapKind::Registry);
+    let mut pairs = named(text);
     pairs.extend(prefixes(text));
     pairs
 }

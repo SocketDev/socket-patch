@@ -344,31 +344,44 @@ pub fn registry_route_pins(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
 ) -> RegistryRoutePins {
-    registry_route_settings(package_json, modules_yaml).0
+    registry_route_settings(package_json, modules_yaml).pins
 }
 
-/// A pin can move to pnpm 13 before the next install migrates the v9 lock.
-/// Check both committed pins and, for a local scan, the installed version.
+/// The registry declarations that all the project's pnpm versions can
+/// read. pnpm 11.23 introduced URL-keyed prefixes and pnpm 13 removed
+/// namedRegistries. A v9 lock can survive a change of version pin.
+pub(crate) struct RegistryRouteSettings {
+    pub pins: RegistryRoutePins,
+    pub named: bool,
+    pub prefixes: bool,
+}
+
 pub(crate) fn registry_route_settings(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
-) -> (RegistryRoutePins, bool) {
+) -> RegistryRouteSettings {
     let pins = pnpm_pins(package_json, modules_yaml);
-    let prefixes = pins.iter().any(|(_, spec)| {
-        spec.split("||")
-            .any(|range| alternative_floor(range).is_some_and(|floor| floor >= (13, 0)))
-    });
-    let eligibility = if pins.is_empty() {
-        RegistryRoutePins::Unpinned
-    } else if pins
-        .iter()
-        .all(|(_, spec)| range_floor(spec).is_some_and(|floor| floor >= REGISTRY_ROUTE_FLOOR))
-    {
-        RegistryRoutePins::Proven
-    } else {
-        RegistryRoutePins::NotProven
+    let mut settings = RegistryRouteSettings {
+        pins: if pins.is_empty() {
+            RegistryRoutePins::Unpinned
+        } else {
+            RegistryRoutePins::Proven
+        },
+        named: true,
+        prefixes: true,
     };
-    (eligibility, prefixes)
+    for (_, spec) in pins {
+        let Some(floor) = range_floor(&spec) else {
+            settings.pins = RegistryRoutePins::NotProven;
+            continue;
+        };
+        if floor < REGISTRY_ROUTE_FLOOR {
+            settings.pins = RegistryRoutePins::NotProven;
+        }
+        settings.prefixes &= floor >= (11, 23);
+        settings.named &= stays_below(&spec, (13, 0));
+    }
+    settings
 }
 
 /// How the pnpm that installs a project matches an `allowBuilds` approval

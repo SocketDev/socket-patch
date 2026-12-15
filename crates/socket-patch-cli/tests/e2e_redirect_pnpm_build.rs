@@ -2659,6 +2659,28 @@ async fn install_and_rollback(pm: &str, case: LockInstall) {
     };
     let registry = MockServer::start().await;
     mount_route_registry(&registry).await;
+    if matches!(case, LockInstall::TarV9 | LockInstall::TarV13) {
+        // This version endpoint only has the older registry checksum.
+        // Rollback must verify the downloaded gzip against the shasum
+        // before computing the SHA-512 over its uncompressed tar.
+        let leaf = route_packages()
+            .into_iter()
+            .find(|p| p.name == "leaf")
+            .unwrap();
+        let bytes = route_tgz(&leaf, false);
+        let url = format!("{}/leaf/-/leaf-{ROUTE_VERSION}.tgz", registry.uri());
+        Mock::given(method("GET"))
+            .and(path(format!("/leaf/{ROUTE_VERSION}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "leaf",
+                "version": ROUTE_VERSION,
+                "dist": {"tarball": url, "shasum": hex::encode(sha1::Sha1::digest(&bytes))}
+            })))
+            .with_priority(1)
+            .expect(1..)
+            .mount(&registry)
+            .await;
+    }
     let server = MockServer::start().await;
     mount_patch_server_of(&server, &route_packages(), patches).await;
     let tmp = tempfile::tempdir().unwrap();

@@ -2129,13 +2129,6 @@ pub(crate) async fn restore_pnpm_locks(
             };
             let (name, version) = &release;
             let dist = &found.dist;
-            let Some(integrity) = dist.integrity.as_deref() else {
-                result.refuse(
-                    &uuid,
-                    format!("the registry records no integrity for {name}@{version}"),
-                );
-                continue;
-            };
             let tar_sri;
             let integrity = if tar_integrity && !in_env {
                 tar_sri = match ctx.client.npm_tar_sri(dist).await {
@@ -2149,8 +2142,14 @@ pub(crate) async fn restore_pnpm_locks(
                     }
                 };
                 tar_sri.as_str()
-            } else {
+            } else if let Some(integrity) = dist.integrity.as_deref() {
                 integrity
+            } else {
+                result.refuse(
+                    &uuid,
+                    format!("the registry records no integrity for {name}@{version}"),
+                );
+                continue;
             };
             // pnpm records `tarball:` under lockfileIncludeTarballUrl and for
             // a URL it cannot derive from the registry (#557).

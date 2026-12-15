@@ -5775,12 +5775,23 @@ fn pnpm_registry_route(
     let all_v13 = texts
         .iter()
         .all(|(_, text)| pnpm_lock_version_major(text) == Some(13));
-    let (pinned, pin_needs_prefix) = pnpm_route_pins(view);
-    if pinned == RegistryRoutePins::NotProven {
+    let settings = pnpm_route_pins(view);
+    let use_prefixes = !settings.named
+        || texts
+            .iter()
+            .any(|(_, text)| pnpm_lock_version_major(text) == Some(13));
+    if settings.pins == RegistryRoutePins::NotProven {
         blocked.push(
             "the project's pnpm pins (package.json `packageManager`, \
              `devEngines.packageManager`, `engines.pnpm`, and the installed \
              node_modules/.modules.yaml) do not prove pnpm 11.20 or later"
+                .to_string(),
+        );
+    } else if use_prefixes && !settings.prefixes {
+        blocked.push(
+            "the pnpm versions allowed by the project do not share a registry declaration \
+             syntax. URL-keyed prefixes require pnpm 11.23 or newer and pnpm 13 ignores \
+             namedRegistries"
                 .to_string(),
         );
     }
@@ -5809,7 +5820,7 @@ fn pnpm_registry_route(
     if pins.iter().all(|(_, routed)| routed.is_empty()) {
         return Err(RouteBlock::NotEligible);
     }
-    if !all_v13 && pinned == RegistryRoutePins::Unpinned {
+    if !all_v13 && settings.pins == RegistryRoutePins::Unpinned {
         return Err(RouteBlock::Unpinned);
     }
     let existing = match workspace {
@@ -5855,12 +5866,6 @@ fn pnpm_registry_route(
         .flat_map(|(_, routed)| routed.iter().map(|pin| pin.uuid.as_str()))
         .collect();
     let mut wanted = Wanted::default();
-    // pnpm 13 dropped namedRegistries. The URL-keyed prefix also works
-    // on pnpm 12 with the opt-in v13 project format.
-    let use_prefixes = pin_needs_prefix
-        || texts
-            .iter()
-            .any(|(_, text)| pnpm_lock_version_major(text) == Some(13));
     let mut alias_of: BTreeMap<&str, String> = BTreeMap::new();
     for pin in pins.iter().flat_map(|(_, routed)| routed) {
         if alias_of.contains_key(pin.uuid.as_str()) {
@@ -6471,7 +6476,7 @@ fn pnpm_trust_env_set_detail(server: &str, source: &str) -> String {
 /// What the project's pnpm pins say about the registry route's floor (see
 /// [`crate::formats::pnpm::registry_route_pins`]), read from the files
 /// [`root_only_workspace_breaks_add`] reads.
-fn pnpm_route_pins(view: &ProjectView<'_>) -> (RegistryRoutePins, bool) {
+fn pnpm_route_pins(view: &ProjectView<'_>) -> crate::formats::pnpm::RegistryRouteSettings {
     let read = |rel: &str| read_advisory_text(view, rel);
     crate::formats::pnpm::registry_route_settings(
         read(crate::hosted::memory::select::NPM_MANIFEST_REL).as_deref(),
@@ -10737,7 +10742,7 @@ snapshots:
         const INSTALLED_BY_12: &str = "packageManager: pnpm@12.25.1\n";
         let unpinned = r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#;
         let spanning =
-            r#"{"name":"app","engines":{"pnpm":">=11.20"},"dependencies":{"left-pad":"1.3.0"}}"#;
+            r#"{"name":"app","engines":{"pnpm":">=11.23"},"dependencies":{"left-pad":"1.3.0"}}"#;
         let approval = crate::hosted::guidance::pnpm_registry_build_approval_reason(&[
             "left-pad@1.3.0".to_string(),
         ]);
@@ -10787,6 +10792,39 @@ snapshots:
             let detail = pnpm_trust_detail(&done);
             assert!(detail.contains(&blocked(&why)), "{said}: {detail}");
             assert!(!detail.contains(FIXTURE_TOKEN), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_common_registry_syntax_leaves_the_v9_lock_on_the_plain_route() {
+        let candidates = [left_pad_registry_candidate()];
+        for (manifest, installed) in [
+            (r#"{"engines":{"pnpm":"^11.21.0 || ^13.0.0"}}"#, None),
+            (r#"{"engines":{"pnpm":">=11.20"}}"#, None),
+            (r#"{"engines":{"pnpm":"11.22.9 - 13.0.0"}}"#, None),
+            (
+                r#"{"packageManager":"pnpm@11.21.0"}"#,
+                Some("packageManager: pnpm@13.0.0\n"),
+            ),
+            (
+                r#"{"packageManager":"pnpm@13.0.0-alpha.0"}"#,
+                Some("packageManager: pnpm@11.22.0\n"),
+            ),
+        ] {
+            let mut project = pnpm12_project(LEFT_PAD_V9_LOCK);
+            project.insert_text("package.json", manifest);
+            if let Some(modules) = installed {
+                project.insert_text("node_modules/.modules.yaml", modules);
+            }
+            let done = registry_rewrite(&project, &candidates).await;
+            assert!(!done.pnpm_named_registries, "{manifest}");
+            assert!(workspace_of(&done).unwrap().contains("trustLockfile: true"));
+            let lock = lock_of(&done).unwrap();
+            assert!(
+                lock.contains(&left_pad_url()) && !lock.contains(LEFT_PAD_ALIAS),
+                "{lock}"
+            );
+            assert!(pnpm_trust_detail(&done).contains("do not share a registry declaration syntax"));
         }
     }
 
@@ -12929,11 +12967,16 @@ snapshots:
                 Want::Routed,
             ),
             (
-                Some(r#"{"engines":{"pnpm":">=11.20"}}"#),
+                Some(r#"{"engines":{"pnpm":">=11.20 <13"}}"#),
                 None,
                 Want::Routed,
             ),
-            (Some(r#"{"engines":{"pnpm":">=12"}}"#), None, Want::Routed),
+            (Some(r#"{"engines":{"pnpm":">=12"}}"#), None, Want::Prefix),
+            (
+                Some(r#"{"engines":{"pnpm":"^11.23.0 || ^13.0.0"}}"#),
+                None,
+                Want::Prefix,
+            ),
             (
                 Some(r#"{"packageManager":"pnpm@13.1.0+sha512.abc"}"#),
                 None,

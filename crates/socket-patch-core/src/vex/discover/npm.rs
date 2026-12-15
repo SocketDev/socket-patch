@@ -1121,7 +1121,7 @@ async fn confirm_pnpm_routes(
     out: &mut Discovery,
 ) {
     use crate::formats::pnpm::named_registries::{
-        declared, prefixes, routes, routes_unreadable, Address, Owned,
+        declared, named as named_registries, prefixes, routes, routes_unreadable, Address, Owned,
     };
     if crate::vendor::pnpm_lock::rush::is_lock_rel(file) {
         return;
@@ -1161,16 +1161,21 @@ async fn confirm_pnpm_routes(
     if recorded.is_empty() {
         return;
     }
-    let v13 = crate::formats::pnpm::lock_version_major(lock.text()) == Some(13)
-        || ctx
-            .read_advisory_text_if_present(PNPM_MANIFEST)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|manifest| {
-                crate::formats::pnpm::registry_route_settings(Some(&manifest), None).1
-            });
-    if workspace.is_some_and(|text| routes_unreadable(text, v13)) {
+    let manifest = ctx
+        .read_advisory_text_if_present(PNPM_MANIFEST)
+        .await
+        .ok()
+        .flatten();
+    let modules = ctx
+        .read_advisory_text_if_present("node_modules/.modules.yaml")
+        .await
+        .ok()
+        .flatten();
+    let settings =
+        crate::formats::pnpm::registry_route_settings(manifest.as_deref(), modules.as_deref());
+    let requires_prefix =
+        crate::formats::pnpm::lock_version_major(lock.text()) == Some(13) || !settings.named;
+    if workspace.is_some_and(|text| routes_unreadable(text, requires_prefix)) {
         return;
     }
     let owned = Owned::of(workspace, &|origin| ctx.on_patch_server(origin));
@@ -1178,9 +1183,18 @@ async fn confirm_pnpm_routes(
         .map(|text| routes(text, &owned))
         .unwrap_or_default();
     let registries = workspace
-        .map(if v13 { prefixes } else { declared })
+        .map(|text| match (requires_prefix, settings.prefixes) {
+            (true, true) => prefixes(text),
+            (true, false) => Vec::new(),
+            (false, false) => named_registries(text),
+            (false, true) => declared(text),
+        })
         .unwrap_or_default();
-    let setting = if v13 { "registries" } else { "namedRegistries" };
+    let setting = if requires_prefix {
+        "registries"
+    } else {
+        "namedRegistries"
+    };
     // `(purl, why the file does not route it)` of each release the lock
     // keys through a recorded route the file does not declare.
     let mut unrouted: BTreeMap<String, String> = BTreeMap::new();
@@ -1212,6 +1226,9 @@ async fn confirm_pnpm_routes(
                 route.key(),
                 route.value()
             ),
+            (Some(_), false) if requires_prefix && !settings.prefixes => {
+                "the pinned pnpm versions cannot all read a registry prefix".to_owned()
+            }
             (Some(_), false) => format!(
                 "{PNPM_WORKSPACE} `{setting}` does not declare `{}` at the address the \
                  lock's tarball is served from",
@@ -7790,6 +7807,25 @@ packages:
             }}
         });
         let v9 = format!("lockfileVersion: '9.0'\n\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n\nimporters:\n  .: {{}}\n\npackages:\n  leaf@socket-7c8d9e0f:1.0.0:\n    resolution: {{integrity: {SRI}, tarball: {url}}}\n\nsnapshots:\n  leaf@socket-7c8d9e0f:1.0.0: {{}}\n");
+        for (pin, works) in [
+            ("^11.21.0", false),
+            ("^11.23.0", true),
+            (">=12", true),
+            ("^11.21.0 || ^13.0.0", false),
+        ] {
+            let project = Project::new();
+            project.write(
+                "package.json",
+                &serde_json::json!({"engines":{"pnpm":pin}}).to_string(),
+            );
+            project.write("pnpm-lock.yaml", &v9);
+            project.write(
+                "pnpm-workspace.yaml",
+                &format!("registries:\n  '{registry}': {{prefix: socket-7c8d9e0f}}\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n"),
+            );
+            let out = run(&project).await;
+            assert_eq!(out.refs[0].lockfile_basis_ok(), works, "{pin}: {out:?}");
+        }
         for lock in [lock.to_string(), v9] {
             for (setting, wired) in [
                 (
