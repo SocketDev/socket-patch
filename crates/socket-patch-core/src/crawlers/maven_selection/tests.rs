@@ -859,6 +859,118 @@ fn each_module_of_a_reactor_has_its_own_selection() {
     undetermined(&selection.verdict("d/pom.xml", G, A, "2.7.9.2"));
 }
 
+/// `dir`, an absolute path, spelled from the working directory with
+/// leading `..` components, as `--cwd ../app` hands it over. For a
+/// serial test: the spelling holds while the working directory does.
+#[cfg(unix)]
+fn spelled_with_dotdot(dir: &Path) -> PathBuf {
+    let depth = std::env::current_dir()
+        .unwrap()
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    let mut spelled = PathBuf::new();
+    for _ in 0..depth {
+        spelled.push("..");
+    }
+    spelled.join(dir.strip_prefix("/").unwrap())
+}
+
+/// `scan --cwd ..` from a subdirectory of a reactor reads the same
+/// modules as any other spelling of the directory, and each module's
+/// local parent: the module takes the victim's version from the root
+/// pom's management, through the default `relativePath`.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_cwd_that_starts_with_dotdot_models_the_same_modules() {
+    let f = Fixture::new();
+    f.app(&format!(
+        "<packaging>pom</packaging><modules><module>a</module></modules>{}",
+        managed(&[x(A, "1.0")])
+    ))
+    .cache(A, "1.0", &[]);
+    write(
+        &f.cwd,
+        "a/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+             <artifactId>app</artifactId><version>1</version></parent>\
+             <artifactId>a</artifactId>{}</project>",
+            deps(&[dep(G, A, None, "")])
+        ),
+    );
+    let spelled = spelled_with_dotdot(&f.cwd);
+    assert!(spelled.join("a/pom.xml").is_file(), "{}", spelled.display());
+
+    let absolute = Kept::or_read(&mut None, &f.cwd, &f.repo);
+    assert_eq!(
+        absolute.modules().collect::<Vec<_>>(),
+        ["a/pom.xml", "pom.xml"]
+    );
+    assert_eq!(
+        absolute.verdict("a/pom.xml", G, A, "1.0"),
+        Verdict::Selected
+    );
+
+    let relative = Kept::or_read(&mut None, &spelled, &f.repo);
+    assert_eq!(
+        relative.modules().collect::<Vec<_>>(),
+        ["a/pom.xml", "pom.xml"],
+        "the modules modelled under {}",
+        spelled.display()
+    );
+    assert_eq!(
+        relative.verdict("a/pom.xml", G, A, "1.0"),
+        Verdict::Selected
+    );
+    assert_eq!(relative.incomplete, None);
+}
+
+/// A `<module>` that names a pom outside the checkout is not read, and
+/// the build is incomplete for it, under every spelling of `--cwd`: a
+/// climb out (`../beside`) starts with the same `..` a `--cwd ..` does.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_module_outside_the_project_is_not_read_under_any_spelling() {
+    let f = Fixture::new();
+    let beside = f.cwd.with_file_name("beside");
+    let outside = pom("com.example", "beside", "1", &deps(&[x("lib-x", "1.0")]));
+    write(&beside, "pom.xml", &outside);
+    f.cache(A, "1.0", &[]).cache("lib-x", "1.0", &[]);
+    write(
+        &f.cwd,
+        "a/pom.xml",
+        &pom("com.example", "a", "1", &deps(&[x(A, "1.0")])),
+    );
+    for module in ["../beside".to_string(), beside.display().to_string()] {
+        f.app(&format!(
+            "<packaging>pom</packaging><modules><module>a</module>\
+             <module>{module}</module></modules>"
+        ));
+        for cwd in [f.cwd.clone(), spelled_with_dotdot(&f.cwd)] {
+            let selection = Kept::or_read(&mut None, &cwd, &f.repo);
+            assert_eq!(
+                selection.modules().collect::<Vec<_>>(),
+                ["a/pom.xml", "pom.xml"],
+                "module {module} under {}",
+                cwd.display()
+            );
+            assert_eq!(
+                selection.incomplete,
+                Some(format!("the module {module} is outside the project")),
+                "under {}",
+                cwd.display()
+            );
+            assert_eq!(
+                selection.verdict("a/pom.xml", G, A, "1.0"),
+                Verdict::Selected
+            );
+        }
+    }
+}
+
 /// An earlier run's wiring reads as the version it replaced: a suffixed
 /// literal is its base version (its pom is the base's), and a pin
 /// vendoring wrote is not the project's management.

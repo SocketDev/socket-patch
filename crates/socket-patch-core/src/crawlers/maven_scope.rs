@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::formats::maven::{interpolate_strict, split_socket_version};
+use crate::utils::relpath::relative_inside;
 use crate::vendor::jvm::maven_reactor::{
     implicit_subprojects, may_discover_subprojects, pom_model, PomDecl, PomModel, MAVEN_CONFIG,
 };
@@ -195,12 +196,10 @@ impl<'w> Walk<'w> {
         }
     }
 
-    /// Whether `path` stays inside the checkout (lexically).
+    /// Whether `path` stays inside the checkout (lexically), however
+    /// `--cwd` spells it.
     fn inside(&self, path: &Path) -> bool {
-        match (normalize(path), normalize(self.cwd)) {
-            (Some(p), Some(root)) => p.starts_with(root),
-            _ => false,
-        }
+        relative_inside(self.cwd, path).is_some()
     }
 
     pub(super) fn repo_pom(&self, (g, a, v): &Gav) -> Option<PathBuf> {
@@ -807,25 +806,6 @@ impl Work {
     pub(super) fn spent(&self) -> bool {
         self.0.get() == 0
     }
-}
-
-/// `path` with `.` / `..` components folded (no filesystem access);
-/// `None` when it climbs above its root.
-pub(super) fn normalize(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    return None;
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
