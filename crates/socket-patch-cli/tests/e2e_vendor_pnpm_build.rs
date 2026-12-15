@@ -1,5 +1,5 @@
 //! Real-pnpm capstone e2e for `socket-patch vendor` — the committability
-//! proof for the pnpm (lockfileVersion 9.0) flavor.
+//! proof for the pnpm (lockfileVersions 9.0 and 13.0) flavor.
 //!
 //! Drives the REAL `corepack pnpm@10` (and pnpm@9 / pnpm@11 when fetchable —
 //! all three emit byte-identical single-document 9.0 locks, spike P1/P2 +
@@ -48,8 +48,8 @@
 //! as the documented limitation).
 //!
 //! `pnpm_pinned_matrix_vendored_lifecycle_and_manifestless_vex` is the
-//! required pnpm-compatibility.yml leg (one exact pnpm per job, pnpm 1-12):
-//! the 9.0 capstone (both drivers) on pnpm >= 9, the legacy lifecycle on
+//! required pnpm-compatibility.yml leg (one exact pnpm per job, pnpm 1-13):
+//! the modern capstone (both drivers) on pnpm >= 9, the legacy lifecycle on
 //! 7 / 8, and the byte-untouched refusal on 1-6. Measured spelling quirks
 //! it pins: pnpm 7.0-7.17 keep a `file:` override specifier relative and
 //! 9.0.0-9.0.4 absolutize it, so `--frozen-lockfile` refuses the wiring on
@@ -444,8 +444,9 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
     let pkg_before = std::fs::read(&pkg_path).expect("package.json");
     let lock_before_str = String::from_utf8(lock_before.clone()).unwrap();
     assert!(
-        lock_before_str.contains("lockfileVersion: '9.0'"),
-        "fixture must be a lockfileVersion 9.0 lock:\n{lock_before_str}"
+        lock_before_str.contains("lockfileVersion: '9.0'")
+            || lock_before_str.contains("\"lockfileVersion\": \"13.0\""),
+        "fixture must be a modern pnpm lock:\n{lock_before_str}"
     );
 
     // 3. Vendor — via the driver's front door (same engine by construction).
@@ -629,27 +630,38 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
     // relative>` with no `./`).
     let pkg_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&pkg_path).unwrap()).unwrap();
-    assert_eq!(
-        pkg_json["pnpm"]["overrides"][format!("{DEP}@{DEP_VERSION}")].as_str(),
-        Some(format!("file:{tgz_rel}").as_str()),
-        "package.json must gain pnpm.overrides: {pkg_json}"
-    );
+    let v13 = lock_before_str.contains("\"lockfileVersion\": \"13.0\"");
+    if v13 {
+        assert_eq!(std::fs::read(&pkg_path).unwrap(), pkg_before);
+    } else {
+        assert_eq!(
+            pkg_json["pnpm"]["overrides"][format!("{DEP}@{DEP_VERSION}")].as_str(),
+            Some(format!("file:{tgz_rel}").as_str()),
+            "package.json must gain pnpm.overrides: {pkg_json}"
+        );
+    }
 
     // pnpm-lock.yaml carries the file: resolution (overrides section +
     // rekeyed packages entry).
     let lock_after = std::fs::read_to_string(&lock_path).unwrap();
-    assert!(
-        lock_after.contains(&format!("{DEP}@{DEP_VERSION}: file:{tgz_rel}")),
-        "lock `overrides:` must point at the vendored tarball; got:\n{lock_after}"
-    );
-    assert!(
-        lock_after.contains(&format!("{DEP}@file:{tgz_rel}:")),
-        "lock packages entry must be rekeyed to the file: tarball; got:\n{lock_after}"
-    );
-    assert!(
-        lock_after.contains(&format!("tarball: file:{tgz_rel}")),
-        "lock resolution must carry the file: tarball key; got:\n{lock_after}"
-    );
+    if v13 {
+        assert!(lock_after.contains(&format!("\"{DEP}@{DEP_VERSION}\": \"file:{tgz_rel}\"")));
+        assert!(lock_after.contains(&format!("\"{DEP}@file:{tgz_rel}\":")));
+        assert!(lock_after.contains(&format!("\"tarball\": \"file:{tgz_rel}\"")));
+    } else {
+        assert!(
+            lock_after.contains(&format!("{DEP}@{DEP_VERSION}: file:{tgz_rel}")),
+            "lock `overrides:` must point at the vendored tarball; got:\n{lock_after}"
+        );
+        assert!(
+            lock_after.contains(&format!("{DEP}@file:{tgz_rel}:")),
+            "lock packages entry must be rekeyed to the file: tarball; got:\n{lock_after}"
+        );
+        assert!(
+            lock_after.contains(&format!("tarball: file:{tgz_rel}")),
+            "lock resolution must carry the file: tarball key; got:\n{lock_after}"
+        );
+    }
     // The recomputed integrity is OUR tarball's sha512, never the inherited
     // registry one.
     assert!(
@@ -915,6 +927,11 @@ fn assert_in_place_install_verifies(
             store.to_str().unwrap(),
         ];
         args.extend(flag);
+        // This check deliberately inspects stale entries in the project
+        // store. The main and fresh installs exercise pnpm 13's default.
+        if pnpm_major(pm).is_some_and(|major| major >= 13) {
+            args.push("--config.virtual-store-type=project");
+        }
         let out = corepack(&warm, pm, &args);
         assert!(
             out.status.success(),
@@ -1328,7 +1345,9 @@ fn assert_manifestless_vendored_vex(
             // The lock pnpm just rewrote wires the artifact again (pnpm
             // 9 and later write the tarball beside the integrity).
             assert!(
-                pnpm_major(pm).is_none_or(|major| major < 9) || relocked.contains("tarball: file:"),
+                pnpm_major(pm).is_none_or(|major| major < 9)
+                    || relocked.contains("tarball: file:")
+                    || relocked.contains("\"tarball\": \"file:"),
                 "[{tag}] the lock pnpm rewrote must record the tarball:\n{relocked}"
             );
             let out = run_vex(&bin, fresh, &VexRun::online(&api));
@@ -3188,4 +3207,258 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
         std::fs::read_to_string(proj.join("pnpm-lock.yaml")).unwrap(),
         lock_before
     );
+}
+
+// ── package.json after `pnpm update` (#2756) ──────────────────────────
+
+/// The uuid of a newer patch of the same release.
+const NEWER_UUID: &str = "2b3c4d5e-6f7a-4b2c-9d3e-123456789abc";
+
+/// A project of real pnpm that declares `left-pad` as `^1.3.0` in
+/// `manifest_dir` (the root, or a workspace member), vendored under
+/// [`UUID`], after `pnpm update`. pnpm 8 to 10 then save the override's
+/// target as that dependency's specifier, so `package.json` installs from
+/// the vendored tarball by its path; pnpm 11 and later leave the line
+/// alone, and the rows below hold for them as well.
+struct UpdatedProject {
+    proj: PathBuf,
+    store: String,
+    pm: String,
+    /// The `package.json` that declares the dependency.
+    manifest: PathBuf,
+}
+
+impl UpdatedProject {
+    fn build(pm: &str, tmp: &Path, member: Option<&str>) -> Option<Self> {
+        if !has_corepack_pm(pm) {
+            println!("SKIP: {pm} unavailable");
+            return None;
+        }
+        let proj = tmp.join("proj");
+        let dependency = "\"dependencies\":{\"left-pad\":\"^1.3.0\"}";
+        let manifest = match member {
+            None => {
+                std::fs::create_dir_all(&proj).unwrap();
+                std::fs::write(
+                    proj.join("package.json"),
+                    format!(
+                        "{{\"name\":\"fx\",\"version\":\"1.0.0\",\"private\":true,{dependency}}}\n"
+                    ),
+                )
+                .unwrap();
+                proj.join("package.json")
+            }
+            Some(dir) => {
+                std::fs::create_dir_all(proj.join(dir)).unwrap();
+                std::fs::write(
+                    proj.join("package.json"),
+                    "{\"name\":\"fx\",\"version\":\"1.0.0\",\"private\":true}\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    proj.join("pnpm-workspace.yaml"),
+                    "packages:\n  - 'packages/*'\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    proj.join(dir).join("package.json"),
+                    format!("{{\"name\":\"app\",\"version\":\"1.0.0\",\"private\":true,{dependency}}}\n"),
+                )
+                .unwrap();
+                proj.join(dir).join("package.json")
+            }
+        };
+        let project = Self {
+            store: tmp.join("store").to_str().unwrap().to_string(),
+            pm: pm.to_string(),
+            proj,
+            manifest,
+        };
+        let install = project.pnpm(&["install"]);
+        assert!(install.status.success(), "pnpm install: {install:?}");
+        let index = project.installed_index();
+        let orig = std::fs::read(&index).unwrap();
+        let patched: Vec<u8> = [MARKER.as_bytes(), orig.as_slice()].concat();
+        stage_patch(
+            &project.proj,
+            "pkg:npm/left-pad@1.3.0",
+            "package/index.js",
+            &orig,
+            &patched,
+        );
+        let (code, stdout, stderr) = project.socket(&["vendor", "--json", "--offline"]);
+        assert_eq!(code, 0, "vendor:\n{stdout}\n{stderr}");
+        let update = project.pnpm(&["update", "-r"]);
+        assert!(update.status.success(), "pnpm update: {update:?}");
+        println!(
+            "{pm}: after `pnpm update` the dependency reads `{}`",
+            project.declared()
+        );
+        Some(project)
+    }
+
+    fn pnpm(&self, args: &[&str]) -> Output {
+        let mut all = args.to_vec();
+        all.extend(["--ignore-scripts", "--store-dir", &self.store]);
+        corepack(&self.proj, &self.pm, &all)
+    }
+
+    fn socket(&self, args: &[&str]) -> (i32, String, String) {
+        let mut all = args.to_vec();
+        all.extend(["--cwd", self.proj.to_str().unwrap()]);
+        run_socket(&self.proj, &all)
+    }
+
+    fn installed_index(&self) -> PathBuf {
+        self.manifest
+            .parent()
+            .unwrap()
+            .join("node_modules/left-pad/index.js")
+    }
+
+    /// The dependency's value in the `package.json` that declares it.
+    fn declared(&self) -> String {
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.manifest).unwrap()).unwrap();
+        doc["dependencies"]["left-pad"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A fresh `pnpm install --frozen-lockfile` from the committed files
+    /// must succeed after `after` reported success; returns whether the
+    /// copy it installs carries the patch.
+    fn assert_installs(&self, after: &str) -> bool {
+        for dir in [self.proj.as_path(), self.manifest.parent().unwrap()] {
+            let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        }
+        let install = self.pnpm(&["install", "--frozen-lockfile"]);
+        assert!(
+            install.status.success(),
+            "`pnpm install --frozen-lockfile` fails after {after} reported success.\n{}: {}\n{}{}",
+            self.manifest.display(),
+            std::fs::read_to_string(&self.manifest).unwrap(),
+            String::from_utf8_lossy(&install.stdout),
+            String::from_utf8_lossy(&install.stderr),
+        );
+        std::fs::read(self.installed_index())
+            .unwrap()
+            .starts_with(MARKER.as_bytes())
+    }
+}
+
+/// Each undo, run after `pnpm update`, puts the dependency line back to
+/// the range it declared before vendoring and leaves a project pnpm
+/// installs, with the upstream release.
+fn run_undo_after_pnpm_update(pm: &str, member: Option<&str>) {
+    let undos: [&[&str]; 3] = [
+        &["vendor", "--revert", "--json"],
+        &["rollback", "--yes", "--json", "--offline"],
+        &["remove", "pkg:npm/left-pad@1.3.0", "--yes", "--json"],
+    ];
+    for undo in undos {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(project) = UpdatedProject::build(pm, tmp.path(), member) else {
+            return;
+        };
+        let (code, stdout, stderr) = project.socket(undo);
+        assert_eq!(code, 0, "{undo:?}:\n{stdout}\n{stderr}");
+        assert_eq!(parse_envelope(&stdout)["status"], "success", "{undo:?}");
+        let patched = project.assert_installs(&format!("`{}`", undo.join(" ")));
+        assert!(!patched, "{undo:?}: the upstream release is installed");
+        assert_eq!(
+            project.declared(),
+            "^1.3.0",
+            "{undo:?}: the dependency declares its range again"
+        );
+        assert!(
+            !project.proj.join(".socket/vendor").exists(),
+            "{undo:?}: the artifact is gone"
+        );
+    }
+}
+
+/// A newer patch of the release, vendored after `pnpm update`, leaves a
+/// project pnpm installs, with the newer patch, and nothing naming the
+/// replaced tarball.
+fn run_newer_patch_after_pnpm_update(pm: &str, member: Option<&str>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(project) = UpdatedProject::build(pm, tmp.path(), member) else {
+        return;
+    };
+    let saved = project.declared() != "^1.3.0";
+    // The newer patch: the same record under a new uuid.
+    let manifest = project.proj.join(".socket/manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace(UUID, NEWER_UUID)).unwrap();
+    let (code, stdout, stderr) = project.socket(&["vendor", "--json", "--offline"]);
+    assert_eq!(code, 0, "vendor:\n{stdout}\n{stderr}");
+    let env = parse_envelope(&stdout);
+    assert_eq!(env["status"], "success");
+    assert_eq!(env["summary"]["applied"], 1, "{env}");
+    let patched = project.assert_installs("`vendor` with a newer patch");
+    assert!(patched, "the newer patch is installed");
+    assert!(
+        !project.proj.join(".socket/vendor/npm").join(UUID).exists(),
+        "the replaced patch's directory is swept"
+    );
+    let declared = project.declared();
+    assert!(
+        !declared.contains(UUID),
+        "the dependency no longer names the swept tarball: {declared}"
+    );
+    assert_eq!(
+        declared.contains(NEWER_UUID),
+        saved,
+        "a saved path moves to the newer tarball; a declared range stays: {declared}"
+    );
+
+    // The undo of the newer patch still has the range to put back.
+    let (code, stdout, stderr) = project.socket(&["vendor", "--revert", "--json"]);
+    assert_eq!(code, 0, "revert:\n{stdout}\n{stderr}");
+    assert_eq!(project.declared(), "^1.3.0");
+    let patched = project.assert_installs("`vendor --revert` of the newer patch");
+    assert!(!patched, "the upstream release is installed");
+}
+
+#[test]
+fn pnpm_undo_after_pnpm_update_leaves_an_installable_project() {
+    run_undo_after_pnpm_update(PNPM_PRIMARY, None);
+}
+
+#[test]
+fn pnpm9_undo_after_pnpm_update_leaves_an_installable_project() {
+    run_undo_after_pnpm_update(PNPM_SECONDARY, None);
+}
+
+/// pnpm 8 saves the tarball's absolute path, beside a 6.0 lock.
+#[test]
+fn pnpm8_undo_after_pnpm_update_leaves_an_installable_project() {
+    run_undo_after_pnpm_update(PNPM_LEGACY_8, None);
+}
+
+#[test]
+fn pnpm8_newer_patch_after_pnpm_update_leaves_an_installable_project() {
+    run_newer_patch_after_pnpm_update(PNPM_LEGACY_8, None);
+}
+
+#[test]
+fn pnpm_undo_after_pnpm_update_restores_a_workspace_members_dependency() {
+    run_undo_after_pnpm_update(PNPM_PRIMARY, Some("packages/app"));
+}
+
+#[test]
+fn pnpm_newer_patch_after_pnpm_update_leaves_an_installable_project() {
+    run_newer_patch_after_pnpm_update(PNPM_PRIMARY, None);
+}
+
+#[test]
+fn pnpm9_newer_patch_after_pnpm_update_leaves_an_installable_project() {
+    run_newer_patch_after_pnpm_update(PNPM_SECONDARY, None);
+}
+
+#[test]
+fn pnpm_newer_patch_after_pnpm_update_moves_a_workspace_members_dependency() {
+    run_newer_patch_after_pnpm_update(PNPM_PRIMARY, Some("packages/app"));
 }

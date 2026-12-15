@@ -26,6 +26,7 @@ use socket_patch_core::patch::apply::is_valid_blob_hash;
 use socket_patch_core::patch::rollback::{
     rollback_package_patch, verify_file_rollback, VerifyRollbackStatus,
 };
+use socket_patch_core::patch::shared_store::{shared_store_of, SharedStoreKind, ROLL_BACK_ACTION};
 use socket_patch_core::utils::cargo_build_cache;
 use socket_patch_core::vendor::VendorWarning;
 
@@ -353,6 +354,15 @@ pub(crate) async fn restore(
             }
         }
         if patched > 0 {
+            // Older releases could patch the shared slot through pnpm's
+            // directory source. Give the same recovery steps on previews
+            // and live restores, before any blob fetch or cache writes.
+            if let Some(store) = shared_store_of(common.read_scope(), &copy.path)
+                .await
+                .filter(|store| store.kind == SharedStoreKind::PnpmCrate)
+            {
+                return Err(store.refusal(ROLL_BACK_ACTION));
+            }
             if let Some(file) = blocked {
                 return Err(format!(
                     "the copy of {purl} in {} still carries the patch's bytes in some files but cannot be restored because {file} is missing or holds different bytes. {}",
