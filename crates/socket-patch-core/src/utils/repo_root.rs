@@ -372,6 +372,24 @@ impl std::fmt::Display for OutsideRepoRoot {
 
 impl std::error::Error for OutsideRepoRoot {}
 
+/// A refused read of a dangling leaf can still count as a missing
+/// input. Check the parent first: a missing entry under a linked
+/// directory outside the checkout must remain a refusal. Never use
+/// this exception to authorize a write.
+pub(crate) fn dangling_project_link(root: &Path, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    ReadBoundary::of(ReadScope::Workspace, root).contains(parent)
+        && path.is_symlink()
+        && matches!(path.try_exists(), Ok(false))
+}
+
 /// Whether [`bounded_project_path`] refused the read. A known escape
 /// reads as missing. A link we could not resolve keeps its I/O error.
 /// Neither result authorizes a writer to create the file.

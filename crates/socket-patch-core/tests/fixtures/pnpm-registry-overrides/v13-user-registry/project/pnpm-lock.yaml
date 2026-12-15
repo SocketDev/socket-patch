@@ -1,0 +1,34 @@
+{
+	"lockfileVersion": "13.0",
+
+	"settings": {
+		"addMissingPeerTypes": true,
+		"autoDedupe": true,
+		"autoInstallPeers": true,
+		"dedupeInjectedDeps": true,
+		"excludeLinksFromLockfile": false,
+		"linkWorkspacePackages": false,
+	},
+
+	"projects": {
+		".": {
+			"dependencies": {
+				"mid": "1.0.0",
+			},
+		},
+	},
+
+	"packages": {
+		"leaf@1.0.0": {
+			"integrity": "sha512-iuZ2dEUwKbJuRnXq78FAd95+hAtb2Y+tujnKMgcQFHj+5DKBz46Mo578ZeRnXrP8kRoNqCyWTAjJFw5m88RRFg==",
+			"engines": {"node": ">=8"},
+		},
+
+		"mid@1.0.0": {
+			"integrity": "sha512-KgTAgictdFo5Wq2/+mO75142wnayvsOHEaj9y43h9CO4tJGffqGKaBhp6QSgTEV6F1jcrpF7pxXhj6+x8ZnViA==",
+			"dependencies": {
+				"leaf": "1.0.0",
+			},
+		},
+	},
+}

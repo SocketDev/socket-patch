@@ -54,8 +54,18 @@ fn bounded_path(project_root: &Path, rel: &str) -> Result<PathBuf, String> {
 pub(super) async fn read_rel(project_root: &Path, rel: &str) -> Result<Option<String>, String> {
     // A writer's read outside the repository root refuses rather than
     // reading as missing: what it would write next depends on it.
-    let path =
-        bounded_path(project_root, rel).map_err(|refused| format!("read {rel}: {refused}"))?;
+    let path = match bounded_path(project_root, rel) {
+        Ok(path) => path,
+        Err(_)
+            if crate::utils::repo_root::dangling_project_link(
+                project_root,
+                &project_root.join(rel),
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(refused) => return Err(format!("read {rel}: {refused}")),
+    };
     match crate::utils::fs::read_regular_to_string(&path).await {
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -764,6 +774,22 @@ mod tests {
             .unwrap();
         flush(&checked).await.unwrap();
         assert_eq!(tree(root)["b.lock"], "b after\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_distinguishes_a_dangling_leaf_from_a_linked_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink("../missing", root.join(".npmrc")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("parent")).unwrap();
+        assert_eq!(read_rel(&root, ".npmrc").await, Ok(None));
+        assert!(read_rel(&root, "parent/missing").await.is_err());
+        for rel in [".npmrc", "parent/missing"] {
+            assert!(preflight(&root, vec![pending(rel, None)]).await.is_err());
+        }
+        assert!(!tmp.path().join("missing").exists());
     }
 
     /// The restore's reads stay inside the repository root: a file outside

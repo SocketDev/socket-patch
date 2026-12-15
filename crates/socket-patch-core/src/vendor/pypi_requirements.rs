@@ -583,7 +583,11 @@ pub(super) async fn pin_outside_root(
             Err(e)
                 if outside
                     && (e.kind() != std::io::ErrorKind::NotFound
-                        || crate::utils::repo_root::is_refused_read(&e)) =>
+                        || (crate::utils::repo_root::is_refused_read(&e)
+                            && !crate::utils::repo_root::dangling_project_link(
+                                root,
+                                &root.join(rel),
+                            ))) =>
             {
                 found = Some((
                     "pypi_requirements_outside_root",
@@ -1669,13 +1673,18 @@ async fn collect_requirements_tree(
         // An include outside the repository root is never read, so the
         // pins pip installs from it are unknowable: refuse, as for a pin
         // found in an out-of-root include.
-        Err(e) if crate::utils::repo_root::is_refused_read(&e) => Err((
-            "pypi_requirements_outside_root",
-            format!(
-                "{rel}: {e}, so vendor cannot tell what pip installs from it; inline it or \
+        Err(e)
+            if crate::utils::repo_root::is_refused_read(&e)
+                && !crate::utils::repo_root::dangling_project_link(root, &root.join(rel)) =>
+        {
+            Err((
+                "pypi_requirements_outside_root",
+                format!(
+                    "{rel}: {e}, so vendor cannot tell what pip installs from it; inline it or \
                  use agent mode (`scan --mode agent` + `socket-patch apply`) instead"
-            ),
-        )),
+                ),
+            ))
+        }
         // Keep looking for existing pins. Check for uv restrictions
         // in the complete set of readable files before wiring.
         Err(_) => {
@@ -3767,6 +3776,22 @@ mod tests {
         assert_eq!(read.kind(), std::io::ErrorKind::NotFound);
         assert!(crate::utils::repo_root::is_refused_read(&read));
         assert!(requirements_outside_root_names_in(view()).await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_include_is_unreadable_until_its_external_target_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("requirements.txt"), "-r extra.txt\n").unwrap();
+        std::os::unix::fs::symlink("../extra.txt", root.join("extra.txt")).unwrap();
+        let tree = collect_requirements_tree(&root).await.unwrap();
+        assert!(tree.unreadable_include);
+        assert_eq!(tree.files.len(), 1);
+        std::fs::write(tmp.path().join("extra.txt"), "six==1.16.0\n").unwrap();
+        let err = collect_requirements_tree(&root).await.err().unwrap();
+        assert_eq!(err.0, "pypi_requirements_outside_root");
     }
 
     // ── revert edge cases ────────────────────────────────────────────────
