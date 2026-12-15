@@ -736,6 +736,81 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
     );
 }
 
+/// #2792: the patch service records the ruby gem's patch as
+/// `pkg:gem/<name>@<version>?platform=ruby`, and a hosted scan reports the
+/// gem under that purl. `rollback` and `remove` take it, as they do in
+/// agent and vendored mode, and hand the pre-scan pair back byte for byte.
+/// A purl of another release still selects nothing and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_unwind_takes_the_qualified_purl_the_scan_reports() {
+    let qualified = format!("{PURL}?platform=ruby");
+    let other_release = format!("pkg:gem/{DEP}@9.9.9?platform=ruby");
+    for (command, json) in [
+        ("rollback", false),
+        ("rollback", true),
+        ("remove", false),
+        ("remove", true),
+    ] {
+        let case = format!("{command} json={json}");
+        let server = MockServer::start().await;
+        mount_api(&server, None).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let pair = |proj: &Path| {
+            ["Gemfile", "Gemfile.lock"]
+                .map(|name| std::fs::read_to_string(proj.join(name)).unwrap())
+        };
+        let before = pair(&proj);
+
+        let uri = server.uri();
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &uri);
+        assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
+        assert_eq!(
+            hosted_pinned(&common::parse_json_envelope(&stdout)),
+            1,
+            "{case}: {stdout}"
+        );
+        let pinned = pair(&proj);
+        assert!(pinned[1].contains("/patch-registry/"), "{case}: premise");
+
+        let unwind = |purl: &str| {
+            let mut args = vec![
+                command,
+                purl,
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                uri.as_str(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                uri.as_str(),
+            ];
+            if json {
+                args.push("--json");
+            }
+            common::run_with_env(&proj, &args, &[])
+        };
+
+        let (code, stdout, stderr) = unwind(&other_release);
+        assert_eq!(code, 1, "{case}:\n{stdout}\n{stderr}");
+        assert_eq!(
+            pair(&proj),
+            pinned,
+            "{case}: another release is not this pin"
+        );
+
+        let (code, stdout, stderr) = unwind(&qualified);
+        assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
+        assert_eq!(pair(&proj), before, "{case}: the pair is back as it was");
+    }
+}
+
 /// #2303: a hosted pin is the `source:` option on the Gemfile declaration
 /// and the gem's own `GEM` section in the lock. When the Gemfile loses the
 /// option while the lock keeps the section (a merge that took the other

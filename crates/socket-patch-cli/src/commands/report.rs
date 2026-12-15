@@ -547,6 +547,29 @@ mod tests {
         );
     }
 
+    /// #2792: a hosted pin carries no qualifier, and a hosted scan reports
+    /// the gem under its record's qualified purl. That purl names the pin.
+    /// An agent record keeps the exact rule: its key says which variant
+    /// it is.
+    #[test]
+    fn a_qualified_purl_names_the_hosted_pin_of_its_release() {
+        let project = vec![
+            held("pkg:gem/rack@3.2.9", UUID_A, MODE_HOSTED),
+            held("pkg:gem/thor@1.5.0?platform=java", UUID_B, MODE_AGENT),
+        ];
+        assert_eq!(
+            select(&targets(&["pkg:gem/rack@3.2.9?platform=ruby"]), &project).unwrap(),
+            [named(UUID_A, Some("pkg:gem/rack@3.2.9"), MODE_HOSTED)]
+        );
+        for miss in [
+            "pkg:gem/rack@3.2.8?platform=ruby",
+            "pkg:gem/thor@1.5.0?platform=ruby",
+        ] {
+            let (code, _) = select(&targets(&[miss]), &project).unwrap_err();
+            assert_eq!(code, "patch_not_found", "{miss}");
+        }
+    }
+
     /// A UUID the project does not hold is still a patch to report: it
     /// may have been rolled back already. Its mode is not known.
     #[test]
