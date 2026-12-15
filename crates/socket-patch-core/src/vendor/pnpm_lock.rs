@@ -1433,7 +1433,24 @@ pub(super) async fn revert_pnpm_dialect(
             }
             let lines = split_lines(project);
             if dialect == PnpmDialect::Legacy {
-                if let Err(why) = super::pnpm_lock_legacy::check_revert_gaps(&lines) {
+                // A converged or removed rekey has no block left to move.
+                // Let the record-level revert handle it, even if unrelated
+                // packages now contain fields the rekey cannot move.
+                let moving: std::collections::HashSet<_> = entry
+                    .wiring
+                    .iter()
+                    .filter(|r| {
+                        r.file == PNPM_LOCK && r.kind == KIND_LOCK_PACKAGE && r.key.is_some()
+                    })
+                    .filter_map(|r| {
+                        let original = r.original.as_ref().and_then(value_lines)?;
+                        parse_key_line(original.first()?, 2)?;
+                        let new = r.new.as_ref().and_then(value_lines)?;
+                        let (key, _, _) = parse_key_line(new.first()?, 2)?;
+                        key.starts_with("file:").then(|| key.to_owned())
+                    })
+                    .collect();
+                if let Err(why) = super::pnpm_lock_legacy::check_revert_gaps(&lines, &moving) {
                     return RevertOutcome::failed(format!("{why}. Nothing was reverted"));
                 }
             }

@@ -9,7 +9,7 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
 }
 
 /// `(header_idx, end_idx)` of a top-level `name:` section; `end` is the
-/// first following column-0 line (exclusive), so trailing blank separator
+/// first following column-0 content line (exclusive), so comments and blank
 /// lines belong to the section.
 pub(crate) fn section_bounds(lines: &[impl AsRef<str>], name: &str) -> Option<(usize, usize)> {
     let header = format!("{name}:");
@@ -19,7 +19,7 @@ pub(crate) fn section_bounds(lines: &[impl AsRef<str>], name: &str) -> Option<(u
         .map(AsRef::as_ref)
         .enumerate()
         .skip(start + 1)
-        .find(|(_, l)| !l.is_empty() && !l.starts_with(' '))
+        .find(|(_, l)| !l.is_empty() && !l.starts_with([' ', '#']))
         .map(|(i, _)| i)
         .unwrap_or(lines.len());
     Some((start, end))
