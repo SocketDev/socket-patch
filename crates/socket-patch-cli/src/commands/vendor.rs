@@ -3488,10 +3488,11 @@ async fn fold_respelled_entries(
     candidate: &str,
     uuid: &str,
 ) -> (bool, Vec<StaleArtifact>) {
+    // A gem's entries follow their own rule, at a fresh vendor only.
     let Some(current) = state
         .entries
         .get(candidate)
-        .filter(|current| current.uuid == uuid)
+        .filter(|current| current.uuid == uuid && current.ecosystem != "gem")
     else {
         return (false, Vec::new());
     };
@@ -3614,22 +3615,26 @@ fn names_the_pinned_release(patch_purl: &str, lock_purl: &str) -> bool {
         || socket_patch_core::utils::purl_key::pypi_same_release(patch_purl, lock_purl)
 }
 
-/// Whether two entries of `ledger` name one package, whatever release or
+/// Whether two entries of `ledger` name one package release, whatever the
 /// artifact: the one pass that tells the vendored loop whether any in-sync
 /// package can have an entry to fold ([`fold_respelled_entries`]), so a
-/// ledger with none is not searched once per package. Gems have their own
-/// rule and are not counted.
+/// ledger with none is not searched once per package. Two releases of one
+/// package (nested npm copies) are not a pair. A PyPI package counts under
+/// any two keys: a lock can spell its release another way (`1.16` for
+/// `1.16.0`), which [`PurlKey`] does not fold. Gems have their own rule and
+/// are not counted.
 fn holds_one_package_twice(ledger: &HashMap<String, VendorEntry>) -> bool {
-    let mut packages: HashSet<String> = HashSet::with_capacity(ledger.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(ledger.len());
     ledger
         .iter()
         .filter(|(_, entry)| entry.ecosystem != "gem")
         .any(|(key, _)| {
             let release = PurlKey::new(key);
-            let package = release
-                .package_and_version()
-                .map_or(release.as_str(), |(package, _)| package);
-            !packages.insert(package.to_string())
+            let id = match release.package_and_version() {
+                Some((package, _)) if Ecosystem::from_purl(key) == Some(Ecosystem::Pypi) => package,
+                _ => release.as_str(),
+            };
+            !seen.insert(id.to_string())
         })
 }
 
@@ -9763,8 +9768,9 @@ mod revert_dispatch_tests {
     }
 
     /// The one pass that decides whether an in-sync package can have an
-    /// entry to fold: true for a package under two keys, whatever the
-    /// release or artifact, and never for gems, which have their own rule.
+    /// entry to fold: true for a release under two keys, whatever the
+    /// artifact, not for two releases of one package, and never for gems,
+    /// which have their own rule.
     #[test]
     fn a_ledger_that_holds_one_package_twice_is_told_apart() {
         let ledger = |purls: &[(&str, &str)]| -> HashMap<String, VendorEntry> {
@@ -9802,6 +9808,11 @@ mod revert_dispatch_tests {
                 ("npm", "pkg:npm/@scope/x@1.0.0"),
                 ("npm", "pkg:npm/@scope/y@1.0.0"),
                 ("composer", "pkg:composer/psr/log@3.0.2"),
+            ],
+            // Two releases of one package, as nested npm copies are.
+            vec![
+                ("npm", "pkg:npm/ansi-regex@5.0.1"),
+                ("npm", "pkg:npm/ansi-regex@6.0.1"),
             ],
             vec![
                 ("gem", "pkg:gem/ffi@1.17.4?platform=x86_64-linux-gnu"),
