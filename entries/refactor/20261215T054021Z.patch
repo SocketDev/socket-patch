@@ -1,0 +1,386 @@
+From 048b5e0f76d661b3e0a75a8bd140e59d62488883 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 05:39:57 +0000
+Subject: [PATCH 1/2] Find a Gradle root build from any --cwd spelling
+
+The root build of a Gradle subproject was looked for along the
+lexical parents of --cwd as spelled. The default `.` has none, the
+parent of a bare `sub` is the empty path, which the repository bound
+cannot place inside a checkout, and the parent of `..` is the working
+directory, which is below the project. So only an absolute path (and,
+outside a checkout, a named one) found the root.
+
+From a subproject directory, agent-mode apply therefore missed the
+root's gradle/verification-metadata.xml, skipped the
+gradle_verification_metadata_present refusal, rewrote the jar in the
+Gradle cache and exited 0; the next build failed dependency
+verification. A scan from there missed a mavenLocal() the root's
+scripts declare and found no packages.
+
+The walk now runs over the folded absolute path, checks each parent
+against the repository root by its absolute path, and spells the
+root it finds in --cwd's terms.
+
+Refs #2859.
+
+Assisted-by: Claude Code
+---
+ .../tests/gradle_agent_cli.rs                 | 80 ++++++++++++++++-
+ .../src/crawlers/gradle_cache.rs              | 87 +++++++++++++++++--
+ 2 files changed, 161 insertions(+), 6 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/gradle_agent_cli.rs b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+index 677db97e..76c4dbdd 100644
+--- a/crates/socket-patch-cli/tests/gradle_agent_cli.rs
++++ b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+@@ -260,10 +260,22 @@ impl Fx {
+     }
+ 
+     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
++        let mut args = args.to_vec();
++        args.extend(["--cwd", self.proj.to_str().unwrap()]);
++        self.run_from(None, &args, env)
++    }
++
++    /// `socket-patch <args> --json` started in `dir` (the test's own
++    /// working directory when `None`), with no `--cwd` but the one `args`
++    /// may hold.
++    fn run_from(&self, dir: Option<&Path>, args: &[&str], env: &[(&str, &str)]) -> Out {
+         let mut cmd = hermetic::command(Path::new(env!("CARGO_BIN_EXE_socket-patch")));
+         prebuilt_common::jvm_env::isolate_cli(&mut cmd);
++        if let Some(dir) = dir {
++            cmd.current_dir(dir);
++        }
+         cmd.args(args)
+-            .args(["--json", "--cwd", self.proj.to_str().unwrap()])
++            .arg("--json")
+             .env("SOCKET_TELEMETRY_DISABLED", "1")
+             .env("SOCKET_NO_CONFIG", "1")
+             .env("GRADLE_USER_HOME", &self.home)
+@@ -675,6 +687,72 @@ fn verification_metadata_refuses_and_writes_nothing() {
+     assert_eq!(f.snapshot(), before);
+ }
+ 
++/// #2859: the metadata of a multi-project build is in its root, and a
++/// subproject is refused however its directory is spelled. In a git
++/// checkout only the absolute path used to find the root build: the
++/// default `--cwd .` has no lexical parent, that of `sub` is the empty
++/// path, and that of `..` is the directory the command was started in.
++/// So the apply rewrote the cache of a build that verifies its
++/// dependencies and exited 0.
++#[test]
++fn verification_metadata_refuses_from_a_subproject_directory() {
++    const SPELLINGS: [&str; 5] = ["absolute", "named", "default", "dot", "dotdot"];
++    // Per spelling: the exit code, whether the refusal fired, and whether
++    // nothing was written.
++    let mut rows = Vec::new();
++    for spelling in SPELLINGS {
++        let f = fx(CENTRAL);
++        let sub = f.proj.join("sub");
++        std::fs::create_dir_all(sub.join("deeper")).unwrap();
++        // A git checkout, as a real project is.
++        std::fs::create_dir(f.proj.join(".git")).unwrap();
++        std::fs::write(
++            f.proj.join("settings.gradle"),
++            "rootProject.name = 'app'\ninclude 'sub'\n",
++        )
++        .unwrap();
++        std::fs::rename(f.proj.join("build.gradle"), sub.join("build.gradle")).unwrap();
++        std::fs::create_dir_all(f.proj.join("gradle")).unwrap();
++        std::fs::write(
++            f.proj.join("gradle/verification-metadata.xml"),
++            r#"<?xml version="1.0" encoding="UTF-8"?>
++<verification-metadata xmlns="https://schema.gradle.org/dependency-verification">
++   <configuration>
++      <verify-metadata>true</verify-metadata>
++      <verify-signatures>false</verify-signatures>
++   </configuration>
++   <components/>
++</verification-metadata>
++"#,
++        )
++        .unwrap();
++        f.gradle(&as_refs(&pristine_files()));
++        f.leaf_manifest();
++        std::fs::rename(f.proj.join(".socket"), sub.join(".socket")).unwrap();
++        let before = f.snapshot();
++        let (absolute, deeper) = (sub.to_str().unwrap(), sub.join("deeper"));
++        let (from, cwd): (&Path, Option<&str>) = match spelling {
++            "absolute" => (&f.root, Some(absolute)),
++            "named" => (&f.proj, Some("sub")),
++            "default" => (&sub, None),
++            "dot" => (&sub, Some(".")),
++            _ => (&deeper, Some("..")),
++        };
++        let mut args = vec!["apply", "--offline"];
++        args.extend(cwd.iter().flat_map(|cwd| ["--cwd", cwd]));
++        let out = f.run_from(Some(from), &args, &[]);
++        let refused = out
++            .warning_codes()
++            .iter()
++            .any(|code| code == "gradle_verification_metadata_present");
++        rows.push((spelling, out.code, refused, f.snapshot() == before));
++    }
++    assert_eq!(
++        rows,
++        SPELLINGS.map(|spelling| (spelling, Some(1), true, true))
++    );
++}
++
+ /// A copy in the read-only cache is never written and fails the run
+ /// (`gradle_ro_cache_shadows`); the writable copy is still patched.
+ #[test]
+diff --git a/crates/socket-patch-core/src/crawlers/gradle_cache.rs b/crates/socket-patch-core/src/crawlers/gradle_cache.rs
+index c3ab7ed5..878a42f7 100644
+--- a/crates/socket-patch-core/src/crawlers/gradle_cache.rs
++++ b/crates/socket-patch-core/src/crawlers/gradle_cache.rs
+@@ -955,15 +955,24 @@ pub fn build_roots(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> Vec
+     }
+     let mut roots = vec![cwd.to_path_buf()];
+     if !has_settings(cwd) {
++        // Walk the real parents: the default `--cwd .` has no lexical
++        // parent, and the lexical parent of `..` is the working directory,
++        // which is below the project (#2859). Each is probed by its
++        // absolute path (the working directory is the empty path as `sub`
++        // spells it, which the repository bound cannot place), and the
++        // root found is spelled in `cwd`'s terms.
++        let folded = crate::utils::relpath::normalize_lexically_keeping_escapes(cwd);
+         // Settings above the repository root are never read: that build
+         // reads as absent (the crawler is a reader).
+-        if let Some(up) = cwd
+-            .ancestors()
++        if let Some((_, up)) = crate::utils::relpath::ancestors_keeping_spelling(&folded)
+             .skip(1)
+-            .find(|d| has_settings(d))
+-            .filter(|up| crate::utils::repo_root::upward_readable(scope, cwd, up))
++            .find(|(absolute, _)| has_settings(absolute))
++            .filter(|(absolute, _)| crate::utils::repo_root::upward_readable(scope, cwd, absolute))
+         {
+-            roots.push(up.to_path_buf());
++            roots.push(match up.as_os_str().is_empty() {
++                true => PathBuf::from("."),
++                false => up,
++            });
+         }
+     }
+     roots
+@@ -1036,6 +1045,74 @@ pub fn locked_gavs(cwd: &Path) -> BTreeSet<Gav> {
+ mod tests {
+     use super::*;
+ 
++    /// #2859: the root build of a subproject is found however the
++    /// subproject's directory is spelled, inside a git checkout and
++    /// outside one. The default `--cwd .` has no lexical parent, the
++    /// lexical parent of `..` is the working directory, which is below
++    /// the project, and the lexical parent of `sub` is the empty path,
++    /// which no repository holds.
++    #[test]
++    #[serial_test::serial]
++    fn build_roots_find_the_root_build_under_every_spelling() {
++        for git in [false, true] {
++            build_roots_under_every_spelling(git);
++        }
++    }
++
++    fn build_roots_under_every_spelling(git: bool) {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path().join("root");
++        let sub = root.join("sub");
++        // A nested build below the subproject (as `buildSrc` is): its
++        // settings script is not the subproject's.
++        let nested = sub.join("nested");
++        std::fs::create_dir_all(&nested).unwrap();
++        if git {
++            std::fs::create_dir(root.join(".git")).unwrap();
++        }
++        std::fs::write(root.join("settings.gradle"), "include 'sub'\n").unwrap();
++        std::fs::write(sub.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
++        std::fs::write(nested.join("settings.gradle"), "").unwrap();
++        let scope = crate::utils::repo_root::ReadScope::Workspace;
++        let real = |roots: Vec<PathBuf>| -> Vec<PathBuf> {
++            roots
++                .iter()
++                .map(|root| std::fs::canonicalize(root).unwrap())
++                .collect()
++        };
++        // Each spelling of the subproject's directory, with the directory
++        // the command is started in.
++        let spellings: [(&str, &Path, PathBuf); 6] = [
++            ("the absolute path", &root, sub.clone()),
++            ("an absolute path through `..`", &root, nested.join("..")),
++            ("`sub` from the root", &root, PathBuf::from("sub")),
++            ("`./sub` from the root", &root, PathBuf::from("./sub")),
++            (
++                "the default `.` from the subproject",
++                &sub,
++                PathBuf::from("."),
++            ),
++            (
++                "`..` from a directory below it",
++                &nested,
++                PathBuf::from(".."),
++            ),
++        ];
++        let prev = std::env::current_dir().unwrap();
++        let found: Vec<(&str, Vec<PathBuf>)> = spellings
++            .iter()
++            .map(|(spelling, from, cwd)| {
++                std::env::set_current_dir(from).unwrap();
++                (*spelling, real(build_roots(scope, cwd)))
++            })
++            .collect();
++        std::env::set_current_dir(prev).unwrap();
++        let want = real(vec![sub.clone(), root.clone()]);
++        for (spelling, roots) in found {
++            assert_eq!(roots, want, "{spelling} (in a git checkout: {git})");
++        }
++    }
++
+     /// #2287: a wrapper's distribution server takes its credentials in
+     /// `distributionUrl`. The note that the distribution is not unpacked
+     /// yet is printed on every scan of the build, so it names the URL
+-- 
+2.43.0
+
+
+From 0b0edbcd890f68411ae51a32e3e6266b95f7cbf1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 05:39:57 +0000
+Subject: [PATCH 2/2] Fold .. before the Maven and NuGet upward walks
+
+Maven's .mvn lookup and NuGet's settings chain made --cwd absolute
+but kept a `..` in it. The lexical parent of such a path is the
+directory it climbs out of, so under `--cwd ..` the walk read the
+.mvn or nuget.config of the directory the command was started in as
+if it were above the project: another local repository or global
+packages folder was crawled.
+
+Both now start from relpath::absolute_lexically, as the Yarn 1 and
+pnpm walks do.
+
+Refs #2859.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/maven_crawler.rs             |  7 +++--
+ .../maven_crawler/local_repo_tests.rs         | 31 +++++++++++++++++++
+ .../src/vendor/nuget_config.rs                | 28 +++++++++++++++--
+ 3 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/crawlers/maven_crawler.rs b/crates/socket-patch-core/src/crawlers/maven_crawler.rs
+index 3724e362..4f24e926 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_crawler.rs
+@@ -823,9 +823,12 @@ enum ConfigRepo {
+ /// either), and none when both do.
+ fn maven_config_repo_local(project: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> ConfigRepo {
+     const FLAG: &str = "-Dmaven.repo.local=";
+-    let Ok(project) = std::path::absolute(project) else {
++    // Folded: the lexical parent of a path that ends in `..` (`--cwd ..`)
++    // is the working directory, which is below the project (#2859).
++    let project = crate::utils::relpath::absolute_lexically(project);
++    if !project.is_absolute() {
+         return ConfigRepo::Unset;
+-    };
++    }
+     if !layout::has_build(&project, BuildTool::Maven)
+         || layout::has_build(&project, BuildTool::Gradle)
+         || layout::is_scala_tool_build(&project)
+diff --git a/crates/socket-patch-core/src/crawlers/maven_crawler/local_repo_tests.rs b/crates/socket-patch-core/src/crawlers/maven_crawler/local_repo_tests.rs
+index b3cdba55..43bd7330 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_crawler/local_repo_tests.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_crawler/local_repo_tests.rs
+@@ -484,6 +484,37 @@ fn maven_config_is_found_above_a_module_and_interpolated() {
+     );
+ }
+ 
++/// #2859: a `.mvn` below the project is not the project's. A path that
++/// reaches the project through `..` (`--cwd ..` from a nested project) has
++/// that nested directory as a lexical parent; Maven run in the project
++/// never reads it.
++#[test]
++fn maven_config_below_the_project_is_not_read_through_dotdot() {
++    let home = tempfile::tempdir().unwrap();
++    let root = tempfile::tempdir().unwrap();
++    let nested = root.path().join("nested");
++    maven_build(root.path());
++    maven_build(&nested);
++    write(
++        &nested.join(".mvn").join("maven.config"),
++        "-Dmaven.repo.local=/nested/repository\n",
++    );
++    let e = env(&[("HOME", home.path())]);
++    let users = Some(home.path().join(".m2").join("repository"));
++    assert_eq!(m2_repo_in(&e, root.path()), users);
++    assert_eq!(m2_repo_in(&e, &nested.join("..")), users);
++    // The project's own `.mvn` is still the one found through `..`, and
++    // a relative value is taken from the project, not from the spelling.
++    write(
++        &root.path().join(".mvn").join("maven.config"),
++        "-Dmaven.repo.local=.repo\n",
++    );
++    assert_eq!(
++        m2_repo_in(&e, &nested.join("..")),
++        Some(root.path().join(".repo"))
++    );
++}
++
+ /// Maven before 3.9 splits `maven.config` on whitespace and interpolates
+ /// nothing; 3.9 and later take a line as one argument, so a value runs to
+ /// the end of its line. The Maven Wrapper says which Maven reads the file;
+diff --git a/crates/socket-patch-core/src/vendor/nuget_config.rs b/crates/socket-patch-core/src/vendor/nuget_config.rs
+index f0cfdb71..9ea768ca 100644
+--- a/crates/socket-patch-core/src/vendor/nuget_config.rs
++++ b/crates/socket-patch-core/src/vendor/nuget_config.rs
+@@ -209,7 +209,8 @@ pub(crate) async fn inherited_source_keys_traced(
+ pub(crate) struct SettingsChain(Vec<(std::path::PathBuf, crate::formats::nuget::NugetConfig)>);
+ 
+ /// [`SettingsChain`] for `start`. A relative `start` (the default `--cwd`
+-/// is `.`) is made absolute first, so its parents' configs are read. A file
++/// is `.`) is made absolute first, so its parents' configs are read, and
++/// folded, so a `..` in it never makes a directory below it a parent. A file
+ /// that cannot be read or parsed is skipped, as in
+ /// [`inherited_source_keys_traced`]. `None` reads the user config alone
+ /// (global mode: no project directory takes part).
+@@ -219,7 +220,7 @@ pub(crate) async fn settings_chain(start: Option<&std::path::Path>) -> SettingsC
+         let text = crate::utils::fs::read_regular_to_string(path).await.ok()?;
+         parse_config(crate::formats::text::strip_bom(&text))
+     }
+-    let start = start.map(|s| std::path::absolute(s).unwrap_or_else(|_| s.to_path_buf()));
++    let start = start.map(crate::utils::relpath::absolute_lexically);
+     let mut chain = Vec::new();
+     for dir in start.iter().flat_map(|s| s.ancestors()) {
+         for name in CONFIG_NAMES {
+@@ -319,6 +320,29 @@ mod settings_tests {
+         std::env::remove_var("SP_NUGET_TEST_ROOT");
+     }
+ 
++    /// #2859: a config below the start is not one NuGet merges for it. A
++    /// start that reaches the project through `..` (`--cwd ..` from a
++    /// nested project) has that nested directory as a lexical parent.
++    #[tokio::test]
++    async fn a_start_through_dotdot_reads_no_config_below_it() {
++        let dir = tempfile::tempdir().unwrap();
++        let nested = dir.path().join("nested");
++        std::fs::create_dir(&nested).unwrap();
++        std::fs::write(
++            nested.join("nuget.config"),
++            r#"<configuration><config><add key="globalPackagesFolder" value="pkgs" /></config></configuration>"#,
++        )
++        .unwrap();
++        let chain = super::settings_chain(Some(&nested.join(".."))).await;
++        assert_eq!(chain.folder("globalPackagesFolder"), None);
++        // The nested project itself still reads it.
++        let chain = super::settings_chain(Some(&nested)).await;
++        assert_eq!(
++            chain.folder("globalPackagesFolder"),
++            Some(nested.join("pkgs"))
++        );
++    }
++
+     /// The default `--cwd .` still reads its parents' configs.
+     #[tokio::test]
+     #[serial_test::serial]
+-- 
+2.43.0
+
