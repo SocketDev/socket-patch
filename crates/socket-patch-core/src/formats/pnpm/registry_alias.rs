@@ -364,7 +364,11 @@ impl<'src> OverrideLock<'src> {
         if !self.changed {
             return None;
         }
-        let text = format!("{}{}", self.prefix, self.lines.join("\n"));
+        let mut text = self.lines.join("\n");
+        if !self.prefix.is_empty() {
+            text.reserve_exact(self.prefix.len());
+            text.insert_str(0, &self.prefix);
+        }
         Some(if self.crlf {
             text.replace('\n', "\r\n")
         } else {
