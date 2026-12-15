@@ -5784,12 +5784,25 @@ fn restore_edited_gemfile_line(
     original: &str,
     own: &OwnGem<'_>,
 ) -> Option<(std::ops::RangeInclusive<usize>, String)> {
-    // The ledger's lines are held to the rule of an unedited restore.
-    if own.rewrite_refusal(written, original).is_some() {
-        return None;
-    }
     let statement = own.sole_statement(text)?;
     let live: &str = &statement.line;
+    // The ledger's lines are held to the rule of an unedited restore. A
+    // patch update over a wrapped declaration records its first line
+    // alone, which ends in a comma (#2782). Where that line still opens
+    // the statement and does not pass by itself, the options the original
+    // carried are on its continuation lines: what vendor wrote is the
+    // statement as it stands, held to the same rule.
+    let first = text.split('\n').nth(*statement.lines.start())?;
+    let written = if own.rewrite_refusal(written, original).is_none() {
+        written
+    } else if ends_in_comma(written)
+        && first == written
+        && own.rewrite_refusal(live, original).is_none()
+    {
+        live
+    } else {
+        return None;
+    };
     let edited = own.edited_wired_line(live)?;
     let line_start: usize = text
         .split('\n')
@@ -9598,6 +9611,45 @@ mod tests {
                 ),
                 LOCK_DIRECT.to_string()
             )
+        );
+    }
+
+    /// #2782: the same where the original line carried an option, which
+    /// the formatter moved onto the continuation line. The recorded first
+    /// line no longer shows it; the statement as it stands does, and the
+    /// original comes back byte for byte.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_line_with_options() {
+        let gemfile = "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\", require: false # web\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (r1, e1, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(r1.success, "{:?}", r1.error);
+        let entry1 = e1.unwrap();
+        let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        let wrapped = wired.replace(", require: false # web", ",\n  require: false # web");
+        assert_ne!(wrapped, wired, "test premise:\n{wired}");
+        tokio::fs::write(root.join(GEMFILE), &wrapped)
+            .await
+            .unwrap();
+
+        let mut record2 = record.clone();
+        record2.uuid = UUID2.to_string();
+        let (r2, e2, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record2, false).await);
+        assert!(r2.success, "re-vendor must succeed: {:?}", r2.error);
+        let mut entry2 = e2.expect("re-vendor emits the new ledger entry");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            wrapped.replace(UUID, UUID2),
+            "the first line is repointed where it stands (test premise)"
+        );
+
+        carry_forward_originals(&entry1, &mut entry2);
+        let outcome = revert_gem(&entry2, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(
+            read_pair(&root).await,
+            (gemfile.to_string(), LOCK_DIRECT.to_string())
         );
     }
 
