@@ -2922,7 +2922,7 @@ async fn hosted_pin_of_a_newer_patch_keeps_the_record_of_a_patched_cache_copy() 
             "scan" => vec!["scan", "--mode", "hosted", "--json", "--yes"],
             _ => vec!["get", &fx.purl, "--mode", "hosted", "--json", "--yes"],
         };
-        let undo = format!("`socket-patch rollback {}`", fx.purl);
+        let undo = format!("`socket-patch rollback {}", fx.purl);
 
         // The run and a preview over the pin it left: the record stays,
         // the copy is not written.

@@ -251,7 +251,11 @@ async fn cache_copies_still_patched(
         kept_warning(
             shown,
             purl,
-            &format!("its record could not be read ({why}), so its copies in cargo's cache could not be checked"),
+            &format!(
+                "its record could not be read ({why}), so its copies in cargo's cache could not \
+                 be checked; correct the record, or remove it by hand once no copy holds its \
+                 patch"
+            ),
             None,
             common.dry_run,
         )
@@ -292,13 +296,22 @@ async fn cache_copies_still_patched(
         .await;
         let warning = match judged {
             Ok(None) => continue,
-            Ok(Some(patched)) => kept_warning(
-                shown,
-                purl,
-                &format!("{} still holds the recorded patch", patched.copies()),
-                Some(purl),
-                common.dry_run,
-            ),
+            Ok(Some(patched)) => {
+                // As the user would type it for this project: quoted, with
+                // the flags that pick the tree this run scanned.
+                let undo = format!(
+                    "socket-patch rollback {}{}",
+                    crate::ui::shell_word(purl),
+                    crate::ui::scope_args(common)
+                );
+                kept_warning(
+                    shown,
+                    purl,
+                    &format!("{} still holds the recorded patch", patched.copies()),
+                    Some(&undo),
+                    common.dry_run,
+                )
+            }
             Err(why) => kept_warning(shown, purl, why.trim_end_matches('.'), None, common.dry_run),
         };
         kept.insert(purl.clone(), warning);
@@ -307,8 +320,8 @@ async fn cache_copies_still_patched(
 }
 
 /// The warning for a record [`cache_copies_still_patched`] keeps. `undo`:
-/// the purl `socket-patch rollback` restores the copy for, where the copy
-/// is known to hold the patch.
+/// the command that restores the copy, where the copy is known to hold
+/// the patch.
 fn kept_warning(
     shown: &str,
     purl: &str,
@@ -318,9 +331,9 @@ fn kept_warning(
 ) -> RunWarning {
     let stays = if dry_run { "would be left" } else { "was left" };
     let remedy = match undo {
-        Some(purl) => format!(
-            " `socket-patch rollback {purl}` restores that copy and removes the record; it \
-             undoes the pin too, so run this command again after it."
+        Some(command) => format!(
+            " `{command}` restores that copy and removes the record; it undoes the pin too, \
+             so run this command again after it."
         ),
         None => String::new(),
     };
@@ -378,7 +391,8 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 ///
 /// The records are read as JSON, not through the schema: a field this
 /// version does not know, on this record or another, does not stop the
-/// removal.
+/// removal. The one exception is a Cargo record the schema rejects: its
+/// cache copies cannot be checked, so it stays.
 ///
 /// `after`: a discovery that describes the lockfiles as the run leaves
 /// them, when the run already has one; without it they are walked here,
@@ -727,7 +741,7 @@ mod tests {
             ".socket/manifest.json",
             purl,
             "cargo's registry cache (/c/registry/src/x/cfg-if-1.0.5) still holds the recorded patch",
-            Some(purl),
+            Some("socket-patch rollback pkg:cargo/cfg-if@1.0.5 --cwd services/api"),
             false,
         );
         assert_eq!(kept.code, "cargo_cache_patch_kept");
@@ -737,8 +751,9 @@ mod tests {
              hosted pin for it names another patch: cargo's registry cache \
              (/c/registry/src/x/cfg-if-1.0.5) still holds the recorded patch. No install \
              replaces a copy in cargo's cache, and the record is the only way to restore one. \
-             `socket-patch rollback pkg:cargo/cfg-if@1.0.5` restores that copy and removes the \
-             record; it undoes the pin too, so run this command again after it."
+             `socket-patch rollback pkg:cargo/cfg-if@1.0.5 --cwd services/api` restores that \
+             copy and removes the record; it undoes the pin too, so run this command again \
+             after it."
         );
         // A copy that could not be judged: no undo is promised.
         let unjudged = kept_warning(
