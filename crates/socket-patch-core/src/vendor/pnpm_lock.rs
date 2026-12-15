@@ -2222,7 +2222,7 @@ pub(super) fn lock_has_target_package<L: EditLines>(lines: &L, name: &str, versi
         .is_some_and(|bounds| block_headers(lines, bounds).any(|block| target(block.key)))
 }
 
-/// Package blocks for the unindexed dependent lookup.
+/// The same package blocks back both unindexed preflight checks.
 fn package_blocks(lines: &[String]) -> impl Iterator<Item = YamlBlock> + '_ {
     section_blocks(lines, section_bounds(lines, "packages"))
 }
@@ -2282,35 +2282,32 @@ fn check_rewritable_refs_with(
     index: Option<&LockIndex>,
 ) -> Result<(), String> {
     let reg_key = format!("{name}@{version}");
-    // Check the same registry entry the edit would move, in lock order.
-    // An exact key lookup would miss /name@version and name/version.
-    let registry = |key: &str| target_key(key, name, version) == Some(false);
-    let target = match index {
-        Some(index) => index
-            .packages
-            .candidates(name, version)
-            .find(|block| registry(&block.key))
-            .map(|block| (block.header, block.end)),
-        None => section_bounds(lines, "packages").and_then(|bounds| {
-            block_headers(lines, bounds)
-                .find(|block| registry(block.key))
-                .map(|block| (block.header, block.end))
-        }),
-    };
-    if let Some((header, end)) = target {
-        use crate::formats::pnpm::grammar::{pins_revision, Entry, REVISION_PIN};
+    // Check every registry spelling the edit recognizes. If two coexist,
+    // even a pin after the first match would make the next run refuse.
+    use crate::formats::pnpm::grammar::{pins_revision, Entry, REVISION_PIN};
+    let pinned = |key: &str, header: usize, end: usize| {
+        if target_key(key, name, version) != Some(false) {
+            return false;
+        }
         let body = &lines[header + 1..end];
-        if body.iter().any(|line| line.contains("revision"))
+        body.iter().any(|line| line.contains("revision"))
             && pins_revision(&Entry {
                 key: &reg_key,
                 body: &body.join("\n"),
                 offset: 0,
             })
-        {
-            return Err(format!(
-                "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
-            ));
-        }
+    };
+    let has_revision = match index {
+        Some(index) => index
+            .packages
+            .candidates(name, version)
+            .any(|block| pinned(&block.key, block.header, block.end)),
+        None => package_blocks(lines).any(|block| pinned(&block.key, block.header, block.end)),
+    };
+    if has_revision {
+        return Err(format!(
+            "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
+        ));
     }
     let key_peer_prefix = format!("{reg_key}(");
     let val_peer_prefix = format!("{version}(");
@@ -5110,6 +5107,18 @@ mod tests {
                     "{key}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn revision_guard_checks_pinned_registry_aliases_after_the_first_match() {
+        let lines = split_lines(
+            "lockfileVersion: '9.0'\npackages:\n  /pkg@1.0.0:\n    resolution: {integrity: sha512-Y}\n  pkg@1.0.0:\n    resolution: {integrity: sha512-X, revision: 3}\n"
+        );
+        let index = LockIndex::build(&lines);
+        for mode in [None, Some(&index)] {
+            let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+            assert!(result.is_err_and(|e| e.contains("revision-specific")));
         }
     }
 
