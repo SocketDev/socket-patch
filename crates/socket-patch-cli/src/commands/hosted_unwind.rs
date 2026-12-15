@@ -240,6 +240,13 @@ fn report_refreshed_gems(
             println!("{line}");
         }
     }
+    out.warnings.extend(
+        report
+            .warnings
+            .iter()
+            .filter(|(code, _)| *code == GEM_STALE_CACHE)
+            .map(|(code, detail)| (code.to_string(), detail.clone())),
+    );
     if let Some(summary) = &report.summary {
         out.warnings.push((
             Direction::Upstream.stale_code().to_string(),
