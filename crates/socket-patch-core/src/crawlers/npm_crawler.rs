@@ -2560,10 +2560,16 @@ fn probe_yarn_pnpm_store(
     if nm.file_name() != Some(OsStr::new("node_modules")) || !resolver_dir(nm, incomplete) {
         return None;
     }
-    let (abs_project, project) = crate::utils::relpath::ancestors_keeping_spelling(nm.parent()?)
-        .find(|(abs, _)| {
-            resolver_probe(abs.join("yarn.lock").metadata(), incomplete)
-                .is_some_and(|m| m.is_file())
+    let importer = nm.parent()?;
+    let (abs_project, project) =
+        crate::utils::relpath::ancestors_keeping_spelling(importer).find(|(abs, dir)| {
+            let marker = abs.join("yarn.lock").metadata();
+            let metadata = if dir == importer {
+                resolver_probe(marker, incomplete)
+            } else {
+                ancestor_marker(marker, incomplete)
+            };
+            metadata.is_some_and(|m| m.is_file())
         })?;
     let store = super::pkg_managers::active_yarn_pnpm_store(scope, &abs_project)?;
     let real_store = resolver_probe(std::fs::canonicalize(store), incomplete)?;
@@ -2672,10 +2678,10 @@ fn enclosing_pnpm_modules_yaml_sync(nm: &Path, incomplete: &AtomicBool) -> Optio
     } else {
         parent
     };
-    let importer = resolver_probe(std::fs::canonicalize(parent), incomplete)?;
+    let importer = ancestor_marker(std::fs::canonicalize(parent), incomplete)?;
     importer.ancestors().skip(1).find_map(|dir| {
         let candidate = dir.join("node_modules").join(PNPM_MODULES_YAML);
-        resolver_probe(std::fs::symlink_metadata(&candidate), incomplete)?
+        ancestor_marker(std::fs::symlink_metadata(&candidate), incomplete)?
             .is_file()
             .then_some(candidate)
     })
@@ -3266,6 +3272,17 @@ fn resolver_probe<T>(result: std::io::Result<T>, incomplete: &AtomicBool) -> Opt
             }
         })
         .ok()
+}
+
+/// The optional workspace search can climb past the directories a
+/// sandbox lets us inspect. Denied access there says nothing about the
+/// install we just walked. A local marker or the contents of a marker
+/// already found still go through `resolver_probe`.
+fn ancestor_marker<T>(result: std::io::Result<T>, incomplete: &AtomicBool) -> Option<T> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+        other => resolver_probe(other, incomplete),
+    }
 }
 
 fn resolver_dir(path: &Path, incomplete: &AtomicBool) -> bool {
@@ -6166,6 +6183,18 @@ mod tests {
             version: version.to_string(),
             dir_key: dir_key.to_string(),
         }
+    }
+
+    #[test]
+    fn denied_access_above_the_importer_does_not_retry_the_install() {
+        use std::io::ErrorKind::{Interrupted, PermissionDenied};
+        let incomplete = AtomicBool::new(false);
+        assert!(ancestor_marker::<()>(Err(PermissionDenied.into()), &incomplete).is_none());
+        assert!(!incomplete.load(Ordering::Relaxed));
+        assert!(ancestor_marker::<()>(Err(Interrupted.into()), &incomplete).is_none());
+        assert!(incomplete.swap(false, Ordering::Relaxed));
+        assert!(resolver_probe::<()>(Err(PermissionDenied.into()), &incomplete).is_none());
+        assert!(incomplete.into_inner());
     }
 
     #[test]
