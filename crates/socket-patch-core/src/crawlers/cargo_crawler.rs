@@ -140,6 +140,17 @@ impl CargoCrawler {
         }
     }
 
+    /// Whether a cargo config replaces crates.io for the project in `cwd`
+    /// with another registry (a mirror, a local registry): its crates.io
+    /// crates then unpack under that source's directory of the registry
+    /// cache, not under a crates.io index's.
+    pub async fn crates_io_is_mirrored(&self, cwd: &Path) -> bool {
+        matches!(
+            crates_io_source(crate::utils::repo_root::ReadScope::Workspace, cwd).await,
+            CratesIoSource::Other(_) | CratesIoSource::LocalRegistry(_)
+        )
+    }
+
     /// The crates a local Cargo project's build takes from the shared
     /// registry cache: one per registry-sourced `Cargo.lock` entry
     /// ([`registry_lock_scope`]), the crates [`Self::crawl_all`] looks up there.
