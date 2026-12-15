@@ -109,6 +109,38 @@ pub(crate) fn sha512_sri_of(bytes: &[u8]) -> String {
     format!("sha512-{}", sha512_base64_of(bytes))
 }
 
+/// pnpm's tar integrity target covers the complete uncompressed stream,
+/// including the padding beyond the last archive member. Bound inflation
+/// exactly as when reading a package and never buffer the uncompressed tar.
+pub(crate) fn tar_sha512_sri(bytes: &[u8]) -> Result<String, String> {
+    use crate::patch::archive_limits::{ArchiveLimits, Bounded};
+    use base64::Engine as _;
+    use sha2::{Digest, Sha512};
+    use std::io::Read;
+
+    // A registry that serves a plain tar already supplied these bytes.
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(sha512_sri_of(bytes));
+    }
+    let budget = ArchiveLimits::IN_MEMORY.budget(bytes.len() as u64);
+    let mut reader = Bounded::new(flate2::read::MultiGzDecoder::new(bytes), &budget);
+    let mut digest = Sha512::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let count = reader
+            .read(&mut buf)
+            .map_err(|e| format!("cannot hash the uncompressed npm tar: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buf[..count]);
+    }
+    Ok(format!(
+        "sha512-{}",
+        base64::engine::general_purpose::STANDARD.encode(digest.finalize())
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

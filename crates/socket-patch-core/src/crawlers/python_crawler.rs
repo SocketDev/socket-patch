@@ -717,11 +717,11 @@ pub async fn inherited_same_release(site: &Path, name: &str, version: &str) -> O
 /// Checks (in order):
 /// - For a uv workspace member, the workspace root's env and nothing else
 ///   (see [`uv_workspace_member_site_packages`])
-/// 0. The env the project's package manager records for it, which that
-///    manager uses ahead of an activated venv or a stray `./.venv` (see
-///    [`package_manager_recorded_site_packages`]): PDM's `.pdm-python`
-///    interpreter (its venv, or `__pypackages__` for PEP 582) and uv's
-///    `UV_PROJECT_ENVIRONMENT`
+/// 0. The env the project's package manager selects ahead of an
+///    activated venv or a stray `./.venv` (see
+///    [`package_manager_recorded_site_packages`]): pnpm's `.venv`, PDM's
+///    `.pdm-python` interpreter (its venv, or `__pypackages__` for
+///    PEP 582) and uv's `UV_PROJECT_ENVIRONMENT`
 /// 1. `VIRTUAL_ENV` environment variable (for a Pipenv, Poetry or PDM
 ///    project, only when that tool itself would use it; Poetry also takes a
 ///    conda `CONDA_PREFIX`)
@@ -787,7 +787,7 @@ async fn managed_or_local_site_packages(
         return found;
     }
 
-    // 0. PDM and uv record where they install a project, and that record
+    // 0. pnpm, PDM and uv record where they install a project, and that record
     // beats both an activated `VIRTUAL_ENV` and a `./.venv` they don't use.
     if let Some(found) = package_manager_recorded_site_packages(cwd, var).await {
         return found;
@@ -884,10 +884,30 @@ pub async fn pixi_env_site_packages(env: &super::pixi_env::PixiEnvironment) -> V
     find_site_packages_under(&env.prefix, "site-packages").await
 }
 
+/// pnpm links the generation it installed for this project to `.venv`.
+/// An ambient virtualenv or a second directory named `venv` can belong
+/// to another project. Only pnpm's own PEP 751 lock selects this rule.
+async fn pnpm_owns_project_env(cwd: &Path) -> bool {
+    let path = cwd.join("pylock.toml");
+    if !path.is_file() {
+        return false;
+    }
+    run_blocking(move || {
+        read_regular_to_string_sync(&path).is_ok_and(|text| {
+            text.contains("pnpm")
+                && text
+                    .parse::<toml_edit::DocumentMut>()
+                    .is_ok_and(|doc| crate::utils::python_lock::pnpm::is_pnpm(doc.as_table()))
+        })
+    })
+    .await
+}
+
 /// The `site-packages` of the env the project's package manager records for
-/// `cwd`, when that env exists. `None` means the manager records nothing
-/// (or nothing installed yet), and the generic probes decide.
+/// `cwd`. A return value of `None` leaves the choice to the generic probes.
 ///
+/// - **pnpm** uses only the project's `.venv`, including when the
+///   environment has yet to be installed.
 /// - **PDM** installs into the interpreter saved in `.pdm-python` (PDM
 ///   2.x; `[python] path` in `.pdm.toml` before that), ahead of an
 ///   activated venv. That interpreter's venv is the env (an out-of-tree
@@ -902,6 +922,9 @@ async fn package_manager_recorded_site_packages(
     cwd: &Path,
     var: &impl Fn(&str) -> Option<String>,
 ) -> Option<Vec<PathBuf>> {
+    if pnpm_owns_project_env(cwd).await {
+        return Some(find_site_packages_under(&cwd.join(".venv"), "site-packages").await);
+    }
     if let Some(found) = pdm_project_site_packages(cwd, var).await {
         return Some(found);
     }
@@ -3674,6 +3697,11 @@ async fn local_sites_with(
     if !venv_paths.is_empty() {
         return (venv_paths, false);
     }
+    // A pnpm lock can be present before the first install. The
+    // interpreter on PATH is never the project's environment.
+    if pnpm_owns_project_env(cwd).await {
+        return (Vec::new(), false);
+    }
     // A Pipenv project's env is only ever the one Pipenv resolves for it
     // (see `pipenv_project_site_packages`). With none yet, nothing is
     // installed for the project, and its lock-only packages come from
@@ -5885,6 +5913,40 @@ mod tests {
                 "{pyproject}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pnpm_pylock_selects_only_the_installed_project_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("app");
+        let active = tmp.path().join("other");
+        let other = fake_venv(tmp.path(), "other");
+        let vars = env_of(&[
+            ("VIRTUAL_ENV", active.to_string_lossy().into_owned()),
+            ("UV_PROJECT_ENVIRONMENT", "venv".into()),
+        ]);
+        let stray = fake_venv(&project, "venv");
+        std::fs::write(project.join("pyproject.toml"), "[project]\nname = 'app'\n").unwrap();
+        let file = project.join("pylock.toml");
+        std::fs::write(
+            &file,
+            "lock-version = '1.0'\ncreated-by = 'pnpm'\n[tool.pnpm]\nrequirements = []\n",
+        )
+        .unwrap();
+        assert_eq!(local_sites_with(&project, &vars).await, (Vec::new(), false));
+        let site = fake_venv(&project, ".venv");
+        assert_eq!(local_sites_with(&project, &vars).await, (vec![site], false));
+        // A pylock exported by another tool retains that tool's rules.
+        std::fs::write(&file, "lock-version = '1.0'\ncreated-by = 'uv'\n# pnpm\n").unwrap();
+        assert_eq!(
+            local_sites_with(&project, &vars).await,
+            (vec![stray], false)
+        );
+        let vars = env_of(&[("VIRTUAL_ENV", active.to_string_lossy().into_owned())]);
+        assert_eq!(
+            local_sites_with(&project, &vars).await,
+            (vec![other], false)
+        );
     }
 
     /// A uv workspace: the root lists `packages/*`, holds `uv.lock`, and

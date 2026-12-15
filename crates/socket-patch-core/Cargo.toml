@@ -59,6 +59,9 @@ libc = { workspace = true }
 # cannot be overwritten there, while Unix swaps are a plain atomic rename we
 # do ourselves (mode-preserving, setuid-refusing — see update/swap.rs).
 [target.'cfg(windows)'.dependencies]
+# pnpm links Cargo sources with NTFS junctions, including on systems
+# without permission to create symbolic links.
+junction = { workspace = true }
 self-replace = { workspace = true }
 # apply_lock's interrupt cleanup unlinks the held lock file with POSIX
 # semantics so the emptied `.socket/` can be removed before exit. Same

@@ -659,9 +659,12 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     // session needs that file to tell a workspace member, whose lock it
     // demotes into the workspace root, from a standalone project (see
     // `roots::pnpm_member_candidates`), also when the caller named the
-    // roots.
+    // roots. A standalone Cargo project can also inherit pnpm's Cargo
+    // installer, even when there is no JavaScript lock in the repository.
     for (root, files) in &per_root {
-        if !files.contains("pnpm-lock.yaml") || files.contains(PNPM_WORKSPACE_REL) {
+        if files.contains(PNPM_WORKSPACE_REL)
+            || !(files.contains("pnpm-lock.yaml") || files.contains("Cargo.lock"))
+        {
             continue;
         }
         let mut dir: &str = root;
