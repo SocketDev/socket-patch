@@ -1388,7 +1388,11 @@ pub(super) async fn revert_pnpm_dialect(
         };
         lock_prefix = prefix.to_string();
         if dialect == PnpmDialect::Modern && crate::formats::pnpm::v13::is_json(project) {
-            json_out = match v13::restore(project, entry, project_root).await {
+            let workspace = ws_read
+                .as_ref()
+                .and_then(|read| read.as_ref().ok())
+                .map(|(text, _)| text.as_str());
+            json_out = match v13::restore(project, entry, project_root, workspace).await {
                 Ok(restored) => restored,
                 Err(why) => {
                     return RevertOutcome::failed(format!(

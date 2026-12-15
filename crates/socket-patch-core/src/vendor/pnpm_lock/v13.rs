@@ -249,10 +249,24 @@ fn recorded(value: Option<&Value>) -> Option<Value> {
     Some(result)
 }
 
+/// A catalog first consumed after vendoring has no recorded snapshot.
+/// Accept the default shorthand or the named mapping, never a conflict.
+fn workspace_range<'a>(settings: &'a Value, id: &str, name: &str) -> Option<&'a str> {
+    let named = settings["catalogs"][id].get(name);
+    let default = (id == "default")
+        .then(|| settings["catalog"].get(name))
+        .flatten();
+    match (default, named) {
+        (Some(a), Some(b)) if a != b => None,
+        _ => named.or(default)?.as_str(),
+    }
+}
+
 pub(super) async fn restore(
     project: &str,
     entry: &VendorEntry,
     root: &Path,
+    workspace: Option<&str>,
 ) -> Result<Option<String>, String> {
     let mut graph = Graph::parse(project)?;
     let (name, version) = super::super::npm_common::parse_npm_purl(&entry.base_purl)
@@ -374,7 +388,10 @@ pub(super) async fn restore(
                         .ok_or("cannot read new project's manifest")?;
                     let value = manifest[group][&name]
                         .as_str()
-                        .filter(|s| !s.is_empty() && !s.contains([':', '/']))
+                        .filter(|s| {
+                            graph::catalog_name(s).is_some()
+                                || (!s.is_empty() && !s.contains([':', '/']))
+                        })
                         .ok_or_else(|| format!("missing registry range for {name} in {project}"))?;
                     specs.insert(project.to_string(), value.to_string());
                 }
@@ -390,9 +407,19 @@ pub(super) async fn restore(
             },
             restored,
         )?;
+        // A new member can share a catalog already in the ledger, or
+        // introduce a different catalog. Parse the workspace at most once
+        // and validate the range against the release before restoring it.
+        let settings = std::cell::LazyCell::new(|| {
+            workspace.and_then(|text| serde_saphyr::from_str::<Value>(text).ok())
+        });
         for (_, spec) in restored_specs.values() {
             if let Some(id) = graph::catalog_name(spec) {
-                let range = ranges.get(id).ok_or("missing original catalog snapshot")?;
+                let range = ranges
+                    .get(id)
+                    .copied()
+                    .or_else(|| workspace_range(settings.as_ref()?, id, &name))
+                    .ok_or_else(|| format!("missing catalog range for {name} in {id}"))?;
                 graph.restore_catalog(id, &name, &version, range)?;
             }
         }

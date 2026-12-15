@@ -422,6 +422,66 @@ async fn v13_catalog_snapshots_match_pnpm_and_restore_independently_of_other_ent
 }
 
 #[tokio::test]
+async fn v13_revert_recovers_catalogs_for_members_added_after_vendoring() {
+    let before =
+        include_str!("../../../../tests/fixtures/vendor/npm/pnpm/v13-catalogs/before.yaml");
+    let pkg =
+        r#"{"name":"app","dependencies":{"left-pad":"catalog:","is-number":"catalog:other"}}"#;
+    let workspace = "packages:\n  - 'packages/*'\ncatalog:\n  left-pad: ^1.1.0\ncatalogs:\n  other:\n    left-pad: 1.3.0\n    is-number: 7.0.0\n  fresh:\n    left-pad: ^1.2.0\n  incompatible:\n    left-pad: ^2.0.0\n";
+    for spec in [
+        "catalog:other",
+        "catalog:fresh",
+        "catalog:missing",
+        "catalog:incompatible",
+        "file:elsewhere",
+    ] {
+        let fx = fixture_with(pkg, before).await;
+        write_ws(&fx, workspace).await;
+        let (result, entry, _) = expect_done(fx.vendor(false).await);
+        assert!(result.success, "{result:?}");
+        let entry = entry.unwrap();
+        // A replacement member at the same depth gets the same file:
+        // override, but has no recorded importer or catalog selection.
+        let member = fx.root().join("packages/b");
+        tokio::fs::create_dir_all(&member).await.unwrap();
+        let manifest = serde_json::json!({"name":"b","dependencies":{"left-pad":spec}}).to_string();
+        tokio::fs::write(member.join(PACKAGE_JSON), &manifest)
+            .await
+            .unwrap();
+        let wired = fx.read(PNPM_LOCK).await.replace("packages/a", "packages/b");
+        tokio::fs::write(fx.root().join(PNPM_LOCK), &wired)
+            .await
+            .unwrap();
+        let settings = fx.read(PNPM_WORKSPACE).await;
+        let supported = matches!(spec, "catalog:other" | "catalog:fresh");
+        for dry in [true, false] {
+            let result = revert_pnpm(&entry, fx.root(), dry).await;
+            assert_eq!(result.success, supported, "{spec}: {:?}", result.error);
+            if dry || !supported {
+                assert_eq!(fx.read(PNPM_LOCK).await, wired);
+                assert_eq!(fx.read(PNPM_WORKSPACE).await, settings);
+                assert!(fx.root().join(fx.rel_tgz()).is_file());
+            }
+        }
+        assert_eq!(fx.read("packages/b/package.json").await, manifest);
+        if supported {
+            let restored = fx.read(PNPM_LOCK).await;
+            assert_eq!(fx.read(PNPM_WORKSPACE).await, workspace);
+            if spec == "catalog:other" {
+                assert_eq!(restored, before.replace("packages/a", "packages/b"));
+            } else {
+                assert!(
+                    restored.contains(r#""left-pad": "catalog:fresh""#),
+                    "{restored}"
+                );
+                assert!(restored.contains(r#""specifier": "^1.2.0""#), "{restored}");
+                assert!(!restored.contains("file:"), "{restored}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn v13_unrepresentable_overrides_leave_every_surface_untouched() {
     for lock in [
         CAPTURED.replace(r#""left-pad": "1.3.0""#, r#""alias": "npm:left-pad@1.3.0""#),
