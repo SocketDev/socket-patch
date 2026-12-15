@@ -4662,8 +4662,9 @@ fn stage_uv_workspace_member(ws: &Path, member: &[(&str, &str)]) -> std::path::P
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    // The venv `run_raw` points at (beside the member) holds six 1.16.0.
-    let site = dir.join("../empty-venv").join(if cfg!(windows) {
+    // The workspace root's `.venv`, the env uv syncs a member into and the
+    // one a run from the member reads (#2308), holds six 1.16.0.
+    let site = ws.join(".venv").join(if cfg!(windows) {
         "Lib/site-packages"
     } else {
         "lib/python3.11/site-packages"
