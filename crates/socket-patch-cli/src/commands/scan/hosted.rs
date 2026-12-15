@@ -2946,12 +2946,17 @@ async fn run_redirect_selected_untracked(
     // (#2715).
     {
         use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
-        let gem_uuids: Vec<&str> = confirmed
+        // The uuid the lock names for a gem: its one source's patch.
+        let gem_uuids: std::collections::BTreeSet<&str> = confirmed
             .iter()
             .filter(|(purl, _)| purl.starts_with("pkg:gem/"))
-            .map(|(_, uuid)| uuid.as_str())
+            .map(|(_, uuid)| rewrite.gem_anchor_uuids.get(uuid).unwrap_or(uuid).as_str())
             .collect();
-        for detail in details(&common.cwd, &gem_uuids, Step::Wired).await {
+        let gem_uuids: Vec<&str> = gem_uuids.into_iter().collect();
+        let step = Step::Wired {
+            written: !common.dry_run,
+        };
+        for detail in details(&common.cwd, &gem_uuids, step).await {
             engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
                 code: HOSTED_CODE.into(),
                 detail,

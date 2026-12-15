@@ -6,8 +6,8 @@
 //!
 //! - a dual boot: `Gemfile.next.lock` beside a `Gemfile.next` that is a
 //!   link to the `Gemfile`, or that loads it with `eval_gemfile`;
-//! - bootboot: `Gemfile_next.lock` beside the one `Gemfile`, selected with
-//!   `DEPENDENCIES_NEXT=1`;
+//! - bootboot: `Gemfile_next.lock` beside the one `Gemfile`
+//!   (`<manifest>_next.lock`), selected with `DEPENDENCIES_NEXT=1`;
 //! - a nested project (or an Appraisal gemfile) whose manifest loads this
 //!   one with `eval_gemfile` and has a lock of its own.
 //!
@@ -22,8 +22,11 @@
 //! `remote:` that holds the patch uuid, which is the last segment of a
 //! hosted patch-registry source and the directory of a vendored copy.
 //!
-//! Advisory: a file or directory that cannot be read names no lock, and a
-//! path `eval_gemfile` computes is not followed.
+//! Advisory: a file or directory that cannot be read names no lock, a
+//! path `eval_gemfile` computes is not followed, and the search stops
+//! after [`SEARCH_DIRS`] directories, nearest first. The warning prints a
+//! command, so a lock whose path holds anything but letters, digits and
+//! `. _ - + @ /` is not named: the path is the checkout's to choose.
 
 use std::path::{Path, PathBuf};
 
@@ -102,20 +105,21 @@ impl OtherLock {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// The manifest names the patch source: a lock that does not is behind.
-    Wired,
+    /// `written` says the manifest's own lock is on disk as the run leaves
+    /// it (not a dry run): then only the patches that lock names count.
+    Wired { written: bool },
     /// The manifest no longer names it: a lock that still does is ahead.
     Unwired,
 }
 
 /// The locks of `root` that are resolved from `manifest` (`Gemfile` or
 /// `gems.rb`, in `root`) and are out of step with the patches `uuids`:
-/// after wiring, the ones that name not every patch the manifest's own
-/// lock names; after unwiring, the ones that still name one. Sorted by
-/// path.
+/// after wiring, the ones that name not every patch; after unwiring, the
+/// ones that still name one. Sorted by path.
 ///
-/// The manifest's own lock says which of `uuids` a lock can name at all:
-/// a gem locked as platform builds has a patch per build and one source.
-/// Before that lock is written (a dry run) every patch counts.
+/// A gem locked as platform builds has a patch per build and one source,
+/// so once the manifest's own lock is written, it says which of `uuids`
+/// a lock can name at all.
 pub async fn out_of_step(
     root: &Path,
     manifest: &str,
@@ -129,19 +133,15 @@ pub async fn out_of_step(
     if locks.is_empty() {
         return locks;
     }
-    let wired: Vec<&str> = match step {
-        Step::Wired => {
-            let named = own_lock_names(root, manifest, uuids).await;
-            if named.is_empty() {
-                uuids.to_vec()
-            } else {
-                named
-            }
+    let mut wired: Vec<&str> = uuids.to_vec();
+    if step == (Step::Wired { written: true }) {
+        let named = own_lock_names(root, manifest, uuids).await;
+        if !named.is_empty() {
+            wired = named;
         }
-        Step::Unwired => uuids.to_vec(),
-    };
+    }
     locks.retain(|lock| match step {
-        Step::Wired => !wired.iter().all(|uuid| lock.names_patch(uuid)),
+        Step::Wired { .. } => !wired.iter().all(|uuid| lock.names_patch(uuid)),
         Step::Unwired => wired.iter().any(|uuid| lock.names_patch(uuid)),
     });
     locks
@@ -149,10 +149,7 @@ pub async fn out_of_step(
 
 /// The patches of `uuids` the own lock of `manifest` names.
 async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> Vec<&'a str> {
-    let name = match manifest {
-        "gems.rb" => "gems.locked",
-        _ => "Gemfile.lock",
-    };
+    let name = own_lock(manifest);
     let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&root.join(name)).await else {
         return Vec::new();
     };
@@ -170,30 +167,48 @@ async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> V
 }
 
 /// One warning detail per lock of `root` that is out of step with the
-/// patches `uuids` ([`out_of_step`]), over each manifest the gem writers
+/// patches `uuids` ([`out_of_step`]), for the manifest the gem writers
 /// wire.
 pub async fn details(root: &Path, uuids: &[&str], step: Step) -> Vec<String> {
-    let mut details = Vec::new();
-    for manifest in wired_manifests(root).await {
-        for lock in out_of_step(root, manifest, uuids, step).await {
-            details.push(match step {
-                Step::Wired => lock.behind_detail(manifest),
-                Step::Unwired => lock.ahead_detail(manifest),
-            });
-        }
-    }
-    details
+    let Some(manifest) = wired_manifest(root).await else {
+        return Vec::new();
+    };
+    out_of_step(root, manifest, uuids, step)
+        .await
+        .into_iter()
+        .map(|lock| match step {
+            Step::Wired { .. } => lock.behind_detail(manifest),
+            Step::Unwired => lock.ahead_detail(manifest),
+        })
+        .collect()
 }
 
-/// The manifests of `root` the gem writers wire: the ones present.
-async fn wired_manifests(root: &Path) -> Vec<&'static str> {
-    let mut found = Vec::new();
-    for name in ["Gemfile", "gems.rb"] {
-        if is_file(&root.join(name)).await {
-            found.push(name);
-        }
+/// The manifest of `root` the gem writers wire: the one Bundler loads
+/// ([`bundler_loaded_manifest`](super::ruby_crawler::bundler_loaded_manifest)),
+/// when it is there. `None` when Bundler is pointed at another file: the
+/// writers refuse that project.
+async fn wired_manifest(root: &Path) -> Option<&'static str> {
+    let gems_rb = is_file(&root.join("gems.rb")).await;
+    let (manifest, _) = super::ruby_crawler::bundler_loaded_manifest(root)
+        .await
+        .pair(gems_rb)?;
+    is_file(&root.join(manifest)).await.then_some(manifest)
+}
+
+/// The lock Bundler keeps for the manifest `manifest` of the root.
+fn own_lock(manifest: &str) -> &'static str {
+    match manifest {
+        "gems.rb" => "gems.locked",
+        _ => "Gemfile.lock",
     }
-    found
+}
+
+/// Whether `rel` can stand unquoted in a printed shell command.
+fn printable(rel: &str) -> bool {
+    !rel.is_empty()
+        && rel
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+@/".contains(c))
 }
 
 /// Every other lock of `root` that is resolved from `manifest`.
@@ -201,10 +216,16 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
     let Ok(wired) = tokio::fs::canonicalize(root.join(manifest)).await else {
         return Vec::new();
     };
+    // The manifest's own lock, however a link spells it.
+    let own = tokio::fs::canonicalize(root.join(own_lock(manifest)))
+        .await
+        .ok();
     let mut found = Vec::new();
-    let mut pending = vec![(root.to_path_buf(), String::new(), 0usize)];
+    // Nearest first: the directory budget goes to the shallow ones.
+    let mut pending =
+        std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0usize)]);
     let mut listed = 0usize;
-    while let Some((dir, rel, depth)) = pending.pop() {
+    while let Some((dir, rel, depth)) = pending.pop_front() {
         listed += 1;
         if listed > SEARCH_DIRS {
             break;
@@ -233,11 +254,14 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
             };
             if is_dir {
                 if depth < SEARCH_DEPTH && !name.starts_with('.') && name != "node_modules" {
-                    pending.push((path, child, depth + 1));
+                    pending.push_back((path, child, depth + 1));
                 }
                 continue;
             }
-            if !(name.ends_with(".lock") || name.ends_with(".locked")) {
+            if !(name.ends_with(".lock") || name.ends_with(".locked")) || !printable(&child) {
+                continue;
+            }
+            if own.is_some() && tokio::fs::canonicalize(&path).await.ok() == own {
                 continue;
             }
             let Some(source) = lock_source(&dir, &rel, &name, manifest, &wired).await else {
@@ -278,12 +302,9 @@ async fn lock_source(
     manifest: &str,
     wired: &Path,
 ) -> Option<LockSource> {
-    // bootboot keeps its second lock beside the one manifest it reads.
-    let bootboot = match manifest {
-        "gems.rb" => "gems_next.locked",
-        _ => "Gemfile_next.lock",
-    };
-    if rel.is_empty() && name == bootboot {
+    // bootboot keeps its second lock beside the one manifest it reads,
+    // as `<manifest>_next.lock`.
+    if rel.is_empty() && name.strip_suffix("_next.lock") == Some(manifest) {
         return Some(LockSource {
             why: "bootboot's lock for `DEPENDENCIES_NEXT`".to_string(),
             command: "DEPENDENCIES_NEXT=1 bundle install".to_string(),
@@ -301,6 +322,9 @@ async fn lock_source(
     } else {
         format!("{rel}/{gemfile_name}")
     };
+    if !printable(&gemfile_rel) {
+        return None;
+    }
     let real = tokio::fs::canonicalize(&gemfile).await.ok()?;
     let why = if real == wired {
         if rel.is_empty() && gemfile_name == manifest {
@@ -458,7 +482,10 @@ mod tests {
             locks[0].command,
             "BUNDLE_GEMFILE=Gemfile.next bundle install"
         );
-        assert_eq!(names(dir.path(), Step::Wired).await, ["Gemfile.next.lock"]);
+        assert_eq!(
+            names(dir.path(), Step::Wired { written: true }).await,
+            ["Gemfile.next.lock"]
+        );
         assert_eq!(names(dir.path(), Step::Unwired).await, [] as [&str; 0]);
     }
 
@@ -562,7 +589,10 @@ mod tests {
         let dir = project();
         write(dir.path(), "Gemfile.next", "eval_gemfile \"Gemfile\"\n");
         write(dir.path(), "Gemfile.next.lock", &hosted_lock());
-        assert_eq!(names(dir.path(), Step::Wired).await, [] as [&str; 0]);
+        assert_eq!(
+            names(dir.path(), Step::Wired { written: true }).await,
+            [] as [&str; 0]
+        );
         assert_eq!(
             names(dir.path(), Step::Unwired).await,
             ["Gemfile.next.lock"]
@@ -575,12 +605,18 @@ mod tests {
         ]);
         let own = format!("{}{vendored}", hosted_lock());
         write(dir.path(), "Gemfile.lock", &own);
-        let behind = out_of_step(dir.path(), "Gemfile", &both, Step::Wired).await;
+        let behind = out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true }).await;
         assert_eq!(behind.len(), 1);
         write(dir.path(), "Gemfile.lock", &hosted_lock());
         write(dir.path(), "Gemfile.next.lock", &vendored);
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &[VENDORED], Step::Wired).await,
+            out_of_step(
+                dir.path(),
+                "Gemfile",
+                &[VENDORED],
+                Step::Wired { written: true }
+            )
+            .await,
             []
         );
         assert_eq!(
@@ -594,38 +630,125 @@ mod tests {
         // source) keeps no lock behind.
         write(dir.path(), "Gemfile.next.lock", &hosted_lock());
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &both, Step::Wired).await,
+            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true }).await,
             []
         );
-        // Before the own lock names any (a dry run), every patch counts.
+        // On a dry run the own lock is not written yet: every patch
+        // counts, whatever that lock names from earlier runs.
+        assert_eq!(
+            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: false })
+                .await
+                .len(),
+            1
+        );
+        // And so it does when the own lock names none of them.
         write(dir.path(), "Gemfile.lock", &upstream_lock());
         write(dir.path(), "Gemfile.next.lock", &upstream_lock());
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &both, Step::Wired)
+            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true })
                 .await
                 .len(),
             1
         );
         // No patch asked about: nothing is out of step.
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &[], Step::Wired).await,
+            out_of_step(dir.path(), "Gemfile", &[], Step::Wired { written: true }).await,
             []
         );
     }
 
     /// A `gems.rb` project: `gems.locked` is its own lock, and bootboot's
-    /// second lock is `gems_next.locked`.
+    /// second lock is `gems.rb_next.lock`.
     #[tokio::test]
     async fn a_gems_rb_project_names_its_own_locks() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "gems.rb", "source \"https://rubygems.org\"\n");
         write(dir.path(), "gems.locked", &hosted_lock());
-        write(dir.path(), "gems_next.locked", &upstream_lock());
-        assert_eq!(wired_manifests(dir.path()).await, ["gems.rb"]);
+        write(dir.path(), "gems.rb_next.lock", &upstream_lock());
         let locks = other_locks(dir.path(), "gems.rb").await;
         assert_eq!(locks.len(), 1, "{locks:?}");
-        assert_eq!(locks[0].lock, "gems_next.locked");
+        assert_eq!(locks[0].lock, "gems.rb_next.lock");
         assert_eq!(other_locks(dir.path(), "Gemfile").await, []);
+    }
+
+    /// The project's own lock reached through a link is not another lock:
+    /// a `gems.rb` project with `Gemfile` and `Gemfile.lock` kept as
+    /// compatibility links.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_own_lock_through_a_link_is_not_another_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "gems.rb", "source \"https://rubygems.org\"\n");
+        write(dir.path(), "gems.locked", &hosted_lock());
+        symlink("gems.rb", dir.path().join("Gemfile")).unwrap();
+        symlink("gems.locked", dir.path().join("Gemfile.lock")).unwrap();
+        assert_eq!(other_locks(dir.path(), "gems.rb").await, []);
+        assert_eq!(other_locks(dir.path(), "Gemfile").await, []);
+    }
+
+    /// The warning prints a command with the manifest's path in it, and
+    /// the checkout chooses that path: one a shell would read as more
+    /// than a path is not named.
+    #[tokio::test]
+    async fn a_path_a_shell_would_split_is_not_named() {
+        let dir = project();
+        let loads = "eval_gemfile \"../Gemfile\"\n";
+        for name in [
+            "x;touch pwned;.gemfile",
+            "with space.gemfile",
+            "$(id).gemfile",
+        ] {
+            write(dir.path(), &format!("gemfiles/{name}"), loads);
+            write(
+                dir.path(),
+                &format!("gemfiles/{name}.lock"),
+                &upstream_lock(),
+            );
+        }
+        let safe = "gemfiles/rails-7.1+pg@next.gemfile";
+        write(dir.path(), safe, loads);
+        write(dir.path(), &format!("{safe}.lock"), &upstream_lock());
+        let locks = other_locks(dir.path(), "Gemfile").await;
+        let named: Vec<&str> = locks.iter().map(|lock| lock.lock.as_str()).collect();
+        assert_eq!(named, ["gemfiles/rails-7.1+pg@next.gemfile.lock"]);
+    }
+
+    /// The manifest judged is the one Bundler loads: a project with only a
+    /// `gems.rb` is judged by it, and one whose app config points Bundler
+    /// at another file is not judged at all (the writers refuse it).
+    #[tokio::test]
+    async fn the_details_go_by_the_manifest_bundler_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "gems.rb", "source \"https://rubygems.org\"\n");
+        write(dir.path(), "gems.locked", &hosted_lock());
+        write(dir.path(), "gems.rb_next.lock", &upstream_lock());
+        let wired = Step::Wired { written: true };
+        assert_eq!(details(dir.path(), &[HOSTED], wired).await.len(), 1);
+        write(
+            dir.path(),
+            ".bundle/config",
+            "---\nBUNDLE_GEMFILE: \"Gemfile.next\"\n",
+        );
+        assert_eq!(details(dir.path(), &[HOSTED], wired).await, [] as [&str; 0]);
+    }
+
+    /// The nearest directories are searched first, so a deep tree cannot
+    /// use up the budget before a shallow lock is found.
+    #[tokio::test]
+    async fn shallow_directories_are_searched_first() {
+        let dir = project();
+        for i in 0..40 {
+            for j in 0..60 {
+                std::fs::create_dir_all(dir.path().join(format!("aaa/d{i}/e{j}"))).unwrap();
+            }
+        }
+        assert!(40 * 60 > SEARCH_DIRS);
+        write(dir.path(), "zzz/Gemfile", "eval_gemfile \"../Gemfile\"\n");
+        write(dir.path(), "zzz/Gemfile.lock", &upstream_lock());
+        let locks = other_locks(dir.path(), "Gemfile").await;
+        assert_eq!(locks.len(), 1, "{locks:?}");
+        assert_eq!(locks[0].lock, "zzz/Gemfile.lock");
     }
 
     /// The warnings name the lock, why it is tied, and the command.

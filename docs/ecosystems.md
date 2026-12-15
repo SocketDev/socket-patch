@@ -5640,7 +5640,8 @@ resolves from the same `Gemfile`:
 
 - a dual boot, where `Gemfile.next` is a link to the `Gemfile` or loads it
   with `eval_gemfile`, and has `Gemfile.next.lock`;
-- bootboot's `Gemfile_next.lock`, selected with `DEPENDENCIES_NEXT=1`;
+- bootboot's `Gemfile_next.lock` (`<manifest>_next.lock`), selected with
+  `DEPENDENCIES_NEXT=1`;
 - a nested project, or a gemfile under `gemfiles/`, whose manifest loads the
   root `Gemfile` with `eval_gemfile` and has a lock of its own (looked for up
   to three directories below the project).
@@ -5669,7 +5670,9 @@ and socket-patch edits only Gemfile and its own lock: [...] Run
 
 The warning doesn't change the exit code. A `Gemfile.next` that is a separate
 file with its own declarations is another manifest: its lock isn't affected
-and isn't named. A path that `eval_gemfile` computes isn't followed.
+and isn't named. A path that `eval_gemfile` computes isn't followed. The
+warning prints a command, so a lock whose path holds anything but letters,
+digits and `. _ - + @ /` isn't named either.
 
 ## Ruby gems: gems already installed
 

@@ -6522,6 +6522,7 @@ const GC_FORWARDED_ADVISORIES: &[&str] = &[
     socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED,
     crate::commands::pypi_reinstall::VENDOR_CODE,
     socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE,
+    socket_patch_core::crawlers::gem_other_locks::VENDORED_CODE,
 ];
 
 impl VendorGcSummary {

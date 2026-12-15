@@ -1335,7 +1335,8 @@ pub async fn vendor_gem_builds<'a>(
     } = &mut outcome
     {
         if result.success {
-            warnings.extend(other_lock_warnings(project_root, &record.uuid, Step::Wired).await);
+            let step = Step::Wired { written: !dry_run };
+            warnings.extend(other_lock_warnings(project_root, &record.uuid, step).await);
         }
     }
     outcome
@@ -3130,9 +3131,10 @@ pub async fn revert_gem_opts(
 ) -> RevertOutcome {
     let mut outcome = unwire_gem(entry, project_root, opts).await;
     // Another lock resolved from the same Gemfile is not written: say
-    // which one still names the copy this revert unwired (#2715). A kept
-    // artifact means nothing was unwired.
-    if outcome.success && !outcome.kept_artifact {
+    // which one still names the copy this revert unwired (#2715). Drift
+    // leaves the pair as it was, on a dry run too; a copy kept for a
+    // residual reference is unwired all the same.
+    if outcome.success && !outcome.drift_skipped() {
         outcome
             .warnings
             .extend(other_lock_warnings(project_root, &entry.uuid, Step::Unwired).await);
