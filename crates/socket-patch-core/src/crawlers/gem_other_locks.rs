@@ -22,6 +22,10 @@
 //! `remote:` that holds the patch uuid, which is the last segment of a
 //! hosted patch-registry source and the directory of a vendored copy.
 //!
+//! Only the project is searched: a link that leads out of it is not
+//! followed, and a lock or manifest whose real path is outside it is not
+//! named.
+//!
 //! Advisory: a file or directory that cannot be read names no lock, a
 //! path `eval_gemfile` computes is not followed, and the search stops
 //! after [`SEARCH_DIRS`] directories, nearest first. The warning prints a
@@ -30,7 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::formats::gem::manifest::eval_gemfile_paths;
+use crate::formats::gem::manifest::{eval_gemfile_paths, GemfileSetting, LoadedManifest};
 
 /// How far below the manifest's directory a lock is looked for:
 /// `gemfiles/rails_7.gemfile.lock`, `services/api/Gemfile.lock`.
@@ -58,6 +62,10 @@ pub struct OtherLock {
     /// The command that makes Bundler update the lock, run in the project
     /// root.
     pub command: String,
+    /// The manifest Bundler resolves the lock from, relative to the
+    /// project root. `None` for bootboot's lock: it has no manifest of
+    /// its own.
+    gemfile: Option<String>,
     /// The `remote:` values of the lock's source sections.
     remotes: Vec<String>,
 }
@@ -70,6 +78,16 @@ impl OtherLock {
                 .split(['/', '\\'])
                 .any(|segment| segment.eq_ignore_ascii_case(uuid))
         })
+    }
+
+    /// Name the lock's manifest with `bundle install --gemfile`, which
+    /// outranks a `BUNDLE_GEMFILE` in the project's `.bundle/config`. The
+    /// environment variable does not: Bundler would update the project's
+    /// own lock again.
+    fn select_by_flag(&mut self) {
+        if let Some(gemfile) = &self.gemfile {
+            self.command = format!("bundle install --gemfile={gemfile}");
+        }
     }
 
     /// The warning for a lock a scan left without the patch source the
@@ -157,6 +175,7 @@ async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> V
         lock: name.to_string(),
         why: String::new(),
         command: String::new(),
+        gemfile: None,
         remotes: lock_remotes(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
     };
     uuids
@@ -168,31 +187,49 @@ async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> V
 
 /// One warning detail per lock of `root` that is out of step with the
 /// patches `uuids` ([`out_of_step`]), for the manifest the gem writers
-/// wire.
+/// wire: the one Bundler loads
+/// ([`bundler_loaded_manifest`](super::ruby_crawler::bundler_loaded_manifest)).
 pub async fn details(root: &Path, uuids: &[&str], step: Step) -> Vec<String> {
-    let Some(manifest) = wired_manifest(root).await else {
+    let loaded = super::ruby_crawler::bundler_loaded_manifest(root).await;
+    details_for(root, &loaded, uuids, step).await
+}
+
+/// [`details`] for a project whose Bundler loads `loaded`. Nothing when
+/// Bundler is pointed at another file: the writers refuse that project.
+async fn details_for(
+    root: &Path,
+    loaded: &LoadedManifest,
+    uuids: &[&str],
+    step: Step,
+) -> Vec<String> {
+    let gems_rb = is_file(&root.join("gems.rb")).await;
+    let Some((manifest, _)) = loaded.pair(gems_rb) else {
         return Vec::new();
     };
+    if !is_file(&root.join(manifest)).await {
+        return Vec::new();
+    }
+    // The project's `.bundle/config` outranks the environment.
+    let pinned = matches!(
+        loaded,
+        LoadedManifest::Configured {
+            by: GemfileSetting::AppConfig,
+            ..
+        }
+    );
     out_of_step(root, manifest, uuids, step)
         .await
         .into_iter()
-        .map(|lock| match step {
-            Step::Wired { .. } => lock.behind_detail(manifest),
-            Step::Unwired => lock.ahead_detail(manifest),
+        .map(|mut lock| {
+            if pinned {
+                lock.select_by_flag();
+            }
+            match step {
+                Step::Wired { .. } => lock.behind_detail(manifest),
+                Step::Unwired => lock.ahead_detail(manifest),
+            }
         })
         .collect()
-}
-
-/// The manifest of `root` the gem writers wire: the one Bundler loads
-/// ([`bundler_loaded_manifest`](super::ruby_crawler::bundler_loaded_manifest)),
-/// when it is there. `None` when Bundler is pointed at another file: the
-/// writers refuse that project.
-async fn wired_manifest(root: &Path) -> Option<&'static str> {
-    let gems_rb = is_file(&root.join("gems.rb")).await;
-    let (manifest, _) = super::ruby_crawler::bundler_loaded_manifest(root)
-        .await
-        .pair(gems_rb)?;
-    is_file(&root.join(manifest)).await.then_some(manifest)
 }
 
 /// The lock Bundler keeps for the manifest `manifest` of the root.
@@ -214,6 +251,9 @@ fn printable(rel: &str) -> bool {
 /// Every other lock of `root` that is resolved from `manifest`.
 pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
     let Ok(wired) = tokio::fs::canonicalize(root.join(manifest)).await else {
+        return Vec::new();
+    };
+    let Ok(project) = tokio::fs::canonicalize(root).await else {
         return Vec::new();
     };
     // The manifest's own lock, however a link spells it.
@@ -243,12 +283,21 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
             } else {
                 format!("{rel}/{name}")
             };
-            // Through a symlink: `gemfiles` may be one. The depth and the
-            // directory count bound a link that loops.
+            // Through a symlink that stays in the project: `gemfiles` may
+            // be one. The depth and the directory count bound a link that
+            // loops.
             let is_dir = match entry.file_type().await {
-                Ok(kind) if kind.is_symlink() => tokio::fs::metadata(&path)
-                    .await
-                    .is_ok_and(|meta| meta.is_dir()),
+                Ok(kind) if kind.is_symlink() => {
+                    let Ok(real) = tokio::fs::canonicalize(&path).await else {
+                        continue;
+                    };
+                    if !real.starts_with(&project) {
+                        continue;
+                    }
+                    tokio::fs::metadata(&real)
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                }
                 Ok(kind) => kind.is_dir(),
                 Err(_) => continue,
             };
@@ -261,10 +310,14 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
             if !(name.ends_with(".lock") || name.ends_with(".locked")) || !printable(&child) {
                 continue;
             }
-            if own.is_some() && tokio::fs::canonicalize(&path).await.ok() == own {
+            let Ok(real) = tokio::fs::canonicalize(&path).await else {
+                continue;
+            };
+            if !real.starts_with(&project) || Some(&real) == own.as_ref() {
                 continue;
             }
-            let Some(source) = lock_source(&dir, &rel, &name, manifest, &wired).await else {
+            let Some(source) = lock_source(&dir, &rel, &name, manifest, &wired, &project).await
+            else {
                 continue;
             };
             let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&path).await else {
@@ -278,6 +331,7 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
                 lock: child,
                 why: source.why,
                 command: source.command,
+                gemfile: source.gemfile,
                 remotes,
             });
         }
@@ -290,6 +344,7 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
 struct LockSource {
     why: String,
     command: String,
+    gemfile: Option<String>,
 }
 
 /// What ties the lock `name` in `dir` (`rel` below the root) to the wired
@@ -301,6 +356,7 @@ async fn lock_source(
     name: &str,
     manifest: &str,
     wired: &Path,
+    project: &Path,
 ) -> Option<LockSource> {
     // bootboot keeps its second lock beside the one manifest it reads,
     // as `<manifest>_next.lock`.
@@ -308,6 +364,7 @@ async fn lock_source(
         return Some(LockSource {
             why: "bootboot's lock for `DEPENDENCIES_NEXT`".to_string(),
             command: "DEPENDENCIES_NEXT=1 bundle install".to_string(),
+            gemfile: None,
         });
     }
     // Bundler names a manifest's lock `<manifest>.lock`, and `gems.locked`
@@ -326,6 +383,9 @@ async fn lock_source(
         return None;
     }
     let real = tokio::fs::canonicalize(&gemfile).await.ok()?;
+    if !real.starts_with(project) {
+        return None;
+    }
     let why = if real == wired {
         if rel.is_empty() && gemfile_name == manifest {
             // The manifest's own lock.
@@ -340,6 +400,7 @@ async fn lock_source(
     Some(LockSource {
         why,
         command: format!("BUNDLE_GEMFILE={gemfile_rel} bundle install"),
+        gemfile: Some(gemfile_rel),
     })
 }
 
@@ -715,8 +776,8 @@ mod tests {
     }
 
     /// The manifest judged is the one Bundler loads: a project with only a
-    /// `gems.rb` is judged by it, and one whose app config points Bundler
-    /// at another file is not judged at all (the writers refuse it).
+    /// `gems.rb` is judged by it, and one whose Bundler is pointed at
+    /// another file is not judged at all (the writers refuse it).
     #[tokio::test]
     async fn the_details_go_by_the_manifest_bundler_loads() {
         let dir = tempfile::tempdir().unwrap();
@@ -724,13 +785,102 @@ mod tests {
         write(dir.path(), "gems.locked", &hosted_lock());
         write(dir.path(), "gems.rb_next.lock", &upstream_lock());
         let wired = Step::Wired { written: true };
-        assert_eq!(details(dir.path(), &[HOSTED], wired).await.len(), 1);
-        write(
-            dir.path(),
-            ".bundle/config",
-            "---\nBUNDLE_GEMFILE: \"Gemfile.next\"\n",
+        let default = LoadedManifest::Default;
+        assert_eq!(
+            details_for(dir.path(), &default, &[HOSTED], wired)
+                .await
+                .len(),
+            1
         );
-        assert_eq!(details(dir.path(), &[HOSTED], wired).await, [] as [&str; 0]);
+        let elsewhere = LoadedManifest::Unsupported {
+            value: "Gemfile.next".into(),
+            by: GemfileSetting::AppConfig,
+        };
+        assert_eq!(
+            details_for(dir.path(), &elsewhere, &[HOSTED], wired).await,
+            [] as [&str; 0]
+        );
+    }
+
+    /// A `BUNDLE_GEMFILE` in the project's `.bundle/config` outranks the
+    /// environment variable, so the command names the second manifest
+    /// with `--gemfile`, which outranks both. One set anywhere else loses
+    /// to the environment, and bootboot's lock has no manifest to name.
+    #[tokio::test]
+    async fn a_gemfile_pinned_in_the_app_config_is_overridden_by_flag() {
+        let dir = project();
+        write(dir.path(), "Gemfile.next", "eval_gemfile \"Gemfile\"\n");
+        write(dir.path(), "Gemfile.next.lock", &upstream_lock());
+        write(dir.path(), "Gemfile_next.lock", &upstream_lock());
+        let wired = Step::Wired { written: true };
+        let commands = |details: Vec<String>| -> Vec<String> {
+            details
+                .iter()
+                .map(|detail| detail.rsplit('`').nth(1).unwrap().to_string())
+                .collect()
+        };
+        let configured = |by| LoadedManifest::Configured {
+            manifest: "Gemfile",
+            by,
+        };
+        let pinned = configured(GemfileSetting::AppConfig);
+        assert_eq!(
+            commands(details_for(dir.path(), &pinned, &[HOSTED], wired).await),
+            [
+                "bundle install --gemfile=Gemfile.next",
+                "DEPENDENCIES_NEXT=1 bundle install"
+            ]
+        );
+        for loaded in [
+            LoadedManifest::Default,
+            configured(GemfileSetting::Env),
+            configured(GemfileSetting::GlobalConfig),
+        ] {
+            assert_eq!(
+                commands(details_for(dir.path(), &loaded, &[HOSTED], wired).await),
+                [
+                    "BUNDLE_GEMFILE=Gemfile.next bundle install",
+                    "DEPENDENCIES_NEXT=1 bundle install"
+                ],
+                "{loaded:?}"
+            );
+        }
+    }
+
+    /// Only the project is searched: a directory link that leaves it is
+    /// not followed, and a lock or a manifest that is a link to a file
+    /// outside it is not named. A link that stays inside is followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_out_of_the_project_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("proj");
+        write(&root, "Gemfile", "source \"https://rubygems.org\"\n");
+        write(&root, "Gemfile.lock", &hosted_lock());
+        let loads = format!("eval_gemfile \"{}\"\n", root.join("Gemfile").display());
+        // A directory outside, linked in.
+        write(outer.path(), "outside/Gemfile", &loads);
+        write(outer.path(), "outside/Gemfile.lock", &upstream_lock());
+        symlink(outer.path().join("outside"), root.join("linked")).unwrap();
+        // A lock and a manifest outside, linked in one by one.
+        write(outer.path(), "far.gemfile", &loads);
+        write(outer.path(), "far.gemfile.lock", &upstream_lock());
+        symlink(outer.path().join("far.gemfile"), root.join("far.gemfile")).unwrap();
+        symlink(
+            outer.path().join("far.gemfile.lock"),
+            root.join("far.gemfile.lock"),
+        )
+        .unwrap();
+        write(&root, "near.gemfile.lock", &upstream_lock());
+        symlink(outer.path().join("far.gemfile"), root.join("near.gemfile")).unwrap();
+        // A directory inside, linked under another name.
+        write(&root, "real/Gemfile", "eval_gemfile \"../Gemfile\"\n");
+        write(&root, "real/Gemfile.lock", &upstream_lock());
+        symlink("real", root.join("alias")).unwrap();
+        let locks = other_locks(&root, "Gemfile").await;
+        let named: Vec<&str> = locks.iter().map(|lock| lock.lock.as_str()).collect();
+        assert_eq!(named, ["alias/Gemfile.lock", "real/Gemfile.lock"]);
     }
 
     /// The nearest directories are searched first, so a deep tree cannot

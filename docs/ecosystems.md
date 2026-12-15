@@ -5668,6 +5668,11 @@ and socket-patch edits only Gemfile and its own lock: [...] Run
   the other lock still names the source they took out of the `Gemfile`. A lock
   that was never updated needs nothing and isn't named.
 
+When the project's `.bundle/config` sets `BUNDLE_GEMFILE`, that setting
+outranks the environment variable, so the command is
+`bundle install --gemfile=Gemfile.next` instead. Only the project is searched:
+a link that leads out of it isn't followed.
+
 The warning doesn't change the exit code. A `Gemfile.next` that is a separate
 file with its own declarations is another manifest: its lock isn't affected
 and isn't named. A path that `eval_gemfile` computes isn't followed. The
