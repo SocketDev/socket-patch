@@ -23,6 +23,7 @@ use socket_patch_core::formats::gem::GemBuild;
 
 use super::{discover_selected, emit_scan, scan_envelope, ScanArgs};
 
+mod manifest_records;
 mod nuget;
 mod pin_changes;
 mod python;
@@ -2912,6 +2913,53 @@ async fn run_redirect_selected_untracked(
         .await
     };
 
+    // An agent-mode manifest record that names another patch than the pin
+    // this run confirmed for its package goes (see `manifest_records`):
+    // `apply` fails on it once the lockfile installs the pinned patch.
+    // Before the in-run VEX, which reads the manifest as this run leaves
+    // it.
+    // What this run wrote, for the discoveries below that read the
+    // lockfiles as it left them. A takeover's reverts are writes too (the
+    // gate's discovery saw them in the overlay; a dry run drops them).
+    let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
+    let written = if takeover_migrated.is_empty()
+        && !rewrite
+            .files
+            .keys()
+            .chain(rewrite.binary_files.keys())
+            .any(|rel| !socket_patch_core::patch::redirect::sbt::is_synthetic_key(rel))
+    {
+        Written::Nothing
+    } else if common.dry_run {
+        Written::Previewed
+    } else {
+        Written::Landed { created: &created }
+    };
+    let manifest_dropped = {
+        let pinned = manifest_records::superseding_pins(&confirmed, rewrite);
+        // The lockfiles as the run leaves them, where a discovery already
+        // made describes them: a dry run previews against the gate's view
+        // of the planned writes.
+        let after = if common.dry_run {
+            match done.final_discovery.as_ref() {
+                Some(socket_patch_core::hosted::engine::FinalDiscovery::Overlaid {
+                    discovery,
+                    ..
+                }) => Some(&**discovery),
+                _ => prior_discovery,
+            }
+        } else {
+            discovery_after_writes(
+                prior_discovery,
+                done.final_discovery.as_ref(),
+                written,
+                vlt_stale.healed_store.as_ref(),
+            )
+        };
+        manifest_records::boxed_drop_superseded_records(common, &pinned, after, lock.is_some())
+            .await
+    };
+
     // Cross-mode takeover: a committed vendored ledger (`.socket/vendor/state.json`)
     // may still claim package(s) the lockfiles now pin hosted — their
     // tarballs would then be orphaned and that ledger stale. But the overlap
@@ -2931,23 +2979,7 @@ async fn run_redirect_selected_untracked(
         Vec::new()
     } else {
         // The lockfiles as this run left them: the gate's (or scan's) discovery
-        // when it provably describes them, else a fresh one. A takeover's
-        // reverts are writes too (the gate's discovery saw them in the overlay;
-        // a dry run drops them).
-        let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
-        let written = if takeover_migrated.is_empty()
-            && !rewrite
-                .files
-                .keys()
-                .chain(rewrite.binary_files.keys())
-                .any(|rel| !socket_patch_core::patch::redirect::sbt::is_synthetic_key(rel))
-        {
-            Written::Nothing
-        } else if common.dry_run {
-            Written::Previewed
-        } else {
-            Written::Landed { created: &created }
-        };
+        // when it provably describes them, else a fresh one.
         let fresh_now;
         let discovery_now = match discovery_after_writes(
             prior_discovery,
@@ -3132,6 +3164,29 @@ async fn run_redirect_selected_untracked(
                 .push(socket_patch_core::patch::redirect::RewriteWarning { code, detail });
         }
     }
+    // Another lock resolved from the Gemfile this run wired (a dual
+    // boot's `Gemfile.next.lock`) is not written: name each one that does
+    // not hold the patch sources yet, with the command that updates it
+    // (#2715).
+    {
+        use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+        // The uuid the lock names for a gem: its one source's patch.
+        let gem_uuids: std::collections::BTreeSet<&str> = confirmed
+            .iter()
+            .filter(|(purl, _)| purl.starts_with("pkg:gem/"))
+            .map(|(_, uuid)| rewrite.gem_anchor_uuids.get(uuid).unwrap_or(uuid).as_str())
+            .collect();
+        let gem_uuids: Vec<&str> = gem_uuids.into_iter().collect();
+        let step = Step::Wired {
+            written: !common.dry_run,
+        };
+        for detail in details(&common.cwd, &gem_uuids, step).await {
+            engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
+                code: HOSTED_CODE.into(),
+                detail,
+            });
+        }
+    }
     // A run that took the lock may have removed a vendored Go copy (a
     // takeover). One that took none may write no file (`socket.yml`).
     let ignored = match &lock {
@@ -3152,6 +3207,7 @@ async fn run_redirect_selected_untracked(
     warnings.extend(unit_warnings);
     warnings.extend(prune_warnings.iter().cloned());
     warnings.extend(workspace_warning);
+    warnings.extend(manifest_dropped.warning);
 
     // Granted, but nothing in the project pins it (no lock entry,
     // unreadable lock, ...): reported per purl (`redirect.patches[]`
@@ -3468,6 +3524,10 @@ async fn run_redirect_selected_untracked(
                     &commit_files,
                     &rewrite.edits,
                     !takeover_migrated.is_empty(),
+                    manifest_dropped
+                        .rewritten
+                        .as_ref()
+                        .map(|(path, removed)| (path.as_str(), *removed)),
                     gem_refreshed.copies(),
                 )
             };
@@ -4296,10 +4356,15 @@ fn format_next_steps(
     files: &[String],
     edits: &[socket_patch_core::patch::redirect::FileEdit],
     vendored_removed: bool,
+    manifest: Option<(&str, usize)>,
     gem_copies: GemCopies,
 ) -> Vec<String> {
     if files.is_empty() && !vendored_removed {
-        return Vec::new();
+        // The lockfiles and the installed packages are as they were: the
+        // commit alone.
+        return manifest.map_or_else(Vec::new, |(path, removed)| {
+            crate::ui::next_steps_manifest_record_removed(path, removed)
+        });
     }
     let mut commit: Vec<String> = Vec::new();
     if vendored_removed {
@@ -4307,6 +4372,8 @@ fn format_next_steps(
             ".socket/vendor/ (the removed vendored ledger entries and artifacts)".to_string(),
         );
     }
+    // Ahead of the lockfiles, so a long list never folds it into "N more".
+    commit.extend(manifest.map(|(path, _)| path.to_string()));
     commit.extend(files.iter().cloned());
     let npm = files
         .iter()
@@ -7275,6 +7342,7 @@ mod tests {
             &[],
             &[],
             false,
+            None,
             GemCopies::Untouched
         )
         .is_empty());
@@ -7284,6 +7352,7 @@ mod tests {
                 &["package-lock.json".to_string()],
                 &[],
                 false,
+                None,
                 GemCopies::Untouched
             ),
             vec![
@@ -7302,6 +7371,7 @@ mod tests {
             ],
             &[],
             false,
+            None,
             GemCopies::Untouched,
         );
         assert_eq!(
@@ -7319,7 +7389,7 @@ mod tests {
     fn next_steps_for_bundler_follow_what_became_of_the_installed_gems() {
         let bundler = ["Gemfile".to_string(), "Gemfile.lock".to_string()];
         let steps = |files: &[String], copies| {
-            format_next_steps(std::path::Path::new("."), files, &[], false, copies)
+            format_next_steps(std::path::Path::new("."), files, &[], false, None, copies)
         };
         assert_eq!(
             steps(&bundler, GemCopies::Refreshed),
@@ -7368,6 +7438,7 @@ mod tests {
             &["vlt-lock.json".to_string()],
             &[],
             false,
+            None,
             GemCopies::Untouched,
         );
         assert_eq!(
@@ -7379,6 +7450,7 @@ mod tests {
             &["package-lock.json".to_string()],
             &[],
             false,
+            None,
             GemCopies::Untouched
         )
         .iter()
@@ -7393,6 +7465,7 @@ mod tests {
                 &["pnpm-lock.yaml".to_string()],
                 &[],
                 true,
+                None,
                 GemCopies::Untouched
             )[1],
             "  1. Commit .socket/vendor/ (the removed vendored ledger entries and artifacts) and \

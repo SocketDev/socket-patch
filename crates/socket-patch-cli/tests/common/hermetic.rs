@@ -136,6 +136,12 @@ const NEUTRAL_MAVEN_SETTINGS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 pub fn neutral_maven_settings() -> std::path::PathBuf {
     static FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let file = FILE.get_or_init(|| {
+        // USER can be unset or shared by different accounts in the same
+        // temp directory. Keep the owner-only file private to its writer.
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions.
+        let account = format!("uid-{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
         let account: String = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_default()
@@ -148,10 +154,23 @@ pub fn neutral_maven_settings() -> std::path::PathBuf {
         // Written beside and renamed over, so a suite running at the same
         // time never reads half a file.
         if std::fs::read_to_string(&file).ok().as_deref() != Some(NEUTRAL_MAVEN_SETTINGS) {
-            let staged = dir.join(format!("settings.xml.{}", std::process::id()));
-            std::fs::write(&staged, NEUTRAL_MAVEN_SETTINGS)
+            // A test binary can include this module by path more than once.
+            // Each copy has its own OnceLock, so a PID alone can collide.
+            use std::io::Write as _;
+            let mut staged =
+                tempfile::NamedTempFile::new_in(&dir).expect("stage the neutral Maven settings");
+            staged
+                .write_all(NEUTRAL_MAVEN_SETTINGS.as_bytes())
                 .expect("write the neutral Maven settings");
-            std::fs::rename(&staged, &file).expect("place the neutral Maven settings");
+            if let Err(error) = staged.persist(&file) {
+                // Another writer can have published and opened the same
+                // file before our rename, especially on Windows.
+                assert_eq!(
+                    std::fs::read_to_string(&file).ok().as_deref(),
+                    Some(NEUTRAL_MAVEN_SETTINGS),
+                    "place the neutral Maven settings: {error}"
+                );
+            }
         }
         file
     });

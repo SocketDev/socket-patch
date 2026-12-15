@@ -1206,27 +1206,27 @@ unchanged specifiers).
 
 On pnpm >=11 a repointed lock does not install under Rush's default flow: `rush install`
 either fails (`ERR_PNPM_TARBALL_URL_MISMATCH` /
-`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11, exits 0 after silently
+`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11 and on pnpm 12 with subspaces, exits 0 after silently
 re-resolving the patched entries to the upstream registry. Rush runs pnpm in `common/temp`
-with a `pnpm-workspace.yaml` it generates, so neither the registry route nor
-`trustLockfile` are written in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives
-the Rush remedy instead
-(verified with Rush 5.180.0):
+with a `pnpm-workspace.yaml` it generates. The repo-root `trustLockfile` setting and the
+`--trust-lockfile` flag do not reach Rush. Hosted mode writes no registry route or trust
+setting for the Rush locks. The `redirect_pnpm_trust_lockfile` warning gives these steps
+(verified with Rush 5.180.0 and 5.182.1).
 
-- pnpm 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
-- pnpm 11: also set `"usePnpmFrozenLockfileForRushInstall": true` in
-  `common/config/rush/experiments.json`, so `rush install` stops passing
-  `--no-prefer-frozen-lockfile`.
-- pnpm <=10: nothing extra.
+1. On pnpm 11 and on pnpm 12 with subspaces, set `"usePnpmFrozenLockfileForRushInstall": true` in
+   `common/config/rush/experiments.json`, so `rush install` stops passing
+   `--no-prefer-frozen-lockfile`.
+2. Run `rush purge` so a warm store or old `node_modules` can't serve upstream files.
+3. On pnpm 11 and later, install with `pnpm_config_trust_lockfile=true rush install` (set the
+   variable in CI too). On pnpm 10 and earlier, use `rush install`.
+4. Verify the installed files with `socket-patch vex`.
 
-Run `rush purge` before `rush install` so a warm store or old `node_modules` can't serve the
-upstream files, then verify with `socket-patch vex`. Don't rebuild the lock
-(`rush update --full`): that discards the hosted patches.
+Avoid `rush update --full`. Rebuilding the lock discards the hosted patches.
 
 ## npm: vlt notes
 
 [vlt](https://www.vlt.sh) is supported in agent and hosted mode on every release from
-0.0.0-1 to 1.2.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
+0.0.0-1 to 1.10.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
 `lockfileVersion`; older locks are refused with `vendor_lockfile_version_unsupported`),
 excluding the broken and never-published releases listed in
 [vlt compatibility](testing/vlt-compatibility.md#releases). vlt's lock is
@@ -1246,7 +1246,7 @@ reads all of them:
 | C | rc.15 … rc.32 | `1` | tilde (`~npm~name@ver`), 3-tuples |
 | D | rc.33 … 1.0.7 | `1` | tilde, the registry URL in slot [3] |
 | E | 1.0.8 … 1.1.1 | `1` | tilde, hashed peer extras (`~peer.<hex>`) |
-| F | 1.2.0 | `1` | as E, plus the global store |
+| F | 1.2.0 … 1.10.0 | `1` | as E, plus the global store |
 
 A lock socket-patch cannot read exactly as vlt does (a UTF-8 BOM, another
 `lockfileVersion`, a `nodes` section outside vlt's one-node-per-line layout) is refused:
@@ -1264,8 +1264,25 @@ itself never downloads them.
 
 **Hosted: which lock confirms.** vlt drives a project when its install state
 (`node_modules/.vlt-lock.json` or `node_modules/.vlt/`) is present or no other npm-family
-lock is. Then only `vlt-lock.json` can confirm a redirect, and a dependency vlt refuses is
-refused for every lock. With a sibling `package-lock.json` (or another npm-family lock)
+lock is. Then only `vlt-lock.json` can confirm a redirect. If socket-patch refuses a
+patch for this lock, it cannot confirm that patch through a sibling lock.
+If two patches target the same release with different URLs or integrity hashes,
+the last accepted pin in request order wins. A patch that loses on another
+release cannot displace an independent pin here. If the request order gives
+competing patches priority on different releases and neither can be applied
+in full, the rewriter refuses the conflicting patches together.
+`redirect_vlt_unsupported_lock_key` reports the superseded patch and shows canonical
+patch IDs when available. Each changed node gets one edit from its original entry to
+the final pin. Repeating the same requests leaves an already matching lock untouched.
+
+When sending several grants for one patch ID and release, put the current URL last.
+The rewriter uses request order because it has no timestamp to compare. Different
+releases can have different digests. If any grant lacks a sha512 digest or the digests
+for the same ID and release disagree, socket-patch skips that ID before editing
+`vlt-lock.json`. It records no edits for that patch and leaves any existing pin
+in place unless another accepted patch replaces it.
+
+With a sibling `package-lock.json` (or another npm-family lock)
 and no vlt install state, both are rewritten and `redirect_vlt_sibling_lockfiles` asks you
 to delete the lock your installs do not use.
 
@@ -1282,7 +1299,10 @@ no optional dependency from the lock of such a project; mixed projects install i
 release). The advisory names the kept copies by what they are: unpatched copies after
 `scan`/`get`, patched copies after `rollback`/`remove`, and, after a hosted → vendored
 takeover, the installed copies of the now-vendored optional dependencies (whatever bytes
-the hosted pin left installed). `--no-vlt-install-cleanup` (or
+the hosted pin left installed). That takeover changes the node to a `file:` link,
+so a plain `vlt install` relinks it on supported releases from 0.0.0-19 through
+0.0.0-29 and on vlt 1.4.0 and later.
+`--no-vlt-install-cleanup` (or
 `SOCKET_NO_VLT_INSTALL_CLEANUP`) keeps the tree. `redirect_vlt_reinstall_required` says
 what happened and what to run; a stale or unchecked copy is never attested by the run's
 `--vex`.
@@ -1340,14 +1360,15 @@ workspace member's a `~peer.N` one from rc.15): vendored mode writes its `file` 
 without the extra, exactly as vlt writes a `file:` dependency, keeps its peer edges, and
 `vendor --revert` restores the extra. vlt 0.0.0-31 … rc.5 cannot reinstall a vendored
 `file:` dependency without the lock (`vendor_vlt_legacy_lockfile` on era-A locks: `··` ids,
-or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. From 0.0.0-30 a
+or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. On 0.0.0-30 … 1.3.8 a
 plain `vlt install` keeps an optional dependency's installed upstream copy after
 vendoring; `vendor_vlt_reinstall_required` says to run `vlt ci` (or delete `node_modules`
 and run `vlt install`) to link the vendored directory, and to upgrade to vlt 1.0.5 first
 when every dependency is optional (0.0.0-30 … 1.0.4 install none from the lock). The same advisory names any dependency whose
 `node_modules` link still resolves to vlt's store, and `vendor --revert` repeats it for an
 optional dependency (a plain `vlt install` keeps the link to the removed vendored
-directory) or a link still into the vendored directory.
+directory) or a link still into the vendored directory. On vlt 1.4.0 and later, a plain
+`vlt install` relinks optional dependencies after both vendoring and reverting.
 
 `vendor --revert` undoes every recorded surface or none, and removes the directory only
 when nothing the project installs from still names it. A lock edge the ledger never
@@ -2687,7 +2708,26 @@ versions below the base, a user `exclusiveContent` rule claiming the group, a lo
 coordinates. Each refusal has its own `redirect_gradle_*` code and is followed by
 `redirect_gradle_manual_snippet`, a paste-able snippet in the build's DSL that applies
 the owned script's rules (it adds no dependency, and versions above the base still
-resolve).
+resolve). The snippet reads the granted Maven registry URL from the Gradle property
+`socketPatchRepo_<patch UUID>`, replacing hyphens in the UUID with underscores.
+Set this property in your user Gradle home's `gradle.properties`. In CI, supply it
+as a masked `ORG_GRADLE_PROJECT_socketPatchRepo_<patch UUID>` environment variable.
+Set the property before resolving the patch, including during IDE sync.
+Gradle can retain the old URL in its configuration cache after the property
+changes or disappears. Invalidate the cache when rotating or removing a grant.
+A same-version grant only routes the request to the patch repository. The
+resolved version cannot prove the build used the patched artifact.
+When settings enforce central repositories, put the snippet's `repositories` block
+inside `dependencyResolutionManagement` in `settings.gradle` or `settings.gradle.kts`.
+Keep the `configurations` block, if present, in each consuming project's build script.
+
+Use the same patch API as the scan. POST `{"uuids":["<patch UUID>"]}` to
+`/v0/orgs/<slug>/patches/package?capabilities=file-modes` with your organization's
+credentials. For public patches, POST to `/patch/package?capabilities=file-modes`
+on the public proxy without credentials. Use the full
+`results[<patch UUID>].registryOverride.indexUrl` from the granted Maven response.
+Keep the URL private. Gradle can include it in dependency resolution errors, so
+mask the grant in build logs before sharing them.
 
 `rollback` and `remove` restore without the network, using only the index. `list`,
 `vex` and the other readers re-run the planner's build-level checks, so a build changed
@@ -4108,12 +4148,27 @@ attesting the patch.
 
 Nothing deletes a crate from the cache when the project stops using it, so the
 patch record stays the only way to restore that copy. `scan --mode vendored` moves the
-record to the vendor ledger and leaves the cache copy as it is. `rollback`, `remove`
-and `vendor --revert` restore that copy before they undo the vendored patch
-(`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
+record to the vendor ledger when the patch is unchanged. When vendoring a different
+patch for the same crate, `scan`, `get` and standalone `vendor` restore matching
+files before replacing the old entry (`cargo_cache_copy_restored`). A pending or
+unavailable upgrade that keeps the old entry leaves the cache alone. If the old
+record lives only in the vendor ledger, a failed restore blocks the upgrade. If the manifest still owns
+the patch, a failed restore keeps that record alongside the new vendored patch
+for a retry.
+
+The restore checks crates.io caches and the project's configured `cargo vendor`
+directory. If the files in a directory source are already original, the restore
+still checks `.cargo-checksum.json` in case an earlier attempt stopped before
+updating it. A config above the checkout prevents directory lookup. If no
+crates.io copy exists, matching patched files in another registry may belong to
+a mirror that agent mode patched. The command keeps the record and reports the
+location so you can check it. It never rewrites that registry's files.
+`rollback`, `remove` and `vendor --revert` restore matching files before undoing
+the vendored patch. Agent mode keeps any files whose patched hashes it still
+records, even under another patch UUID. The commands download originals when `.socket/blobs`
 no longer holds them. When the files can't be had (`--offline`, or the patch API is
 unreachable) the undo fails and leaves the vendored patch in place: run it again
-online. `scan --prune` / `--sync` keep the record of a crate the lock no longer
+online. In agent mode, `scan --prune` / `--sync` keep the record of a crate the lock no longer
 resolves while its cache copy is still patched (`cargo_cache_patch_kept`;
 `socket-patch rollback <purl>` restores the copy and drops the record).
 
@@ -4168,6 +4223,12 @@ name = "cfg-if"
 version = "1.0.4+socket.<uuid>"
 ```
 
+- **Build before committing.** Cargo builds a path dependency as local
+  code. Registry crates get `--cap-lints allow` by default. When Cargo
+  switches to the vendored path, warnings become visible and a denied
+  lint or `-D warnings` can fail the build. The CLI reports
+  `cargo_vendored_lints_uncapped` when it adds the wiring, including
+  when a previous copy was still on disk. A dry run previews the note.
 - **Tagged versions.** The vendored copy's own `Cargo.toml` version is
   rewritten to `<version>+socket.<uuid>` (a version with build metadata
   keeps it: `2.0.1+zstd.1.5.2` → `2.0.1+zstd.1.5.2.socket.<uuid>`), and the
@@ -5405,6 +5466,9 @@ gem "nokogiri", "1.13.6", source: "https://patch.socket.dev/patch-registry/gem/<
 before the line was there; the gems that depend on it load it as they always did. The line is in
 the default group, so `bundle install` installs the gem in every environment, including one that
 leaves out the group of the only gem that depends on it.
+If the new line would fall after `__END__` or inside an unfinished comment or literal, the
+scan skips that gem and leaves both files alone. Move the data to a separate file or close
+the comment or literal before trying again.
 
 **The lock.** The lock is edited to what Bundler itself writes for that Gemfile, so the pair
 installs under frozen and deployment mode (`BUNDLE_FROZEN=true`, `bundle install --deployment`,
@@ -5545,6 +5609,15 @@ names.
 
 **Undoing it.** `rollback` and `remove` take the option (or the added line) off again and
 restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF line endings.
+An added line is recognized by its `# added by socket-patch (transitive dependency)` comment, so
+it is still removed whole after a formatter has wrapped the call over several lines or a linter
+directive follows the comment (`… (transitive dependency) # rubocop:disable Layout/LineLength`).
+Keep the marker at the start of a comment on one of the call's lines. If the marker is
+damaged, moves later in a comment or sits on a line of its own immediately above or below
+the call, the undo refuses that gem. It also refuses a marked call that shares a line with
+other code or whose end it cannot find. Restore the original call and marker, then retry.
+Without a marker, the undo removes only the `source:` option. Separate linter comments above
+and below the call stay in the file along with any blank line before them.
 
 **Projects pinned by socket-patch 5.0 or 5.1.** Those releases replaced the declaration with a
 `source "<url>" do … end` block that declares the exact version. Such a pin keeps working: a
@@ -5570,6 +5643,53 @@ That scan reports the gem as skipped (`redirect_unconfirmed`), not as patched, a
 writes no statement for the gem. Where the lock keeps the gem in a `GEM` section of the patch
 registry alone (Bundler 2.2 and later), its warning names this state and the same way back.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
+
+## Ruby gems: a second lock for the same Gemfile
+
+Hosted and vendored mode edit one pair: the `Gemfile` (or `gems.rb`) Bundler
+loads by default, and its lock. Some projects keep another lock that Bundler
+resolves from the same `Gemfile`:
+
+- a dual boot, where `Gemfile.next` is a link to the `Gemfile` or loads it
+  with `eval_gemfile`, and has `Gemfile.next.lock`;
+- bootboot's `Gemfile_next.lock` (`<manifest>_next.lock`), selected with
+  `DEPENDENCIES_NEXT=1`;
+- a nested project, or a gemfile under `gemfiles/`, whose manifest loads the
+  root `Gemfile` with `eval_gemfile` and has a lock of its own (looked for up
+  to three directories below the project).
+
+socket-patch doesn't write that lock. The line a scan adds for a transitive
+gem pins one version, and the other lock may resolve another, so only Bundler
+can bring it in line. Until it does, a frozen or deployment install under the
+other lock fails ("The list of sources changed").
+
+The run names each such lock that is out of step, with the command that
+updates it:
+
+```text
+Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it),
+and socket-patch edits only Gemfile and its own lock: [...] Run
+`BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock
+```
+
+- A hosted scan (`redirect_gem_other_lock_out_of_date`) and a vendored run
+  (`vendor_gem_other_lock_out_of_date`) warn while the other lock doesn't name
+  the patch source the `Gemfile` now has. Once the lock is updated, the next
+  run is quiet.
+- `rollback`, `remove` and `vendor --revert` warn, under the same codes, when
+  the other lock still names the source they took out of the `Gemfile`. A lock
+  that was never updated needs nothing and isn't named.
+
+When the project's `.bundle/config` sets `BUNDLE_GEMFILE`, that setting
+outranks the environment variable, so the command is
+`bundle install --gemfile=Gemfile.next` instead. Only the project is searched:
+a link that leads out of it isn't followed.
+
+The warning doesn't change the exit code. A `Gemfile.next` that is a separate
+file with its own declarations is another manifest: its lock isn't affected
+and isn't named. A path that `eval_gemfile` computes isn't followed. The
+warning prints a command, so a lock whose path holds anything but letters,
+digits and `. _ - + @ /` isn't named either.
 
 ## Ruby gems: gems already installed
 
@@ -6218,6 +6338,11 @@ and says which build is installed and which builds the manifest has a patch for.
 and CI install different builds, write the manifest with
 `socket-patch scan --mode agent --all-releases`: it records the patch of every build that has
 one, and each machine applies its own.
+
+If a platform patch becomes available after a rebuild from source, the next `apply` with
+both records switches to the verified platform patch. It undoes the source-only changes
+and restores the original prebuild before installing the new binary. A local edit to that
+binary blocks the switch. A rollback of both records restores the original install.
 
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.

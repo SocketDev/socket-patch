@@ -779,6 +779,12 @@ fn heredoc_openers(line: &str, masked: &str, locals: &Locals, below: &str) -> Ve
 /// data section and a leading BOM are spaces. Line breaks stay, so a byte
 /// offset or a line of the result is the same offset or line of `text`.
 pub(crate) fn masked_source(text: &str) -> String {
+    masked_source_with_tail(text).0
+}
+
+/// Also report whether a line appended at EOF would be inside a literal,
+/// a block comment, a heredoc or the data section instead of Ruby code.
+pub(super) fn masked_source_with_tail(text: &str) -> (String, bool) {
     let mut out = String::with_capacity(text.len());
     let mut block_comment = false;
     let mut data_section = false;
@@ -843,7 +849,8 @@ pub(crate) fn masked_source(text: &str) -> String {
         out.extend(std::iter::repeat_n(' ', line.len() - bom - masked.len()));
         out.push_str(ending);
     }
-    out
+    let non_code_tail = data_section || block_comment || literal.is_some() || !heredocs.is_empty();
+    (out, non_code_tail)
 }
 
 #[cfg(test)]

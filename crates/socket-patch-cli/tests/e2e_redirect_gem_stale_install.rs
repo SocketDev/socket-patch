@@ -179,9 +179,36 @@ async fn mount_fix_api(
     builds: &[(&str, String)],
     unusable: &[(&str, &str)],
 ) {
+    mount_fix_api_as(
+        server,
+        PURL,
+        uuid,
+        patched_lib,
+        view_budget,
+        patched_sha,
+        builds,
+        unusable,
+    )
+    .await;
+}
+
+/// [`mount_fix_api`] with the source patch recorded under `source_purl`:
+/// [`PURL`], or the `?platform=ruby` spelling the patch service records
+/// the ruby gem's patch under.
+#[allow(clippy::too_many_arguments)]
+async fn mount_fix_api_as(
+    server: &MockServer,
+    source_purl: &str,
+    uuid: &str,
+    patched_lib: &str,
+    view_budget: Option<u64>,
+    patched_sha: &str,
+    builds: &[(&str, String)],
+    unusable: &[(&str, &str)],
+) {
     // `(purl, uuid, platform, sha256)` of each patch, the source first.
     let mut patches: Vec<(String, String, Option<&str>, String)> = vec![(
-        PURL.to_string(),
+        source_purl.to_string(),
         uuid.to_string(),
         None,
         patched_sha.to_string(),
@@ -335,7 +362,7 @@ async fn mount_fix_api(
         .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "uuid": uuid,
-            "purl": PURL,
+            "purl": source_purl,
             "publishedAt": "2026-01-01T00:00:00Z",
             "files": {
                 "lib/stale_probe_gem.rb": {
@@ -734,6 +761,186 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
         stale_warnings(&env).is_empty(),
         "a fresh checkout must not trip the stale warning: {env}"
     );
+}
+
+/// What agent mode left in `proj`: one manifest record per `(purl, uuid)`.
+fn write_agent_records(proj: &Path, records: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = proj.join(".socket");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut patches = serde_json::Map::new();
+    for (purl, uuid) in records {
+        patches.insert(
+            (*purl).to_string(),
+            serde_json::json!({
+                "uuid": uuid,
+                "exportedAt": "2026-01-01T00:00:00Z",
+                "files": { "lib/stale_probe_gem.rb": {
+                    "beforeHash": "a".repeat(64),
+                    "afterHash": "b".repeat(64),
+                } },
+                "vulnerabilities": {},
+                "description": "agent-mode fixture",
+                "license": "MIT",
+                "tier": "free",
+            }),
+        );
+    }
+    let path = dir.join("manifest.json");
+    let manifest = serde_json::json!({ "patches": patches });
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    path
+}
+
+/// A project that agent mode patched and that then moves to hosted mode.
+/// The patch service publishes a pure-Ruby gem's patch under
+/// `?platform=ruby`, which is how agent mode recorded it, while the hosted
+/// run confirms the gem by its unqualified purl. The record of a patch the
+/// pin replaced goes all the same: it is the release's own record. The
+/// record of a platform build the lock does not list stays, since its
+/// patch is its own and the pin says nothing about it. The mock server is
+/// named as the patch server so the lockfile walk attests the pin.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_scan_removes_the_ruby_platform_record_of_a_replaced_patch() {
+    const REPLACED: &str = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a";
+    let ruby_record = format!("{PURL}?platform=ruby");
+    let java_record = format!("{PURL}?platform=java");
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let manifest =
+        write_agent_records(&proj, &[(&ruby_record, REPLACED), (&java_record, REPLACED)]);
+
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &[
+            "scan",
+            "--mode",
+            "hosted",
+            "--json",
+            "--yes",
+            "--cwd",
+            proj.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &server.uri(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &server.uri(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let kept: Vec<&String> = after["patches"].as_object().unwrap().keys().collect();
+    assert_eq!(kept, [&java_record], "envelope: {env}");
+}
+
+/// #2792: the patch service records the ruby gem's patch as
+/// `pkg:gem/<name>@<version>?platform=ruby`, and a hosted scan reports the
+/// gem under that purl. `rollback` and `remove` take the purl the scan
+/// printed, as they do in agent and vendored mode, and hand the pre-scan
+/// pair back byte for byte. So does the versionless spelling of it. A purl
+/// of another release still selects nothing and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_unwind_takes_the_qualified_purl_the_scan_reports() {
+    let qualified = format!("{PURL}?platform=ruby");
+    let versionless = format!("pkg:gem/{DEP}?platform=ruby");
+    let other_release = format!("pkg:gem/{DEP}@9.9.9?platform=ruby");
+    for (command, json, by_version) in [
+        ("rollback", false, true),
+        ("rollback", true, true),
+        ("remove", false, true),
+        ("remove", true, true),
+        ("rollback", false, false),
+        ("remove", false, false),
+    ] {
+        let case = format!("{command} json={json} by_version={by_version}");
+        let server = MockServer::start().await;
+        mount_fix_api_as(
+            &server,
+            &qualified,
+            UUID,
+            PATCHED_LIB,
+            None,
+            &patched_archive_sha256(),
+            &[],
+            &[],
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let pair = |proj: &Path| {
+            ["Gemfile", "Gemfile.lock"]
+                .map(|name| std::fs::read_to_string(proj.join(name)).unwrap())
+        };
+        let before = pair(&proj);
+
+        let uri = server.uri();
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &uri);
+        assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(hosted_pinned(&env), 1, "{case}: {env}");
+        // The purl the scan itself reports for the pin.
+        let reported: Vec<&str> = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["details"]["mode"] == "hosted")
+            .filter_map(|event| event["purl"].as_str())
+            .collect();
+        assert_eq!(reported, [qualified.as_str()], "{case}: {env}");
+        let pinned = pair(&proj);
+        assert!(pinned[1].contains("/patch-registry/"), "{case}: premise");
+
+        let unwind = |purl: &str| {
+            let mut args = vec![
+                command,
+                purl,
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                uri.as_str(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                uri.as_str(),
+            ];
+            if json {
+                args.push("--json");
+            }
+            common::run_with_env(&proj, &args, &[])
+        };
+
+        let (code, stdout, stderr) = unwind(&other_release);
+        assert_eq!(code, 1, "{case}:\n{stdout}\n{stderr}");
+        assert_eq!(
+            pair(&proj),
+            pinned,
+            "{case}: another release is not this pin"
+        );
+
+        let target = if by_version {
+            reported[0]
+        } else {
+            versionless.as_str()
+        };
+        let (code, stdout, stderr) = unwind(target);
+        assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
+        assert_eq!(pair(&proj), before, "{case}: the pair is back as it was");
+    }
 }
 
 /// #2303: a hosted pin is the `source:` option on the Gemfile declaration
@@ -6857,6 +7064,67 @@ async fn vendored_unwind_restores_an_install_a_hosted_scan_patched() {
             details_with_code(&env, "reinstall_required").is_empty(),
             "{unwind:?}: {env}"
         );
+    }
+}
+
+/// Retaining a copy for the inactive pair does not keep the active
+/// install patched. Check it against the selected lock in either spelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_refreshes_the_selected_pair_while_keeping_a_shared_copy() {
+    for manifest in ["Gemfile", "gems.rb"] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = hosted_then_vendored(&server, &proj).await;
+        let cache = proj
+            .join("vendor/cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::copy(&archive, &cache).unwrap();
+        std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+        std::fs::write(
+            proj.join(".bundle/config"),
+            format!("BUNDLE_GEMFILE: {manifest}\n"),
+        )
+        .unwrap();
+        for (from, to) in [("Gemfile", "gems.rb"), ("Gemfile.lock", "gems.locked")] {
+            std::fs::copy(proj.join(from), proj.join(to)).unwrap();
+        }
+        let inactive = if manifest == "Gemfile" {
+            "gems.rb"
+        } else {
+            "Gemfile"
+        };
+        let read = |file: &str| std::fs::read_to_string(proj.join(file)).unwrap();
+        let before = read(inactive);
+        let ledger = read(".socket/vendor/state.json");
+        for dry in [true, false] {
+            let mut args = vec!["vendor", "--revert", "--yes", "--json"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+            assert_eq!(code, 0, "{stdout}\n{stderr}");
+            assert!(stdout.contains("vendor_revert_kept"), "{stdout}");
+            assert_eq!(
+                stdout.contains("upstream_gem_stale_cache"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(
+                stdout.contains("upstream_gem_install_refreshed"),
+                !dry,
+                "{stdout}"
+            );
+            assert_eq!(read(manifest).contains(".socket/vendor/gem/"), dry);
+            assert_eq!(read(inactive), before);
+            assert_eq!(read(".socket/vendor/state.json"), ledger);
+            assert_eq!(
+                installed_lib(&gem_dir),
+                if dry { PATCHED_LIB } else { UPSTREAM_LIB }
+            );
+            assert_eq!(std::fs::read(&cache).unwrap(), real_gem(PATCHED_LIB));
+        }
     }
 }
 

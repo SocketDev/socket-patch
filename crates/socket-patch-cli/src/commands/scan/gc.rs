@@ -199,7 +199,7 @@ impl GcSummary {
                 KeepCause::Drift => "lock entries were re-resolved since vendoring, so the \
                                      artifact and the manifest/ledger entries were retained"
                     .to_string(),
-                KeepCause::Reference => format!(
+                KeepCause::Reference | KeepCause::GemReference => format!(
                     "{}; the artifact and the manifest/ledger entries were retained — {}",
                     cause.reason(),
                     cause.remedy(PRUNE_AGAIN)
@@ -780,16 +780,17 @@ pub(super) fn format_gc_vendored_lines(gc: &GcSummary) -> Vec<String> {
             ),
         ));
     }
-    // Not a drift: the recorded wiring was restored, and the warning above
-    // names the file that still installs from the artifact.
-    let referenced = kept(KeepCause::Reference);
-    if referenced > 0 {
-        lines.push(format!(
-            "GC: kept {}: {}; {}.",
-            plural(referenced, "vendored entry", "vendored entries"),
-            KeepCause::Reference.reason(),
-            KeepCause::Reference.remedy(PRUNE_AGAIN),
-        ));
+    // The residual warning names the file to check.
+    for cause in [KeepCause::Reference, KeepCause::GemReference] {
+        let referenced = kept(cause);
+        if referenced > 0 {
+            lines.push(format!(
+                "GC: kept {}: {}; {}.",
+                plural(referenced, "vendored entry", "vendored entries"),
+                cause.reason(),
+                cause.remedy(PRUNE_AGAIN),
+            ));
+        }
     }
     // A failed revert leaves the entry and its artifacts in place: name
     // what was not reclaimed, and why (nothing else prints the backend's

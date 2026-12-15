@@ -237,6 +237,40 @@ const MISSING_BEFORE_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[test]
+fn invalid_before_hash_is_never_a_cache_hit_or_a_download_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let socket = make_socket_dir(root);
+    install_manifest_package(root);
+    let manifest = MANIFEST_JSON.replace(MISSING_BEFORE_HASH, "invalid");
+    std::fs::write(socket.join("manifest.json"), &manifest).unwrap();
+    std::fs::create_dir_all(socket.join("blobs")).unwrap();
+    std::fs::write(socket.join("blobs/invalid"), b"not a blob").unwrap();
+    for preview in [true, false] {
+        let mut args = vec!["--json", "--offline"];
+        if preview {
+            args.push("--dry-run");
+        }
+        let (code, stdout) = run(root, &args);
+        assert_eq!(code, 1, "{stdout}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let event = event_for(&v, "failed", "pkg:npm/__rollback_test__@1.0.0");
+        assert_eq!(event["errorCode"], "missing_blob");
+        let err = event["error"].as_str().unwrap();
+        assert!(err.contains("Invalid beforeHash"), "{err}");
+        assert!(!err.contains("Re-run without --offline"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(socket.join("manifest.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(
+            std::fs::read(root.join("node_modules/__rollback_test__/index.js")).unwrap(),
+            b"installed-but-drifted\n"
+        );
+    }
+}
+
+#[test]
 fn rollback_offline_with_missing_before_blob_partial_failure() {
     // The package is INSTALLED (drifted bytes, so the before-blob is
     // genuinely needed) but its beforeHash blob is NOT on disk; --offline

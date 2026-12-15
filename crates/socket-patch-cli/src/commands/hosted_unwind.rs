@@ -401,6 +401,21 @@ pub(crate) async fn run_hosted_leg(
                 ));
             }
         }
+        // Another lock resolved from the restored Gemfile (a dual boot's
+        // `Gemfile.next.lock`) is not written: name each one that still
+        // holds a patch source this restore took out (#2715).
+        {
+            use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+            let gem_uuids: Vec<&str> = pins
+                .iter()
+                .filter(|pin| pin.purl.starts_with("pkg:gem/"))
+                .filter(|pin| outcome.restored().any(|done| done.purl == pin.purl))
+                .map(|pin| pin.uuid.as_str())
+                .collect();
+            for detail in details(&common.cwd, &gem_uuids, Step::Unwired).await {
+                out.warnings.push((HOSTED_CODE.to_string(), detail));
+            }
+        }
         // pip, PDM, uv and Pipenv keep a same-version install through a
         // plain install or sync: name the reinstall that restores the
         // upstream bytes.

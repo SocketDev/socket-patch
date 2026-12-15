@@ -88,9 +88,11 @@ pub(crate) const ALLOW_BUILDS: &str = "allowBuilds";
 /// same key.
 const BUILD_NOTE: &str = "# socket-patch:";
 
-/// What every registry name of ours starts with (a lock key search
-/// prefix).
-pub(crate) const ALIAS_PREFIX: &str = "socket";
+/// What follows the package name in every lock key routed through us.
+pub(crate) const ALIAS_KEY_PREFIX: &str = "@socket";
+
+/// The registry name prefix without the lock key's `@` separator.
+pub(crate) const ALIAS_PREFIX: &str = ALIAS_KEY_PREFIX.split_at(1).1;
 
 /// What a registry name starts with, before the digits of its patch.
 const ALIAS_HEAD: &str = "socket-";

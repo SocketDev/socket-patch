@@ -3027,7 +3027,9 @@ fn precompiled_copy_under_both_records(
     (tmp, proj, gem_dir, ruby, installed)
 }
 
+#[cfg(unix)]
 const OWN_PATCHED_33: &str = "\x7fELF patched for 3.3";
+#[cfg(unix)]
 const OWN_PATCHED_34: &str = "\x7fELF patched for 3.4";
 
 /// What the ruby gem's record lists beside the C source: the three shapes
@@ -3056,6 +3058,269 @@ fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 4] {
             vec![changed, ruby_file],
         ),
     ]
+}
+
+/// The source patch changed a Ruby file but added no build input. A
+/// binary-only repair must not discard the backup and leave that file behind.
+#[cfg(unix)]
+#[test]
+fn a_platform_only_or_missing_original_rollback_preserves_the_entire_source_build() {
+    let ruby_file = [(
+        "lib/sp_native.rb",
+        Some(LIB_RB),
+        "require \"sp_native/sp_native\"\n# patched\n",
+    )];
+    let (_tmp, proj, _gem_dir, ruby, _) =
+        precompiled_copy_under_both_records(&ruby_file, "no added input");
+    let built = walk_files(&proj.join("vendor"));
+    let platform = format!("{PURL}?platform=x86_64-linux");
+    let (code, stdout, stderr) =
+        ruby.run(&proj, &["rollback", &platform, "--json", "--offline"], &[]);
+    assert_ne!(code, 0, "platform only: {stdout} {stderr}");
+    assert_tree(
+        &proj.join("vendor"),
+        &built,
+        "a platform-only rollback leaves the source build alone",
+    );
+    let original = proj
+        .join(".socket/blobs")
+        .join(git_sha256(LIB_RB.as_bytes()));
+    std::fs::remove_file(&original).unwrap();
+    for command in ["apply", "rollback"] {
+        for preview in [true, false] {
+            let mut args = vec![command, "--json", "--offline"];
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_ne!(code, 0, "{args:?}: {stdout} {stderr}");
+            if command == "apply" {
+                for message in [
+                    "original blob",
+                    "socket-patch repair",
+                    "bundle pristine",
+                    "gem pristine",
+                ] {
+                    assert!(stdout.contains(message), "{args:?}: {stdout} {stderr}");
+                }
+            }
+            assert_tree(&proj.join("vendor"), &built, "the complete build is kept");
+        }
+    }
+    std::fs::write(original, LIB_RB).unwrap();
+    let (code, stdout, stderr) = ruby.run(&proj, &["apply", "--json", "--offline"], &[]);
+    assert_eq!(code, 0, "restored original: {stdout} {stderr}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = wiremock::MockServer::start().await;
+    let extra = [("lib/sp_native.rb", Some(LIB_RB), "# patched\n")];
+    let (_tmp, proj, gem, ruby, _) = precompiled_copy_under_both_records(&extra, "read-only stage");
+    let socket = proj.join(".socket");
+    std::fs::remove_file(socket.join("blobs").join(git_sha256(LIB_RB.as_bytes()))).unwrap();
+    let home = gem.parent().unwrap().parent().unwrap();
+    let side = home.join("gems/side-1.0.0/lib");
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join("side.rb"), "# original\n").unwrap();
+    std::fs::write(
+        home.join("specifications/side-1.0.0.gemspec"),
+        "Gem::Specification.new do |s|\n  s.name = 'side'\n  s.version = '1.0.0'\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Gemfile"),
+        "source 'https://rubygems.org'\ngem 'sp_native'\ngem 'side'\n",
+    )
+    .unwrap();
+    let path = socket.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut sibling = manifest["patches"][format!("{PURL}?platform=ruby")].clone();
+    sibling["uuid"] = serde_json::json!("39963996-3996-4996-8996-399639963996");
+    let after = git_sha256(b"# fixed\n");
+    write_blob(&socket, &after, b"# fixed\n");
+    sibling["files"] = serde_json::json!({"lib/side.rb": {
+        "beforeHash": git_sha256(b"# original\n"), "afterHash": after
+    }});
+    manifest["patches"]["pkg:gem/side@1.0.0"] = sibling;
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let built = walk_files(&proj.join("vendor"));
+    // Let apply lock the cache even when it cannot create files there.
+    std::fs::write(socket.join("apply.lock"), b"").unwrap();
+    // Make both overlay locations unavailable. A privileged test runner
+    // may still create one. Its download goes to the empty local fixture.
+    let permissions = std::fs::metadata(&socket).unwrap().permissions();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, stdout, stderr) = ruby.run(
+        &proj,
+        &["apply", "--json", "--dry-run", "--proxy-url", &mock.uri()],
+        &[("TMPDIR", path.to_str().unwrap())],
+    );
+    std::fs::set_permissions(&socket, permissions).unwrap();
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    let response = parse_json_envelope(&stdout);
+    assert!(
+        response["events"].as_array().unwrap().iter().any(|event| {
+            event["purl"] == "pkg:gem/side@1.0.0" && event["action"] == "verified"
+        }),
+        "{stdout} {stderr}"
+    );
+    assert!(stdout.contains("original blob"), "{stdout}");
+    if mock.received_requests().await.unwrap().is_empty() {
+        assert!(stdout.contains("could not be staged"), "{stdout}");
+    } else {
+        assert!(stdout.contains("download failed"), "{stdout}");
+    }
+    assert!(!stdout.contains("apply` online"), "{stdout}");
+    assert_tree(&proj.join("vendor"), &built, "the preview changed no files");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_needs() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (command, damaged) in [("apply", false), ("apply", true), ("rollback", false)] {
+        let mock = MockServer::start().await;
+        let hash = git_sha256(LIB_RB.as_bytes());
+        Mock::given(method("GET"))
+            .and(path(format!("/patch/blob/{hash}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(LIB_RB.as_bytes()))
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let source_only = [(
+            "lib/sp_native.rb",
+            Some(LIB_RB),
+            "require \"sp_native/sp_native\"\n# patched\n",
+        )];
+        let (_tmp, proj, gem_dir, ruby, _) =
+            precompiled_copy_under_both_records(&source_only, command);
+        // The unqualified sibling has identical native inputs but did not
+        // patch the Ruby file. It was never the owner of this build.
+        let path = proj.join(".socket/manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let source_key = format!("{PURL}?platform=ruby");
+        let platform_key = format!("{PURL}?platform=x86_64-linux");
+        let mut sibling = manifest["patches"][&source_key].clone();
+        sibling["uuid"] = serde_json::json!("39963996-3996-4996-8996-399639963996");
+        sibling["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lib/sp_native.rb");
+        manifest["patches"][PURL] = sibling;
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let original = proj.join(".socket/blobs").join(&hash);
+        if damaged {
+            std::fs::write(&original, b"damaged").unwrap();
+        } else {
+            std::fs::remove_file(&original).unwrap();
+        }
+        let built = walk_files(&proj.join("vendor"));
+        let uri = mock.uri();
+        for preview in [true, false] {
+            let mut args = vec![command, "--json", "--proxy-url", uri.as_str()];
+            if command == "rollback" {
+                args.extend([source_key.as_str(), platform_key.as_str()]);
+            }
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+            if preview {
+                assert_tree(
+                    &proj.join("vendor"),
+                    &built,
+                    "preview leaves the source build alone",
+                );
+            }
+            if damaged {
+                assert_eq!(std::fs::read(&original).unwrap(), b"damaged");
+            } else if preview || command == "apply" {
+                assert!(!original.exists(), "the download is staged");
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(gem_dir.join("lib/sp_native.rb")).unwrap(),
+            LIB_RB
+        );
+        let requests = mock.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("authorization")));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_original_download_preserves_the_gem_and_reports_the_attempt() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (status, cause) in [
+        (404, "not found"),
+        (200, "hash mismatch"),
+        (400, "download failed"),
+    ] {
+        let mock = MockServer::start().await;
+        let uri = mock.uri();
+        let hash = git_sha256(LIB_RB.as_bytes());
+        Mock::given(method("GET"))
+            .and(path(format!("/patch/blob/{hash}")))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string(format!(r#"{{"error":"private-response from {uri}"}}"#)),
+            )
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let extra = [("lib/sp_native.rb", Some(LIB_RB), "# patched\n")];
+        let (_tmp, proj, _gem, ruby, _) =
+            precompiled_copy_under_both_records(&extra, "failed download");
+        let original = proj.join(".socket/blobs").join(&hash);
+        if status == 200 {
+            std::fs::write(&original, b"damaged").unwrap();
+        } else {
+            std::fs::remove_file(&original).unwrap();
+        }
+        let built = walk_files(&proj.join("vendor"));
+        for preview in [true, false] {
+            let mut args = vec!["apply", "--json", "--proxy-url", uri.as_str()];
+            if preview {
+                args.push("--dry-run");
+            }
+            let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
+            assert_ne!(code, 0, "{stdout} {stderr}");
+            for message in [
+                "original blob",
+                &hash,
+                "download failed",
+                cause,
+                "socket-patch repair",
+            ] {
+                assert!(stdout.contains(message), "{status}: {stdout} {stderr}");
+            }
+            for message in ["apply` online", "pristine", &uri, "private-response"] {
+                assert!(
+                    !stdout.contains(message) && !stderr.contains(message),
+                    "{status}: {stdout} {stderr}"
+                );
+            }
+            if status == 200 {
+                assert_eq!(std::fs::read(&original).unwrap(), b"damaged");
+            } else {
+                assert!(!original.exists());
+            }
+            assert_tree(&proj.join("vendor"), &built, "the build was preserved");
+        }
+    }
 }
 
 /// A precompiled copy patched through the ruby gem's record holds a build
@@ -4556,6 +4821,10 @@ impl ArchiveFixture {
     /// compiled extension in the rake-compiler layout and installed with
     /// no `sp_portile` and no source archive beside it.
     fn new(abi: &str, precompiled: bool) -> ArchiveFixture {
+        Self::with_base(abi, precompiled, 1)
+    }
+
+    fn with_base(abi: &str, precompiled: bool, base: u32) -> ArchiveFixture {
         let tmp = tempfile::tempdir().unwrap();
         let scratch = tmp.path().to_path_buf();
         let portile = scratch.join("sp_portile");
@@ -4580,7 +4849,7 @@ impl ArchiveFixture {
         std::fs::create_dir_all(src.join("patches")).unwrap();
         std::fs::create_dir_all(src.join("ports")).unwrap();
         std::fs::write(src.join("ext/sp_archive/extconf.rb"), ARCHIVE_EXTCONF).unwrap();
-        std::fs::write(src.join(ARCHIVE_C_KEY), archive_c(1)).unwrap();
+        std::fs::write(src.join(ARCHIVE_C_KEY), archive_c(base)).unwrap();
         std::fs::write(src.join("lib/sp_archive.rb"), ARCHIVE_LIB).unwrap();
         std::fs::write(src.join("patches/0001-base.patch"), BASE_PATCH).unwrap();
         std::fs::write(src.join("ports/value.txt"), "40\n").unwrap();
@@ -4654,7 +4923,7 @@ impl ArchiveFixture {
         )
         .unwrap();
         std::fs::write(pre.join("lib/sp_archive.rb"), ARCHIVE_LIB).unwrap();
-        std::fs::write(pre.join(ARCHIVE_C_KEY), archive_c(1)).unwrap();
+        std::fs::write(pre.join(ARCHIVE_C_KEY), archive_c(base)).unwrap();
         std::fs::write(
             pre.join("sp_archive.gemspec"),
             format!(
@@ -4762,6 +5031,90 @@ impl ArchiveFixture {
     fn run(&self, args: &[&str], registry: &str) -> (i32, String, String) {
         common::run_with_env(&self.proj, args, &[("SOCKET_RUBYGEMS_URL", registry)])
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "host capstone: builds and loads two native platform gems with RubyGems"]
+fn a_real_native_build_can_switch_to_a_platform_record() {
+    let Some(abi) = toolchain() else {
+        return;
+    };
+    let fx = ArchiveFixture::new(&abi, true);
+    let replacement = ArchiveFixture::with_base(&abi, true, 3);
+    let (original, feature) = fx.loaded();
+    assert_eq!(original, ORIGINAL_BUILD);
+    assert_eq!(
+        replacement.loaded().0,
+        ORIGINAL_BUILD.replace("base=1", "base=3")
+    );
+    std::fs::copy(&fx.source_gem, fx.home.join("cache/sp_archive-1.0.0.gem")).unwrap();
+    gem(
+        fx._tmp.path(),
+        &fx.proj,
+        &[
+            "install",
+            "--local",
+            "--no-document",
+            "--install-dir",
+            fx.home.to_str().unwrap(),
+            fx.portile_gem.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let tree = walk_files(&fx.proj.join("vendor"));
+    let platform = fx
+        .gem_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("sp_archive-1.0.0-")
+        .unwrap();
+    let own = format!("{ARCHIVE_PURL}?platform={platform}");
+    let socket = fx.proj.join(".socket");
+    let path = socket.join("manifest.json");
+    let files = [ARCHIVE_C_KEY, &feature].map(|file| {
+        let before = std::fs::read(fx.gem_dir.join(file)).unwrap();
+        let after = std::fs::read(replacement.gem_dir.join(file)).unwrap();
+        (file, before, after)
+    });
+    let run = |args: &[&str]| fx.run(args, NO_REGISTRY);
+    fx.write_full_record();
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded().0, PATCHED_BUILD);
+    let source_tree = walk_files(&fx.proj.join("vendor"));
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut record = manifest["patches"][ARCHIVE_PURL].clone();
+    record["uuid"] = serde_json::json!("29962996-2996-4996-8996-299629962996");
+    record["files"] = serde_json::json!({});
+    for (file, before, after) in files {
+        write_blob(&socket, &git_sha256(&before), &before);
+        write_blob(&socket, &git_sha256(&after), &after);
+        record["files"][file] = serde_json::json!({
+            "beforeHash": git_sha256(&before),
+            "afterHash": git_sha256(&after),
+        });
+    }
+    manifest["patches"][&own] = record;
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--dry-run", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_tree(&fx.proj.join("vendor"), &source_tree, "dry run");
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded(), replacement.loaded());
+    assert!(!fx.gem_dir.join("patches/0100-CVE-test.patch").exists());
+    let (code, stdout, stderr) = run(&["apply", "--offline", "--check"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(vex_attests(run));
+    let (code, stdout, stderr) = run(&["rollback", "--offline", "--json"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(fx.loaded().0, ORIGINAL_BUILD);
+    assert_tree(&fx.proj.join("vendor"), &tree, "rollback");
 }
 
 fn archive_event_action(stdout: &str) -> String {
