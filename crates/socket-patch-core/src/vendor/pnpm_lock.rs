@@ -135,7 +135,10 @@ const KIND_LOCK_SNAPSHOT_REF: &str = "pnpm_lock_snapshot_ref";
 /// SECURITY: revert writes are restricted to exactly the pair vendor edits —
 /// a poisoned state.json must not be able to point the rewrite at an
 /// arbitrary project file. Records naming anything else are skipped with a
-/// warning (fail-closed).
+/// warning (fail-closed). The one write beyond these is a workspace
+/// member's `package.json` ([`ImporterManifest`]): a file of that name in
+/// a directory inside the project, and in it only a dependency line that
+/// installs from the entry's own tarball, set to a registry specifier.
 const REVERT_ALLOWLIST: [&str; 3] = [PNPM_LOCK, PACKAGE_JSON, PNPM_WORKSPACE];
 
 /// Vendor one installed npm package into a pnpm project (see the module doc
@@ -416,9 +419,19 @@ impl NpmLockBackend for PnpmBackend {
                 .unwrap_or_default(),
             replaced,
         };
-        let importers = importers_of(Some(lock.lines()), dialect, ctx.name);
-        let pkg_changed = pkg_changed | move_saved_lines(&mut pkg, ".", &to);
-        let members = move_member_saved_lines(project_root, &importers, &to).await?;
+        // Nothing can move on a first vendor or an in-sync run, so no
+        // manifest is read then.
+        let (root_moved, members) = match to.replaces_a_patch() {
+            true => {
+                let importers = importers_of(Some(lock.lines()), dialect, ctx.name);
+                (
+                    move_saved_lines(&mut pkg, ".", &to),
+                    move_member_saved_lines(project_root, &importers, &to).await?,
+                )
+            }
+            false => (false, Vec::new()),
+        };
+        let pkg_changed = pkg_changed | root_moved;
 
         // Only modern locks mirror overrides into pnpm-workspace.yaml.
         // Legacy pnpm reads package.json alone; creating a workspace changes
@@ -4695,6 +4708,26 @@ fn importers_of(lines: Option<&[String]>, dialect: PnpmDialect, name: &str) -> V
     importers
 }
 
+/// Whether the machine-absolute `file:` path `value` names a vendor store
+/// under `project_root` itself, as the two resolve on this machine.
+fn resolves_to_project(project_root: &Path, value: &str) -> bool {
+    let value = value.trim();
+    let path = value
+        .strip_prefix("file:")
+        .unwrap_or(value)
+        .replace('\\', "/");
+    let Some(at) = path.rfind("/.socket/vendor/") else {
+        return false;
+    };
+    match (
+        std::fs::canonicalize(&path[..at]),
+        std::fs::canonicalize(project_root),
+    ) {
+        (Ok(named), Ok(root)) => named == root,
+        _ => false,
+    }
+}
+
 /// A saved line to put back: `dep` under `map` gets the `specifier` the
 /// lock held for it before vendoring.
 struct LineRestore {
@@ -4750,8 +4783,12 @@ impl SavedLineRestores {
             for line in lines {
                 let recorded = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
                 // An absolute path is the entry's only where the ledger
-                // recorded this very dependency as wired.
-                if line.absolute && recorded.is_none() {
+                // recorded this very dependency as wired, or where it
+                // resolves to this project's own root on this machine.
+                if line.absolute
+                    && recorded.is_none()
+                    && !resolves_to_project(project_root, &line.value)
+                {
                     continue;
                 }
                 match recorded.filter(|_| !linked) {
@@ -4807,10 +4844,15 @@ impl PnpmDialect {
             }
             Self::Legacy => super::pnpm_lock_legacy::recorded_root_specifier(entry, map, dep),
         }?;
-        // The record holds the lock's YAML spelling of the value. A
-        // specifier that is itself a vendored path is not a pre-vendor one.
+        // The record holds the lock's YAML spelling of the value. The
+        // ledger is a committed file: only what locks to a registry
+        // release goes back into a manifest (a range or tag, an `npm:`
+        // or `catalog:` specifier), never a URL, a path or a git spec.
         let specifier = unquote_value(recorded.trim());
-        (!specifier.is_empty() && recognize_vendor_path_anywhere(specifier).is_none())
+        let registry = specifier.starts_with("npm:")
+            || specifier.starts_with("catalog:")
+            || !specifier.contains([':', '/']);
+        (!specifier.is_empty() && registry && recognize_vendor_path_anywhere(specifier).is_none())
             .then(|| specifier.to_string())
     }
 }
@@ -4834,6 +4876,16 @@ struct SavedLineMove<'a> {
     /// The uuid the lock's `overrides:` entry named for the release until
     /// this run ([`overridden_tarball_uuid`]): the patch being replaced.
     replaced: Option<String>,
+}
+
+impl SavedLineMove<'_> {
+    /// Whether this run replaces another patch's tarball of the release,
+    /// the one case in which a saved line can move.
+    fn replaces_a_patch(&self) -> bool {
+        self.replaced
+            .as_deref()
+            .is_some_and(|replaced| !replaced.eq_ignore_ascii_case(self.uuid))
+    }
 }
 
 /// The uuid of the vendored tarball of a release (`leaf`) that the lock's
@@ -13448,6 +13500,70 @@ snapshots:
             "the line with nothing to put back still names the kept artifact"
         );
         assert!(fx.root().join(fx.rel_tgz()).is_file());
+    }
+
+    /// The ledger is a committed file. A recorded specifier that is not a
+    /// registry one (a URL here) is never written into a manifest: the
+    /// line counts as having nothing to put back, and the undo refuses.
+    #[tokio::test]
+    async fn revert_never_writes_a_recorded_url_into_a_manifest() {
+        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        let mut entry = vendored(&fx).await;
+        save_tarball_path(
+            &fx,
+            PACKAGE_JSON,
+            "1.3.0",
+            &format!("file:{}", fx.rel_tgz()),
+        )
+        .await;
+        let saved = fx.read(PACKAGE_JSON).await;
+        let record = entry
+            .wiring
+            .iter_mut()
+            .find(|r| r.kind == KIND_LOCK_IMPORTER_DEP)
+            .unwrap();
+        record.original.as_mut().unwrap()["specifier"] =
+            Value::String("https://registry.example/left-pad.tgz".to_string());
+
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(!outcome.success);
+        assert!(outcome
+            .warnings
+            .iter()
+            .any(|w| w.code == revert::STILL_WIRED_CODE));
+        assert_eq!(fx.read(PACKAGE_JSON).await, saved);
+        assert!(fx.root().join(fx.rel_tgz()).is_file());
+    }
+
+    /// An absolute line with no recorded specifier is refused when its path
+    /// is this project's own root on this machine, and left alone (the
+    /// undo goes through) when it names a root elsewhere.
+    #[tokio::test]
+    async fn revert_refuses_an_unrecorded_absolute_line_under_its_own_root() {
+        for own in [true, false] {
+            let fx = p7_fixture().await;
+            let entry = vendored(&fx).await;
+            let root = match own {
+                true => std::fs::canonicalize(fx.root()).unwrap(),
+                false => PathBuf::from("/srv/other"),
+            };
+            let line = format!(
+                "\"private\": true,\n  \"devDependencies\": {{\n    \"left-pad\": \"file:{}/{}\"\n  }},",
+                root.display().to_string().replace('\\', "/"),
+                fx.rel_tgz()
+            );
+            let pkg = fx
+                .read(PACKAGE_JSON)
+                .await
+                .replacen("\"private\": true,", &line, 1);
+            tokio::fs::write(fx.root().join(PACKAGE_JSON), &pkg)
+                .await
+                .unwrap();
+
+            let outcome = revert_pnpm(&entry, fx.root(), false).await;
+            assert_eq!(outcome.success, !own, "own={own}: {:?}", outcome.error);
+            assert_eq!(fx.root().join(fx.rel_tgz()).is_file(), own, "own={own}");
+        }
     }
 
     /// A newer patch of the release replaces the tarball the saved lines

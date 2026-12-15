@@ -3413,6 +3413,17 @@ fn pnpm9_undo_after_pnpm_update_leaves_an_installable_project() {
     run_undo_after_pnpm_update(PNPM_SECONDARY, None);
 }
 
+/// pnpm 8 saves the tarball's absolute path, beside a 6.0 lock.
+#[test]
+fn pnpm8_undo_after_pnpm_update_leaves_an_installable_project() {
+    run_undo_after_pnpm_update(PNPM_LEGACY_8, None);
+}
+
+#[test]
+fn pnpm8_newer_patch_after_pnpm_update_leaves_an_installable_project() {
+    run_newer_patch_after_pnpm_update(PNPM_LEGACY_8, None);
+}
+
 #[test]
 fn pnpm_undo_after_pnpm_update_restores_a_workspace_members_dependency() {
     run_undo_after_pnpm_update(PNPM_PRIMARY, Some("packages/app"));
