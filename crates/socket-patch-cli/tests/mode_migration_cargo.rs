@@ -3075,7 +3075,7 @@ async fn kept_then_restored(same_bytes: bool) {
     // install replaces that copy.
     assert_build_ok(
         &format!("same_bytes={same_bytes}: build on the pin"),
-        &cargo(&proj, &["build"], &cargo_home),
+        &cargo(&proj, &["build", "--locked"], &cargo_home),
     );
     let leaf = format!("{DEP}-{version}");
     let pinned_lib = std::fs::read_dir(cargo_home.join("registry/src"))
@@ -3209,7 +3209,10 @@ async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &scan);
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(hosted_pinned(&envelope), 1, "{stdout}");
-    assert_build_ok("build on the pin", &cargo(&proj, &["build"], &cargo_home));
+    assert_build_ok(
+        "build on the pin",
+        &cargo(&proj, &["build", "--locked"], &cargo_home),
+    );
     std::fs::remove_dir_all(&crate_dir).unwrap();
     let leaf = format!("{DEP}-{version}");
     let pinned_lib = std::fs::read_dir(cargo_home.join("registry/src"))
