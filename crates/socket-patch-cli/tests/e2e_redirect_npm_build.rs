@@ -142,9 +142,9 @@ struct RedirectFixture {
     proj: PathBuf,
     patched: Vec<u8>,
     server: MockServer,
-    /// The npm under test (major) and the committed lock files, with their
-    /// pre-redirect (registry) bytes for the manifest-less revert cell.
+    npm_version: String,
     major: u32,
+    /// Committed lock files and their pre-redirect bytes for manifest-less revert.
     flavor: LockFlavor,
     locks: Vec<&'static str>,
     pristine_locks: Vec<(&'static str, Vec<u8>)>,
@@ -245,10 +245,7 @@ fn install_overridden_git_dep(suite: &str, tmp: &Path, proj: &Path, cache: &Path
 }
 
 /// Whether the npm under test honors `overrides` (added in npm 8.3).
-fn npm_supports_overrides() -> bool {
-    let Some(version) = npm_e2e_common::npm_version() else {
-        return false;
-    };
+fn npm_supports_overrides(version: &str) -> bool {
     let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
     let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
     (major, minor) >= (8, 3)
@@ -285,7 +282,7 @@ async fn redirect_scanned_project(
     setup: Setup,
 ) -> Option<RedirectFixture> {
     let suite = format!("e2e_redirect_npm_build ({tag})");
-    let Some(major) = npm_e2e_common::npm_major() else {
+    let Some((version, major)) = npm_e2e_common::npm_version_and_major() else {
         npm_e2e_common::skip(&suite, "`npm` not installed");
         return None;
     };
@@ -314,7 +311,7 @@ async fn redirect_scanned_project(
             }
         }
         Setup::OverriddenGitDep => {
-            if !npm_supports_overrides() {
+            if !npm_supports_overrides(&version) {
                 // Not a skip: the case doesn't exist on this npm, so the
                 // pinned (REQUIRED) legs for older majors still pass.
                 println!("N/A {suite}: this npm predates `overrides` (npm 8.3)");
@@ -695,6 +692,7 @@ async fn redirect_scanned_project(
         proj,
         patched,
         server,
+        npm_version: version,
         major,
         flavor,
         locks,
@@ -871,7 +869,7 @@ fn manifestless_tail(fx: &RedirectFixture, fresh: &Path, installed: bool, embedd
                 let report = npm_e2e_common::manifestless_vex_matrix(&case);
                 npm_e2e_common::record_results(&format!(
                     "npm={} mode=hosted flavor={} install={} {report}",
-                    npm_e2e_common::npm_version().unwrap_or_default(),
+                    fx.npm_version,
                     fx.flavor.tag(),
                     if installed {
                         "patched"
@@ -1444,11 +1442,11 @@ async fn npm_agent_keeps_crlf_shebang_of_bin_npm_did_not_link() {
 #[ignore = "wall-bound real-npm install; runs on the e2e CI matrix leg"]
 async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
     let suite = "e2e_redirect_npm_build (overridden-to-url)";
-    if npm_e2e_common::npm_major().is_none() {
+    let Some((version, _)) = npm_e2e_common::npm_version_and_major() else {
         npm_e2e_common::skip(suite, "`npm` not installed");
         return;
-    }
-    if !npm_supports_overrides() {
+    };
+    if !npm_supports_overrides(&version) {
         println!("N/A {suite}: this npm predates `overrides` (npm 8.3)");
         return;
     }
@@ -1478,13 +1476,25 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
     );
     std::fs::rename(foo.join("foo-1.0.0.tgz"), proj.join("foo-1.0.0.tgz")).unwrap();
     let tarball = format!("https://registry.npmjs.org/{DEP}/-/{DEP}-{DEP_VERSION}.tgz");
-    std::fs::write(
-        proj.join("package.json"),
-        format!(
-            r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"foo":"file:foo-1.0.0.tgz"}},"overrides":{{"{DEP}":"{tarball}"}}}}"#
-        ),
-    )
-    .unwrap();
+    let write_manifest = |spec: &str| {
+        std::fs::write(
+            proj.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"foo":"file:foo-1.0.0.tgz"}},"overrides":{{"{DEP}":"{spec}"}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    // npm 9.0.0 parses the URL as a semver comparator and fails during
+    // install. Let it resolve the exact registry release, then switch to
+    // the URL before scanning the real lock it wrote.
+    let pin_for_install = version == "9.0.0";
+    let spec = if pin_for_install {
+        DEP_VERSION
+    } else {
+        &tarball
+    };
+    write_manifest(spec);
     // npm >= 12 refuses a url override unless remote installs are allowed.
     std::fs::write(proj.join(".npmrc"), "allow-remote=all\n").unwrap();
     let out = npm_e2e_common::npm(
@@ -1506,6 +1516,9 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
             ),
         );
         return;
+    }
+    if pin_for_install {
+        write_manifest(&tarball);
     }
     // The #1965 premise: the copy's `resolved` looks like a registry entry,
     // and `foo`'s entry keeps its registry range.
