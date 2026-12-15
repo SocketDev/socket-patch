@@ -59,6 +59,69 @@ async fn v9_tar_integrity_covers_the_uncompressed_file_and_survives_recovery() {
 }
 
 #[tokio::test]
+async fn changing_the_integrity_target_requires_reverting_with_the_original_setting() {
+    let v13 = include_str!("../../../../tests/fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml")
+        .replace(
+            "\"settings\": {",
+            "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",",
+        );
+    for template in [tar_lock(), v13] {
+        for (from, to) in [("tar", "resource"), ("resource", "tar")] {
+            let replace_target = |text: &str, from: &str, to: &str| {
+                text.replace(
+                    &format!("integrityTarget: {from}"),
+                    &format!("integrityTarget: {to}"),
+                )
+                .replace(
+                    &format!("\"integrityTarget\": \"{from}\""),
+                    &format!("\"integrityTarget\": \"{to}\""),
+                )
+            };
+            let before = replace_target(&template, "tar", from);
+            let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let entry = entry.unwrap();
+            let mut state = VendorState::new();
+            state.entries.insert(entry.base_purl.clone(), entry.clone());
+            state::save_state(fx.root(), &state).await.unwrap();
+
+            let wired = fx.read(PNPM_LOCK).await;
+            let switched = replace_target(&wired, from, to);
+            assert_ne!(switched, wired);
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &switched)
+                .await
+                .unwrap();
+            let workspace = fx.read(PNPM_WORKSPACE).await;
+            let code = "vendor_lock_entry_unsupported";
+            assert_eq!(
+                preflight_packages(fx.root(), &[(&entry.base_purl, &fx.record)]).await,
+                vec![Err(code)]
+            );
+            for dry in [true, false] {
+                let detail = expect_refused(fx.vendor(dry).await, code);
+                let result = revert_pnpm(&entry, fx.root(), dry).await;
+                assert!(!result.success);
+                for why in [detail, result.error.unwrap()] {
+                    assert!(
+                        why.contains(&format!("lockfile.integrityTarget to {from}")),
+                        "{why}"
+                    );
+                    assert!(why.contains("pnpm install --no-frozen-lockfile"), "{why}");
+                    assert!(why.contains("vendor --revert"), "{why}");
+                }
+            }
+            assert_eq!(fx.read(PNPM_LOCK).await, switched);
+            assert_eq!(fx.read(PNPM_WORKSPACE).await, workspace);
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &wired)
+                .await
+                .unwrap();
+            assert!(revert_pnpm(&entry, fx.root(), false).await.success);
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+        }
+    }
+}
+
+#[tokio::test]
 async fn v9_tar_parent_selectors_must_be_unambiguous_and_owned() {
     let lock = tar_lock();
     let mixed = lock.replace(

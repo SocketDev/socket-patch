@@ -213,7 +213,9 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   Hosted and vendored mode read the project and keep any preceding YAML
   bootstrap document intact. A patched release keeps its peer variants.
   Vendoring writes the override to `pnpm-workspace.yaml` and the lock's
-  `settings.overrides`, leaving `package.json` untouched.
+  `settings.overrides`. Vendoring adds no overrides to `package.json` in
+  this format. When a replacement patch retires a tarball from a v9 lock,
+  the CLI also undoes that patch's recorded manifest edits.
   When a project uses a catalog, vendoring saves the catalog range and
   removes only the consumed lock entry. Rollback restores the range.
   If pnpm migrates a vendored v9 lock to v13, rollback can read the
@@ -226,6 +228,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   of the vendored dependency. The CLI scopes these to exact parent versions
   and refuses a selector that could also move another child version.
   Reapplying the patch removes obsolete parent selectors for that release.
+  Revert vendored patches before switching between `tar` and `resource`.
+  If you already switched, put the previous `lockfile.integrityTarget`
+  back in `pnpm-workspace.yaml`, run `pnpm install --no-frozen-lockfile`,
+  then `socket-patch vendor --revert`. You can now change the target,
+  regenerate the lock, and reapply the patches.
   A registry revision binds a release to its own URL and checksum.
   Hosted and vendored mode report the pin and keep that release unchanged.
   Project dependencies use relative paths. When a local `file:` directory
@@ -257,12 +264,17 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   same `name@version` (one per peer set) left on the registry.
   A workspace with `sharedWorkspaceLockfile: false` (`shared-workspace-lockfile=false`
   in `.npmrc` on pnpm 10 and older) installs each member from its own lock:
-  run from the workspace root, every `packages:` member's `pnpm-lock.yaml` is
+  in hosted mode from the workspace root, every `packages:` member's `pnpm-lock.yaml` is
   pinned beside the root's (pnpm 7 writes no root lock at all), and `list`,
   `vex` and `rollback` read the member locks too. Member locks beside a root
   lock that lists member importers are stale and ignored. A member list the
   CLI cannot read (including a `pnpm-workspace.yaml` with no `packages:` key)
   is refused with `redirect_pnpm_member_locks_unresolved`.
+  For v9 and v13 root locks, vendored mode refuses separate member locks or
+  an unreadable member list before writing (`vendor_pnpm_member_locks`).
+  Frozen installs require the same override in every member lock, even
+  when a member does not use the dependency. Use hosted mode or enable
+  shared locking and run `pnpm install` first.
   With `gitBranchLockfile` on (`git-branch-lockfile=true` in `.npmrc` on
   pnpm 10 and older), pnpm installs a branch from its own
   `pnpm-lock.<branch>.yaml` (in each member's directory too, when members
@@ -355,7 +367,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   below) proves pnpm 11.20 or newer, the CLI declares one registry per patch.
   A version 9 lock requires at least one pnpm pin. If every project lock
   uses version 13, the lock format itself proves support even without a
-  pin. The version 9 route uses `namedRegistries` and `overrides` together.
+  pin. A version 9 lock with pins below pnpm 13 uses `namedRegistries`
+  and `overrides` together.
 
   ```yaml
   namedRegistries:
@@ -366,8 +379,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
     'picomatch@2.3.1': 'socket-58f14d5a:2.3.1'
   ```
 
-  For a version 13 lock the CLI writes the same overrides and names the
-  registry with a `prefix` under its URL in `pnpm-workspace.yaml`.
+  A version 13 lock or a pnpm range that includes 13 uses the same
+  overrides and names the registry with a `prefix` under its URL in
+  `pnpm-workspace.yaml`. Prefixes require pnpm 11.23 or newer. If the
+  project allows both pnpm 11.20–11.22 and pnpm 13, for example with
+  `>=11.20`, the CLI uses the `trustLockfile` path below.
 
   ```yaml
   registries:

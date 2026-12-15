@@ -74,7 +74,7 @@ use super::pnpm_build_approvals as build_approvals;
 use super::pnpm_lock_legacy::swap_block_sorted;
 use super::revert::{self, KeepPolicy};
 use super::source::PackageSource;
-use super::state::{PnpmMeta, VendorEntry, WiringAction, WiringRecord};
+use super::state::{self, PnpmMeta, VendorEntry, VendorState, WiringAction, WiringRecord};
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 use crate::constants::npm_family::{PNPM_LOCK, PNPM_SHRINKWRAP_LEGACY};
 use crate::formats::pnpm::lines::{
@@ -95,7 +95,9 @@ use crate::formats::pnpm::v13::graph::Graph;
 
 const PACKAGE_JSON: &str = "package.json";
 use crate::utils::line_endings::LineEndings;
-use crate::utils::pnpm_workspace::{governing_workspace_file, PNPM_WORKSPACE};
+use crate::utils::pnpm_workspace::{
+    governing_workspace_file, member_locks, MemberLocks, PNPM_WORKSPACE,
+};
 
 /// Refusal code for a workspace member whose pnpm settings live in an
 /// ancestor `pnpm-workspace.yaml` (see [`read_project`]).
@@ -307,7 +309,8 @@ impl NpmLockBackend for PnpmBackend {
         let project = read_project(project_root, self.dialect).await?;
 
         // ── 3. Pre-flight refusals (override conflicts, entry present) ───
-        let overrides = preflight_package(&project, name, version, &override_key)?;
+        let previous = state::lookup_entry(&project.ledger.entries, &coords.base_purl);
+        let overrides = preflight_package(&project, name, version, &override_key, previous)?;
         // The env document of a two-document lock is never edited, so a
         // config dependency's own copy of the package (installed under
         // `node_modules/.pnpm-config`) keeps the registry bytes.
@@ -379,6 +382,7 @@ impl NpmLockBackend for PnpmBackend {
         let PnpmPlan {
             project:
                 PnpmProject {
+                    ledger,
                     pkg_bytes,
                     mut pkg,
                     mut lock,
@@ -430,16 +434,17 @@ impl NpmLockBackend for PnpmBackend {
         // package.json `pnpm.overrides` would REPLACE the user's workspace
         // overrides on pnpm 10 (#360), so only the workspace file and the
         // lock are wired.
-        let skip_pkg_copy = overrides.tar_integrity
-            || match &lock {
-                ProjectLock::V13(_) => true,
-                ProjectLock::V9(lines) => {
-                    workspace_overrides_govern(&pkg, ws_text.as_deref(), lines)
-                }
-                ProjectLock::Legacy(_) => false,
-            };
+        let workspace_only = overrides.tar_integrity || matches!(lock, ProjectLock::V13(_));
+        let skip_pkg_copy = workspace_only
+            || matches!(
+                &lock,
+                ProjectLock::V9(lines) if workspace_overrides_govern(&pkg, ws_text.as_deref(), lines)
+            );
         let (pkg_changed, created_pnpm_table, created_overrides_table) = if skip_pkg_copy {
-            (false, false, false)
+            let retired = workspace_only
+                && state::lookup_entry(&ledger.entries, &cx.coords.base_purl)
+                    .is_some_and(|prev| retire_manifest_copy(cx, prev, &mut pkg, warnings));
+            (retired, false, false)
         } else {
             apply_pkg_override(&mut pkg, effective_key, &spec, &mut wiring)?
         };
@@ -476,8 +481,7 @@ impl NpmLockBackend for PnpmBackend {
         // keys, which pnpm reads the same, #1096) pinned to pnpm 9.0–10.4: those read package.json `pnpm.overrides` (wired above)
         // and refuse `pnpm add` in the root-only workspace a created file
         // would make (#734). A later run on pnpm >= 10.5 adds the mirror.
-        let mut ws_edit = if overrides.tar_integrity
-            || matches!(lock, ProjectLock::V13(_))
+        let mut ws_edit = if workspace_only
             || (dialect == PnpmDialect::Modern
                 && !(ws_text.as_deref().is_none_or(workspace::is_keyless)
                     && (pinned_pre_10_5(project_root, &pkg_bytes).await
@@ -501,18 +505,16 @@ impl NpmLockBackend for PnpmBackend {
         if dialect == PnpmDialect::Modern {
             let target = build_approvals::Target::new(&cx.coords.name, &cx.coords.version, rel_tgz);
             let base = ws_edit.new_text.as_deref().or(ws_text.as_deref());
-            // Both pnpm 12 and 13 ignore the package.json pnpm table.
-            // Leave even a stale allowBuilds map there byte-for-byte alone.
+            // Do not add approval keys in a manifest pnpm no longer reads.
             let mut unused = Value::Null;
-            let (build_pkg, file_keys) =
-                if overrides.tar_integrity || matches!(lock, ProjectLock::V13(_)) {
-                    (&mut unused, Some(true))
-                } else {
-                    (
-                        &mut pkg,
-                        matches_file_id_build_keys(project_root, &pkg_bytes).await,
-                    )
-                };
+            let (build_pkg, file_keys) = if workspace_only {
+                (&mut unused, Some(true))
+            } else {
+                (
+                    &mut pkg,
+                    matches_file_id_build_keys(project_root, &pkg_bytes).await,
+                )
+            };
             let carried =
                 build_approvals::carry(&target, base, build_pkg, file_keys, &mut wiring, warnings);
             pkg_changed |= carried.pkg_changed;
@@ -600,6 +602,8 @@ impl NpmLockBackend for PnpmBackend {
 /// loop's download plan reads it once and gates every package against the
 /// same parse ([`preflight_packages`]).
 struct PnpmProject {
+    /// A previous vendoring can outlive a change of lockfile format.
+    ledger: Arc<VendorState>,
     pkg_bytes: Vec<u8>,
     pkg: Value,
     /// The project document's lines (the whole lock unless it has an env
@@ -773,6 +777,7 @@ async fn read_project(
     };
     if dialect == PnpmDialect::Legacy {
         return Ok(PnpmProject {
+            ledger: Arc::new(VendorState::new()),
             pkg_bytes,
             pkg,
             lock: ProjectLock::Legacy(super::pnpm_lock_legacy::read_lock(
@@ -861,8 +866,46 @@ async fn read_project(
                 ),
             )));
         }
+    } else {
+        // A workspace-wide override must be mirrored even into member
+        // locks that do not contain the target. This writer only commits
+        // and reverts the root lock. Ignore stale locks beside a shared
+        // one by using the same inventory as hosted mode.
+        let reason = match member_locks(&view).await {
+            MemberLocks::Shared => None,
+            MemberLocks::PerMember(keys) => keys
+                .first()
+                .map(|key| format!("{PNPM_WORKSPACE} also governs the separate member lock {key}")),
+            MemberLocks::Unresolved(why) => Some(why),
+        };
+        if let Some(why) = reason {
+            return Err(Box::new(refused(
+                "vendor_pnpm_member_locks",
+                format!(
+                    "{why}. A workspace override must appear in every member lock for frozen \
+                     installs. Vendored mode edits only the root {PNPM_LOCK}. Use --mode hosted \
+                     or enable the shared workspace lock and run pnpm install first"
+                ),
+            )));
+        }
     }
+    let ledger = if lock_text.contains(".socket/vendor/npm/")
+        || ws_text
+            .as_ref()
+            .is_some_and(|ws| ws.contains(".socket/vendor/npm/"))
+        || pkg.get("pnpm").is_some()
+    {
+        state::load_state_shared(project_root).await.map_err(|e| {
+            Box::new(refused(
+                "vendor_state_unreadable",
+                format!("cannot read previous pnpm wiring: {e}"),
+            ))
+        })?
+    } else {
+        Arc::new(VendorState::new())
+    };
     Ok(PnpmProject {
+        ledger,
         pkg_bytes,
         pkg,
         lock,
@@ -945,6 +988,25 @@ fn split_modern_lock(text: &str) -> Result<(&str, &str), String> {
     Ok((prefix, project))
 }
 
+/// A hash of the compressed resource cannot authenticate its extracted
+/// tar stream or vice versa. Recover with pnpm before changing either
+/// the existing wiring or the ledger that records the registry hash.
+fn check_recorded_target(record: &WiringRecord, tar: bool) -> Result<(), String> {
+    let Some(original) = record.original.as_ref() else {
+        return Ok(());
+    };
+    let was_tar = original["integrityTarget"] == "tar";
+    if was_tar == tar {
+        return Ok(());
+    }
+    let target = if was_tar { "tar" } else { "resource" };
+    Err(format!(
+        "lockfile.integrityTarget changed since vendoring. Set lockfile.integrityTarget to {target} \
+         in {PNPM_WORKSPACE}, run pnpm install --no-frozen-lockfile, then run socket-patch vendor \
+         --revert before changing the integrity target"
+    ))
+}
+
 /// The per-package pre-flight against an already-read project: override
 /// conflicts on all three surfaces, the packages entry present, every
 /// reference to it rewritable. Save the selectors both surfaces edit.
@@ -955,6 +1017,7 @@ fn preflight_package(
     name: &str,
     version: &str,
     override_key: &str,
+    previous: Option<&VendorEntry>,
 ) -> Result<PnpmOverrides, Box<VendorOutcome>> {
     // A user-authored exact-version pin equal to `version` is TAKEN OVER
     // (the pin's key is rewritten to our spec on every surface and the
@@ -976,6 +1039,17 @@ fn preflight_package(
         }
         ProjectLock::Legacy(_) => false,
     };
+    // Reapplying under a different integrity target would overwrite
+    // the verification data needed to undo the original patch.
+    if let Some(entry) = previous {
+        for record in entry
+            .wiring
+            .iter()
+            .filter(|r| r.file == PNPM_LOCK && r.kind == KIND_LOCK_PACKAGE)
+        {
+            check_recorded_target(record, tar_integrity).map_err(unsupported)?;
+        }
+    }
     let pkg_d = if tar_integrity || matches!(project.lock, ProjectLock::V13(_)) {
         OverrideDisposition::Insert
     } else {
@@ -988,10 +1062,9 @@ fn preflight_package(
     };
     // Check both surfaces against the union. A stale vendor selector on
     // one side cannot authorize dropping a user's value on the other.
-    let obsolete = if tar_integrity {
-        tar_overrides::obsolete_keys(project, name, version, &parents)
-    } else {
-        BTreeSet::new()
+    let obsolete = match project.lock {
+        ProjectLock::Legacy(_) => BTreeSet::new(),
+        _ => tar_overrides::obsolete_keys(project, name, version, &parents),
     };
     let known: BTreeSet<_> = parents.union(&obsolete).cloned().collect();
     let ws_d = match &project.lock {
@@ -1093,14 +1166,20 @@ pub(super) async fn preflight_packages_dialect(
     packages: &[(&str, &PatchRecord)],
     dialect: PnpmDialect,
 ) -> Vec<Result<(), &'static str>> {
+    let project = read_project(project_root, dialect).await;
+    let previous = project
+        .as_ref()
+        .ok()
+        .map(|p| state::entry_lookup(&p.ledger.entries));
     gate_packages(
-        read_project(project_root, dialect)
-            .await
-            .map_err(|o| refusal_code(&o)),
+        project.as_ref().map_err(|o| refusal_code(o)),
         packages,
         |project, coords| {
             let override_key = format!("{}@{}", coords.name, coords.version);
-            preflight_package(project, &coords.name, &coords.version, &override_key)
+            let entry = previous
+                .as_ref()
+                .and_then(|lookup| lookup(&coords.base_purl));
+            preflight_package(project, &coords.name, &coords.version, &override_key, entry)
                 .map(drop)
                 .map_err(|o| refusal_code(&o))
         },
@@ -1343,13 +1422,8 @@ pub(super) async fn revert_pnpm_dialect(
                             "cannot restore a pnpm v13 package in a v9 lockfile. Regenerate the vendored lock with lockfile.format set to v13 and retry the revert".to_string(),
                         );
                     }
-                    if let Some(original) = record.original.as_ref() {
-                        if (original["integrityTarget"] == "tar") != tar {
-                            return RevertOutcome::failed(
-                                "the project changed its lockfile.integrityTarget since vendoring"
-                                    .to_string(),
-                            );
-                        }
+                    if let Err(why) = check_recorded_target(record, tar) {
+                        return RevertOutcome::failed(why);
                     }
                 }
             }
@@ -1519,35 +1593,8 @@ pub(super) async fn revert_pnpm_dialect(
         }
     }
 
-    // Remove the now-empty tables iff vendor created them (third-party keys
-    // added since keep the table alive).
     if let Some((doc, _)) = pkg_state.as_mut() {
-        let (created_overrides, created_pnpm) = match &entry.pnpm {
-            Some(meta) => (meta.created_overrides_table, meta.created_pnpm_table),
-            None => (false, false),
-        };
-        if let Some(obj) = doc.as_object_mut() {
-            if let Some(pnpm_tbl) = obj.get_mut("pnpm").and_then(Value::as_object_mut) {
-                if created_overrides
-                    && pnpm_tbl
-                        .get("overrides")
-                        .and_then(Value::as_object)
-                        .is_some_and(serde_json::Map::is_empty)
-                {
-                    pnpm_tbl.shift_remove("overrides");
-                    pkg_dirty = true;
-                }
-            }
-            if created_pnpm
-                && obj
-                    .get("pnpm")
-                    .and_then(Value::as_object)
-                    .is_some_and(serde_json::Map::is_empty)
-            {
-                obj.shift_remove("pnpm");
-                pkg_dirty = true;
-            }
-        }
+        pkg_dirty |= prune_manifest_tables(doc, entry);
     }
 
     // Every surface is computed before the first write: a manifest that
@@ -2080,7 +2127,7 @@ pub(super) fn check_lock_override(
     check_override_pairs(
         lines[start + 1..end].iter().filter_map(|line| {
             let (key, _, value) = parse_key_line(line, 2)?;
-            Some((key, value))
+            Some((key, ws_override_value(value)))
         }),
         parents,
         name,
@@ -2505,6 +2552,86 @@ fn importer_refs(lines: &[String]) -> impl Iterator<Item = ImporterRef<'_>> {
 }
 
 // ───────────────────────── package.json override ─────────────────────────
+
+/// A v9 patch may have put an override and a build key in package.json.
+/// When the lock has migrated and a replacement UUID retires that tarball,
+/// the new entry will no longer own either record. Unwind only the previous
+/// entry's exact file references in the same commit as the lock edit.
+fn retire_manifest_copy(
+    cx: &WireCx<'_>,
+    prev: &VendorEntry,
+    pkg: &mut Value,
+    warnings: &mut Vec<VendorWarning>,
+) -> bool {
+    if pkg.get("pnpm").is_none() || prev.uuid == cx.record.uuid || prev.pnpm.is_none() {
+        return false;
+    }
+    let (name, version) = (&cx.coords.name, &cx.coords.version);
+    let spec = format!("file:{}", prev.artifact.path);
+    if !parse_vendor_path(&spec).is_some_and(|p| {
+        p.eco == "npm" && p.uuid == prev.uuid && p.leaf == tgz_rel_leaf(name, version)
+    }) {
+        return false;
+    }
+    let release = format!("{name}@{version}");
+    let build = format!("{name}@{spec}");
+    let mut dirty = false;
+    for rec in prev.wiring.iter().filter(|rec| rec.file == PACKAGE_JSON) {
+        let Some(key) = rec.key.as_deref() else {
+            continue;
+        };
+        let owned = if rec.kind == KIND_PKG_OVERRIDE {
+            (key == name || key == release)
+                && rec.new.as_ref().and_then(Value::as_str) == Some(&spec)
+                && pkg["pnpm"]["overrides"][key].as_str() == Some(&spec)
+                && rec
+                    .original
+                    .as_ref()
+                    .is_none_or(|v| v.as_str() == Some(version))
+        } else {
+            build_approvals::is_pkg_kind(&rec.kind) && key == build
+        };
+        if owned {
+            revert_pkg_record(pkg, rec, &prev.uuid, &mut dirty, warnings);
+        }
+    }
+    if dirty {
+        prune_manifest_tables(pkg, prev);
+    }
+    dirty
+}
+
+/// Drop a table only when we created it and no user keys remain.
+fn prune_manifest_tables(doc: &mut Value, entry: &VendorEntry) -> bool {
+    let mut dirty = false;
+    let (created_overrides, created_pnpm) = match &entry.pnpm {
+        Some(meta) => (meta.created_overrides_table, meta.created_pnpm_table),
+        None => (false, false),
+    };
+    if let Some(obj) = doc.as_object_mut() {
+        if let Some(pnpm_tbl) = obj.get_mut("pnpm").and_then(Value::as_object_mut) {
+            if created_overrides
+                && pnpm_tbl
+                    .get("overrides")
+                    .and_then(Value::as_object)
+                    .is_some_and(serde_json::Map::is_empty)
+            {
+                pnpm_tbl.shift_remove("overrides");
+                dirty = true;
+            }
+        }
+        if created_pnpm
+            && obj
+                .get("pnpm")
+                .and_then(Value::as_object)
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            obj.shift_remove("pnpm");
+            dirty = true;
+        }
+    }
+    dirty
+}
 
 /// Add/refresh `pnpm.overrides[<name>@<version>] = file:<rel-tgz>` on the
 /// parsed (preserve_order) document. Returns
@@ -12183,6 +12310,7 @@ snapshots:
     #[test]
     fn lock_index_is_built_only_when_the_same_lines_are_probed_again() {
         let project = || PnpmProject {
+            ledger: Arc::new(VendorState::new()),
             pkg_bytes: b"{}".to_vec(),
             pkg: serde_json::json!({}),
             lock: ProjectLock::V9(LockLines::Shared(Arc::new(LockDoc::new(split_lines(
@@ -12201,7 +12329,7 @@ snapshots:
         // One package: the pre-flight passes on the scans alone.
         let fresh = project();
         let doc = doc_of(&fresh);
-        let key = preflight_package(&fresh, "left-pad", "1.3.0", "left-pad@1.3.0")
+        let key = preflight_package(&fresh, "left-pad", "1.3.0", "left-pad@1.3.0", None)
             .map_err(|_| ())
             .unwrap();
         assert_eq!(key.effective_key, "left-pad@1.3.0");
@@ -12230,7 +12358,7 @@ snapshots:
         let rerun = project();
         let doc = doc_of(&rerun);
         for _ in 0..3 {
-            preflight_package(&rerun, "left-pad", "1.3.0", "left-pad@1.3.0")
+            preflight_package(&rerun, "left-pad", "1.3.0", "left-pad@1.3.0", None)
                 .map_err(|_| ())
                 .unwrap();
         }

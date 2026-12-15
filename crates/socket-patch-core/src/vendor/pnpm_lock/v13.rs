@@ -262,6 +262,22 @@ pub(super) async fn restore(
         vendor_value_is_for(spec, &name, &version)
             && parse_vendor_path(spec).is_some_and(|p| p.uuid == entry.uuid)
     };
+    // v9 saves raw YAML for a byte-preserving revert. A migrated JSON
+    // lock needs the decoded string for both overrides and specifiers.
+    let package_key = format!("{name}@{version}");
+    let package_record =
+        records().find(|r| r.kind == KIND_LOCK_PACKAGE && r.key.as_ref() == Some(&package_key));
+    let migrated = package_record
+        .and_then(|r| r.original.as_ref())
+        .is_some_and(|v| !is_metadata(v));
+    let decode = |s: &str| -> Result<String, String> {
+        if migrated {
+            serde_saphyr::from_str::<String>(s)
+                .map_err(|_| format!("invalid recorded YAML scalar for {name}"))
+        } else {
+            Ok(s.to_owned())
+        }
+    };
     let mut entries = overrides(&graph);
     for record in records().filter(|r| r.kind == KIND_LOCK_OVERRIDES) {
         let Some(at) = entries
@@ -271,7 +287,7 @@ pub(super) async fn restore(
             continue;
         };
         if let Some(original) = record.original.as_ref().and_then(Value::as_str) {
-            entries[at].1 = original.to_string();
+            entries[at].1 = decode(original)?;
         } else {
             entries.remove(at);
         }
@@ -288,21 +304,9 @@ pub(super) async fn restore(
         .cloned();
     if let Some(key) = key {
         let spec = &key[prefix.len()..];
-        let record = records()
-            .find(|r| {
-                r.kind == KIND_LOCK_PACKAGE
-                    && r.key.as_deref() == Some(&format!("{name}@{version}"))
-            })
-            .ok_or("missing original package record")?;
+        let record = package_record.ok_or("missing original package record")?;
+        check_recorded_target(record, graph.tar_integrity())?;
         let expected = recorded(record.new.as_ref()).ok_or("missing vendored resolution")?;
-        if record
-            .original
-            .as_ref()
-            .is_some_and(|v| v["integrityTarget"] == "tar")
-            != graph.tar_integrity()
-        {
-            return Err("the project changed its lockfile.integrityTarget since vendoring".into());
-        }
         let original =
             recorded(record.original.as_ref()).ok_or("missing original registry resolution")?;
         let live = graph.package(&key).ok_or("missing vendored entry")?;
@@ -325,7 +329,6 @@ pub(super) async fn restore(
             }
         }
 
-        let migrated = record.original.as_ref().is_some_and(|v| !is_metadata(v));
         let mut specs: BTreeMap<String, String> = BTreeMap::new();
         let mut ranges = BTreeMap::new();
         for record in records().filter(|r| r.kind == KIND_LOCK_IMPORTER_DEP) {
@@ -340,12 +343,7 @@ pub(super) async fn restore(
                     .and_then(|v| v["specifier"].as_str())
                 {
                     if migrated {
-                        // v9 keeps the original YAML spelling for a lossless
-                        // revert. In JSON the specifier is the scalar itself.
-                        let value = serde_saphyr::from_str::<String>(s).map_err(|_| {
-                            format!("invalid recorded YAML specifier for {name} in {project}")
-                        })?;
-                        specs.insert(project.to_owned(), value);
+                        specs.insert(project.to_string(), decode(s)?);
                         continue;
                     }
                     if let Some(id) = graph::catalog_name(s) {

@@ -5,6 +5,42 @@ const CAPTURED: &str =
 const BOOT: &str = "---\nlockfileVersion: '9.0'\n\nimporters:\n  .:\n    configDependencies: {}\n\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-BOOT}\n---\n";
 
 #[tokio::test]
+async fn separate_member_locks_refuse_the_root_override_even_for_an_unrelated_member() {
+    let workspace = "packages:\n  - 'packages/*'\nsharedWorkspaceLockfile: false\n";
+    for before in [CAPTURED, P1_BEFORE_LOCK] {
+        let fx = fixture_with(P1_BEFORE_PKG, before).await;
+        write_ws(&fx, workspace).await;
+        let member = fx.root().join("packages/a");
+        tokio::fs::create_dir_all(&member).await.unwrap();
+        tokio::fs::write(member.join(PACKAGE_JSON), r#"{"name":"a"}"#)
+            .await
+            .unwrap();
+        let other = before.replace("left-pad", "unrelated");
+        tokio::fs::write(member.join(PNPM_LOCK), &other)
+            .await
+            .unwrap();
+        let code = "vendor_pnpm_member_locks";
+        assert_eq!(
+            preflight_packages(fx.root(), &[("pkg:npm/left-pad@1.3.0", &fx.record)]).await,
+            vec![Err(code)]
+        );
+        for dry in [true, false] {
+            let detail = expect_refused(fx.vendor(dry).await, code);
+            assert!(detail.contains("packages/a/pnpm-lock.yaml"), "{detail}");
+        }
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+        assert_eq!(fx.read("packages/a/pnpm-lock.yaml").await, other);
+        assert_eq!(fx.read(PNPM_WORKSPACE).await, workspace);
+        assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        assert!(!fx.root().join(".socket/vendor").exists());
+
+        // Without an enumerable list we cannot establish which locks need edits.
+        write_ws(&fx, "sharedWorkspaceLockfile: false\n").await;
+        expect_refused(fx.vendor(false).await, code);
+    }
+}
+
+#[tokio::test]
 async fn v13_vendoring_rotates_the_file_id_and_preserves_the_boot_document_and_build_choices() {
     let orig = format!("{BOOT}{CAPTURED}").replace('\n', "\r\n");
     let pkg = r#"{"dependencies":{"left-pad":"1.3.0"},"pnpm":{"allowBuilds":{"left-pad":false},"overrides":{"left-pad":"1.2.0"}}}"#;
@@ -47,6 +83,67 @@ async fn v13_vendoring_rotates_the_file_id_and_preserves_the_boot_document_and_b
     assert_eq!(fx.read(PNPM_LOCK).await, orig);
     assert_eq!(fx.read(PNPM_WORKSPACE).await, workspace);
     assert_eq!(fx.read(PACKAGE_JSON).await, pkg);
+}
+
+#[tokio::test]
+async fn v13_rotation_retires_only_the_previous_v9_manifest_edits() {
+    use crate::vendor::state::{carry_forward_wiring, save_state, VendorState};
+    let before = include_str!("../../../../tests/fixtures/pnpm-hosted/9.15.9/pnpm-lock.yaml");
+    let next_id = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+    for pkg in [
+        r#"{"dependencies":{"left-pad":"1.3.0"}}"#,
+        r#"{"packageManager":"pnpm@12.22.0","dependencies":{"left-pad":"1.3.0"},"pnpm":{"overrides":{"left-pad@1.3.0":"1.3.0","other":"2.0.0"},"allowBuilds":{"left-pad":true}}}"#,
+    ] {
+        let takeover = pkg.contains("overrides");
+        let yaml = if takeover {
+            before.replace(
+                "importers:",
+                "overrides:\n  left-pad@1.3.0: '1.3.0'  # pinned\n\nimporters:",
+            )
+        } else {
+            before.to_owned()
+        };
+        let mut fx = fixture_with(pkg, &yaml).await;
+        let (_, first, _) = expect_done(fx.vendor(false).await);
+        let first = first.unwrap();
+        let mut state = VendorState::new();
+        state.entries.insert(first.base_purl.clone(), first.clone());
+        save_state(fx.root(), &state).await.unwrap();
+        let manifest_before = fx.read(PACKAGE_JSON).await;
+        assert!(manifest_before.contains(UUID));
+        let v13 = fixture_with(pkg, CAPTURED).await;
+        expect_done(v13.vendor(false).await);
+        let migrated = v13
+            .read(PNPM_LOCK)
+            .await
+            .replace(&v13.actual_integrity().await, &fx.actual_integrity().await);
+        tokio::fs::write(fx.root().join(PNPM_LOCK), &migrated)
+            .await
+            .unwrap();
+        fx.record.uuid = next_id.into();
+        let (dry, _, _) = expect_done(fx.vendor(true).await);
+        assert!(dry.success);
+        assert_eq!(fx.read(PACKAGE_JSON).await, manifest_before);
+        let (result, next, _) = expect_done(fx.vendor(false).await);
+        assert!(result.success, "{result:?}");
+        let mut next = next.unwrap();
+        assert!(fx.read(PNPM_LOCK).await.contains(next_id));
+        assert_eq!(fx.read(PACKAGE_JSON).await, pkg);
+        carry_forward_wiring(&first, &mut next);
+        let outcome = revert_pnpm(&next, fx.root(), false).await;
+        assert!(outcome.success, "{outcome:?}");
+        let restored = fx.read(PNPM_LOCK).await;
+        if takeover {
+            let graph = Graph::parse(&restored).unwrap();
+            assert_eq!(
+                graph.overrides().collect::<Vec<_>>(),
+                [("left-pad@1.3.0", "1.3.0")]
+            );
+        } else {
+            assert_eq!(restored, CAPTURED);
+        }
+        assert_eq!(fx.read(PACKAGE_JSON).await, pkg);
+    }
 }
 
 #[tokio::test]

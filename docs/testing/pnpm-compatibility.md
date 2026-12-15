@@ -270,6 +270,12 @@ pnpm that reads that format understands registry prefixes and matches
 build approvals by package ID. Explicit pins still have to pass the version
 check.
 
+[pnpm 11.23](https://github.com/pnpm/pnpm/releases/tag/v11.23.0) added
+URL-keyed registry prefixes. A v9 project that admits pnpm 13 uses a
+prefix if every allowed release supports it. Ranges such as `>=11.20`
+and `^11.21.0 || ^13.0.0` have no common registry declaration syntax
+and use the resolution-only path with `trustLockfile`.
+
 For v9 locks a pin proves pnpm 11.20 when the lowest version it admits is 11.20 or higher
 (`11.28.13`, `^11.20.0`, `>=12`, `12 || 13`); `>=11`, an unreadable range, pins
 that disagree, or no pin leave the project on `trustLockfile`. With no pin at
