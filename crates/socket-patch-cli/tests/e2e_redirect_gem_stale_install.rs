@@ -179,9 +179,36 @@ async fn mount_fix_api(
     builds: &[(&str, String)],
     unusable: &[(&str, &str)],
 ) {
+    mount_fix_api_as(
+        server,
+        PURL,
+        uuid,
+        patched_lib,
+        view_budget,
+        patched_sha,
+        builds,
+        unusable,
+    )
+    .await;
+}
+
+/// [`mount_fix_api`] with the source patch recorded under `source_purl`:
+/// [`PURL`], or the `?platform=ruby` spelling the patch service records
+/// the ruby gem's patch under.
+#[allow(clippy::too_many_arguments)]
+async fn mount_fix_api_as(
+    server: &MockServer,
+    source_purl: &str,
+    uuid: &str,
+    patched_lib: &str,
+    view_budget: Option<u64>,
+    patched_sha: &str,
+    builds: &[(&str, String)],
+    unusable: &[(&str, &str)],
+) {
     // `(purl, uuid, platform, sha256)` of each patch, the source first.
     let mut patches: Vec<(String, String, Option<&str>, String)> = vec![(
-        PURL.to_string(),
+        source_purl.to_string(),
         uuid.to_string(),
         None,
         patched_sha.to_string(),
@@ -335,7 +362,7 @@ async fn mount_fix_api(
         .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "uuid": uuid,
-            "purl": PURL,
+            "purl": source_purl,
             "publishedAt": "2026-01-01T00:00:00Z",
             "files": {
                 "lib/stale_probe_gem.rb": {
@@ -738,22 +765,36 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
 
 /// #2792: the patch service records the ruby gem's patch as
 /// `pkg:gem/<name>@<version>?platform=ruby`, and a hosted scan reports the
-/// gem under that purl. `rollback` and `remove` take it, as they do in
-/// agent and vendored mode, and hand the pre-scan pair back byte for byte.
-/// A purl of another release still selects nothing and changes nothing.
+/// gem under that purl. `rollback` and `remove` take the purl the scan
+/// printed, as they do in agent and vendored mode, and hand the pre-scan
+/// pair back byte for byte. So does the versionless spelling of it. A purl
+/// of another release still selects nothing and changes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn gem_hosted_unwind_takes_the_qualified_purl_the_scan_reports() {
     let qualified = format!("{PURL}?platform=ruby");
+    let versionless = format!("pkg:gem/{DEP}?platform=ruby");
     let other_release = format!("pkg:gem/{DEP}@9.9.9?platform=ruby");
-    for (command, json) in [
-        ("rollback", false),
-        ("rollback", true),
-        ("remove", false),
-        ("remove", true),
+    for (command, json, by_version) in [
+        ("rollback", false, true),
+        ("rollback", true, true),
+        ("remove", false, true),
+        ("remove", true, true),
+        ("rollback", false, false),
+        ("remove", false, false),
     ] {
-        let case = format!("{command} json={json}");
+        let case = format!("{command} json={json} by_version={by_version}");
         let server = MockServer::start().await;
-        mount_api(&server, None).await;
+        mount_fix_api_as(
+            &server,
+            &qualified,
+            UUID,
+            PATCHED_LIB,
+            None,
+            &patched_archive_sha256(),
+            &[],
+            &[],
+        )
+        .await;
         let tmp = tempfile::tempdir().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(&proj).unwrap();
@@ -767,11 +808,17 @@ async fn gem_hosted_unwind_takes_the_qualified_purl_the_scan_reports() {
         let uri = server.uri();
         let (code, stdout, stderr) = hosted_scan_json(&proj, &uri);
         assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
-        assert_eq!(
-            hosted_pinned(&common::parse_json_envelope(&stdout)),
-            1,
-            "{case}: {stdout}"
-        );
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(hosted_pinned(&env), 1, "{case}: {env}");
+        // The purl the scan itself reports for the pin.
+        let reported: Vec<&str> = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["details"]["mode"] == "hosted")
+            .filter_map(|event| event["purl"].as_str())
+            .collect();
+        assert_eq!(reported, [qualified.as_str()], "{case}: {env}");
         let pinned = pair(&proj);
         assert!(pinned[1].contains("/patch-registry/"), "{case}: premise");
 
@@ -805,7 +852,12 @@ async fn gem_hosted_unwind_takes_the_qualified_purl_the_scan_reports() {
             "{case}: another release is not this pin"
         );
 
-        let (code, stdout, stderr) = unwind(&qualified);
+        let target = if by_version {
+            reported[0]
+        } else {
+            versionless.as_str()
+        };
+        let (code, stdout, stderr) = unwind(target);
         assert_eq!(code, 0, "{case}:\n{stdout}\n{stderr}");
         assert_eq!(pair(&proj), before, "{case}: the pair is back as it was");
     }

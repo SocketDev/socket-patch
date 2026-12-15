@@ -49,13 +49,16 @@ name — full name or last segment, case-insensitive, PEP 503 for PyPI — the s
 matcher as `scan --package` and `socket.yml`. A name never matches by prefix or
 substring, and a Go major-version suffix (`v2`) alone never selects a module.
 
-A hosted pin is the exception to "exactly one": hosted mode keeps no ledger, so a pin
-is read back from the lockfile as its release (`pkg:gem/rack@3.2.9`) with no
-qualifier, and the lock wires one release to one patch registry whichever builds
-it holds. A `?qualified` purl with a version therefore selects the hosted pin of
-its release and the qualifier is not compared, so the purl a hosted scan reports
-(`pkg:gem/rack@3.2.9?platform=ruby`) is accepted by `remove`, `rollback` and
-`report` as it is for a manifest record or a vendored entry.
+A hosted pin is the exception to "exactly one" for `remove` and `rollback`: hosted
+mode keeps no ledger, so a pin is read back from the lockfile as its release
+(`pkg:gem/rack@3.2.9`) with no qualifier, and the lock wires one release to one
+patch registry whichever builds it holds. A `?qualified` purl therefore selects
+the hosted pin of its release (or, without a version, of its package) and the
+qualifier is not compared, so the purl a hosted scan reports
+(`pkg:gem/rack@3.2.9?platform=ruby`) is accepted as it is for a manifest record or
+a vendored entry. `report` names a patch by its UUID and a pin carries only its
+registry's, so there a qualified purl still selects no hosted pin: use the base
+purl or the UUID.
 
 A full-name match takes precedence over last-segment matches: `lodash` selects
 only `lodash` when `@types/lodash` is also present. **Ambiguous names**: `get`,

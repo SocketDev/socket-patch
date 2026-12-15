@@ -110,9 +110,6 @@ struct Held {
 
 impl Held {
     fn matches(&self, target: &Target) -> bool {
-        if self.mode == MODE_HOSTED {
-            return target.matches_hosted_pin(&self.purl, &self.uuid);
-        }
         target.matches_patch(&self.purl, &self.uuid)
             || self
                 .base
@@ -550,27 +547,24 @@ mod tests {
         );
     }
 
-    /// #2792: a hosted pin carries no qualifier, and a hosted scan reports
-    /// the gem under its record's qualified purl. That purl names the pin.
-    /// An agent record keeps the exact rule: its key says which variant
-    /// it is.
+    /// A report names a patch by its UUID, and a hosted pin carries the
+    /// UUID of the registry the lock names, which for a gem locked as
+    /// platform builds is not the UUID of each build's patch. So a
+    /// qualified purl does not select a hosted pin here, as it does for
+    /// `rollback` and `remove` (#2792): the report would name another patch.
     #[test]
-    fn a_qualified_purl_names_the_hosted_pin_of_its_release() {
-        let project = vec![
-            held("pkg:gem/rack@3.2.9", UUID_A, MODE_HOSTED),
-            held("pkg:gem/thor@1.5.0?platform=java", UUID_B, MODE_AGENT),
-        ];
+    fn a_qualified_purl_does_not_name_a_hosted_pin() {
+        let project = vec![held("pkg:gem/rack@3.2.9", UUID_A, MODE_HOSTED)];
+        let (code, _) = select(
+            &targets(&["pkg:gem/rack@3.2.9?platform=arm64-darwin"]),
+            &project,
+        )
+        .unwrap_err();
+        assert_eq!(code, "patch_not_found");
         assert_eq!(
-            select(&targets(&["pkg:gem/rack@3.2.9?platform=ruby"]), &project).unwrap(),
+            select(&targets(&["pkg:gem/rack@3.2.9"]), &project).unwrap(),
             [named(UUID_A, Some("pkg:gem/rack@3.2.9"), MODE_HOSTED)]
         );
-        for miss in [
-            "pkg:gem/rack@3.2.8?platform=ruby",
-            "pkg:gem/thor@1.5.0?platform=ruby",
-        ] {
-            let (code, _) = select(&targets(&[miss]), &project).unwrap_err();
-            assert_eq!(code, "patch_not_found", "{miss}");
-        }
     }
 
     /// A UUID the project does not hold is still a patch to report: it

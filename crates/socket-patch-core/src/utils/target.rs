@@ -257,7 +257,8 @@ impl Target {
     }
 
     /// Does this target select the recorded patch `(purl, uuid)` — a
-    /// manifest record, a vendor-ledger entry or a hosted pin?
+    /// manifest record or a vendor-ledger entry? A hosted pin, which
+    /// carries no qualifier, is selected by [`Self::matches_hosted_pin`].
     ///
     /// * UUID: the patch uuid (case-insensitive).
     /// * Versioned or qualified purl: the record's purl, with release-variant
@@ -284,17 +285,24 @@ impl Target {
     /// Does this target select the hosted pin `(purl, uuid)` that lockfile
     /// discovery found?
     ///
-    /// [`Self::matches_patch`], except for a purl with a version and a
-    /// qualifier. Hosted mode keeps no ledger, so a pin is read back from
-    /// the lockfile as its release's base purl and says nothing about which
-    /// release variant its patch was written for, while a hosted scan
-    /// reports the patch under its record's qualified purl
+    /// [`Self::matches_patch`], except for a qualified purl. Hosted mode
+    /// keeps no ledger, so a pin is read back from the lockfile as its
+    /// release's base purl and says nothing about which release variant
+    /// its patch was written for, while a hosted scan reports the patch
+    /// under its record's qualified purl
     /// (`pkg:gem/rack@3.2.9?platform=ruby`). The lock wires one release to
-    /// one patch registry, whichever builds it holds, so a qualified purl
-    /// selects the pin of its release and the qualifier is not compared.
+    /// one patch registry, whichever builds it holds, so a purl selects
+    /// the pin of its release (with a version) or of its package (without
+    /// one) and the qualifier is not compared.
+    ///
+    /// For acting on the pin itself (`rollback`, `remove`). The pin's uuid
+    /// is the registry's, not that of each build's patch, so a caller that
+    /// needs the uuid of the variant a qualified purl names cannot take it
+    /// from the pin.
     pub fn matches_hosted_pin(&self, purl: &str, uuid: &str) -> bool {
         match self.kind {
             TargetKind::Purl if purl_has_version(&self.text) => PurlKey::same(purl, &self.text),
+            TargetKind::Purl => self.same_package(purl),
             _ => self.matches_patch(purl, uuid),
         }
     }
@@ -540,6 +548,8 @@ mod tests {
         assert!(m("pkg:gem/rack@3.2.9?platform=java"));
         assert!(m("pkg:gem/rack@3.2.9"));
         assert!(m("pkg:gem/rack"));
+        assert!(m("pkg:gem/rack?platform=ruby"));
+        assert!(!m("pkg:gem/rackup?platform=ruby"));
         assert!(m("rack"));
         assert!(m(UUID));
         assert!(!m("pkg:gem/rack@3.2.8?platform=ruby"));
