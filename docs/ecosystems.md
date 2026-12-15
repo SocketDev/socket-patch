@@ -5821,12 +5821,43 @@ copy. The lock never names it, so for a gem locked that way socket-patch also lo
 platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
 gem for that platform, checked against the sha256 the patch registry lists for it, and
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
-warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
-config or `BUNDLE_FORCE_RUBY_PLATFORM`, or as `force_ruby_platform: true` on the gem's own
-unconditional `Gemfile` declaration) loads the ruby gem, and its platform copies are then left
-alone. Where the option is conditional or cannot be read, both copies are checked. A `vendor/cache` archive of a platform gem the
-lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
+rubygems.org lists. If the scan has grants for that platform, the index must match at
+least one grant's gem checksum. A grant without a gem checksum uses the artifact digest.
+For a Linux prebuild the exact registry spelling wins. When the registry lists only the
+other spelling (`-linux` or `-linux-gnu`), a refresh also checks that the gemspec in the
+installed archive matches the replacement. A missing or conflicting checksum leaves the scan to check the
+installed files against a patch record. If neither check is conclusive, the scan leaves the copy in
+place, reports `redirect_gem_install_unverified` and withholds the gem from `--vex`.
+Check that the registry lists the patched build for this platform. If a checksum is
+available, restore the archive in the gem home and scan online. If no patched prebuild
+exists and the gem supports a source build, consider `force_ruby_platform: true` and
+reinstall in a clean project-local gem home.
+
+If `PLATFORMS` also lists a specific platform, Bundler takes the exact build in the lock.
+For a plain `nokogiri (1.18.10)` entry the scan then leaves other projects' prebuilds alone.
+Bundler's global `force_ruby_platform` setting has the same effect. An explicitly empty
+app setting disables it even if the environment or global config enables it.
+A single unconditional `force_ruby_platform: true` in the active manifest or a literal
+`eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
+do not force the ruby platform. Conflicting declarations leave the choice uncertain.
+
+The scan may be unable to determine which gem Bundler loads if an argument is
+incomplete, options are computed or the manifest evaluates additional Ruby code.
+A conditional declaration or an include the scan cannot follow can also hide the
+choice. In these cases the scan leaves the prebuild alone, warns and withholds
+the gem from `--vex`. With a dynamic gem name, options such as `**opts` may apply
+to any gem. On unwind, if Bundler's active manifest or the
+setting is uncertain, `upstream_gem_stale_install` warns that a prebuild may still be
+patched. Check which copy Bundler loads before changing a shared installation.
+
+A `vendor/cache` archive of a platform gem the lock does not name stays untouched
+during scan and unwind. For an installed prebuild, scan checks both the installed
+and registry names if their Linux platform spellings differ. The warning
+`redirect_gem_unlisted_cache` says whether the archive differs from the patched checksum
+or the checksum is unavailable and the archive could not be verified. On unwind, a
+mismatch with the verified upstream checksum triggers `upstream_gem_stale_cache`.
+Bundler can reuse a file already in the cache. Delete a stale archive and run
+`bundle cache` before reinstalling.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

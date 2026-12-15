@@ -1281,9 +1281,23 @@ impl GemUpstream {
     /// not merely out of reach, is [`UpstreamArchive::Unverified`]: that is
     /// a setting to report.
     pub async fn archive(&self, purl: &str, build: &GemBuild) -> Option<UpstreamArchive> {
+        self.archive_for_install(purl, build)
+            .await
+            .map(|(_, archive)| archive)
+    }
+
+    /// The archive and its registry name. An implicit prebuild's installed
+    /// directory can use a different Linux GNU spelling from the registry.
+    pub async fn archive_for_install(
+        &self,
+        purl: &str,
+        build: &GemBuild,
+    ) -> Option<(String, UpstreamArchive)> {
         let (name, token) = Self::release(purl, build)?;
         let lock = self.lock.as_deref()?;
-        let rubygems = rubygems_locked(lock, &name, entry_token(lock, &name, &token));
+        let locked = entry_token(lock, &name, &token);
+        let rubygems = rubygems_locked(lock, &name, locked);
+        let mut leaf = build.leaf.clone();
         let sha = match lock_checksum(lock, &name, &token) {
             Some(sha) => sha,
             None if rubygems => {
@@ -1291,9 +1305,17 @@ impl GemUpstream {
                     return None;
                 }
                 if let Err(why) = super::rubygems_secure_base() {
-                    return Some(UpstreamArchive::Unverified(why));
+                    return Some((leaf, UpstreamArchive::Unverified(why)));
                 }
-                self.client.rubygems_sha256(&name, &token).await.ok()?
+                match self.client.rubygems_sha256(&name, &token).await {
+                    Ok(sha) => sha,
+                    Err(_) if locked != token => {
+                        let (alias, sha) = self.client.rubygems_alias(&name, &token).await?;
+                        leaf = format!("{name}-{alias}");
+                        sha
+                    }
+                    Err(_) => return None,
+                }
             }
             None => return None,
         };
@@ -1301,13 +1323,16 @@ impl GemUpstream {
             format!(
                 "{}/gems/{}.gem",
                 super::rubygems_base().trim_end_matches('/'),
-                build.leaf
+                leaf
             )
         });
-        Some(UpstreamArchive::Known {
-            sha256: sha.to_ascii_lowercase(),
-            url,
-        })
+        Some((
+            leaf,
+            UpstreamArchive::Known {
+                sha256: sha.to_ascii_lowercase(),
+                url,
+            },
+        ))
     }
 
     /// Whether the lock resolves `build` of the gem `purl` from
