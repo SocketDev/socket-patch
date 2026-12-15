@@ -2243,6 +2243,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn install_path_resolves_under_a_cwd_that_starts_with_dotdot() {
         // `apply --cwd ..` from a subdirectory, `--cwd ../app` from a
         // sibling: the vendor path, and so the project root, starts with
@@ -2265,6 +2266,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn an_install_path_that_leaves_a_dotdot_root_is_refused() {
         // Under `--cwd ..` the project root is `..`, and a climb out of
         // it (`../../evil`) starts with `..` too: a prefix check on the

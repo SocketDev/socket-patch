@@ -173,15 +173,36 @@ pub(crate) fn absolute_lexically(path: &Path) -> PathBuf {
 /// ends: under `--cwd ..` or `--cwd ../app` each starts with `..`,
 /// which [`normalize_lexically`] refuses, and under `--cwd .` the
 /// directory folds to the empty path, which every path starts with.
-/// `None` as well when `dir` cannot be made absolute (the working
-/// directory is gone): the spellings alone decide nothing.
+///
+/// When the working directory cannot be read (it is gone, or a parent
+/// directory denies it while relative paths still open), a relative
+/// `dir` has no absolute form, and the spellings decide what they can
+/// ([`spelled_inside`]).
 pub(crate) fn relative_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
-    let dir = absolute_lexically(dir);
-    if !dir.is_absolute() {
-        return None;
+    let absolute = absolute_lexically(dir);
+    if !absolute.is_absolute() {
+        return spelled_inside(dir, path);
     }
     absolute_lexically(path)
-        .strip_prefix(dir)
+        .strip_prefix(absolute)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// [`relative_inside`] by the two spellings alone, for a relative `dir`:
+/// `None` when either climbs with a leading `..` (a climb out of `..`
+/// starts with `..` too) or `path` is anchored (the empty path, which
+/// `.` folds to, is a prefix of every path).
+fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let anchored = matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    );
+    if anchored {
+        return None;
+    }
+    normalize_lexically(path)?
+        .strip_prefix(normalize_lexically(dir)?)
         .ok()
         .map(Path::to_path_buf)
 }
@@ -256,7 +277,10 @@ mod tests {
 
     use super::*;
 
+    // The working directory decides both sides: not beside a test that
+    // changes it.
     #[test]
+    #[serial_test::serial]
     fn relative_inside_gives_one_answer_for_every_spelling_of_the_base() {
         let cwd = absolute_lexically(Path::new("."));
         let name = cwd.file_name().unwrap();
@@ -296,6 +320,30 @@ mod tests {
         let elsewhere = cwd.parent().unwrap().join("elsewhere-than-the-cwd");
         assert_eq!(relative_inside(Path::new(""), &elsewhere), None);
         assert_eq!(relative_inside(Path::new("."), &elsewhere), None);
+    }
+
+    /// What [`relative_inside`] answers when the working directory
+    /// cannot be read: the default `--cwd .` keeps working, and a
+    /// spelling that would need it is refused.
+    #[test]
+    fn spelled_inside_decides_only_what_the_spellings_can() {
+        let inside = |dir: &str, path: &str| spelled_inside(Path::new(dir), Path::new(path));
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            inside(".", "./vendor/composer/../psr/log"),
+            p("vendor/psr/log")
+        );
+        assert_eq!(inside("", "a/b"), p("a/b"));
+        assert_eq!(inside("app", "app/x/../a"), p("a"));
+        assert_eq!(inside("app", "lib/a"), None);
+        assert_eq!(inside(".", "../a"), None);
+        // A climb out of `..` starts with `..` too.
+        assert_eq!(inside("..", "../a"), None);
+        assert_eq!(inside("..", "../../a"), None);
+        // Every path starts with the empty path.
+        let anchored = if cfg!(windows) { "C:\\a" } else { "/a" };
+        assert_eq!(inside(".", anchored), None);
+        assert_eq!(inside("", anchored), None);
     }
 
     #[test]

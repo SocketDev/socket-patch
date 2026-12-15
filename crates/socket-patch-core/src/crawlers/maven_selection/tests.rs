@@ -829,7 +829,8 @@ fn each_module_of_a_reactor_has_its_own_selection() {
 }
 
 /// `dir`, an absolute path, spelled from the working directory with
-/// leading `..` components, as `--cwd ../app` hands it over.
+/// leading `..` components, as `--cwd ../app` hands it over. For a
+/// serial test: the spelling holds while the working directory does.
 #[cfg(unix)]
 fn spelled_with_dotdot(dir: &Path) -> PathBuf {
     let depth = std::env::current_dir()
@@ -850,6 +851,7 @@ fn spelled_with_dotdot(dir: &Path) -> PathBuf {
 /// pom's management, through the default `relativePath`.
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn a_cwd_that_starts_with_dotdot_models_the_same_modules() {
     let f = Fixture::new();
     f.app(&format!(
@@ -899,6 +901,7 @@ fn a_cwd_that_starts_with_dotdot_models_the_same_modules() {
 /// climb out (`../beside`) starts with the same `..` a `--cwd ..` does.
 #[cfg(unix)]
 #[test]
+#[serial_test::serial]
 fn a_module_outside_the_project_is_not_read_under_any_spelling() {
     let f = Fixture::new();
     let beside = f.cwd.with_file_name("beside");

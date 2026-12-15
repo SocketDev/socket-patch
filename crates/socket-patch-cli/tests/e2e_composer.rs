@@ -382,6 +382,7 @@ async fn a_cwd_that_starts_with_dotdot_reads_the_same_install() {
 
     // The scan finds the installed package.
     let out = run(&["scan", "--json", "--cwd", ".."], &scripts, &proxy.uri()).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("scan --json must emit JSON ({e}):\n{}", text(&out)));
     assert_eq!(json["scannedPackages"], 1, "{json:#}");
@@ -422,4 +423,6 @@ async fn a_cwd_that_starts_with_dotdot_reads_the_same_install() {
         "{}",
         text(&out)
     );
+    // The one scan above; `--offline` keeps the others off the network.
+    assert_proxy_served_scans(&proxy, 1).await;
 }
