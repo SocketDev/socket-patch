@@ -245,55 +245,32 @@ pub fn pnpm_trust_manual_guidance(server: &str) -> String {
     )
 }
 
-/// The Rush variant (#713): every touched pnpm lock is a Rush common or
-/// subspace lock. rush runs pnpm in common/temp with a pnpm-workspace.yaml
-/// it generates itself, and pnpm-config.json has no `trustLockfile` key, so
-/// neither the repo-root workspace key nor `pnpm install --trust-lockfile`
-/// reaches the install — the only knob rush forwards is pnpm's
-/// `pnpm_config_trust_lockfile` env var. pnpm 11 additionally re-resolves a
-/// trusted hosted entry back to the registry under the
-/// `--no-prefer-frozen-lockfile` flag `rush install` passes by default
-/// (exit 0, upstream bytes), which the `usePnpmFrozenLockfileForRushInstall`
-/// experiment turns off. Verified with rush 5.180.0 on pnpm 11.0.0, 11.28.3
-/// and 12.8.1. The tail replaces the generic `--store-dir` reinstall: rush
-/// keeps its own store and node_modules under common/temp.
+/// Rush generates its own workspace in common/temp. Its default
+/// --no-prefer-frozen-lockfile can re-resolve trusted entries on pnpm 11
+/// and on pnpm 12 in a subspace.
 pub fn pnpm_trust_rush_detail(server: &str) -> String {
     format!(
-        "The Rush pnpm lockfile was repointed at {server}. pnpm >=11 does not \
-         install it under rush's default flow: it either fails \
-         (ERR_PNPM_TARBALL_URL_MISMATCH / \
-         ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION) or — pnpm 11 — SILENTLY \
-         re-resolves the patched entries back to the vulnerable upstream \
-         artifact while still exiting 0. rush runs pnpm in common/temp with a \
-         pnpm-workspace.yaml it generates itself, so a repo-root \
-         `trustLockfile` setting or `--trust-lockfile` flag never reaches it; \
-         nothing was written. On pnpm 12, install with \
-         `pnpm_config_trust_lockfile=true rush install` (set the variable in \
-         CI too). On pnpm 11, also set \
-         `\"usePnpmFrozenLockfileForRushInstall\": true` in \
-         common/config/rush/experiments.json so `rush install` stops passing \
-         `--no-prefer-frozen-lockfile`. pnpm <=10 installs work unchanged. \
-         Note: trusting the lockfile makes pnpm skip its lockfile \
-         re-verification (minimumReleaseAge / trustPolicy re-checks) for ALL \
-         lockfile entries, not just the patched ones — the per-entry sha512 \
-         integrity pins are still enforced. Do NOT rebuild the lockfile \
-         (`rush update --full`, or deleting it): that silently discards the \
-         hosted patches. After a lock-only change, rush's store and \
-         node_modules under common/temp can still hold upstream files; run \
-         `rush purge` before `rush install` for a reliable reinstall, then \
-         run `socket-patch vex` to verify the patched files"
+        "The Rush pnpm lockfile was repointed at {server}. No repo-root trust setting \
+         was written. {PNPM_TRUST_RUSH_MIXED_NOTE}. Verify the patched files with `socket-patch vex`. The environment variable prevents \
+         ERR_PNPM_TARBALL_URL_MISMATCH and ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION \
+         on pnpm >=11. Trusting the lockfile makes pnpm skip \
+         lockfile re-verification (minimumReleaseAge / trustPolicy re-checks) for ALL \
+         entries. Per-entry sha512 integrity pins are still enforced. Do NOT rebuild \
+         the lockfile (`rush update --full`, or deleting it). That discards the hosted \
+         patches"
     )
 }
 
-/// Appended to the generic trust warning when a run spliced a Rush lock
-/// ALONGSIDE a non-Rush pnpm lock, so the Rush half is not left with
-/// remedies that never reach rush's install.
+/// The Rush steps, also appended to the general advice in a mixed repository.
 pub const PNPM_TRUST_RUSH_MIXED_NOTE: &str =
-    "For the Rush lockfiles this run also repointed, none of the above \
-     reaches rush's install: use `pnpm_config_trust_lockfile=true rush \
-     install` (pnpm 11 also needs `\"usePnpmFrozenLockfileForRushInstall\": \
-     true` in common/config/rush/experiments.json) and run `rush purge` \
-     first for a clean reinstall";
+    "Rush generates its own pnpm-workspace.yaml in common/temp. The repo-root \
+     `trustLockfile` setting and pnpm flags such as `--trust-lockfile` do not reach \
+     Rush's install. On pnpm 11 and on pnpm 12 with subspaces, first set \
+     `\"usePnpmFrozenLockfileForRushInstall\": true` in common/config/rush/experiments.json. \
+     Otherwise Rush can pass `--no-prefer-frozen-lockfile` and silently install the \
+     unpatched upstream package. Run `rush purge` for a clean reinstall. On pnpm >=11, \
+     run `pnpm_config_trust_lockfile=true rush install` (set the variable in CI too). \
+     On pnpm <=10, run `rush install`";
 
 /// The LEGACY-lock variant (lockfileVersion 5.x/6.0 — pnpm 7/8): those
 /// majors have neither the pnpm >=11 lockfile trust policy nor any trust
@@ -375,6 +352,10 @@ pub fn read_workspace_for_trust(path: &std::path::Path) -> std::io::Result<Optio
 /// spelling can never be one this probe misses. Lets an idempotent re-scan
 /// plan the trust config for a project that missed it once (opted-out first
 /// run, or a crash between the lock write and the workspace write).
+///
+/// Only the project documents are searched. A URL in pnpm 11+'s env
+/// document is a pin a release before #2592 wrote: `trustLockfile` does
+/// not make pnpm install it, so it is no reason to write the setting.
 pub fn pnpm_lock_carries_hosted_redirect(
     lock_text: &str,
     overrides: &[crate::patch::redirect::DepOverride],
@@ -384,7 +365,8 @@ pub fn pnpm_lock_carries_hosted_redirect(
         .filter(|o| o.ecosystem == "npm")
         .map(|o| npm_lock_url_needles(&o.artifact_url))
         .collect();
-    crate::patch::redirect::presence::groups_present(&[lock_text], &groups)
+    let project = crate::formats::pnpm::grammar::project_documents(lock_text);
+    crate::patch::redirect::presence::groups_present(&project, &groups)
         .into_iter()
         .any(|present| present)
 }
@@ -2436,6 +2418,26 @@ mod tests {
 
         // No grants at all → never engages.
         assert!(!pnpm_lock_carries_hosted_redirect(&redirected, &[]));
+
+        // #2592: a pin a release before it left in pnpm 11+'s env document
+        // alone is not one `trustLockfile` makes installable.
+        let env = format!(
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies:\n      \
+             in-proc-heal:\n        specifier: 1.0.0\n        version: 1.0.0\n\n{}\n---\n",
+            redirected.split_once("\n\n").unwrap().1
+        );
+        for project in ["", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n"] {
+            let lock = format!("{env}{project}");
+            assert!(
+                !pnpm_lock_carries_hosted_redirect(&lock, &overrides),
+                "{lock}"
+            );
+        }
+        // With the project document pinned as well, it is.
+        assert!(pnpm_lock_carries_hosted_redirect(
+            &format!("{env}{redirected}"),
+            &overrides
+        ));
     }
 
     /// Heal-on-rerun gate (`pnpm_heal_root`): a re-scan that spliced NOTHING

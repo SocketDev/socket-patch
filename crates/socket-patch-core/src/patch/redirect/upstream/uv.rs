@@ -97,6 +97,7 @@ use crate::vendor::common::pep508_name;
 
 /// One hosted entry of a lock.
 struct Hit {
+    /// An orphaned override has no package entry (`usize::MAX`).
     index: usize,
     uuid: String,
     /// PEP 503 canonical name.
@@ -308,10 +309,14 @@ async fn retire_orphaned_overrides(
             continue;
         }
         let before = doc.clone();
-        if let Err(why) = restore_requirements(&mut doc, &hit, Some(&meta), &styles, ctx) {
-            doc = before;
-            result.refuse(&hit.uuid, format!("{rel}: {why}"));
-            continue;
+        match restore_requirements(&mut doc, &hit, Some(&meta), &styles, ctx) {
+            Ok(Some(detail)) => result.warnings.push((UV_REQUIREMENT_CHANGED, detail)),
+            Ok(None) => {}
+            Err(why) => {
+                doc = before;
+                result.refuse(&hit.uuid, format!("{rel}: {why}"));
+                continue;
+            }
         }
         restore_metadata(&mut meta, &hit, ctx);
         result.warnings.push((
@@ -543,6 +548,7 @@ async fn restore_lock(
     let styles = SpecStyle::learn(&doc, metadata.as_ref());
 
     let mut restored: BTreeSet<String> = BTreeSet::new();
+    let mut needs_relock = false;
     for hit in &hits {
         if result.refused.contains_key(&hit.uuid) {
             continue;
@@ -572,15 +578,22 @@ async fn restore_lock(
         // requirement array are restored together or not at all.
         let before = doc.clone();
         let restore = if pep751 {
-            restore_pylock_entry(&mut doc, hit, &shape, artifacts)
+            restore_pylock_entry(&mut doc, hit, &shape, artifacts).map(|()| None)
         } else {
             restore_uv_entry(&mut doc, collection, legacy, hit, &shape, artifacts, ctx)
                 .and_then(|()| restore_requirements(&mut doc, hit, metadata.as_ref(), &styles, ctx))
         };
-        if let Err(why) = restore {
-            doc = before;
-            result.refuse(&hit.uuid, format!("{rel}: {why}"));
-            continue;
+        match restore {
+            Ok(Some(detail)) => {
+                result.warnings.push((UV_REQUIREMENT_CHANGED, detail));
+                needs_relock = true;
+            }
+            Ok(None) => {}
+            Err(why) => {
+                doc = before;
+                result.refuse(&hit.uuid, format!("{rel}: {why}"));
+                continue;
+            }
         }
         if let Some(meta) = metadata.as_mut() {
             if restore_metadata(meta, hit, ctx) {
@@ -607,7 +620,7 @@ async fn restore_lock(
             .collect();
         result.warnings.push((
             "upstream_uv_entry_rebuilt",
-            rebuilt_detail(rel, &doc, &shape, &entries),
+            rebuilt_detail(rel, &doc, &shape, &entries, needs_relock),
         ));
     }
     view.write(rel, preserve_line_endings(&text, doc.to_string()));
@@ -807,31 +820,51 @@ fn uv_header_command(text: &str) -> Option<Vec<&str>> {
 /// the uv `settings` files (as [`settings_no_binary`] reads them), which
 /// `uv pip sync` reads whether or not `uv pip compile` ran with
 /// `--no-config`. Only a lock uv wrote is checked: another installer reads
-/// no uv setting.
+/// no uv setting. The document supplies the lock's creator, and the
+/// original text supplies the command in the header comments.
 pub(crate) fn pylock_no_binary(
+    doc: &DocumentMut,
     text: &str,
     name: &str,
     settings: &[(String, toml_edit::Table)],
 ) -> Option<String> {
-    let doc = text.parse::<DocumentMut>().ok()?;
     if doc.get("created-by").and_then(Item::as_str) != Some("uv") {
         return None;
     }
     let name = canonicalize_pypi_name(name);
     let command = uv_header_command(text).filter(|c| is_pip_compile(c));
-    let consequence = format!(
-        "so uv installs {name} only from an sdist and `uv pip sync` of the lock would fail on \
+    let reason =
+        if command.is_some_and(|command| binary_flag_covers(&command, "--no-binary", &name)) {
+            "the lock's `uv pip compile --no-binary`".to_string()
+        } else {
+            let (path, key) = settings_no_binary(settings, &name)?;
+            format!("{path}'s uv `{key}` setting")
+        };
+    Some(format!(
+        "{reason} covers {name}, so uv installs {name} only from an sdist and `uv pip sync` of the lock would fail on \
          the patched wheel (\"marked as `--no-binary` but is itself a binary distribution\"); \
          patches ship as wheels, so to wire one let uv install {name} from a wheel"
-    );
-    if command.is_some_and(|command| binary_flag_covers(&command, "--no-binary", &name)) {
-        return Some(format!(
-            "the lock's `uv pip compile --no-binary` covers {name}, {consequence}"
-        ));
-    }
-    let (path, key) = settings_no_binary(settings, &name)?;
+    ))
+}
+
+/// In a requirements file uv 0.11.19 and 0.11.32 combine restrictions line by line.
+/// A separate `:none:` line doesn't undo an earlier line or an include.
+pub(crate) fn requirements_no_binary(
+    name: &str,
+    options: &[(String, String)],
+    settings: &[(String, toml_edit::Table)],
+) -> Option<String> {
+    let name = canonicalize_pypi_name(name);
+    let (file, option) = match options
+        .iter()
+        .find(|(_, value)| specifiers_cover(false, value.split(',').map(str::trim), &name))
+    {
+        Some((path, value)) => (path.clone(), format!("--no-binary {value}")),
+        None => settings_no_binary(settings, &name)?,
+    };
     Some(format!(
-        "{path}'s uv `{key}` setting covers {name}, {consequence}"
+        "{file} sets `{option}` for {name}. `uv pip install` and `uv pip sync` would reject \
+         the patched wheel. Allow wheels for {name} before installing with uv."
     ))
 }
 
@@ -1437,7 +1470,13 @@ fn revision_artifact_keys(doc: &DocumentMut) -> Result<Vec<String>, String> {
 /// The `upstream_uv_entry_rebuilt` detail: `entries` came back with no
 /// sibling to copy the shape from ([`Assumed`]), so say what they were
 /// rebuilt as and how to check the result.
-fn rebuilt_detail(rel: &str, doc: &DocumentMut, shape: &Shape, entries: &[String]) -> String {
+fn rebuilt_detail(
+    rel: &str,
+    doc: &DocumentMut,
+    shape: &Shape,
+    entries: &[String],
+    needs_relock: bool,
+) -> String {
     let revision = match lock_revision(doc) {
         Some(0) | None => "a lock with no `revision`".to_string(),
         Some(revision) => format!("lock revision {revision}"),
@@ -1459,10 +1498,14 @@ fn rebuilt_detail(rel: &str, doc: &DocumentMut, shape: &Shape, entries: &[String
         Some(script) => format!("uv lock --check --script {script}"),
         None => "uv lock --check".to_string(),
     };
+    let guidance = if needs_relock {
+        String::new()
+    } else {
+        format!("; run `{check}` to confirm the lock is current")
+    };
     format!(
         "{rel}: no other registry package of the lock shows how it records one, so {} was \
-         rebuilt from PyPI{index} with the artifact fields uv records for {revision} ({}){spelling}; \
-         run `{check}` to confirm the lock is current",
+         rebuilt from PyPI{index} with the artifact fields uv records for {revision} ({}){spelling}{guidance}",
         entries.join(", "),
         fields.join(", ")
     )
@@ -2149,7 +2192,10 @@ fn marker_key(marker: &str) -> String {
                     .split_once('.')
                     .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
                 {
-                    let next = format!("{major}.{}", minor + 1);
+                    let Some(next_minor) = minor.checked_add(1) else {
+                        return Some(format!("{var} {op} '{value}'"));
+                    };
+                    let next = format!("{major}.{next_minor}");
                     let full = |op: &str, v: &str| format!("python_full_version {op} '{v}'");
                     return Some(match op {
                         "<" | ">=" => full(op, value),
@@ -2366,6 +2412,178 @@ fn declared_clauses(
     })
 }
 
+pub(crate) const UV_REQUIREMENT_CHANGED: &str = "upstream_uv_requirement_changed";
+
+/// A flat conjunction of platform comparisons in uv's marker spelling.
+/// Unsupported expressions provide no evidence of exclusion.
+fn platform_terms(key: &str) -> Option<Vec<[&str; 3]>> {
+    static TERM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(sys_platform|os_name|platform_system|platform_machine)\s*(==|!=)\s*'([A-Za-z0-9_.-]+)'$",
+        )
+        .expect("static platform marker regex")
+    });
+    key.split(" and ")
+        .map(|term| Some(TERM.captures(term)?.extract().1))
+        .collect()
+}
+
+/// uv resolves the union of its configured environments. Each alternative
+/// must contradict the requirement on the same field. Never infer one
+/// platform field from another or from the machine running rollback.
+fn environments_exclude(environments: &Item, key: &str) -> bool {
+    let Some(required) = platform_terms(key) else {
+        return false;
+    };
+    let excluded = |environment: &str| {
+        marker_key(environment).split(" or ").all(|alternative| {
+            let Some(allowed) = platform_terms(alternative) else {
+                return false;
+            };
+            allowed.iter().any(|[field, op, value]| {
+                required.iter().any(|[other, cmp, wanted]| {
+                    field == other
+                        && match (*op, *cmp) {
+                            ("==", "==") => value != wanted,
+                            ("==", "!=") | ("!=", "==") => value == wanted,
+                            _ => false,
+                        }
+                })
+            })
+        })
+    };
+    environments.as_str().is_some_and(excluded)
+        || environments.as_array().is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|item| item.as_str().is_some_and(excluded))
+        })
+}
+
+/// uv records even requirements excluded by the project's supported
+/// environments or Python versions. Their specifiers must survive rollback.
+/// Only a proven conflict counts. A different branch accepting the
+/// restored release says nothing about this one.
+fn excluded_marker(meta: &Metadata, marker: &str) -> bool {
+    let key = marker_key(marker);
+    if key.contains('(') || key.split_whitespace().any(|word| word == "or") {
+        return false;
+    }
+    if tool_uv(&meta.doc)
+        .and_then(|uv| uv.get("environments"))
+        .is_some_and(|env| environments_exclude(env, &key))
+    {
+        return true;
+    }
+    let Some(required) = meta
+        .doc
+        .get("project")
+        .and_then(|project| project.get("requires-python"))
+        .or_else(|| meta.doc.get("requires-python"))
+        .and_then(Item::as_str)
+    else {
+        return false;
+    };
+    key.split(" and ").any(|atom| {
+        let Some((op, value)) = atom
+            .strip_prefix("python_full_version ")
+            .and_then(|bound| bound.split_once(' '))
+        else {
+            return false;
+        };
+        let bound = format!("{op}{}", value.trim_matches('\''));
+        required
+            .split(',')
+            .any(|clause| crate::utils::pep440::disjoint_release_bounds(&bound, clause))
+    })
+}
+
+/// uv checks the lock's declared constraints without checking that a restored
+/// registry version satisfies them. Keep the lock visibly stale if it doesn't.
+pub(crate) struct UvRestoreSpec<'a> {
+    version: &'a str,
+    /// Index of the hosted override removed after restoring the lock.
+    removing_override: Option<usize>,
+    pub(crate) warning: Option<String>,
+}
+
+impl<'a> UvRestoreSpec<'a> {
+    pub(crate) fn new(version: &'a str) -> Self {
+        Self {
+            version,
+            removing_override: None,
+            warning: None,
+        }
+    }
+
+    fn admits(
+        &mut self,
+        meta: &Metadata,
+        declared: Declared<'_>,
+        name: &str,
+        marker: Option<&str>,
+        clauses: &[String],
+    ) -> bool {
+        // Build constraints apply to isolated build environments, whose
+        // packages can use other versions than the installed application.
+        if matches!(declared, Declared::Manifest("build-constraints"))
+            || crate::utils::pep440::admits_version(clauses, self.version) != Some(false)
+            || marker.is_some_and(|m| excluded_marker(meta, m))
+        {
+            return true;
+        }
+        // uv keeps the declared range in the lock even when a user's
+        // override replaces it during resolution. Only a matching override
+        // in the live metadata can justify the version. An old lock entry
+        // alone cannot, and constraints still apply to the override.
+        if matches!(
+            declared,
+            Declared::Dist | Declared::Dev(_) | Declared::Manifest("requirements")
+        ) {
+            let canon = canonicalize_pypi_name(name);
+            let overrides = tool_uv(&meta.doc).and_then(|uv| uv.get("override-dependencies"));
+            // uv replaces the entire dependency, including its marker.
+            // A split override must admit this release on every active branch.
+            let mut matching = overrides
+                .and_then(Item::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != self.removing_override)
+                .filter_map(|(_, value)| value.as_str())
+                .filter(|spec| canonicalize_pypi_name(pep508_name(spec)) == canon)
+                .filter(|spec| {
+                    !spec
+                        .split_once(';')
+                        .is_some_and(|(_, m)| excluded_marker(meta, m))
+                })
+                .peekable();
+            if matching.peek().is_some()
+                && matching.all(|spec| {
+                    spec_clauses(spec).is_ok_and(|effective| {
+                        crate::utils::pep440::admits_version(&effective, self.version) == Some(true)
+                    })
+                })
+            {
+                return true;
+            }
+        }
+        let rel = &meta.rel;
+        let command = if rel.ends_with(".py") {
+            format!("uv lock --script {rel}")
+        } else {
+            "uv lock".to_string()
+        };
+        self.warning.get_or_insert_with(|| {
+            format!(
+                "{rel} now declares `{name}{}`, which excludes the restored `{name}=={}`. \
+             Run `{command}` to resolve the updated requirement before installing.",
+                clauses.join(","),
+                self.version
+            )
+        });
+        false
+    }
+}
+
 /// Which lock requirement array a vendored revert is restoring an entry
 /// of, for [`respell_lock_specifier`].
 #[derive(Clone, Copy, Debug)]
@@ -2406,6 +2624,7 @@ pub(crate) fn respell_lock_specifier(
     name: &str,
     recorded: Option<&str>,
     marker: Option<&str>,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<Option<Option<String>>, String> {
     let Ok(doc) = pyproject_text.parse::<DocumentMut>() else {
         return Ok(None);
@@ -2453,7 +2672,9 @@ pub(crate) fn respell_lock_specifier(
         c.sort();
         c
     };
-    if sorted(&clauses) == sorted(&recorded) {
+    if sorted(&clauses) == sorted(&recorded)
+        || !restore.admits(&meta, declared, name, marker, &clauses)
+    {
         return Ok(None);
     }
     match clauses.as_slice() {
@@ -2481,6 +2702,7 @@ pub(crate) fn declared_lock_specifier(
     array: LockRequirementArray<'_>,
     name: &str,
     marker: Option<&str>,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<Option<String>, String> {
     let doc = pyproject_text
         .parse::<DocumentMut>()
@@ -2498,6 +2720,9 @@ pub(crate) fn declared_lock_specifier(
     };
     match declared_clauses(&meta, declared, name, marker)? {
         None => Err(format!("pyproject.toml no longer declares {name}")),
+        Some(clauses) if !restore.admits(&meta, declared, name, marker, &clauses) => {
+            Ok(Some(format!("=={}", restore.version)))
+        }
         Some(clauses) => match clauses.as_slice() {
             [] => Ok(None),
             [one] => Ok(Some(one.clone())),
@@ -2558,8 +2783,10 @@ fn restore_requirement_array(
     meta: Option<&Metadata>,
     styles: &[SpecStyle],
     ctx: &Ctx<'_>,
-    transitive_override: bool,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<(), String> {
+    let rewrite_override =
+        matches!(declared, Declared::Manifest("overrides")) && restore.removing_override.is_some();
     let mut drop: Vec<usize> = Vec::new();
     for (i, value) in array.iter_mut().enumerate() {
         let Some(entry) = value.as_inline_table_mut() else {
@@ -2574,8 +2801,6 @@ fn restore_requirement_array(
             .and_then(Value::as_str)
             .and_then(|u| ctx.hosted_uuid(u))
             .is_some_and(|u| u == hit.uuid);
-        let rewrite_override =
-            matches!(declared, Declared::Manifest("overrides")) && transitive_override;
         // uv before 0.5.6 records the rewrite's override without folding in
         // its `[tool.uv.sources]` url: `{ name, specifier = "==<version>" }`.
         let bare_pin = entry.get("url").is_none()
@@ -2605,6 +2830,9 @@ fn restore_requirement_array(
             )
         })?;
         let specifier = match clauses.as_slice() {
+            _ if !restore.admits(meta, declared, &hit.name, marker, &clauses) => {
+                Some(format!("=={}", hit.version))
+            }
             [] => None,
             [one] => Some(one.clone()),
             _ => match styles {
@@ -2636,12 +2864,15 @@ fn restore_requirements(
     meta: Option<&Metadata>,
     styles: &[SpecStyle],
     ctx: &Ctx<'_>,
-) -> Result<(), String> {
-    // A transitive dependency's `overrides` entry is the rewrite's own when
-    // the metadata's `override-dependencies` holds the pin it adds, under
-    // its ownership comment; a user's own pin is restored like any other
-    // declaration.
-    let transitive_override = meta.is_some_and(|m| pushed_override(m, hit).is_some());
+) -> Result<Option<String>, String> {
+    // An orphaned override has no installed version to check. Restore its
+    // remaining declarations without inventing a release or a relock warning.
+    let mut restore = UvRestoreSpec::new(if hit.index == usize::MAX {
+        ""
+    } else {
+        &hit.version
+    });
+    restore.removing_override = meta.and_then(|m| pushed_override(m, hit));
     for package in doc
         .get_mut("package")
         .and_then(Item::as_array_of_tables_mut)
@@ -2658,7 +2889,7 @@ fn restore_requirements(
             .get_mut("requires-dist")
             .and_then(Item::as_array_mut)
         {
-            restore_requirement_array(array, Declared::Dist, hit, meta, styles, ctx, false)?;
+            restore_requirement_array(array, Declared::Dist, hit, meta, styles, ctx, &mut restore)?;
         }
         if let Some(groups) = metadata
             .get_mut("requires-dev")
@@ -2674,7 +2905,7 @@ fn restore_requirements(
                         meta,
                         styles,
                         ctx,
-                        false,
+                        &mut restore,
                     )?;
                 }
             }
@@ -2698,7 +2929,7 @@ fn restore_requirements(
                 meta,
                 styles,
                 ctx,
-                transitive_override,
+                &mut restore,
             )?;
             if key == "overrides" && array.is_empty() {
                 manifest.remove(key);
@@ -2709,7 +2940,7 @@ fn restore_requirements(
     if emptied_manifest {
         doc.remove("manifest");
     }
-    Ok(())
+    Ok(restore.warning)
 }
 
 // ── paired metadata ──────────────────────────────────────────────────────────
@@ -3211,6 +3442,21 @@ mod declaration_tests {
 
     /// Run the requirement unwind for six over `lock_text` with `pyproject`.
     fn unwind(pyproject: &str, lock_text: &str) -> Result<String, String> {
+        unwind_with_warning(pyproject, lock_text).map(|(lock, _)| lock)
+    }
+
+    fn unwind_with_warning(
+        pyproject: &str,
+        lock_text: &str,
+    ) -> Result<(String, Option<String>), String> {
+        unwind_at(pyproject, lock_text, 0)
+    }
+
+    fn unwind_at(
+        pyproject: &str,
+        lock_text: &str,
+        index: usize,
+    ) -> Result<(String, Option<String>), String> {
         let mut doc: DocumentMut = lock_text.parse().unwrap();
         let meta = Metadata {
             rel: "pyproject.toml".into(),
@@ -3219,7 +3465,7 @@ mod declaration_tests {
             doc: pyproject.parse().unwrap(),
         };
         let hit = Hit {
-            index: 0,
+            index,
             uuid: UUID.into(),
             name: "six".into(),
             version: "1.16.0".into(),
@@ -3230,12 +3476,353 @@ mod declaration_tests {
             origins: &[],
             bun_lockb: false,
         };
-        restore_requirements(&mut doc, &hit, Some(&meta), &[], &ctx)?;
-        Ok(doc.to_string())
+        let warning = restore_requirements(&mut doc, &hit, Some(&meta), &[], &ctx)?;
+        Ok((doc.to_string(), warning))
     }
 
     const HEAD: &str =
         "[project]\nname = \"uvp\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n";
+
+    #[test]
+    fn hosted_undo_marks_the_lock_stale_when_the_declaration_excludes_the_pin() {
+        let lock_text = lock(&[six(None)], &[]);
+        for constraint in ["==1.17.0", ">=1.17,<2", "~=1.17", "!=1.16.*"] {
+            let py = format!("{HEAD}dependencies = [\"six{constraint}\"]\n");
+            let out = unwind(&py, &lock_text).unwrap();
+            assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+        }
+    }
+
+    #[test]
+    fn hosted_undo_checks_only_applicable_python_marker_branches() {
+        // uv keeps the inactive branch in requires-dist, with the original
+        // specifier, even though the lock only resolves six 1.16.0.
+        for (requires, active, other, excluded) in [
+            (">=3.9", ">= '3.9'", "< '3.9'", true),
+            (">=3.9,<3.13", "< '3.13'", ">= '3.13'", true),
+            (">=3.9", "< '3.10'", ">= '3.10'", false),
+            (">=3.9", ">= '3.10'", "< '3.10'", false),
+        ] {
+            let py = format!(
+                "{}dependencies = [\"six==1.16.0; python_version {active}\", \"six>=1.17; python_version {other}\"]\n",
+                HEAD.replace(">=3.9", requires)
+            );
+            let active = format!("python_full_version {active}");
+            let other = format!("python_full_version {other}");
+            let text =
+                lock(&[six(Some(&active)), six(Some(&other))], &[]).replace(">=3.9", requires);
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert_eq!(warning.is_none(), excluded, "{py}\n{out}");
+            assert!(out.contains(&spec("==1.16.0", Some(&active))), "{out}");
+            let expected = if excluded { ">=1.17" } else { "==1.16.0" };
+            assert!(out.contains(&spec(expected, Some(&other))), "{out}");
+        }
+    }
+
+    #[test]
+    fn hosted_undo_respects_the_union_of_uv_environments() {
+        let linux = "sys_platform == 'linux'";
+        let windows = "sys_platform == 'win32'";
+        let hosted = lock(&[six(Some(linux)), six(Some(windows))], &[]);
+        for (environments, excluded) in [
+            (r#"["sys_platform == 'linux'"]"#, true),
+            (r#""sys_platform != 'win32'""#, true),
+            (
+                r#"["sys_platform == 'linux' and platform_machine == 'arm64'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux' or sys_platform == 'darwin'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "sys_platform == 'darwin'"]"#,
+                true,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "sys_platform == 'win32'"]"#,
+                false,
+            ),
+            (
+                r#"["sys_platform == 'linux'", "platform_machine == 'arm64'"]"#,
+                false,
+            ),
+            (
+                r#"["sys_platform == 'linux' or sys_platform == 'win32'"]"#,
+                false,
+            ),
+            (r#"["sys_platform != 'darwin'"]"#, false),
+            (r#"["platform_system == 'Linux'"]"#, false),
+            (r#"["sys_platform in 'linux,darwin'"]"#, false),
+            (r#"["sys_platform == 'linux'", 1]"#, false),
+            ("[]", false),
+        ] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six==1.16.0; {linux}\", \"six>=1.17; {windows}\"]\n\n\
+                 [tool.uv]\nenvironments = {environments}\n"
+            );
+            let (out, warning) = unwind_with_warning(&py, &hosted).unwrap();
+            assert_eq!(warning.is_none(), excluded, "{py}\n{out}");
+            assert!(out.contains(&spec("==1.16.0", Some(linux))), "{out}");
+            let expected = if excluded { ">=1.17" } else { "==1.16.0" };
+            assert!(out.contains(&spec(expected, Some(windows))), "{out}");
+        }
+    }
+
+    #[test]
+    fn rollback_preserves_excluded_minor_versions_in_uv_metadata() {
+        // uv normalizes python_version equality to a wildcard on the full version.
+        for (required, declared, marker) in [
+            (
+                ">=3.9",
+                "python_version == '3.8'",
+                "python_full_version == '3.8.*'",
+            ),
+            (
+                "==3.9.*",
+                "python_version != '3.9'",
+                "python_full_version != '3.9.*'",
+            ),
+            (
+                "~=3.9",
+                "python_full_version >= '4'",
+                "python_full_version >= '4'",
+            ),
+        ] {
+            let py = format!(
+                "{}dependencies = [\"six>=1.17; {declared}\"]\n",
+                HEAD.replace(">=3.9", required)
+            );
+            let text = lock(&[six(Some(marker))], &[]).replace(">=3.9", required);
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert!(warning.is_none(), "{py}\n{out}");
+            assert!(out.contains(&spec(">=1.17", Some(marker))), "{out}");
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_uncertain_marker_branches_in_the_check() {
+        for marker in [
+            "python_full_version < '3.9' or sys_platform == 'linux'",
+            "python_full_version <= '3.9'",
+            "sys_platform == 'linux'",
+            "python_version <= '3.18446744073709551615'",
+        ] {
+            let py = format!("{HEAD}dependencies = [\"six>=1.17; {marker}\"]\n");
+            let (_, warning) = unwind_with_warning(&py, &lock(&[six(Some(marker))], &[])).unwrap();
+            assert!(warning.is_some(), "{marker}");
+        }
+    }
+
+    #[test]
+    fn inactive_override_does_not_invalidate_a_compatible_active_override() {
+        for (active, other, environments) in [
+            (
+                "python_full_version >= '3.9'",
+                "python_full_version < '3.9'",
+                "",
+            ),
+            (
+                "sys_platform == 'linux'",
+                "sys_platform != 'linux'",
+                "environments = [\"sys_platform == 'linux'\"]\n",
+            ),
+        ] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n{environments}\
+                 override-dependencies = [\"six==1.16.0; {active}\", \"six>=1.18; {other}\"]\n"
+            );
+            let text = format!(
+                "{}\n[manifest]\noverrides = [{}, {}]\n",
+                lock(&[six(None)], &[]),
+                six(Some(active)),
+                six(Some(other))
+            );
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert_eq!(warning, None);
+            assert!(out.contains(&spec(">=1.17", None)), "{out}");
+            assert!(out.contains(&spec(">=1.18", Some(other))), "{out}");
+        }
+    }
+
+    #[test]
+    fn user_override_can_resolve_outside_the_dependency_range() {
+        let py = format!("{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\noverride-dependencies = [\"Six==1.16.0\"]\n");
+        let text = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None)
+        );
+        let out = unwind(&py, &text).unwrap();
+        assert!(
+            out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("overrides = [{}]", spec("==1.16.0", None))),
+            "{out}"
+        );
+        let mut restore = UvRestoreSpec::new("1.16.0");
+        let specifier = respell_lock_specifier(
+            &py,
+            "pyproject.toml",
+            LockRequirementArray::RequiresDist,
+            "six",
+            Some(">=1.15"),
+            None,
+            &mut restore,
+        )
+        .unwrap();
+        assert_eq!(specifier, Some(Some(">=1.17".into())));
+        assert!(restore.warning.is_none());
+        let other = py.replace("Six==1.16.0", "idna==1.16.0");
+        assert!(unwind(&other, &lock(&[six(None)], &[]))
+            .unwrap()
+            .contains(&spec("==1.16.0", None)));
+    }
+
+    #[test]
+    fn unknown_pin_does_not_generate_an_empty_exact_specifier() {
+        let py = format!("{HEAD}dependencies = [\"six>=1.17\"]\n");
+        let mut restore = UvRestoreSpec::new("");
+        let specifier = declared_lock_specifier(
+            &py,
+            LockRequirementArray::RequiresDist,
+            "six",
+            None,
+            &mut restore,
+        )
+        .unwrap();
+        assert_eq!(specifier.as_deref(), Some(">=1.17"));
+        assert!(restore.warning.is_none());
+    }
+
+    #[test]
+    fn undo_keeps_build_constraints_independent_of_the_runtime_release() {
+        let py = format!(
+            "{HEAD}dependencies = [\"six==1.16.0\"]\n[tool.uv]\n\
+             build-constraint-dependencies = [\"six>=1.17\"]\n"
+        );
+        let lock = format!(
+            "{}\n[manifest]\nbuild-constraints = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        let (out, warning) = unwind_with_warning(&py, &lock).unwrap();
+        assert_eq!(warning, None);
+        assert!(
+            out.contains(&format!("build-constraints = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn undo_checks_the_override_that_survives_after_promotion() {
+        let py = format!(
+            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+             override-dependencies = [\n    \"idna==3.7\",\n    {}\n    \"six==1.16.0\",\n]\n",
+            crate::utils::python_script::HOSTED_OVERRIDE_MARK
+        );
+        let text = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+        // The ownership check only removes transitive pins. Once the
+        // dependency is direct, even a marked override stays in effect.
+        assert_eq!(warning, None);
+        assert!(
+            out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("overrides = [{}]", spec("==1.16.0", None))),
+            "{out}"
+        );
+
+        // A transitive override is removed. Its former version must
+        // still satisfy the remaining constraint if the package is locked.
+        let py = py.replace("dependencies = [\"six>=1.17\"]", "dependencies = []")
+            + "constraint-dependencies = [\"six>=1.17\"]\n";
+        let text = format!(
+            "[manifest]\noverrides = [{}]\nconstraints = [{}]\n",
+            six(None),
+            six(None)
+        );
+        let locked = format!("[[package]]\nname = \"six\"\nversion = \"1.16.0\"\n\n{text}");
+        let (out, warning) = unwind_with_warning(&py, &locked).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+        assert!(!out.contains("overrides"), "{out}");
+        assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+
+        // When no release remains in the lock, only the manifest's
+        // constraint needs to be respelled.
+        let (out, warning) = unwind_at(&py, &text, usize::MAX).unwrap();
+        assert_eq!(warning, None);
+        assert!(!out.contains("overrides"), "{out}");
+        assert!(out.contains(&spec(">=1.17", None)), "{out}");
+    }
+
+    #[test]
+    fn undo_preserves_a_range_superseded_by_a_user_override() {
+        // uv records the original declaration in requires-dist even when
+        // a user's override chooses an otherwise excluded release.
+        let lock = format!(
+            "{}\n[manifest]\noverrides = [{}]\n",
+            lock(&[six(None)], &[]),
+            six(None),
+        );
+        for pin in ["==1.16.0", "<1.17"] {
+            let py = format!(
+                "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+                 override-dependencies = [\"Six{pin}\"]\n"
+            );
+            let (out, warning) = unwind_with_warning(&py, &lock).unwrap();
+            assert_eq!(warning, None);
+            assert!(
+                out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+                "{out}"
+            );
+            assert!(
+                out.contains(&format!("overrides = [{}]", spec(pin, None))),
+                "{out}"
+            );
+
+            // The override replaces the dependency but uv still enforces
+            // a conflicting constraint against the chosen version.
+            let py = format!("{py}constraint-dependencies = [\"six>=1.18\"]\n");
+            let constrained = format!("{lock}constraints = [{}]\n", six(None));
+            let (_, warning) = unwind_with_warning(&py, &constrained).unwrap();
+            assert!(warning.unwrap().contains("six>=1.18"));
+        }
+
+        // uv replaces the dependency's marker with the override's.
+        let marker = "sys_platform == 'linux'";
+        let py = format!(
+            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+             override-dependencies = [\"six==1.16.0 ; {marker}\"]\n"
+        );
+        let marked = lock.replace(
+            &format!("overrides = [{}]", six(None)),
+            &format!("overrides = [{}]", six(Some(marker))),
+        );
+        let (out, warning) = unwind_with_warning(&py, &marked).unwrap();
+        assert!(out.contains(&spec(">=1.17", None)), "{out}");
+        assert_eq!(warning, None);
+        let changed = py.replace("==1.16.0", "==1.17.0");
+        let (_, warning) = unwind_with_warning(&changed, &marked).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+
+        // An old manifest pin cannot stand in for a removed override.
+        let bare = lock.replace(
+            &format!("overrides = [{}]", six(None)),
+            &format!("overrides = [{}]", spec("==1.16.0", None)),
+        );
+        let no_override = format!("{HEAD}dependencies = [\"six>=1.17\"]\n");
+        let (_, warning) = unwind_with_warning(&no_override, &bare).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+    }
 
     /// #411: the lock's `[manifest] overrides` record of a user's own
     /// `override-dependencies` pin gets its specifier back instead of being

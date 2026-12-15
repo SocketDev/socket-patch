@@ -466,3 +466,4 @@ async fn rollback_leaves_another_platforms_unwritten_record_alone() {
     );
     assert!(!gem_dir.join(SO_PATH).exists());
 }
+

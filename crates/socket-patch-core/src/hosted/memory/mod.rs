@@ -75,8 +75,8 @@ use crate::policy::{
     PolicySource, Root, RootFile, SelectionPolicy, PATCHES_DISABLED, POLICY_FILE_NAMES,
 };
 use crate::rollout::stage::{
-    classify_with, lookup_incomplete, mark_pinned, offers_from_results, Offers, RecordedIndex, Row,
-    Stage, ROLLOUT_DEFERRED,
+    classify_with, group_by_purl, lookup_incomplete, mark_pinned, offers_from_results,
+    split_by_tier, Offers, RecordedIndex, Row, Stage, ROLLOUT_DEFERRED,
 };
 use crate::utils::purl_key::PurlKey;
 use discover::Provider;
@@ -263,6 +263,19 @@ fn project_for(
         )
         .collect();
     project.set_ancestor_yarnrcs(ancestor_yarnrcs);
+    // uv applies the settings file above a project that has none of its
+    // own. Selection includes them for Python locks and requirements.
+    let mut up = String::new();
+    let mut ancestor_uv_files = Vec::new();
+    for dir in roots::strict_ancestors(root) {
+        up.push_str("../");
+        for name in roots::UV_SETTINGS_NAMES {
+            if let Some(file) = files.get(&roots::join_root(dir, name)) {
+                ancestor_uv_files.push((format!("{up}{name}"), file.entry.clone()));
+            }
+        }
+    }
+    project.set_ancestor_uv_files(ancestor_uv_files);
     (project, unreadable)
 }
 
@@ -1122,6 +1135,8 @@ async fn engine(
     }
     phases.mark("references");
 
+    // Read once for the run: every project looks its own candidates up.
+    let stated = crate::hosted::engine::ReferenceMetadata::of(&references);
     let mut planned: Vec<(usize, Planned)> = Vec::new();
     for (index, state) in states.iter_mut().enumerate() {
         if state.error.is_some() {
@@ -1132,7 +1147,7 @@ async fn engine(
             continue;
         };
         let unreadable = std::mem::take(&mut state.unreadable);
-        match stages::plan(project, unreadable, &state.selected, &references).await {
+        match stages::plan(project, unreadable, &state.selected, &references, &stated).await {
             Ok(plan) => planned.push((index, plan)),
             Err(refusal) => state.error = Some(ProjectError::from(refusal)),
         }
@@ -1485,9 +1500,9 @@ fn policy_error_output(
 }
 
 /// The tier filter, the severity floor and the per-package ranking (the
-/// disk `ScanPolicy::select` without a recorded view, which the in-memory
-/// engine does not read yet). With `patches.enabled: false` nothing is
-/// selected and every candidate is reported `policy_disabled`.
+/// disk `ScanPolicy::select_listed` without a recorded view, which the
+/// in-memory engine does not read yet). With `patches.enabled: false`
+/// nothing is selected and every candidate is reported `policy_disabled`.
 fn select_with_policy(
     policy: &SelectionPolicy,
     results: Vec<PatchSearchResult>,
@@ -1496,10 +1511,7 @@ fn select_with_policy(
     filtered: &mut Vec<FilteredEntry>,
     skipped: &mut Vec<SkippedPatch>,
 ) -> Offers {
-    let accessible: Vec<PatchSearchResult> = results
-        .into_iter()
-        .filter(|p| can_access_paid || p.tier == "free")
-        .collect();
+    let (accessible, not_downloadable) = split_by_tier(results, can_access_paid);
     let (admitted, dropped) = if policy.enabled() {
         policy.floor_filter(accessible)
     } else {
@@ -1511,7 +1523,8 @@ fn select_with_policy(
                 .collect(),
         )
     };
-    let offers = offers_from_results(&admitted, true);
+    let mut offers = offers_from_results(&admitted, true);
+    offers.not_downloadable = group_by_purl(not_downloadable);
     let chosen: BTreeSet<&str> = offers.selected.keys().map(String::as_str).collect();
     let mut by_purl: BTreeMap<String, Vec<(PatchSearchResult, FilterReason)>> = BTreeMap::new();
     for (patch, reason) in dropped {

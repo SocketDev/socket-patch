@@ -1,12 +1,14 @@
 use clap::Args;
-use socket_patch_core::api::blob_fetcher::{fetch_blobs_by_hash, format_fetch_result};
+use socket_patch_core::api::blob_fetcher::{
+    fetch_blobs_by_hash, format_fetch_result, get_missing_before_blobs,
+};
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::cleanup_blobs::ArtifactReferences;
-use socket_patch_core::manifest::operations::{
-    get_before_hash_blobs, manifest_exists, read_manifest, write_manifest,
-};
+use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{other_platform_records_written, select_installed_variants};
+use socket_patch_core::patch::apply::{
+    other_platform_records_written, select_installed_variants, VariantSelector,
+};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::rollback::{
     cannot_rollback_error, rollback_package_patch, verify_file_rollback, RollbackResult,
@@ -19,6 +21,7 @@ use socket_patch_core::utils::purl::strip_purl_qualifiers;
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::utils::target::{is_path_shaped, Target, TargetKind};
 use socket_patch_core::vendor::{purl_keys_cover, RevertOpts, VendorState};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -26,6 +29,8 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
 use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::manifest_subset;
+use crate::commands::superseded_record::superseded_by_hosted;
 use crate::commands::vendored_backend::{
     KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
 };
@@ -742,11 +747,6 @@ fn is_name_shaped_path(token: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-struct PatchToRollback {
-    purl: String,
-    patch: PatchRecord,
-}
-
 /// Everything one rollback pass learned.
 ///
 /// `success` means "no attempted rollback failed" — per-package semantics
@@ -828,20 +828,14 @@ pub(crate) enum InnerSelection<'a> {
 /// roll back by dropping a project-local redirect and read no blobs, so a
 /// missing before-blob must not block (or trigger a needless download for)
 /// an offline redirect rollback.
-fn before_blob_gate_manifest(
-    scoped: &PatchManifest,
+fn before_blob_gate_manifest<'a>(
+    scoped: &'a PatchManifest,
     attempted: &HashSet<&str>,
     common: &GlobalArgs,
-) -> PatchManifest {
-    PatchManifest {
-        patches: scoped
-            .patches
-            .iter()
-            .filter(|(purl, _)| attempted.contains(purl.as_str()) && !is_local_go(purl, common))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        setup: None,
-    }
+) -> Cow<'a, PatchManifest> {
+    manifest_subset(scoped, |purl, _| {
+        attempted.contains(purl) && !is_local_go(purl, common)
+    })
 }
 
 /// Roll back a local-go redirect (drop the `go.mod` `replace` directive + the
@@ -895,31 +889,13 @@ async fn try_rollback_local_go(
     Some(result)
 }
 
-fn find_patches_to_rollback(
-    manifest: &PatchManifest,
-    target: Option<&Target>,
-) -> Vec<PatchToRollback> {
+fn find_patches_to_rollback(manifest: &PatchManifest, target: Option<&Target>) -> Vec<String> {
     manifest
         .patches
         .iter()
         .filter(|(purl, patch)| target.is_none_or(|t| t.matches_patch(purl, &patch.uuid)))
-        .map(|(purl, patch)| PatchToRollback {
-            purl: purl.clone(),
-            patch: patch.clone(),
-        })
+        .map(|(purl, _)| purl.clone())
         .collect()
-}
-
-async fn get_missing_before_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
-    let before_blobs = get_before_hash_blobs(manifest);
-    let mut missing = HashSet::new();
-    for hash in before_blobs {
-        let blob_path = blobs_path.join(&hash);
-        if tokio::fs::metadata(&blob_path).await.is_err() {
-            missing.insert(hash);
-        }
-    }
-    missing
 }
 
 fn verify_rollback_status_str(status: &VerifyRollbackStatus) -> &'static str {
@@ -1326,7 +1302,7 @@ async fn run_vendored_leg(
                 key,
                 "lockfile wiring drifted; vendored state left untouched".to_string(),
             )),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => out.kept.push((
+            VendorRevertStep::Kept(cause) => out.kept.push((
                 key,
                 format!(
                     "{}; vendored state kept — {}",
@@ -2312,7 +2288,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                         && (!ledgers.matching(t).is_empty()
                             || redirect_records
                                 .iter()
-                                .any(|(purl, uuid)| t.matches_patch(purl, uuid)))
+                                .any(|(purl, uuid)| t.matches_hosted_pin(purl, uuid)))
                 });
             match named {
                 Some(t) => identifiers.push(t),
@@ -3393,20 +3369,17 @@ pub(crate) async fn rollback_patches_inner(
 ) -> Result<RollbackOutcome, String> {
     let mut blobs_path = socket_dir.join("blobs");
 
-    let patches_to_rollback = match &selection {
+    let selected = match &selection {
         InnerSelection::Identifier(identifier) => find_patches_to_rollback(manifest, *identifier),
         InnerSelection::Scope { purls, .. } => manifest
             .patches
-            .iter()
-            .filter(|(purl, _)| purls.contains(*purl))
-            .map(|(purl, patch)| PatchToRollback {
-                purl: purl.clone(),
-                patch: patch.clone(),
-            })
+            .keys()
+            .filter(|purl| purls.contains(*purl))
+            .cloned()
             .collect(),
     };
 
-    if patches_to_rollback.is_empty() {
+    if selected.is_empty() {
         match &selection {
             InnerSelection::Identifier(Some(identifier)) => {
                 return Err(format!("No patch found matching identifier: {identifier}"));
@@ -3443,10 +3416,9 @@ pub(crate) async fn rollback_patches_inner(
     // `vendor --revert` undoes it wholesale. Matching mirrors apply's
     // ledger-key / base-purl / qualifier-stripped triple; the caller
     // degrades unreadable state to "nothing vendored".
-    let is_vendored = |p: &str| purl_keys_cover(vendored_keys, p);
-    let (vendored_targets, mut patches_to_rollback): (Vec<_>, Vec<_>) = patches_to_rollback
+    let (vendored_purls, mut rollback_purls): (Vec<_>, Vec<_>) = selected
         .into_iter()
-        .partition(|p| is_vendored(&p.purl));
+        .partition(|purl| purl_keys_cover(vendored_keys, purl));
     // Except a vendored Cargo crate whose shared registry-cache copy still
     // carries an earlier agent-mode patch (#336): vendoring never touched
     // that copy, and the manifest record about to be dropped holds the only
@@ -3457,7 +3429,6 @@ pub(crate) async fn rollback_patches_inner(
     // dir (`cargo vendor`) hides the registry cache from the crawl, so its
     // copies are looked up there too: the record is dropped after this run,
     // and an unrestored copy would be orphaned with no before-blobs.
-    let vendored_purls: Vec<String> = vendored_targets.iter().map(|p| p.purl.clone()).collect();
     let cache_patched = crate::ecosystem_dispatch::cargo_copies_still_patched(
         manifest,
         &vendored_purls,
@@ -3466,13 +3437,12 @@ pub(crate) async fn rollback_patches_inner(
         true,
     )
     .await;
-    let (cache_targets, vendored_targets): (Vec<_>, Vec<_>) = vendored_targets
+    let (cache_targets, mut vendored_skipped): (Vec<_>, Vec<_>) = vendored_purls
         .into_iter()
-        .partition(|p| cache_patched.contains(&p.purl));
-    patches_to_rollback.extend(cache_targets);
-    let mut vendored_skipped: Vec<String> = vendored_targets.into_iter().map(|p| p.purl).collect();
+        .partition(|purl| cache_patched.contains(purl));
+    rollback_purls.extend(cache_targets);
     vendored_skipped.sort();
-    if patches_to_rollback.is_empty() {
+    if rollback_purls.is_empty() {
         // Everything targeted is vendor-owned: a benign skip, not an error
         // (and not `not_found` — the identifier did match).
         return Ok(RollbackOutcome {
@@ -3502,33 +3472,11 @@ pub(crate) async fn rollback_patches_inner(
         }
     }
 
-    // Create filtered manifest (a synthetic rollback-target subset, never
-    // written to disk, so it carries no persisted setup state).
-    let filtered_manifest = PatchManifest {
-        patches: patches_to_rollback
-            .iter()
-            .map(|p| (p.purl.clone(), p.patch.clone()))
-            .collect(),
-        setup: None,
-    };
-
-    // Partition PURLs by ecosystem up front. The before-blob gate and the
-    // download below must only consider patches this run can actually roll
-    // back — the `--ecosystems` filter. An out-of-scope patch with an
-    // absent before-blob must not abort (or trigger fetches for) a run that
-    // will never restore it, so `scoped_manifest` below narrows the
-    // reference set to the in-scope purls (apply narrows its manifest the
-    // same way, in place, in `apply_patches_inner`).
-    let rollback_purls: Vec<String> = patches_to_rollback.iter().map(|p| p.purl.clone()).collect();
+    // Discovery, variant selection and restore all use these same keys.
+    // An out-of-scope record must never trigger a download or abort.
     let partitioned = partition_purls(&rollback_purls, common.ecosystems.as_deref());
-    let in_scope: HashSet<String> = partitioned
-        .values()
-        .flat_map(|purls| purls.iter().cloned())
-        .collect();
-    let mut scoped_manifest = filtered_manifest.clone();
-    scoped_manifest
-        .patches
-        .retain(|purl, _| in_scope.contains(purl));
+    let in_scope: HashSet<_> = partitioned.values().flatten().map(String::as_str).collect();
+    let filtered_manifest = manifest_subset(manifest, |purl, _| in_scope.contains(purl));
 
     let crawler_options = common.crawler_options();
 
@@ -3549,7 +3497,7 @@ pub(crate) async fn rollback_patches_inner(
     crate::ecosystem_dispatch::boxed(|| {
         drop_untouched_unloaded_gem_copies(
             &mut all_packages_multi,
-            &scoped_manifest,
+            &filtered_manifest,
             &crawler_options,
             &blobs_dir,
         )
@@ -3559,7 +3507,7 @@ pub(crate) async fn rollback_patches_inner(
     // (#336), including those a `cargo vendor` dir hides from the crawl.
     let cache_purls: Vec<String> = cache_patched
         .into_iter()
-        .filter(|p| in_scope.contains(p))
+        .filter(|p| in_scope.contains(p.as_str()))
         .collect();
     if !cache_purls.is_empty() {
         let shadowed =
@@ -3597,9 +3545,9 @@ pub(crate) async fn rollback_patches_inner(
     // fallback the redirect silently survived the rollback: `rollback`
     // reported success while the build kept linking the patched copy, and
     // `remove` (which delegates here) then deleted the manifest record,
-    // leaving an active patch nothing tracks. Scoped to `scoped_manifest` so
+    // leaving an active patch nothing tracks. Scoped to `filtered_manifest` so
     // `--ecosystems` still applies.
-    let undiscovered_redirects: Vec<String> = scoped_manifest
+    let undiscovered_redirects: Vec<String> = filtered_manifest
         .patches
         .keys()
         .filter(|purl| is_local_go(purl, common) && !all_packages.contains_key(*purl))
@@ -3685,6 +3633,7 @@ pub(crate) async fn rollback_patches_inner(
     // package must not leave half its variant group in the manifest
     // (remove's identifier flow drops the whole group the same way).
     let mut narrowed_out: Vec<String> = Vec::new();
+    let mut selector = VariantSelector::default();
     for (_base, entries) in groups {
         if entries.len() == 1 {
             rollback_targets.extend(
@@ -3720,7 +3669,7 @@ pub(crate) async fn rollback_patches_inner(
         let mut chosen: Vec<(&PathBuf, Vec<&str>)> = Vec::new();
         let mut unmatched: Vec<&PathBuf> = Vec::new();
         for path in &paths {
-            let mut matched = select_installed_variants(path, &candidates).await;
+            let mut matched = selector.select(path, &candidates).await;
             if matched.is_empty() {
                 unmatched.push(path);
             } else {
@@ -3768,6 +3717,7 @@ pub(crate) async fn rollback_patches_inner(
                 .map(|(purl, path)| CopyTarget::plain(purl, path)),
         );
     }
+    drop(selector);
     let (maven_targets, maven_narrowed) =
         maven_rollback_targets(&maven_groups, &filtered_manifest).await;
     rollback_targets.extend(maven_targets);
@@ -3791,20 +3741,22 @@ pub(crate) async fn rollback_patches_inner(
     //     reads no blobs, so a missing before-blob must not block an
     //     offline redirect rollback.
     let attempted_purls: HashSet<&str> = rollback_targets.iter().map(|t| t.purl.as_str()).collect();
-    let gate_manifest = before_blob_gate_manifest(&scoped_manifest, &attempted_purls, common);
+    let gate_manifest = before_blob_gate_manifest(&filtered_manifest, &attempted_purls, common);
 
     // Apply's `unmatched` twin: in-scope manifest entries the crawler found
     // no installed package for. Undiscovered local redirects are NOT
     // not-installed — their rollback runs from the manifest alone (the
     // fallback loop below). Sorted so every consumer sees a deterministic
     // order across the manifest HashMap's iteration order.
-    let mut not_installed: Vec<String> = scoped_manifest
+    let mut not_installed: Vec<String> = filtered_manifest
         .patches
         .keys()
         .filter(|purl| !all_packages.contains_key(*purl) && !undiscovered_redirects.contains(*purl))
         .cloned()
         .collect();
     not_installed.sort();
+
+    use socket_patch_core::patch::apply::is_valid_blob_hash;
 
     // `--dry-run`: verification needs real blob content for an accurate
     // preview, but the preview must not leave new files in the committable
@@ -3824,10 +3776,24 @@ pub(crate) async fn rollback_patches_inner(
             .tempdir_in(socket_dir)
             .map_err(|e| e.to_string())?;
         let staged_path = stage.path().to_path_buf();
-        for patch in gate_manifest.patches.values() {
+        // With the records the run attempts, the other records of an
+        // attempted gem version: a precompiled copy patched through the
+        // ruby gem's record has that record undone first, which can read
+        // one of its before blobs (#2512).
+        let beside = filtered_manifest.patches.iter().filter(|(key, _)| {
+            Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+                && attempted_purls.iter().any(|attempted| {
+                    attempted != &key.as_str()
+                        && strip_purl_qualifiers(attempted) == strip_purl_qualifiers(key)
+                })
+        });
+        let beside = beside.map(|(_, patch)| patch);
+        for patch in gate_manifest.patches.values().chain(beside) {
             for info in patch.files.values() {
-                if info.before_hash.is_empty() {
-                    continue; // created-by-patch marker: no blob to read
+                // Neither a created-file sentinel nor an invalid hash
+                // names a blob. The gate below reports needed bad hashes.
+                if !is_valid_blob_hash(&info.before_hash) {
+                    continue;
                 }
                 let src = blobs_path.join(&info.before_hash);
                 let dst = staged_path.join(&info.before_hash);
@@ -3845,6 +3811,63 @@ pub(crate) async fn rollback_patches_inner(
         None
     };
 
+    // A narrowed-out source record can still have files to restore on
+    // a selected platform copy. Probe only the files its undo would read.
+    // Feed those files to the ordinary offline gate and download planner.
+    let mut gate_manifest = std::borrow::Cow::<PatchManifest>::Borrowed(&gate_manifest);
+    for target in &rollback_targets {
+        use socket_patch_core::patch::gem_ext::{RubyRecord, UndoFor};
+        let key = &target.purl;
+        if Ecosystem::from_purl(key) != Some(Ecosystem::Gem) {
+            continue;
+        }
+        let base = strip_purl_qualifiers(key);
+        // Attribute the build against the same manifest as the rollback
+        // below. Only then check whether that record was selected.
+        let records = manifest
+            .patches
+            .iter()
+            .filter(|(other, _)| strip_purl_qualifiers(other) == base)
+            .map(|(other, record)| (other.as_str(), &record.files));
+        if let Some(ruby) = RubyRecord::for_graft(&target.dir, key, records)
+            .await
+            .filter(|ruby| filtered_manifest.patches.contains_key(ruby.key))
+        {
+            let missing = ruby
+                .missing_before_blobs(
+                    &target.dir,
+                    key,
+                    &filtered_manifest.patches[key].files,
+                    &blobs_path,
+                    UndoFor::Rollback,
+                )
+                .await;
+            if !missing.is_empty() {
+                let source = &filtered_manifest.patches[ruby.key];
+                let gated = gate_manifest
+                    .to_mut()
+                    .patches
+                    .entry(ruby.key.to_owned())
+                    .or_insert_with(|| {
+                        let mut record = source.clone();
+                        record.files.clear();
+                        record
+                    });
+                gated.files.extend(
+                    source
+                        .files
+                        .iter()
+                        .filter(|(_, info)| missing.contains(&info.before_hash))
+                        .map(|(file, info)| (file.clone(), info.clone())),
+                );
+                let paths = all_packages_multi.entry(ruby.key.to_owned()).or_default();
+                if !paths.contains(&target.dir) {
+                    paths.push(target.dir.clone());
+                }
+            }
+        }
+    }
+
     // Of the absent blobs, keep only those an installed file would actually
     // READ: the engine restores from a before-blob only when the on-disk
     // file exists and is not already at its original bytes —
@@ -3856,76 +3879,108 @@ pub(crate) async fn rollback_patches_inner(
     // (already_original / not_found / hash_mismatch).
     let absent_blobs = get_missing_before_blobs(&gate_manifest, &blobs_path).await;
     let mut missing_blobs: HashSet<String> = HashSet::new();
-    let mut blob_gated_purls: HashSet<String> = HashSet::new();
+    let mut blob_gated_purls = HashSet::new();
     if !absent_blobs.is_empty() {
+        let mut require = |purl, info: &PatchFileInfo| {
+            missing_blobs.insert(info.before_hash.clone());
+            blob_gated_purls.insert(purl);
+        };
+        let mut unresolved = HashMap::new();
         for (purl, patch) in &gate_manifest.patches {
-            // EVERY physical copy is probed: the rollback loop restores each
-            // copy, and copies drift independently — an already-original (or
-            // locally-drifted) root copy says nothing about a still-patched
-            // nested duplicate, whose restore still needs the blob. Probing
-            // only a representative copy skipped the download and wedged the
-            // online rollback with a mid-run `MissingBlob` failure.
-            let mut pkg_paths = all_packages_multi
-                .get(purl)
-                .expect("gate manifest holds only attempted targets, which the crawler discovered")
-                .clone();
+            let mut files = patch
+                .files
+                .iter()
+                .filter(|(_, info)| absent_blobs.contains(&info.before_hash))
+                .peekable();
+            if files.peek().is_none() {
+                continue;
+            }
             // Maven copies are probed where they are restored: the hash
             // dirs (and `~/.m2` dirs) of the expanded targets.
-            if purl.starts_with("pkg:maven/") {
-                pkg_paths = rollback_targets
+            let maven_paths;
+            let pkg_paths = if purl.starts_with("pkg:maven/") {
+                maven_paths = rollback_targets
                     .iter()
                     .filter(|t| t.purl == *purl && t.jar_leaf.is_none())
                     .map(|t| t.dir.clone())
                     .collect();
-            }
-            // The engine also restores every pnpm/vlt store peer variant of
-            // an npm copy, so each of those is a copy that may need a blob.
-            if purl.starts_with("pkg:npm/") {
-                let found = pkg_paths.clone();
-                for path in &found {
-                    for copy in
-                        socket_patch_core::crawlers::npm_crawler::find_store_peer_variant_copies(
-                            common.read_scope(),
-                            path,
-                        )
-                        .await
-                    {
-                        if !pkg_paths.contains(&copy) {
-                            pkg_paths.push(copy);
-                        }
-                    }
-                }
-            }
-            for (file, info) in &patch.files {
-                if info.before_hash.is_empty() || !absent_blobs.contains(&info.before_hash) {
-                    continue;
-                }
-                for pkg_path in &pkg_paths {
-                    let file = maven_target_key(purl, pkg_path, file);
-                    let v = verify_file_rollback(pkg_path, &file, info, &blobs_path).await;
-                    if v.status == VerifyRollbackStatus::MissingBlob {
-                        missing_blobs.insert(info.before_hash.clone());
-                        blob_gated_purls.insert(purl.clone());
-                        break; // the fetch is per-hash; one needy copy queues it
-                    }
+                &maven_paths
+            } else {
+                &all_packages_multi[purl]
+            };
+            // One patched copy proves a fetch is needed for this file.
+            // A negative answer needs every copy, including store peers
+            // that may have drifted independently of their importer.
+            for (file, info) in files {
+                if copy_needs_blob(purl, pkg_paths, file, info, &blobs_path).await {
+                    require(purl.as_str(), info);
+                } else if purl.starts_with("pkg:npm/") {
+                    unresolved
+                        .entry(purl.as_str())
+                        .or_insert_with(Vec::new)
+                        .push((file, info));
                 }
             }
         }
+
+        let primaries = unresolved
+            .keys()
+            .map(|&purl| {
+                all_packages_multi
+                    .remove_entry(purl)
+                    .expect("only discovered npm copies need peer probes")
+            })
+            .collect();
+        let peers = socket_patch_core::crawlers::npm_crawler::rollback_store_peers(
+            common.read_scope(),
+            primaries,
+        )
+        .await;
+        for (purl, files) in unresolved {
+            let paths = &peers[purl];
+            for (file, info) in files {
+                if copy_needs_blob(purl, paths, file, info, &blobs_path).await {
+                    require(purl, info);
+                }
+            }
+        }
+    }
+    // A malformed name cannot be fetched, even online. Only report the
+    // packages that need these specific blobs and stop before downloading.
+    if missing_blobs.iter().any(|hash| !is_valid_blob_hash(hash)) {
+        if !common.json {
+            eprintln!(
+                "Error: invalid beforeHash. Restore the patch manifest before retrying rollback."
+            );
+        }
+        missing_blobs.retain(|hash| !is_valid_blob_hash(hash));
+        let mut results = missing_blob_abort_results(
+            &gate_manifest,
+            &missing_blobs,
+            &all_packages,
+            |hash| {
+                format!("Invalid beforeHash {hash:?} (expected 64 hex characters). Restore the patch manifest before retrying rollback.")
+            },
+        );
+        results.retain(|result| blob_gated_purls.contains(result.package_key.as_str()));
+        return Ok(RollbackOutcome {
+            success: false,
+            results,
+            vendored_skipped,
+            not_installed,
+            narrowed_out: Vec::new(),
+            aborted: true,
+            warnings: Vec::new(),
+            superseded: Vec::new(),
+        });
     }
     if !missing_blobs.is_empty() {
         // Only the packages that genuinely need a missing blob enter the
         // synthesized abort envelope — a gated sibling file that happens to
         // share a needed hash rides along, but a package none of whose
         // absent blobs are needed never fails here.
-        let abort_manifest = PatchManifest {
-            patches: gate_manifest
-                .patches
-                .iter()
-                .filter(|(purl, _)| blob_gated_purls.contains(purl.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            setup: None,
-        };
+        let abort_manifest =
+            manifest_subset(&gate_manifest, |purl, _| blob_gated_purls.contains(purl));
         if common.offline {
             // Errors print even under --silent ("errors only", never
             // "nothing"): in human mode this bail is the run's only
@@ -3983,7 +4038,9 @@ pub(crate) async fn rollback_patches_inner(
         // abort the run over a blob nothing will read.
         let mut still_missing: HashSet<String> = HashSet::new();
         for hash in &missing_blobs {
-            if tokio::fs::metadata(blobs_path.join(hash)).await.is_err() {
+            if !is_valid_blob_hash(hash)
+                || tokio::fs::metadata(blobs_path.join(hash)).await.is_err()
+            {
                 still_missing.insert(hash.clone());
             }
         }
@@ -4106,15 +4163,38 @@ pub(crate) async fn rollback_patches_inner(
                     // over a binary the record itself brings, and removes a
                     // build input `apply` added rather than restoring it.
                     let mut result = if is_gem {
-                        gem_ext::rollback_gem_patch(
-                            common.read_scope(),
-                            purl,
+                        // The ruby gem's record of the same version, when
+                        // this run rolls it back too: the build it left on
+                        // a precompiled copy is undone first (#2512). A
+                        // rollback of the platform record alone leaves the
+                        // other record's patch on the copy.
+                        let base = strip_purl_qualifiers(purl);
+                        let ruby_record = gem_ext::RubyRecord::for_graft(
                             pkg_path,
-                            &patch.files,
-                            &blobs_path,
-                            common.dry_run,
+                            purl,
+                            manifest
+                                .patches
+                                .iter()
+                                .filter(|(key, _)| strip_purl_qualifiers(key) == base)
+                                .map(|(key, record)| (key.as_str(), &record.files)),
                         )
-                        .await
+                        .await;
+                        if ruby_record
+                            .is_some_and(|ruby| !filtered_manifest.patches.contains_key(ruby.key))
+                        {
+                            gem_ext::protected_ruby_build(purl, pkg_path)
+                        } else {
+                            gem_ext::rollback_gem_patch(
+                                common.read_scope(),
+                                purl,
+                                pkg_path,
+                                &patch.files,
+                                &blobs_path,
+                                common.dry_run,
+                                ruby_record,
+                            )
+                            .await
+                        }
                     } else {
                         rollback_package_patch(
                             common.read_scope(),
@@ -4203,7 +4283,7 @@ pub(crate) async fn rollback_patches_inner(
     // project root — what gets dropped is the `go.mod` directive + the
     // project-local copy, not anything under a package store.
     for purl in &undiscovered_redirects {
-        let Some(patch) = scoped_manifest.patches.get(purl) else {
+        let Some(patch) = filtered_manifest.patches.get(purl) else {
             continue;
         };
         let Some(result) = try_rollback_local_go(purl, &common.cwd, patch, common).await else {
@@ -4400,33 +4480,6 @@ fn unconsumed_m2_skip(target: &CopyTarget, result: &RollbackResult) -> Option<(S
     })
 }
 
-/// Manifest records a live hosted pin has superseded (#933): purl -> the
-/// hosted uuid the lockfiles wire for the same package release, when no
-/// hosted pin for that release carries the record's own uuid. An agent →
-/// hosted migration whose patch was replaced meanwhile leaves exactly this:
-/// record A in the manifest, the lock pinning B. `vex` reports the same
-/// state as `vex_record_superseded`.
-pub(crate) fn superseded_by_hosted(
-    manifest: &PatchManifest,
-    pins: &[HostedPin],
-) -> HashMap<String, String> {
-    manifest
-        .patches
-        .iter()
-        .filter_map(|(purl, record)| {
-            let pkg = PurlKey::new(purl);
-            let same: Vec<&HostedPin> = pins
-                .iter()
-                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-                .collect();
-            if same.iter().any(|pin| pin.uuid == record.uuid) {
-                return None;
-            }
-            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
-        })
-        .collect()
-}
-
 /// The run warning that replaces a failed in-place restore of a manifest
 /// record a live hosted pin superseded ([`superseded_by_hosted`]), when it
 /// failed before writing anything because the installed copy holds bytes
@@ -4491,7 +4544,7 @@ async fn superseded_record_skip(
 async fn holds_patched_bytes(target: &CopyTarget, files: &HashMap<String, PatchFileInfo>) -> bool {
     for (file, info) in files {
         let key = maven_target_key(&target.purl, &target.dir, file);
-        let rel = Path::new(key.strip_prefix("package/").unwrap_or(&key));
+        let rel = Path::new(key.strip_prefix("package/").unwrap_or(key));
         if rel.as_os_str().is_empty()
             || !rel
                 .components()
@@ -4567,15 +4620,32 @@ pub(crate) async fn copy_carries_record(
     patched
 }
 
+async fn copy_needs_blob(
+    purl: &str,
+    paths: &[PathBuf],
+    file: &str,
+    info: &PatchFileInfo,
+    blobs: &Path,
+) -> bool {
+    for dir in paths {
+        let key = maven_target_key(purl, dir, file);
+        let result = verify_file_rollback(dir, key, info, blobs).await;
+        if result.status == VerifyRollbackStatus::MissingBlob {
+            return true;
+        }
+    }
+    false
+}
+
 /// The key `file` of a Maven record as it is joined onto `dir`: a Gradle
 /// hash dir holds the bare file name (`package/` dropped).
-fn maven_target_key(purl: &str, dir: &Path, file: &str) -> String {
+fn maven_target_key<'a>(purl: &str, dir: &Path, file: &'a str) -> &'a str {
     if purl.starts_with("pkg:maven/")
         && socket_patch_core::patch::sidecars::maven::is_gradle_hash_dir(dir)
     {
-        file.trim_start_matches("package/").to_string()
+        file.trim_start_matches("package/")
     } else {
-        file.to_string()
+        file
     }
 }
 
@@ -5032,6 +5102,34 @@ mod tests {
     }
 
     #[test]
+    fn rollback_subsets_borrow_unchanged_records_and_only_narrow() {
+        let manifest = make_manifest();
+        let all = manifest_subset(&manifest, |_, _| true);
+        assert!(matches!(all, Cow::Borrowed(_)));
+        let npm = manifest_subset(&all, |purl, _| purl.starts_with("pkg:npm/"));
+        assert_eq!(npm.patches.len(), 2);
+        let one = manifest_subset(&npm, |_, record| record.uuid != "uuid-bar");
+        assert_eq!(one.patches.len(), 1);
+        assert_eq!(one.patches["pkg:npm/foo@1.0"].uuid, "uuid-foo");
+        assert_eq!(manifest.patches.len(), 3);
+    }
+
+    #[test]
+    fn a_subset_checks_each_record_once_wherever_the_first_exclusion_falls() {
+        let manifest = make_manifest();
+        for excluded in manifest.patches.keys() {
+            let checked = std::cell::Cell::new(0);
+            let selected = manifest_subset(&manifest, |key, _| {
+                checked.set(checked.get() + 1);
+                key != excluded
+            });
+            assert_eq!(checked.get(), manifest.patches.len());
+            assert_eq!(selected.patches.len(), manifest.patches.len() - 1);
+            assert!(!selected.patches.contains_key(excluded));
+        }
+    }
+
+    #[test]
     fn test_find_patches_to_rollback_none_returns_all() {
         let manifest = make_manifest();
         let result = find_patches_to_rollback(&manifest, None);
@@ -5043,7 +5141,7 @@ mod tests {
         let manifest = make_manifest();
         let result = find_patches_to_rollback(&manifest, Some(&Target::parse("pkg:npm/foo@1.0")));
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].purl, "pkg:npm/foo@1.0");
+        assert_eq!(result[0], "pkg:npm/foo@1.0");
     }
 
     #[test]
@@ -5059,8 +5157,8 @@ mod tests {
         let manifest = make_manifest();
         let result = find_patches_to_rollback(&manifest, Some(&Target::parse("uuid-bar")));
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].patch.uuid, "uuid-bar");
-        assert_eq!(result[0].purl, "pkg:npm/bar@2.0");
+        assert_eq!(manifest.patches[&result[0]].uuid, "uuid-bar");
+        assert_eq!(result[0], "pkg:npm/bar@2.0");
     }
 
     #[test]
@@ -5102,7 +5200,7 @@ mod tests {
         // Base PURL (no qualifier) expands to every release variant.
         assert_eq!(result.len(), 3);
         for p in &result {
-            assert!(p.purl.starts_with("pkg:pypi/six@1.16.0?artifact_id="));
+            assert!(p.starts_with("pkg:pypi/six@1.16.0?artifact_id="));
         }
     }
 
@@ -5115,7 +5213,7 @@ mod tests {
         );
         // A fully-qualified PURL targets exactly one variant.
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].purl, "pkg:pypi/six@1.16.0?artifact_id=sdist");
+        assert_eq!(result[0], "pkg:pypi/six@1.16.0?artifact_id=sdist");
     }
 
     /// Rollback shares the target grammar: a bare name (and an npm
@@ -5146,7 +5244,7 @@ mod tests {
         let manifest = make_manifest();
         let result = find_patches_to_rollback(&manifest, Some(&Target::parse("foo")));
         assert_eq!(result.len(), 1, "a bare name selects its recorded patch");
-        assert_eq!(result[0].purl, "pkg:npm/foo@1.0");
+        assert_eq!(result[0], "pkg:npm/foo@1.0");
         let result = find_patches_to_rollback(&manifest, Some(&Target::parse("pkg:npm/foo")));
         assert_eq!(
             result.len(),
@@ -5160,7 +5258,7 @@ mod tests {
         let manifest = make_multi_variant_manifest();
         let result =
             find_patches_to_rollback(&manifest, Some(&Target::parse("pkg:pypi/six@1.16.0")));
-        assert!(result.iter().all(|p| p.purl.contains("six@1.16.0")));
+        assert!(result.iter().all(|p| p.contains("six@1.16.0")));
     }
 
     // --- Summary-counting regressions -----------------------------------
@@ -5624,14 +5722,18 @@ mod tests {
     /// exclude a cargo PURL: a missing cargo before-blob is a real problem.
     #[tokio::test]
     async fn gate_manifest_keeps_cargo_before_blobs_in_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let cargo_before = compute_git_sha256_from_bytes(b"cargo");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:cargo/serde@1.0.0".to_string(),
-            record_with_file("uuid-cargo", "src/lib.rs", "cargo_before"),
+            record_with_file("uuid-cargo", "src/lib.rs", &cargo_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5645,7 +5747,7 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the cargo one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
@@ -5654,10 +5756,7 @@ mod tests {
         let attempted: HashSet<&str> = manifest.patches.keys().map(String::as_str).collect();
         let gate = before_blob_gate_manifest(&manifest, &attempted, &common);
         let gate_missing = get_missing_before_blobs(&gate, blobs).await;
-        assert!(
-            gate_missing.contains("cargo_before"),
-            "gate must keep cargo before-blobs (in-place rollback), got {gate_missing:?}"
-        );
+        assert_eq!(gate_missing, HashSet::from([cargo_before]));
         // And the cargo PURL must not be classified as a redirect.
         assert!(!is_local_go("pkg:cargo/serde@1.0.0", &common));
     }
@@ -5669,14 +5768,18 @@ mod tests {
     /// an offline local-go rollback.
     #[tokio::test]
     async fn gate_manifest_excludes_local_go_before_blobs_from_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let go_before = compute_git_sha256_from_bytes(b"go");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:golang/github.com%2Fpkg%2Ferrors@0.9.1".to_string(),
-            record_with_file("uuid-go", "errors.go", "go_before"),
+            record_with_file("uuid-go", "errors.go", &go_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5690,14 +5793,14 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the go one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
         // Full manifest: the go before-blob shows up as missing, which an
         // unfiltered gate would spuriously abort on.
         let full_missing = get_missing_before_blobs(&manifest, blobs).await;
-        assert!(full_missing.contains("go_before"));
+        assert_eq!(full_missing, HashSet::from([go_before]));
 
         // Gate manifest: the local-go PURL is excluded, so its before-blob is
         // not counted as missing. With the npm blob present, the gate reports

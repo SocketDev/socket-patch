@@ -579,7 +579,12 @@ impl Wired {
 /// Every wiring of `gem` to a hosted patch the manifest holds, with the
 /// patch uuid its URL names: a `source:` option on a declaration of the
 /// gem's name, and a 5.0 / 5.1 block for its name and version.
-fn socket_wirings(text: &str, gem: &Gem<'_>, ctx: &Ctx<'_>) -> Vec<(Wired, String)> {
+fn socket_wirings(
+    text: &str,
+    gem: &Gem<'_>,
+    rel: &str,
+    ctx: &Ctx<'_>,
+) -> Result<Vec<(Wired, String)>, String> {
     let mut out: Vec<(Wired, String)> = socket_blocks(text, gem, ctx)
         .into_iter()
         .map(|(block, uuid)| (Wired::Block(block), uuid))
@@ -595,14 +600,16 @@ fn socket_wirings(text: &str, gem: &Gem<'_>, ctx: &Ctx<'_>) -> Vec<(Wired, Strin
         else {
             continue;
         };
-        let wired = if declarations::is_added_line(text, &decl) {
+        let added =
+            declarations::is_added_line(text, &decl).map_err(|why| format!("{rel}: {why}"))?;
+        let wired = if added {
             Wired::AddedLine(decl)
         } else {
             Wired::Option(decl)
         };
         out.push((wired, uuid));
     }
-    out
+    Ok(out)
 }
 
 fn find_wiring(
@@ -611,7 +618,7 @@ fn find_wiring(
     rel: &str,
     ctx: &Ctx<'_>,
 ) -> Result<Option<Wired>, String> {
-    let mut hits: Vec<Wired> = socket_wirings(text, gem, ctx)
+    let mut hits: Vec<Wired> = socket_wirings(text, gem, rel, ctx)?
         .into_iter()
         .filter(|(_, uuid)| uuid == gem.uuid)
         .map(|(wired, _)| wired)
@@ -668,7 +675,7 @@ fn superseded_wiring(
     rel: &str,
     ctx: &Ctx<'_>,
 ) -> Result<Option<(Wired, String)>, String> {
-    let mut hits: Vec<(Wired, String)> = socket_wirings(text, gem, ctx)
+    let mut hits: Vec<(Wired, String)> = socket_wirings(text, gem, rel, ctx)?
         .into_iter()
         .filter(|(_, uuid)| uuid != gem.uuid)
         .collect();
@@ -1137,14 +1144,9 @@ pub(super) async fn unwound_stale_cache(
     let Some((_, name, version)) = crate::utils::purl::purl_parts(purl) else {
         return Vec::new();
     };
-    let mut lock = None;
-    for file in BUNDLER_LOCKS {
-        // Guarded: a FIFO or device squatting the lock path must not block.
-        if let Ok(text) = crate::utils::fs::read_regular_to_string(&root.join(file)).await {
-            lock = Some(to_lf(&text).into_owned());
-            break;
-        }
-    }
+    let lock = restored_lock(root)
+        .await
+        .map(|text| to_lf(&text).into_owned());
     let mut tokens = vec![version.clone()];
     if let Some(text) = &lock {
         let named = crate::formats::gem::parse(text)
@@ -1177,6 +1179,25 @@ pub(super) async fn unwound_stale_cache(
             .extend(stale_cache_warning(root, purl, &name, &token, lock.as_deref(), &client).await);
     }
     warnings
+}
+
+/// A second Bundler pair can still point at a vendored copy. Judge the
+/// cache and installed gems against the selected lock, even when both
+/// lockfiles exist. A lockfile-only project can still have a lone lock.
+async fn restored_lock(root: &std::path::Path) -> Option<String> {
+    use crate::crawlers::ruby_crawler::bundler_loaded_lock_in;
+    use crate::vendor::lock_inventory::ProjectView;
+    let view = ProjectView::Disk(root);
+    let file =
+        if !view.is_file("Gemfile") && !view.is_file("gems.rb") && !view.is_file("Gemfile.lock") {
+            "gems.locked"
+        } else {
+            bundler_loaded_lock_in(&view).await?
+        };
+    if view.is_symlink(file) {
+        return None;
+    }
+    view.read_text(file).await.ok()
 }
 
 /// What is known of the upstream archive of a gem that is back on its
@@ -1215,15 +1236,10 @@ impl GemUpstream {
         restored: Option<&str>,
         offline: bool,
     ) -> Self {
-        let mut lock = restored.map(str::to_string);
-        if lock.is_none() {
-            for file in BUNDLER_LOCKS {
-                if let Ok(text) = crate::utils::fs::read_regular_to_string(&root.join(file)).await {
-                    lock = Some(text);
-                    break;
-                }
-            }
-        }
+        let lock = match restored {
+            Some(text) => Some(text.to_string()),
+            None => restored_lock(root).await,
+        };
         GemUpstream {
             lock: lock.map(|text| to_lf(&text).into_owned()),
             client: UpstreamClient::new(offline),
@@ -1267,7 +1283,7 @@ impl GemUpstream {
     pub async fn archive(&self, purl: &str, build: &GemBuild) -> Option<UpstreamArchive> {
         let (name, token) = Self::release(purl, build)?;
         let lock = self.lock.as_deref()?;
-        let rubygems = rubygems_locked(lock, &name, &token);
+        let rubygems = rubygems_locked(lock, &name, entry_token(lock, &name, &token));
         let sha = match lock_checksum(lock, &name, &token) {
             Some(sha) => sha,
             None if rubygems => {
@@ -1298,9 +1314,40 @@ impl GemUpstream {
     /// rubygems.org ([`rubygems_locked`]). `false` with no readable lock.
     pub fn resolves_from_rubygems(&self, purl: &str, build: &GemBuild) -> bool {
         match (&self.lock, Self::release(purl, build)) {
-            (Some(lock), Some((name, token))) => rubygems_locked(lock, &name, &token),
+            (Some(lock), Some((name, token))) => {
+                rubygems_locked(lock, &name, entry_token(lock, &name, &token))
+            }
             _ => false,
         }
+    }
+}
+
+/// The token of the lock entry that the build `name (token)` is installed
+/// for: its own, or, for a platform build `lock` does not name, the
+/// ruby-platform gem's (`<version>`) when the lock names that one.
+///
+/// A lock that names a gem as its ruby-platform gem alone
+/// (`nokogiri (1.18.10)` under `PLATFORMS ruby`) still has Bundler install
+/// the precompiled gem of the machine's platform, from the source of that
+/// entry. So such a copy's upstream archive is the one that entry's
+/// registry lists for the platform build.
+fn entry_token<'t>(lock: &str, name: &str, token: &'t str) -> &'t str {
+    let lines: Vec<&str> = lock.split('\n').collect();
+    let sections = gem_sections(&lines);
+    let names = |token: &str| {
+        sections
+            .iter()
+            .flat_map(|sec| sec.entries.iter())
+            .any(|e| e.name == name && e.token == token)
+    };
+    if names(token) {
+        return token;
+    }
+    // `<version>-<platform>`: a version holds no `-` (RubyGems writes a
+    // prerelease as `1.0.0.pre1`), so the platform starts at the first.
+    match token.split_once('-') {
+        Some((version, _)) if names(version) => version,
+        _ => token,
     }
 }
 
@@ -1592,6 +1639,45 @@ mod tests {
             .unwrap(),
         );
         assert!(out.contains("DEPENDENCIES\n  puma\n\n"), "{out}");
+    }
+
+    /// #2619: the lock entry a build is installed for. A platform build
+    /// the lock does not name is Bundler's choice for the ruby-platform
+    /// entry of that version, so it takes that entry's source; a build the
+    /// lock names keeps its own, and nothing stands in for a version the
+    /// lock does not name at all.
+    #[test]
+    fn an_unnamed_platform_build_takes_the_ruby_entry_of_its_version() {
+        let ruby_only =
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.18.10)\n\n\
+                         PLATFORMS\n  ruby\n";
+        assert_eq!(entry_token(ruby_only, "nokogiri", "1.18.10"), "1.18.10");
+        assert_eq!(
+            entry_token(ruby_only, "nokogiri", "1.18.10-x86_64-linux-gnu"),
+            "1.18.10"
+        );
+        assert!(rubygems_locked(
+            ruby_only,
+            "nokogiri",
+            entry_token(ruby_only, "nokogiri", "1.18.10-x86_64-linux-gnu")
+        ));
+        // Another version, another gem: no entry stands in.
+        assert_eq!(
+            entry_token(ruby_only, "nokogiri", "1.18.9-x86_64-linux-gnu"),
+            "1.18.9-x86_64-linux-gnu"
+        );
+        assert_eq!(
+            entry_token(ruby_only, "racc", "1.18.10-java"),
+            "1.18.10-java"
+        );
+
+        let platforms =
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.18.10)\n    \
+                         nokogiri (1.18.10-arm64-darwin)\n\nPLATFORMS\n  arm64-darwin\n  ruby\n";
+        assert_eq!(
+            entry_token(platforms, "nokogiri", "1.18.10-arm64-darwin"),
+            "1.18.10-arm64-darwin"
+        );
     }
 
     #[test]
@@ -2178,6 +2264,102 @@ mod tests {
         }
     }
 
+    /// #2781: the line the rewriter added for a transitive gem is still its
+    /// own after the two edits that get it past RuboCop's default
+    /// `Layout/LineLength` (a `# rubocop:disable` after the marker, and the
+    /// call wrapped by `rubocop -a`): the unwind removes the whole line,
+    /// not only its `source:` option, which would leave the gem behind as
+    /// an exact pin the user never wrote.
+    #[test]
+    fn rewriter_added_line_restores_after_a_linter_fix_edited_it() {
+        use crate::patch::redirect::rewrite_registry_redirect;
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n      \
+                    rails (>= 7)\n    rails (7.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma\n\n\
+                    BUNDLED WITH\n   2.5.23\n";
+        let lf = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+        for original in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let eol = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let files = BTreeMap::from([
+                ("Gemfile".to_string(), original.clone()),
+                ("Gemfile.lock".to_string(), lock.to_string()),
+            ]);
+            let written =
+                rewrite_registry_redirect(&files, &[rails_override()]).files["Gemfile"].clone();
+            let line = declarations::added_line("rails", "7.0.0", IDX);
+            assert!(written.contains(&line), "{written:?}");
+            let marker = declarations::ADDED_LINE_MARKER;
+            for edit in [
+                format!("{line} # rubocop:disable Layout/LineLength"),
+                format!(
+                    "gem 'rails', '7.0.0',{eol}    source: '{IDX}',{eol}    require: false {marker}"
+                ),
+                format!("gem 'rails', '7.0.0', {marker}{eol}    source: '{IDX}', require: false"),
+            ] {
+                let gemfile = written.replace(&line, &edit);
+                let wired = find_wiring(&gemfile, &gem(), "Gemfile", &ctx)
+                    .unwrap()
+                    .expect("the edited line is found");
+                assert!(
+                    matches!(wired, Wired::AddedLine(_)),
+                    "the edited line must still be recognized as added: {gemfile:?}"
+                );
+                assert_eq!(
+                    unwire_manifest(&gemfile, &wired, &gem(), &Decl::Transitive),
+                    original,
+                    "from {gemfile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_direct_declaration_keeps_even_the_part_the_reader_cannot_follow() {
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let option = format!(", source: '{IDX}'");
+        for edited in [
+            format!("group(:test) {{ gem 'rails', '~> 7'{option} }}\n"),
+            format!("gem 'rails', '~> 7'{option}, require:\n  false\n"),
+        ] {
+            let wired = find_wiring(&edited, &gem(), "Gemfile", &ctx)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(wired, Wired::Option(_)));
+            assert_eq!(
+                unwire_manifest(&edited, &wired, &gem(), &Decl::Transitive),
+                edited.replace(&option, "")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_an_ambiguous_added_line_instead_of_leaving_a_pin_or_dangling_code() {
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let marker = declarations::ADDED_LINE_MARKER;
+        let start = format!("gem 'rails', '7.0.0', source: '{IDX}', require:");
+        for edited in [
+            format!("{start} {marker}\n    false\n"),
+            format!("{start} <<~NAME {marker}\n  rails\nNAME\n"),
+            format!("{start} false # rubocop:disable Layout/LineLength {marker}\n"),
+            format!("gem 'rails', '7.0.0', {marker}\n    source: '{IDX}', require: false; puts 'keep'\n"),
+            format!("{marker}\n{start} false\n"),
+            format!("{start} false\n{marker}\n"),
+            format!("{start} false {marker}# rubocop:disable Layout/LineLength\n"),
+        ] {
+            let result = restore_one(&gem(), None, Some(&edited), "Gemfile", &[], &ctx).await;
+            let why = result.err().expect("unsafe unwind must be refused");
+            assert!(why.contains("Gemfile") && why.contains("retry"), "{why}");
+            assert!(!why.contains(IDX), "do not print the source URL");
+        }
+    }
+
     /// B2 / RE-D5: a hosted pin of a DIRECT gem unwinds to the pre-scan
     /// pair byte for byte, in every form the declaration is written in:
     /// the appended option goes, and the lock's entry keeps the requirement
@@ -2354,6 +2536,87 @@ mod tests {
         .expect("the redirect is found");
         assert_eq!(next_manifest.as_deref(), Some(manifest));
         assert_eq!(next_lock.as_deref(), Some(lock.as_str()));
+    }
+
+    /// #2614: the undo finds the `source:` option socket-patch wrote below
+    /// Ruby that prints a message with an apostrophe (a `%( … )` string or
+    /// a heredoc after a command call), added to the Gemfile after the
+    /// scan, and gives the pair back byte for byte.
+    #[tokio::test]
+    async fn redirect_below_a_printed_message_round_trips_through_restore() {
+        let client = super::super::UpstreamClient::new(true);
+        let upstream_sha = "2".repeat(64);
+        client
+            .seed_rubygems_sha256("rails", "7.0.0", &upstream_sha)
+            .await;
+        let ctx = ctx_with(&client);
+        let head = "source \"https://rubygems.org\"\n\n";
+        let decl = "gem \"rails\", \"~> 7.0\"\n";
+        let lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n\nPLATFORMS\n  \
+             ruby\n\nDEPENDENCIES\n  rails (~> 7.0)\n\nCHECKSUMS\n  rails (7.0.0) \
+             sha256={upstream_sha}\n\nBUNDLED WITH\n   4.0.17\n"
+        );
+        let files = BTreeMap::from([
+            ("Gemfile".to_string(), format!("{head}{decl}")),
+            ("Gemfile.lock".to_string(), lock.clone()),
+        ]);
+        let r = crate::patch::redirect::rewrite_registry_redirect(
+            &files,
+            &[crate::patch::redirect::DepOverride {
+                ecosystem: "gem".into(),
+                name: "rails".into(),
+                namespace: None,
+                version: "7.0.0".into(),
+                token: "tok".into(),
+                patch_uuid: UUID.into(),
+                artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+                npm_registry_url: None,
+                registry_override: Some(crate::patch::redirect::RegistryOverride {
+                    kind: "rubygems-compact-index".into(),
+                    index_url: IDX.into(),
+                    identifiers: crate::patch::redirect::RegistryOverrideIdentifiers {
+                        name: "rails".into(),
+                        version: "7.0.0".into(),
+                        gem_checksum_sha256: Some("f".repeat(64)),
+                        ..Default::default()
+                    },
+                }),
+                integrity: Default::default(),
+            }],
+        );
+        let (hosted_manifest, hosted_lock) = (&r.files["Gemfile"], &r.files["Gemfile.lock"]);
+        let wired = hosted_manifest
+            .strip_prefix(head)
+            .expect("the declaration keeps its place");
+        assert!(wired.contains("source: "), "{wired}");
+        for message in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+        ] {
+            let edited = format!("{head}{message}{wired}");
+            let Restored {
+                lock: next_lock,
+                manifest: next_manifest,
+                ..
+            } = restore_one(
+                &gem(),
+                Some(hosted_lock),
+                Some(&edited),
+                "Gemfile",
+                &global_sources(&edited),
+                &ctx,
+            )
+            .await
+            .unwrap_or_else(|why| panic!("{message:?}: {why:?}"))
+            .expect("the redirect is found");
+            assert_eq!(
+                next_manifest.as_deref(),
+                Some(format!("{head}{message}{decl}").as_str()),
+                "{message:?}"
+            );
+            assert_eq!(next_lock.as_deref(), Some(lock.as_str()), "{message:?}");
+        }
     }
 
     /// #1989: a gem reached only through a Bundler 4.1 `override …, with:`
@@ -2919,6 +3182,115 @@ mod tests {
         assert!(r.refused.is_empty(), "{:?}", r.refused);
         assert!(r.handled.contains(UUID));
         (tmp, r.warnings)
+    }
+
+    /// #2500: the caller's work between the restore's checks and its
+    /// writes (the gem refresh) sees the restored lock in the staged text
+    /// while the project's files still hold the hosted pins, so a run that
+    /// dies in it leaves pins the next unwind finds. A dry run gives it the
+    /// same view and writes nothing after it.
+    #[tokio::test]
+    async fn before_flush_runs_over_the_hosted_files_with_the_restored_lock_staged() {
+        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
+        for dry_run in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let hosted = hosted_pair(false, "");
+            for (rel, text) in &hosted {
+                std::fs::write(root.join(rel), text).unwrap();
+            }
+            let on_disk = || -> BTreeMap<String, String> {
+                hosted
+                    .keys()
+                    .map(|rel| {
+                        (
+                            rel.clone(),
+                            std::fs::read_to_string(root.join(rel)).unwrap(),
+                        )
+                    })
+                    .collect()
+            };
+            let pins = [HostedPin {
+                purl: "pkg:gem/rails@7.0.0".into(),
+                uuid: UUID.into(),
+                files: vec!["Gemfile".into(), "Gemfile.lock".into()],
+            }];
+            let opts = RestoreOptions {
+                dry_run,
+                offline: true,
+                ..RestoreOptions::default()
+            };
+            let mut ran = 0;
+            let outcome = restore_upstream_with(root, &pins, &opts, async |resolved| {
+                ran += 1;
+                assert_eq!(resolved.pins, [&pins[0]], "dry_run {dry_run}");
+                let lock = resolved.staged_text["Gemfile.lock"].as_deref().unwrap();
+                assert!(!lock.contains(IDX), "the staged lock is restored: {lock}");
+                assert_eq!(on_disk(), hosted, "nothing is written yet");
+            })
+            .await;
+            assert_eq!(ran, 1, "dry_run {dry_run}");
+            assert_eq!(outcome.flush_error, None, "dry_run {dry_run}");
+            assert_eq!(outcome.pins[0].status, PinStatus::Restored);
+            if dry_run {
+                assert_eq!(on_disk(), hosted, "a dry run writes nothing");
+            } else {
+                let lock = &on_disk()["Gemfile.lock"];
+                assert!(!lock.contains(IDX), "the lock is restored: {lock}");
+            }
+        }
+    }
+
+    /// The flush writes only over the bytes its check read, and the work
+    /// before it can take minutes: a file edited meanwhile is refused, not
+    /// written over, and no file is changed. The flush's checks that fail
+    /// up front keep the work from running at all.
+    #[tokio::test]
+    async fn an_edit_made_before_the_flush_is_not_written_over() {
+        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let hosted = hosted_pair(false, "");
+        for (rel, text) in &hosted {
+            std::fs::write(root.join(rel), text).unwrap();
+        }
+        let pins = [HostedPin {
+            purl: "pkg:gem/rails@7.0.0".into(),
+            uuid: UUID.into(),
+            files: vec!["Gemfile".into(), "Gemfile.lock".into()],
+        }];
+        let opts = RestoreOptions {
+            offline: true,
+            ..RestoreOptions::default()
+        };
+        let edited = format!("{}gem \"rake\"\n", hosted["Gemfile"]);
+        let outcome = restore_upstream_with(root, &pins, &opts, async |_| {
+            std::fs::write(root.join("Gemfile"), &edited).unwrap();
+        })
+        .await;
+        assert!(outcome.flush_error.is_some(), "{outcome:?}");
+        assert_eq!(outcome.pins[0].status, PinStatus::Unwritten);
+        assert!(outcome.half_applied.is_empty(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+            edited
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+            hosted["Gemfile.lock"]
+        );
+
+        // A flush the checks refuse up front: the work is not started.
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("Gemfile"), &hosted["Gemfile"]).unwrap();
+            std::fs::rename(root.join("Gemfile.lock"), root.join("real.lock")).unwrap();
+            std::os::unix::fs::symlink("real.lock", root.join("Gemfile.lock")).unwrap();
+            let mut ran = false;
+            let outcome = restore_upstream_with(root, &pins, &opts, async |_| ran = true).await;
+            assert!(outcome.flush_error.is_some(), "{outcome:?}");
+            assert!(!ran, "the refused flush's work did not run");
+        }
     }
 
     fn stale_cache<'w>(warnings: &'w [(&'static str, String)]) -> Vec<&'w str> {

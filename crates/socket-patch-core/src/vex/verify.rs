@@ -884,9 +884,7 @@ async fn unresolved_npm_dependency(pkg_path: &Path) -> Option<String> {
         if project == pkg_path {
             return None;
         }
-        let text =
-            crate::utils::fs::read_regular_to_string_sync(&pkg_path.join("package.json")).ok()?;
-        let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let pkg = crate::vendor::common::read_package_json(&pkg_path)?;
         let real = std::fs::canonicalize(&pkg_path).ok()?;
         // Once per package, not per dependency.
         let bound = crate::utils::repo_root::ReadBoundary::upward(
@@ -953,10 +951,7 @@ fn project_overrides(project: &Path) -> Vec<(Option<String>, String)> {
         }
     }
     let mut out = Vec::new();
-    let Some(pkg) = crate::utils::fs::read_regular_to_string_sync(&project.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    else {
+    let Some(pkg) = crate::vendor::common::read_package_json(project) else {
         return out;
     };
     if let Some(overrides) = pkg.get("overrides") {
@@ -1046,9 +1041,7 @@ fn declared_npm_range(spec: &str) -> Option<&str> {
 /// Whether the installed copy's `package.json` version is in `range`; a
 /// version or range [`npm_range_admits`] does not decide admits it.
 fn copy_admitted(copy: &Path, range: &str) -> bool {
-    let version = crate::utils::fs::read_regular_to_string_sync(&copy.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    let version = crate::vendor::common::read_package_json(copy)
         .and_then(|pkg| pkg.get("version")?.as_str().map(str::to_string));
     version.is_none_or(|v| npm_range_admits(range, &v) != Some(false))
 }
@@ -2656,6 +2649,73 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A `package.json` that opens with a BOM is read like its plain twin
+    /// (node, npm, pnpm and yarn all read it): the project's, where the
+    /// overrides are; the patched copy's, where the dependencies are; and a
+    /// dependency's, where its version is.
+    #[tokio::test]
+    async fn unresolved_npm_dependency_reads_past_a_bom() {
+        const BOM: &str = "\u{feff}";
+        let lp = r#"{"name":"lp","dependencies":{"minimist":"^0.2.0"}}"#;
+        let minimist = r#"{"name":"minimist","version":"1.2.8"}"#;
+        let overrides = r#"{"overrides":{"minimist":"1.2.8"}}"#;
+        let plain = |text: &str| text.to_string();
+        let bom = |text: &str| format!("{BOM}{text}");
+        let mut got = Vec::new();
+        for (what, project, copy, dependency, want) in [
+            (
+                "no override, no BOM",
+                plain("{}"),
+                plain(lp),
+                plain(minimist),
+                Some("minimist"),
+            ),
+            (
+                "override, no BOM",
+                plain(overrides),
+                plain(lp),
+                plain(minimist),
+                None,
+            ),
+            (
+                "override, BOM in the project's manifest",
+                bom(overrides),
+                plain(lp),
+                plain(minimist),
+                None,
+            ),
+            (
+                "no override, BOM in the patched copy's manifest",
+                plain("{}"),
+                bom(lp),
+                plain(minimist),
+                Some("minimist"),
+            ),
+            (
+                "no override, BOM in the dependency's manifest",
+                plain("{}"),
+                plain(lp),
+                bom(minimist),
+                Some("minimist"),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let put = |rel: &str, text: &str| {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            put("package.json", &project);
+            put("node_modules/lp/package.json", &copy);
+            put("node_modules/minimist/package.json", &dependency);
+            let unresolved = unresolved_npm_dependency(&root.join("node_modules/lp")).await;
+            got.push((what, unresolved, want.map(str::to_string)));
+        }
+        let wrong: Vec<_> = got.iter().filter(|(_, got, want)| got != want).collect();
+        assert!(wrong.is_empty(), "(case, got, want): {wrong:#?}");
     }
 
     /// A patch that changes a dependency's range (#1538): the copy node

@@ -232,10 +232,12 @@ pub async fn restore(
             "cargo" => {
                 let (name, version) =
                     parse_cargo_purl(&entry.base_purl).ok_or("invalid cargo coordinates")?;
+                // The copy dir keeps the project's spelling of the crate.
+                let name = super::cargo::entry_crate_name(entry, &name, &version);
                 super::cargo::cargo_service_copy(
                     Some(service),
                     record,
-                    &name,
+                    name,
                     &version,
                     &stage,
                     uuid_dir,

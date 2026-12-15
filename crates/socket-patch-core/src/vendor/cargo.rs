@@ -26,13 +26,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::formats::cargo::{floor, is_crates_io_source};
+use crate::formats::cargo::{
+    floor, is_crates_io_source, manifest_dependency_spelling, source_replacement::CratesIoSource,
+};
 use crate::manifest::schema::PatchRecord;
 use crate::patch::apply::PatchSources;
 use crate::patch::copy_tree::remove_tree;
 use crate::patch::path_safety::is_safe_single_segment;
 use crate::utils::fs::{is_symlink, read_regular_to_string};
-use crate::utils::purl::{parse_cargo_purl, strip_purl_qualifiers};
+use crate::utils::purl::{cargo_names_match, parse_cargo_purl, strip_purl_qualifiers};
 
 use super::cargo_config;
 use super::cargo_lock::{self, LockEditError};
@@ -131,6 +133,23 @@ async fn multi_version_warning(
             MULTI_VERSION_CARGO_MINOR_SPELLED = format_args!("1.{MULTI_VERSION_CARGO_MINOR}"),
         ),
     ))
+}
+
+/// A crate newly wired through a path `[patch]` entry. Cargo compiles
+/// a path source as local code, without the
+/// `--cap-lints allow` it passes for a registry crate (#2541).
+pub const LINTS_UNCAPPED: &str = "cargo_vendored_lints_uncapped";
+
+/// Only a build reveals which crates are affected. Keep the advice
+/// conditional for previews and ejects that can still roll back.
+fn lints_uncapped_warning(name: &str, version: &str) -> VendorWarning {
+    VendorWarning::new(
+        LINTS_UNCAPPED,
+        format!(
+            "When vendored, {name}@{version} builds without `--cap-lints allow`. Cargo shows warnings. \
+             `-D warnings` or denied lints can break the build. Build before committing."
+        ),
+    )
 }
 
 /// True if a crate is vendored under `<project_root>/vendor/` (in either the
@@ -320,6 +339,18 @@ struct CargoPrelude {
     points_here: bool,
 }
 
+/// The spelling the workspace-root manifest's dependency tables give crate
+/// `name` when it is another ([`manifest_dependency_spelling`]). `None`
+/// when the manifest is unreadable or spells it `name` or not at all; the
+/// prelude's own manifest checks refuse an unreadable one.
+async fn root_manifest_spelling(project_root: &Path, name: &str) -> Option<String> {
+    let text = cargo_manifest::read_manifest(project_root).await.ok()?;
+    let doc = MANIFEST_MEMO
+        .parse(text.as_bytes(), || cargo_manifest::parse_manifest(&text))
+        .ok()?;
+    manifest_dependency_spelling(&doc, name)
+}
+
 async fn cargo_prelude(
     purl: &str,
     project_root: &Path,
@@ -344,6 +375,25 @@ async fn cargo_prelude(
             "unsafe_coordinates",
             format!(
                 "refusing to vendor unsafe cargo coordinates `{name}`/`{version}` \
+                 (a path separator or `..` would escape .socket/vendor/cargo/)"
+            ),
+        ));
+    }
+    // The purl may carry the folded crate name (`lazy-static`); every path,
+    // `[patch]` key and lock edit below uses the lock's own spelling
+    // (`lazy_static`), the one cargo and the registry use. Without a lock
+    // entry, the root manifest's dependency on the crate spells it: a
+    // `[patch]` entry under another spelling is one cargo rejects.
+    let mut spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    if spelled.is_none() {
+        spelled = root_manifest_spelling(project_root, name).await;
+    }
+    let name = spelled.as_deref().unwrap_or(name);
+    if !is_safe_single_segment(name) {
+        return Err(refused(
+            "unsafe_coordinates",
+            format!(
+                "refusing to vendor unsafe cargo crate name `{name}` from Cargo.lock \
                  (a path separator or `..` would escape .socket/vendor/cargo/)"
             ),
         ));
@@ -585,22 +635,48 @@ async fn lock_source_refusal(
     None
 }
 
-/// The cargo backend's locked-version refusal of `record` — `Cargo.lock`
-/// does not resolve the patched version — when it is the first refusal
-/// [`vendor_cargo_crate`] raises (its coordinate and in-tree `vendor/`
-/// checks come first), as `(code, detail)` in the backend's own words. It
-/// reads nothing of the patch, so a vendored run consults it before it
-/// fetches views and pristine sources.
-pub async fn lock_text_refusal(
+/// The refusal the cargo backend raises for `record` before it asks the
+/// patch service, as `(code, detail)` in the backend's own words: every
+/// [`cargo_prelude`] refusal (the coordinates, an in-tree `cargo vendor`
+/// copy, the locked version and its single source, the workspace-root
+/// manifest, a user-authored `[patch]` entry), then a lock entry resolved
+/// outside crates.io and one the vendored copy's version tag cannot be
+/// written into. Each is decided from the project's files alone and reads
+/// nothing of the patch, so a vendored run consults it before it fetches
+/// views and pristine sources, a dry run previews it, and the rollout plan
+/// gives such a crate no slot (#2554).
+///
+/// A live hosted redirect leaves the two lock checks out, as the backend's
+/// own dry run does: the wet run restores the crates.io entry first, so its
+/// lock is not this one.
+pub async fn preflight_refusal(
     purl: &str,
     project_root: &Path,
     record: &PatchRecord,
 ) -> Option<(&'static str, String)> {
-    match cargo_prelude(purl, project_root, record).await {
-        Err(VendorOutcome::Refused {
-            code: code @ "locked_version_mismatch",
-            detail,
-        }) => Some((code, detail)),
+    if let Err(VendorOutcome::Refused { code, detail }) =
+        cargo_prelude(purl, project_root, record).await
+    {
+        return Some((code, detail));
+    }
+    let (name, version) = parse_cargo_purl(purl)?;
+    let (name, version) = (name.as_ref(), version.as_ref());
+    if hosted_redirect_residue(project_root, name, version)
+        .await
+        .is_some()
+    {
+        return None;
+    }
+    let refusal = match lock_source_refusal(project_root, name, version).await {
+        Some(refusal) => Some(refusal),
+        None => {
+            lock_tag_preflight(project_root, name, version, &record.uuid)
+                .await
+                .1
+        }
+    };
+    match refusal {
+        Some(VendorOutcome::Refused { code, detail }) => Some((code, detail)),
         _ => None,
     }
 }
@@ -702,6 +778,11 @@ pub async fn vendor_cargo_crate<'a>(
         }
         if let Some(w) = multi_version_warning(project_root, name, version).await {
             dry_warnings.push(w);
+        }
+        // A preserved copy or a detached lock entry alone does not give
+        // the crate a path in the manifest. Preview the new wiring too.
+        if prior_manifest_path.is_none() && legacy_paths.is_empty() {
+            dry_warnings.push(lints_uncapped_warning(name, version));
         }
         // Preview the wet run's lock edit — unless a live hosted redirect
         // still owns the lock entry: the wet run reverts it from the
@@ -887,7 +968,7 @@ pub async fn vendor_cargo_crate<'a>(
             result.error = Some(legacy_kept_error(name, version, &e));
             return done(result, None, warnings);
         }
-        let entry = cargo_entry(purl, record, &copy_rel, &ensured, None);
+        let entry = cargo_entry(purl, name, record, &copy_rel, &ensured, None);
         return done(result, Some(entry), warnings);
     }
 
@@ -1082,15 +1163,45 @@ pub async fn vendor_cargo_crate<'a>(
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
 
-    let mut entry = cargo_entry(purl, record, &copy_rel, &ensured, lock_original);
+    // The note follows the new manifest entry. A pre-existing path or a
+    // legacy path already exposed the crate to these lints.
+    if ensured.prior_path.is_none() && legacy_paths.is_empty() {
+        warnings.push(lints_uncapped_warning(name, version));
+    }
+
+    let mut entry = cargo_entry(purl, name, record, &copy_rel, &ensured, lock_original);
     entry.artifact.file_inventory = file_inventory;
     done(result, Some(entry), warnings)
 }
 
+/// The crate name a cargo ledger `entry`'s copy is spelled with: the
+/// `<name>` of its `<uuid>/<name>-<version>` copy dir, which the vendor run
+/// took from the project's lock. The entry's purl (`name`) may carry the
+/// folded name (`lazy-static`) of a crate the project spells `lazy_static`;
+/// an entry whose copy path names no spelling of the crate falls back to it.
+pub(crate) fn entry_crate_name<'a>(
+    entry: &'a VendorEntry,
+    name: &'a str,
+    version: &str,
+) -> &'a str {
+    entry
+        .artifact
+        .path
+        .rsplit('/')
+        .next()
+        .and_then(|leaf| leaf.strip_suffix(version)?.strip_suffix('-'))
+        .filter(|spelled| cargo_names_match(spelled, name))
+        .unwrap_or(name)
+}
+
 /// The ledger entry for a wired cargo vendor: the manifest `[patch]` record
 /// plus, when this run detached the lock, the lock record and originals.
+///
+/// `name` is the crate name as the project spells it (the lock key the
+/// detach edited); the entry keeps the patch's purl as is.
 fn cargo_entry(
     purl: &str,
+    name: &str,
     record: &PatchRecord,
     copy_rel: &str,
     ensured: &cargo_manifest::Ensured,
@@ -1098,8 +1209,8 @@ fn cargo_entry(
 ) -> VendorEntry {
     let base_purl = strip_purl_qualifiers(purl).to_string();
     let mut wiring = vec![manifest_wiring_record(ensured, copy_rel)];
-    if let (Some(orig), Some((name, version))) = (&lock_original, parse_cargo_purl(&base_purl)) {
-        let (name, version) = (name.as_ref(), version.as_ref());
+    if let (Some(orig), Some((_, version))) = (&lock_original, parse_cargo_purl(&base_purl)) {
+        let version = version.as_ref();
         wiring.push(WiringRecord {
             file: "Cargo.lock".to_string(),
             kind: "cargo_lock_entry".to_string(),
@@ -1592,6 +1703,125 @@ async fn path_crate_version(base: &Path, rel: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A restored lock entry cannot be fetched from its configured offline source.
+pub const SOURCE_MISSING: &str = "cargo_vendor_source_missing";
+/// The configured offline source could not be checked within the workspace.
+pub const SOURCE_UNVERIFIED: &str = "cargo_vendor_source_unverified";
+
+/// A restored registry lock entry still goes through Cargo's source
+/// replacement. Check the usual layouts first, then any renamed directories.
+/// A shared source outside the checkout can be valid even when we cannot read it.
+fn restored_source_warning(
+    root: &Path,
+    source: &CratesIoSource,
+    name: &str,
+    version: &str,
+    checksum: Option<&str>,
+    dry_run: bool,
+) -> Option<VendorWarning> {
+    use crate::formats::cargo::manifest::package_name_version;
+    use crate::utils::fs::read_regular_to_string_sync;
+    use crate::utils::repo_root::{ReadBoundary, ReadScope};
+    use std::io::{Error, ErrorKind};
+
+    let (kind, dir) = source.offline_source()?;
+    // Discovering parent configs is an upward lookup. Following a path
+    // in one is a project read, bounded even outside a git checkout.
+    let bound = ReadBoundary::of(ReadScope::Workspace, root);
+    let within = |path: &Path| {
+        if bound.contains(path) {
+            Ok(())
+        } else {
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }
+    };
+    let available = || -> std::io::Result<bool> {
+        within(dir)?;
+        if matches!(source, CratesIoSource::LocalRegistry(_)) {
+            let archive = dir.join(format!("{name}-{version}.crate"));
+            within(&archive)?;
+            return Ok(std::fs::metadata(archive)?.is_file());
+        }
+        let matches = |path: &Path| -> std::io::Result<bool> {
+            let manifest = path.join("Cargo.toml");
+            within(path)?;
+            if !std::fs::metadata(path)?.is_dir() {
+                return Ok(false);
+            }
+            within(&manifest)?;
+            let text = read_regular_to_string_sync(&manifest)?;
+            if !package_name_version(&text).is_some_and(|(n, v)| n == name && v == version) {
+                return Ok(false);
+            }
+            let file = path.join(".cargo-checksum.json");
+            within(&file)?;
+            let text = read_regular_to_string_sync(&file)?;
+            Ok(
+                serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|data| {
+                    data["files"].is_object()
+                        && checksum
+                            .is_none_or(|expected| data["package"].as_str() == Some(expected))
+                }),
+            )
+        };
+        let mut unreadable = false;
+        let mut check = |path: &Path| match matches(path) {
+            Ok(found) => found,
+            Err(err) => {
+                unreadable |= err.kind() != ErrorKind::NotFound;
+                false
+            }
+        };
+        let usual = [dir.join(name), dir.join(format!("{name}-{version}"))];
+        if usual.iter().any(|path| check(path)) {
+            return Ok(true);
+        }
+        for child in std::fs::read_dir(dir)? {
+            let child = child?;
+            if child.file_name().as_encoded_bytes().starts_with(b".")
+                || usual.contains(&child.path())
+            {
+                continue;
+            }
+            // Cargo follows directory links. Check the real path before
+            // reading the manifest, just as for the two common names.
+            let kind = child.file_type()?;
+            if (kind.is_dir() || kind.is_symlink()) && check(&child.path()) {
+                return Ok(true);
+            }
+        }
+        if unreadable {
+            return Err(Error::from(ErrorKind::PermissionDenied));
+        }
+        Ok(false)
+    };
+    match available() {
+        Ok(true) => None,
+        Err(err) if err.kind() != ErrorKind::NotFound => Some(VendorWarning::new(
+            SOURCE_UNVERIFIED,
+            format!(
+                "Could not verify Cargo's {kind} {}. Check that it contains {name}@{version} before building",
+                dir.display()
+            ),
+        )),
+        _ => {
+            let needs = if dry_run { "would need" } else { "needs" };
+            let refresh = if matches!(source, CratesIoSource::Directory(_)) {
+                "refresh it with `cargo vendor`"
+            } else {
+                "refresh its crate archive"
+            };
+            Some(VendorWarning::new(
+                SOURCE_MISSING,
+                format!(
+                    "The restored Cargo.lock {needs} {name}@{version}. Check the {kind} {} and {refresh} before building",
+                    dir.display()
+                ),
+            ))
+        }
+    }
+}
+
 /// Every Socket-owned `[patch.crates-io]` path wiring crate `name` (any
 /// version): the root manifest's (v5) and the legacy project config's.
 async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
@@ -1615,7 +1845,12 @@ async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
 /// config? Used by the hosted takeover to refuse redirecting over
 /// ledger-less vendored wiring; another vendored version of the same crate
 /// (with its own ledger entry) does not count.
+///
+/// `name` may be a hosted purl's folded crate name (`lazy-static`): the
+/// wiring is keyed and pathed by the lock's spelling (`lazy_static`).
 pub async fn socket_wiring_present(project_root: &Path, name: &str, version: &str) -> bool {
+    let spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    let name = spelled.as_deref().unwrap_or(name);
     socket_patch_paths(project_root, name)
         .await
         .iter()
@@ -1654,7 +1889,8 @@ pub async fn migrate_legacy_wiring(
     let Some((name, version)) = parse_cargo_purl(&entry.base_purl) else {
         return Ok(None);
     };
-    let (name, version) = (name.as_ref(), version.as_ref());
+    let version = version.as_ref();
+    let name = entry_crate_name(entry, &name, version);
     if !is_safe_single_segment(name) || !is_safe_single_segment(version) {
         return Ok(None);
     }
@@ -1827,6 +2063,31 @@ pub async fn revert_cargo_vendor_opts(
     project_root: &Path,
     opts: RevertOpts,
 ) -> RevertOutcome {
+    revert_with_source(
+        entry,
+        project_root,
+        opts,
+        Some(crate::crawlers::CargoCrawler::crates_io_source_for),
+    )
+    .await
+}
+
+/// Hosted takeover either replaces the restored lock entry with a hosted
+/// pin or retracts the revert. Neither outcome uses the offline source.
+pub async fn revert_cargo_for_takeover(
+    entry: &VendorEntry,
+    project_root: &Path,
+    opts: RevertOpts,
+) -> RevertOutcome {
+    revert_with_source(entry, project_root, opts, None).await
+}
+
+async fn revert_with_source(
+    entry: &VendorEntry,
+    project_root: &Path,
+    opts: RevertOpts,
+    resolve: Option<fn(&Path) -> CratesIoSource>,
+) -> RevertOutcome {
     let RevertOpts {
         dry_run,
         keep_artifact,
@@ -1837,7 +2098,8 @@ pub async fn revert_cargo_vendor_opts(
     let Some((name, version)) = parse_cargo_purl(&entry.base_purl) else {
         return RevertOutcome::failed(format!("not a cargo purl: {}", entry.base_purl));
     };
-    let (name, version) = (name.as_ref(), version.as_ref());
+    let version = version.as_ref();
+    let name = entry_crate_name(entry, &name, version);
     if !is_safe_single_segment(name) || !is_safe_single_segment(version) {
         return RevertOutcome::failed(format!(
             "refusing to revert unsafe cargo coordinates `{name}`/`{version}`"
@@ -1894,7 +2156,27 @@ pub async fn revert_cargo_vendor_opts(
         )
         .await
         {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(resolve) = resolve {
+                    let root = project_root.to_path_buf();
+                    let (name, version) = (name.to_owned(), version.to_owned());
+                    let checksum = lock.checksum.clone();
+                    if let Some(warning) = crate::utils::fs::run_blocking(move || {
+                        restored_source_warning(
+                            &root,
+                            &resolve(&root),
+                            &name,
+                            &version,
+                            checksum.as_deref(),
+                            dry_run,
+                        )
+                    })
+                    .await
+                    {
+                        out.warnings.push(warning);
+                    }
+                }
+            }
             Ok(false) => out.warnings.push(VendorWarning::new(
                 "lock_restore_skipped",
                 format!(
@@ -2367,7 +2649,7 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .all(|w| w.code == "vendor_prebuilt_downloaded"),
+                .all(|w| w.code == "vendor_prebuilt_downloaded" || w.code == LINTS_UNCAPPED),
             "unexpected warnings: {warnings:?}"
         );
 
@@ -2646,6 +2928,93 @@ mod tests {
         // The copy + manifest [patch] entry still landed.
         assert!(root.join(copy_rel()).join("src/lib.rs").exists());
         assert!(manifest_path(root).await.is_some());
+    }
+
+    /// #2541: the run that first puts a crate behind a path `[patch]` entry
+    /// says cargo stops capping its lints, wet or dry. A re-run in sync and
+    /// a patch update over the existing wiring do not repeat it: the crate
+    /// was already a path source.
+    #[tokio::test]
+    async fn first_vendor_notes_the_uncapped_lints_once() {
+        let noted = |warnings: &[VendorWarning]| {
+            warnings
+                .iter()
+                .filter(|w| w.code == LINTS_UNCAPPED)
+                .map(|w| w.detail.clone())
+                .collect::<Vec<_>>()
+        };
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+
+        let (_, _, dry) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, true).await);
+        let (result, _, wet) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        for warnings in [&dry, &wet] {
+            let details = noted(warnings);
+            assert_eq!(details.len(), 1, "{warnings:?}");
+            assert!(
+                details[0].starts_with("When vendored, cfg-if@1.0.4")
+                    && details[0].contains("--cap-lints allow")
+                    && details[0].contains("-D warnings"),
+                "{details:?}"
+            );
+        }
+
+        for dry_run in [true, false] {
+            let (_, _, again) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
+            assert!(
+                noted(&again).is_empty(),
+                "in sync, dry={dry_run}: {again:?}"
+            );
+        }
+        let mut update = record.clone();
+        update.uuid = UUID2.into();
+        for dry_run in [true, false] {
+            let (result, _, updated) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &update, dry_run).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(
+                noted(&updated).is_empty(),
+                "patch update, dry={dry_run}: {updated:?}"
+            );
+        }
+
+        // A rollback with `--preserve-state` restores the registry source
+        // but keeps the copy. Both preview and re-vendor need a fresh note.
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let registry = lock_text(root).await;
+        let (result, entry, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let reverted = revert_cargo_vendor_opts(
+            &entry.unwrap(),
+            root,
+            RevertOpts {
+                dry_run: false,
+                keep_artifact: true,
+            },
+        )
+        .await;
+        assert!(reverted.success, "{:?}", reverted.error);
+        assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
+        assert!(manifest_path(root).await.is_none());
+        assert_eq!(lock_text(root).await, registry);
+        for dry_run in [true, false] {
+            let (result, _, rewired) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(manifest_path(root).await.is_some(), !dry_run);
+            assert_eq!(lock_text(root).await == registry, dry_run);
+            assert_eq!(
+                noted(&rewired).len(),
+                1,
+                "leftover copy, dry={dry_run}: {rewired:?}"
+            );
+        }
     }
 
     /// A failed FRESH vendor unwinds the whole `<uuid>/` dir with
@@ -3123,6 +3492,23 @@ mod tests {
         );
     }
 
+    // Test reverts read only the fixture's config. A builder's Cargo home
+    // or a parent of the temporary directory can replace crates.io too.
+    async fn revert_fixture(entry: &VendorEntry, root: &Path, dry_run: bool) -> RevertOutcome {
+        use crate::formats::cargo::source_replacement::{crates_io_source, ConfigLayer};
+        revert_with_source(
+            entry,
+            root,
+            RevertOpts::new(dry_run),
+            Some(|base| {
+                let text =
+                    std::fs::read_to_string(base.join(".cargo/config.toml")).unwrap_or_default();
+                crates_io_source(&[ConfigLayer { base, text: &text }])
+            }),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn test_revert_round_trip_restores_everything() {
         let (dir, blobs, pristine, record) = fixture().await;
@@ -3131,7 +3517,7 @@ mod tests {
             expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
         let entry = entry.unwrap();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success, "{:?}", out.error);
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 
@@ -3156,6 +3542,293 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revert_checks_the_restored_crates_directory_source() {
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let (_, entry, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        let entry = entry.unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        let configure = |kind: &str, source: &Path| {
+            std::fs::write(
+                root.join(".cargo/config.toml"),
+                format!(
+                    "[source.crates-io]\nreplace-with = 'local'\n[source.local]\n{kind} = '{}'\n",
+                    source.display()
+                ),
+            )
+            .unwrap();
+        };
+        let check = async |expected: Option<&str>| {
+            let out = revert_fixture(&entry, root, true).await;
+            assert!(out.success, "{:?}", out.error);
+            if expected == Some(SOURCE_MISSING) {
+                assert!(out.warnings[0].detail.contains("would need"));
+            }
+            assert_eq!(
+                out.warnings.iter().map(|w| w.code).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{:?}",
+                out.warnings
+            );
+        };
+        let missing = Some(SOURCE_MISSING);
+        let valid = serde_json::json!({"files": {}, "package": CHECKSUM}).to_string();
+        configure("directory", Path::new("vendor"));
+        check(missing).await;
+        let staged = revert_cargo_for_takeover(&entry, root, RevertOpts::new(true)).await;
+        assert!(staged.success && staged.warnings.is_empty());
+        let package = root.join("vendor/cfg-if");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        std::fs::write(&package, "ordinary file").unwrap();
+        check(missing).await;
+        std::fs::remove_file(&package).unwrap();
+        std::fs::create_dir_all(&package).unwrap();
+        let manifest = package.join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname='other'\nversion='1.0.4'\n").unwrap();
+        let checksum = package.join(".cargo-checksum.json");
+        std::fs::write(&checksum, &valid).unwrap();
+        check(missing).await;
+        std::fs::write(&manifest, "[package]\nname='cfg-if'\nversion='0.2.0'\n").unwrap();
+        check(missing).await;
+        std::fs::write(&manifest, "[package]\nname='cfg-if'\nversion='1.0.4'\n").unwrap();
+        check(None).await;
+        std::fs::write(&checksum, r#"{"files":{},"package":"different"}"#).unwrap();
+        check(missing).await;
+        std::fs::remove_file(&checksum).unwrap();
+        check(missing).await;
+        std::fs::write(&checksum, &valid).unwrap();
+        std::fs::rename(&package, root.join("vendor/cfg-if-1.0.4")).unwrap();
+        check(None).await;
+
+        std::fs::rename(
+            root.join("vendor/cfg-if-1.0.4"),
+            root.join("vendor/renamed"),
+        )
+        .unwrap();
+        check(None).await;
+        #[cfg(unix)]
+        {
+            let path = root.join("vendor/renamed");
+            std::fs::rename(&path, root.join("third-party")).unwrap();
+            std::os::unix::fs::symlink("../third-party", &path).unwrap();
+            check(None).await;
+            std::fs::remove_file(&path).unwrap();
+            let external = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(external.path(), &path).unwrap();
+            check(Some(SOURCE_UNVERIFIED)).await;
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("Cargo.toml"), [0xff]).unwrap();
+            check(Some(SOURCE_UNVERIFIED)).await;
+        }
+
+        configure("local-registry", Path::new("local"));
+        check(missing).await;
+        std::fs::create_dir(root.join("local")).unwrap();
+        std::fs::write(root.join("local/cfg-if-1.0.4.crate"), b"archive").unwrap();
+        check(None).await;
+
+        // A shared directory outside the checkout might be complete.
+        let shared = tempfile::tempdir().unwrap();
+        configure("directory", shared.path());
+        check(Some(SOURCE_UNVERIFIED)).await;
+        std::fs::remove_dir(root.join(".git")).unwrap();
+        check(Some(SOURCE_UNVERIFIED)).await;
+
+        configure("directory", Path::new("empty-source"));
+        let out = revert_fixture(&entry, root, false).await;
+        assert!(out.success, "{:?}", out.error);
+        assert_eq!(out.warnings[0].code, SOURCE_MISSING);
+        assert!(out.warnings[0].detail.contains("Cargo.lock needs"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("Cargo.lock")).unwrap(),
+            lock_body()
+        );
+    }
+
+    /// Without a `Cargo.lock`, a folded purl takes the spelling of the
+    /// root manifest's dependency on the crate (a plain key or a renamed
+    /// one's `package = "…"`): a `[patch]` entry naming `lazy-static` for
+    /// a copy declaring `lazy_static` is one cargo rejects.
+    #[tokio::test]
+    async fn a_folded_purl_without_a_lock_takes_the_manifests_spelling() {
+        for dependency in [
+            "lazy_static = \"1\"",
+            "lazy = { package = \"lazy_static\", version = \"1\" }",
+        ] {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let root = dir.path();
+            tokio::fs::remove_file(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
+            )
+            .await
+            .unwrap();
+            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                pristine.join("Cargo.toml"),
+                text.replace("cfg-if", "lazy_static"),
+            )
+            .await
+            .unwrap();
+
+            let purl = "pkg:cargo/lazy-static@1.0.4";
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(purl, root, &blobs, &pristine, &record, false).await);
+            assert!(result.success, "{dependency}: {:?}", result.error);
+            let copy_rel = format!(".socket/vendor/cargo/{UUID}/lazy_static-1.0.4");
+            assert_eq!(entry.unwrap().artifact.path, copy_rel);
+            let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            assert!(
+                manifest.contains(&format!("package = \"lazy_static\", path = \"{copy_rel}\"")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("lazy-static"), "{manifest}");
+        }
+    }
+
+    /// The patch API may name a crate by its folded name: a patch of
+    /// `pkg:cargo/lazy-static` (or `inflector`) vendors the crate the
+    /// project locks as `lazy_static` (`Inflector`). Every path, `[patch]`
+    /// entry and lock edit takes the project's spelling, the ledger keeps
+    /// the purl as served, and the revert finds the copy again.
+    #[tokio::test]
+    async fn a_folded_purl_vendors_and_reverts_under_the_locks_spelling() {
+        for (spelled, folded) in [("lazy_static", "lazy-static"), ("Inflector", "inflector")] {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let root = dir.path();
+            // The fixture's crate, renamed to `spelled` everywhere the
+            // project and the registry spell it.
+            let respell = |text: String| text.replace("cfg-if", spelled);
+            for file in ["Cargo.toml", "Cargo.lock"] {
+                let text = tokio::fs::read_to_string(root.join(file)).await.unwrap();
+                tokio::fs::write(root.join(file), respell(text))
+                    .await
+                    .unwrap();
+            }
+            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
+                .await
+                .unwrap();
+            tokio::fs::write(pristine.join("Cargo.toml"), respell(text))
+                .await
+                .unwrap();
+            let manifest_before = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            let lock_before = respell(lock_body());
+
+            let purl = format!("pkg:cargo/{folded}@1.0.4");
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(&purl, root, &blobs, &pristine, &record, false).await);
+            assert!(result.success, "{spelled}: {:?}", result.error);
+            let entry = entry.unwrap();
+            assert_eq!(entry.base_purl, purl, "the ledger keeps the served purl");
+
+            let copy_rel = format!(".socket/vendor/cargo/{UUID}/{spelled}-1.0.4");
+            assert_eq!(entry.artifact.path, copy_rel);
+            assert_eq!(
+                tokio::fs::read(root.join(&copy_rel).join("src/lib.rs"))
+                    .await
+                    .unwrap(),
+                PATCHED
+            );
+            // The copy dir is spelled as the lock spells it (listed, not
+            // probed: a case-insensitive filesystem would open either).
+            let mut listed: Vec<String> =
+                std::fs::read_dir(root.join(format!(".socket/vendor/cargo/{UUID}")))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with("-1.0.4"))
+                    .collect();
+            listed.sort();
+            assert_eq!(listed, vec![format!("{spelled}-1.0.4")]);
+            let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            assert!(
+                manifest.contains(&format!("package = \"{spelled}\", path = \"{copy_rel}\"")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains(folded), "{manifest}");
+            let lock = tokio::fs::read_to_string(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+            assert!(
+                lock.contains(&format!(
+                    "name = \"{spelled}\"\nversion = \"1.0.4+socket.{UUID}\"\n"
+                )),
+                "{lock}"
+            );
+            assert!(!lock.contains(folded), "{lock}");
+            // The hosted takeover's missing-ledger probe, asked with the
+            // served (folded) purl name, sees the wiring.
+            assert!(socket_wiring_present(root, folded, "1.0.4").await);
+
+            let out = revert_fixture(&entry, root, false).await;
+            assert!(out.success, "{spelled}: {:?}", out.error);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join("Cargo.lock"))
+                    .await
+                    .unwrap(),
+                lock_before
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join("Cargo.toml"))
+                    .await
+                    .unwrap(),
+                manifest_before
+            );
+            assert!(!root.join(format!(".socket/vendor/cargo/{UUID}")).exists());
+        }
+    }
+
+    #[test]
+    fn a_ledger_entry_names_its_crate_by_its_copy_dir() {
+        let entry = |path: &str| {
+            VendorEntry::new(
+                "cargo".into(),
+                "pkg:cargo/lazy-static@1.4.0".into(),
+                UUID.into(),
+                VendorArtifact {
+                    yarn_berry10c0: None,
+                    path: path.into(),
+                    sha256: String::new(),
+                    size: None,
+                    platform_locked: None,
+                    file_inventory: None,
+                },
+                Vec::new(),
+            )
+        };
+        let spelled = entry(&format!(".socket/vendor/cargo/{UUID}/lazy_static-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&spelled, "lazy-static", "1.4.0"),
+            "lazy_static"
+        );
+        let same = entry(&format!(".socket/vendor/cargo/{UUID}/lazy-static-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&same, "lazy-static", "1.4.0"),
+            "lazy-static"
+        );
+        // A copy path of another crate never renames it.
+        let other = entry(&format!(".socket/vendor/cargo/{UUID}/serde-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&other, "lazy-static", "1.4.0"),
+            "lazy-static"
+        );
+    }
+
+    #[tokio::test]
     async fn test_revert_warns_when_lock_re_resolved() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
@@ -3167,7 +3840,7 @@ mod tests {
             .await
             .unwrap();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success, "{:?}", out.error);
         assert!(
             out.warnings
@@ -3299,11 +3972,11 @@ mod tests {
 
         let mut bad_uuid = good.clone();
         bad_uuid.uuid = "../../../precious".to_string();
-        assert!(!revert_cargo_vendor(&bad_uuid, root, false).await.success);
+        assert!(!revert_fixture(&bad_uuid, root, false).await.success);
 
         let mut bad_purl = good.clone();
         bad_purl.base_purl = "pkg:cargo/../../../escape@1.0.0".to_string();
-        assert!(!revert_cargo_vendor(&bad_purl, root, false).await.success);
+        assert!(!revert_fixture(&bad_purl, root, false).await.success);
 
         // The refusals deleted nothing: the vendored state is fully intact.
         assert!(root.join(copy_rel()).exists());
@@ -3542,30 +4215,111 @@ mod tests {
         ))
     }
 
-    /// The locked-version refusal is exactly the backend's own — code and
-    /// words — and only when it is the first refusal the backend raises:
-    /// an in-tree `cargo vendor` copy refuses first, and is not lock text.
+    /// The pre-download refusal is exactly the backend's own — code and
+    /// words — for every refusal the backend raises before it asks the
+    /// patch service, wet or dry: a version the lock does not resolve, an
+    /// in-tree `cargo vendor` copy, a workspace member's directory, a
+    /// user-authored `[patch]` entry, a lock entry resolved outside
+    /// crates.io or from two sources, and one the version tag cannot be
+    /// written into. It reads nothing of the patch: the record the callers
+    /// pass before any view is fetched (no files) answers the same.
+    /// REGRESSION (#2554): only the locked version was answered, so a dry
+    /// run said "Would download and vendor 1 patch" from a member's
+    /// directory and for a git-sourced crate, the wet run refused both, and
+    /// a capped rollout gave each a slot on every run.
     #[tokio::test]
-    async fn lock_text_refusal_is_the_backends_first_refusal() {
-        let (dir, blobs, pristine, record) = fixture().await;
-        let root = dir.path();
-        assert_eq!(lock_text_refusal(PURL, root, &record).await, None);
-        for purl in ["pkg:cargo/cfg-if@9.9.9", "pkg:cargo/absent@1.0.0"] {
-            let early = lock_text_refusal(purl, root, &record).await;
-            let VendorOutcome::Refused { code, detail } =
-                run_vendor(purl, root, &blobs, &pristine, &record, false).await
-            else {
-                panic!("the backend must refuse {purl}");
+    async fn preflight_refusal_is_every_refusal_before_the_service() {
+        let (dir, _, _, record) = fixture().await;
+        assert_eq!(preflight_refusal(PURL, dir.path(), &record).await, None);
+
+        type Shape = fn(&Path) -> PathBuf;
+        let shapes: [(&str, &str, Shape); 8] = [
+            (
+                "locked_version_mismatch",
+                "pkg:cargo/cfg-if@9.9.9",
+                |root| root.to_path_buf(),
+            ),
+            (
+                "locked_version_mismatch",
+                "pkg:cargo/absent@1.0.0",
+                |root| root.to_path_buf(),
+            ),
+            ("already_vendored_in_tree", PURL, |root| {
+                std::fs::create_dir_all(root.join("vendor/cfg-if-1.0.4")).unwrap();
+                std::fs::write(
+                    root.join("vendor/cfg-if-1.0.4/Cargo.toml"),
+                    "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n",
+                )
+                .unwrap();
+                root.to_path_buf()
+            }),
+            (NOT_WORKSPACE_ROOT, PURL, |root| {
+                let member = root.join("m");
+                std::fs::create_dir_all(&member).unwrap();
+                std::fs::rename(root.join("Cargo.toml"), member.join("Cargo.toml")).unwrap();
+                std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+                std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"m\"]\n")
+                    .unwrap();
+                member
+            }),
+            ("user_authored_patch_entry", PURL, |root| {
+                std::fs::create_dir_all(root.join(".cargo")).unwrap();
+                std::fs::write(
+                    root.join(".cargo/config.toml"),
+                    "[patch.crates-io]\ncfg-if = { path = \"../my-fork\" }\n",
+                )
+                .unwrap();
+                root.to_path_buf()
+            }),
+            ("vendor_source_unsupported", PURL, |root| {
+                let lock =
+                    lock_body().replace(SOURCE, "git+https://example.com/fork/cfg-if#abc123");
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+            ("locked_multi_source_conflict", PURL, |root| {
+                let lock = format!(
+                    "[[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nsource = \"{SOURCE}\"\n\
+                     checksum = \"{CHECKSUM}\"\n\n[[package]]\nname = \"cfg-if\"\n\
+                     version = \"1.0.4\"\nsource = \"git+https://example.com/fork/cfg-if#abcdef\"\n"
+                );
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+            (LOCK_UNTAGGABLE, PURL, |root| {
+                let lock = format!(
+                    "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \
+                     \"cfg-if 1.0.4 ({SOURCE})\",\n]\nreplace = \"cfg-if 1.0.4 ({SOURCE})\"\n\n\
+                     [[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nsource = \"{SOURCE}\"\n\n\
+                     [metadata]\n\"checksum cfg-if 1.0.4 ({SOURCE})\" = \"{CHECKSUM}\"\n"
+                );
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+        ];
+        for (want, purl, shape) in shapes {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let project = shape(dir.path());
+            let early = preflight_refusal(purl, &project, &record).await;
+            assert_eq!(early.as_ref().map(|(code, _)| *code), Some(want), "{purl}");
+            for dry_run in [true, false] {
+                let VendorOutcome::Refused { code, detail } =
+                    run_vendor(purl, &project, &blobs, &pristine, &record, dry_run).await
+                else {
+                    panic!("the backend must refuse {purl} ({want}, dry_run={dry_run})");
+                };
+                assert_eq!(early, Some((code, detail)), "{want}, dry_run={dry_run}");
+            }
+            let unread = PatchRecord {
+                files: HashMap::new(),
+                ..record
             };
-            assert_eq!(code, "locked_version_mismatch");
-            assert_eq!(early, Some((code, detail)), "{purl}");
+            assert_eq!(
+                preflight_refusal(purl, &project, &unread).await,
+                early,
+                "{want}: the answer must not depend on the patch's files"
+            );
         }
-        std::fs::create_dir_all(root.join("vendor/cfg-if-9.9.9")).unwrap();
-        assert_eq!(
-            lock_text_refusal("pkg:cargo/cfg-if@9.9.9", root, &record).await,
-            None,
-            "an earlier, non-lock refusal keeps the loop's own path"
-        );
     }
 
     /// The download plan's gate names exactly the crates whose vendor call
@@ -4633,7 +5387,7 @@ mod tests {
         let mut entry = ledger_entry_for(UUID);
         entry.base_purl = "pkg:npm/not-cargo@1.0.0".into();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(!out.success);
         assert!(
             out.error
@@ -4666,7 +5420,7 @@ mod tests {
             .await
             .unwrap();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success, "{:?}", out.error);
         let w = out
             .warnings
@@ -4693,7 +5447,7 @@ mod tests {
             .await
             .unwrap();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(!out.success);
         assert!(
             out.error
@@ -4731,7 +5485,7 @@ mod tests {
             .await
             .unwrap();
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(!out.success);
         assert!(
             out.error
@@ -4771,7 +5525,7 @@ mod tests {
         tokio::fs::write(root.join("Cargo.toml"), "[package\n")
             .await
             .unwrap();
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(!out.success);
         assert!(
             out.error
@@ -4849,7 +5603,7 @@ mod tests {
             source: SOURCE.into(),
             checksum: Some(CHECKSUM.into()),
         });
-        let out = revert_cargo_vendor(&full, root, false).await;
+        let out = revert_fixture(&full, root, false).await;
         assert!(out.success, "{:?}", out.error);
         assert_eq!(
             tokio::fs::read_to_string(root.join("Cargo.toml"))
@@ -4922,7 +5676,7 @@ mod tests {
             .unwrap();
         let mut entry = entry.unwrap();
         entry.wiring[0].file = ".cargo/config.toml".into();
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success, "{:?}", out.error);
         assert!(!root.join(".cargo").exists());
         assert_eq!(
@@ -5031,9 +5785,9 @@ mod tests {
         assert_eq!(in_use(&e1, root).await, Some(true));
         assert_eq!(in_use(&e2, root).await, Some(true));
         // Reverting one version leaves the other wired.
-        assert!(revert_cargo_vendor(&e2, root, false).await.success);
+        assert!(revert_fixture(&e2, root, false).await.success);
         assert_eq!(manifest_path(root).await, Some(copy_rel()));
-        assert!(revert_cargo_vendor(&e1, root, false).await.success);
+        assert!(revert_fixture(&e1, root, false).await.success);
         assert_eq!(
             tokio::fs::read_to_string(root.join("Cargo.lock"))
                 .await
@@ -5101,7 +5855,7 @@ mod tests {
             entry.wiring[0].key.as_deref(),
             Some("cfg-if-socket-9f6b2c4e")
         );
-        assert!(revert_cargo_vendor(&entry, root, false).await.success);
+        assert!(revert_fixture(&entry, root, false).await.success);
         assert_eq!(
             tokio::fs::read_to_string(root.join("Cargo.toml"))
                 .await
@@ -5129,11 +5883,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!wired.replace("\r\n", "").contains('\n'), "{wired:?}");
-        assert!(
-            revert_cargo_vendor(&entry.unwrap(), root, false)
-                .await
-                .success
-        );
+        assert!(revert_fixture(&entry.unwrap(), root, false).await.success);
         assert_eq!(
             tokio::fs::read_to_string(root.join("Cargo.toml"))
                 .await
@@ -5909,7 +6659,7 @@ mod tests {
         let lock_before = tokio::fs::read_to_string(root.join("Cargo.lock"))
             .await
             .unwrap();
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(!out.success);
         assert!(
             out.error
@@ -5998,7 +6748,7 @@ mod tests {
             expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
         assert!(again.is_none() && warnings.is_empty(), "{warnings:?}");
 
-        let out = revert_cargo_vendor(&first, root, false).await;
+        let out = revert_fixture(&first, root, false).await;
         assert!(out.success && out.warnings.is_empty(), "{out:?}");
         assert_eq!(lock_text(root).await, lock_body());
     }
@@ -6362,7 +7112,7 @@ mod tests {
                 t = tagged(UUID)
             )
         );
-        let out = revert_cargo_vendor(&entry.unwrap(), root, false).await;
+        let out = revert_fixture(&entry.unwrap(), root, false).await;
         assert!(out.success, "{:?}", out.error);
         assert_eq!(lock_text(root).await, lock);
     }
@@ -6394,11 +7144,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dry = revert_cargo_vendor(&entry, root, true).await;
+        let dry = revert_fixture(&entry, root, true).await;
         assert!(dry.success && dry.warnings.is_empty(), "{dry:?}");
         assert_eq!(lock_text(root).await, first_build);
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success && out.warnings.is_empty(), "{out:?}");
         assert_eq!(
             lock_text(root).await,
@@ -6425,7 +7175,7 @@ mod tests {
         tokio::fs::write(root.join("Cargo.lock"), &other)
             .await
             .unwrap();
-        let out = revert_cargo_vendor(&entry.unwrap(), root, false).await;
+        let out = revert_fixture(&entry.unwrap(), root, false).await;
         assert!(out.success, "{out:?}");
         assert_eq!(lock_text(root).await, other);
     }
@@ -6470,7 +7220,7 @@ mod tests {
         assert!(again.is_none() && warnings.is_empty(), "{warnings:?}");
         assert_eq!(lock_text(root).await, with_fork);
 
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_fixture(&entry, root, false).await;
         assert!(out.success && out.warnings.is_empty(), "{out:?}");
         assert_eq!(
             lock_text(root).await,

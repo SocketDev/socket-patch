@@ -609,24 +609,23 @@ pub(crate) fn wheel_filename_from_url(url: &str) -> Option<String> {
 
 /// Body payload for the batch search POST endpoint.
 #[derive(Serialize)]
-struct BatchSearchBody {
-    components: Vec<BatchComponent>,
+struct BatchSearchBody<'a> {
+    #[serde(serialize_with = "serialize_components")]
+    components: &'a [String],
 }
 
-impl BatchSearchBody {
-    fn new(purls: &[String]) -> Self {
-        Self {
-            components: purls
-                .iter()
-                .map(|p| BatchComponent { purl: p.clone() })
-                .collect(),
-        }
+/// Write the wire format directly from the caller's batch, without
+/// copying every purl into a second vector for the request.
+fn serialize_components<S: serde::Serializer>(
+    purls: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Component<'a> {
+        purl: &'a str,
     }
-}
 
-#[derive(Serialize)]
-struct BatchComponent {
-    purl: String,
+    serializer.collect_seq(purls.iter().map(|purl| Component { purl }))
 }
 
 impl ApiClient {
@@ -1238,7 +1237,7 @@ impl ApiClient {
     ) -> Result<BatchSearchResponse, ApiError> {
         if let ApiRoute::Org { slug } = &self.route {
             let path = self.patches_path("batch");
-            let body = BatchSearchBody::new(purls);
+            let body = BatchSearchBody { components: purls };
             let result = self
                 .post_json::<BatchSearchResponse, _>(&path, &body)
                 .await?;
@@ -1334,7 +1333,7 @@ impl ApiClient {
         purls: &[String],
     ) -> Result<Option<BatchSearchResponse>, ApiError> {
         let url = with_capabilities(&format!("{}/patch/batch", self.api_url));
-        let body = BatchSearchBody::new(purls);
+        let body = BatchSearchBody { components: purls };
 
         // Held until this call returns, response body read.
         let _slot = self.proxy_batch_slot().await;
@@ -4755,13 +4754,19 @@ mod tests {
         // Wire-contract pin: both the authenticated batch endpoint and the
         // proxy's POST /patch/batch expect the CycloneDX-style shape.
         let body = BatchSearchBody {
-            components: vec![BatchComponent {
-                purl: "pkg:npm/a@1".into(),
-            }],
+            components: &[
+                "pkg:npm/a@1".into(),
+                "pkg:pypi/café@2".into(),
+                "pkg:npm/a@1".into(),
+            ],
         };
         assert_eq!(
             serde_json::to_string(&body).unwrap(),
-            r#"{"components":[{"purl":"pkg:npm/a@1"}]}"#
+            r#"{"components":[{"purl":"pkg:npm/a@1"},{"purl":"pkg:pypi/café@2"},{"purl":"pkg:npm/a@1"}]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&BatchSearchBody { components: &[] }).unwrap(),
+            r#"{"components":[]}"#
         );
     }
 

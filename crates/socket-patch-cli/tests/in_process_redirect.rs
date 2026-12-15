@@ -3477,9 +3477,9 @@ async fn rush_subspace_repo_state_does_not_flag_a_common_only_rewrite() {
 /// pnpm-workspace.yaml `trustLockfile` key, a `--store-dir` reinstall) do
 /// nothing in a Rush repo: rush runs pnpm in common/temp with a workspace
 /// file it generates itself (#713). A run that spliced only Rush locks must
-/// carry the Rush remedy instead: the `pnpm_config_trust_lockfile=true rush
-/// install` env var, the pnpm 11 `usePnpmFrozenLockfileForRushInstall`
-/// experiment, and a `rush purge` clean reinstall.
+/// explain the frozen install setting on pnpm 11 and pnpm 12 with subspaces,
+/// the `rush purge` clean reinstall and the environment variable for
+/// `pnpm_config_trust_lockfile=true rush install`.
 #[tokio::test]
 #[serial]
 async fn rush_pnpm_trust_warning_gives_rush_remedy() {
@@ -5456,9 +5456,39 @@ async fn cargo_transitive_only_crate_is_refused_loudly_and_not_attested() {
             && detail.contains("--mode vendored"),
         "{detail}"
     );
+    // The warning names the crate that pulls cfg-if in, and vendored mode
+    // as the only remedy. It used to add "or declare it directly and
+    // re-run" (#2659).
+    assert!(
+        detail.contains("a pin would not reach log 0.4.20 (registry)")
+            && !detail.contains("or declare it directly"),
+        "{detail}"
+    );
     assert_eq!(
         std::fs::read(tmp.path().join("Cargo.lock")).unwrap(),
         lock_before
+    );
+
+    // What that remedy led to: with cfg-if declared, the scan refuses it
+    // again, because log still depends on it.
+    let mut declared = String::from_utf8(toml_before).unwrap();
+    declared.push_str("cfg-if = \"1.0.0\"\n");
+    std::fs::write(tmp.path().join("Cargo.toml"), &declared).unwrap();
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 0, "{env}");
+    let codes: Vec<&str> = env["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains(&"redirect_cargo_transitive_dependents"),
+        "{env}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Cargo.toml")).unwrap(),
+        declared
     );
 }
 
@@ -6088,6 +6118,126 @@ async fn yarn_berry_rollback_reads_the_tarball_from_the_project_registry() {
     );
 }
 
+/// #2652: the project's registry is the only one a berry restore needs.
+/// The patch host's upstream checksum is checked against the version
+/// document the entry is rebuilt from, so a network that reaches the
+/// project's mirror and the patch host, and not the default registry
+/// (`SOCKET_NPM_REGISTRY` here, which serves nothing in the first two
+/// rows), can still undo a pin. The last row is the case that still asks
+/// the default registry, as before: a mirror whose document carries no
+/// `dist.integrity` for the check to read.
+#[tokio::test]
+#[serial]
+async fn yarn_berry_unwind_needs_only_the_project_registry() {
+    let tarball = upstream_tarball();
+    let integrity = vlt_hosted_common::sha512_sri(&tarball);
+    let checksum =
+        socket_patch_core::vendor::test_support::service_fixture::berry_checksum(&tarball, NAME)
+            .unwrap();
+    let default_document = format!("/npm-registry/{NAME}/{VERSION}");
+    for (command, mirror_has_integrity) in
+        [("rollback", true), ("remove", true), ("rollback", false)]
+    {
+        let what =
+            format!("{command}, the mirror's document with an integrity: {mirror_has_integrity}");
+        let server = MockServer::start().await;
+        mock_discovery(&server).await;
+        let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
+        mock_reference_with_berry_url(&server, &hosted_url).await;
+        mock_view(&server).await;
+        // The project's mirror: its version document.
+        let mirror = format!("{}/mirror", server.uri());
+        let mut dist = serde_json::json!({
+            "tarball": format!("{mirror}/{NAME}/-/{NAME}-{VERSION}.tgz"),
+            "shasum": "0".repeat(40),
+        });
+        if mirror_has_integrity {
+            dist["integrity"] = integrity.clone().into();
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/mirror/{NAME}/{VERSION}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": NAME,
+                "version": VERSION,
+                "dist": dist,
+            })))
+            .mount(&server)
+            .await;
+        // The patch host's upstream checksum document.
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/npm/{UUID}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": NAME, "version": VERSION, "integrity": integrity, "yarnBerry10c0": checksum
+            })))
+            .mount(&server)
+            .await;
+        // The default registry answers only where the mirror's document
+        // cannot vouch for the archive.
+        if !mirror_has_integrity {
+            Mock::given(method("GET"))
+                .and(path(default_document.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": NAME,
+                    "version": VERSION,
+                    "dist": {
+                        "tarball": format!("{}{default_document}.tgz", server.uri()),
+                        "integrity": integrity,
+                    },
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_berry_project(tmp.path());
+        std::fs::write(
+            tmp.path().join(".yarnrc.yml"),
+            format!("nodeLinker: node-modules\nnpmRegistryServer: \"{mirror}\"\n"),
+        )
+        .unwrap();
+        let lock_path = tmp.path().join("yarn.lock");
+        let pristine = std::fs::read_to_string(&lock_path).unwrap();
+
+        let env = run_redirect_subprocess_with(
+            tmp.path(),
+            &server.uri(),
+            &["--patch-server-url", &server.uri()],
+        );
+        assert_eq!(vlt_hosted_common::redirected(&env), 1, "{what}: {env:#}");
+
+        let args: &[&str] = if command == "remove" {
+            &["remove", PURL]
+        } else {
+            &["rollback"]
+        };
+        let (code, env) = hosted_unwind_json(tmp.path(), &server, &server.uri(), args);
+        let asked_default: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|p| p.starts_with("/npm-registry/"))
+            .collect();
+        let expected_default: Vec<String> = if mirror_has_integrity {
+            Vec::new()
+        } else {
+            vec![default_document.clone()]
+        };
+        assert_eq!(
+            (code, asked_default),
+            (Some(0), expected_default),
+            "{what}: the default registry is asked only where the mirror cannot vouch: {env:#}"
+        );
+        let restored = std::fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(
+            restored,
+            pristine.replace(&format!("10c0/{}", "3".repeat(128)), &checksum),
+            "{what}: the lock from before the scan, with the patch host's upstream checksum"
+        );
+    }
+}
+
 /// #1465: a metadata mirror that passes the default registry's documents
 /// through unchanged hands out tarball URLs conventional under the default
 /// registry (npmjs normally, `SOCKET_NPM_REGISTRY` here), not under itself.
@@ -6258,10 +6408,57 @@ async fn pnpm_rollback_keeps_tarball_under_workspace_include_tarball_url() {
     assert_eq!(pnpm_pin_and_rollback(tmp.path(), &server), pristine);
 }
 
+/// Peer variants separated by another package are restored in lock order.
+#[tokio::test]
+#[serial]
+async fn pnpm_rollback_restores_separated_peer_resolutions_in_lock_order() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+    mock_view(&server).await;
+    mock_npm_registry(&server, "sha512-UPSTREAMupstream==", None).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_pnpm_project(tmp.path());
+    let path = tmp.path().join("pnpm-lock.yaml");
+    let pristine = format!(
+        "lockfileVersion: '6.0'
+
+dependencies:
+  {NAME}:
+    specifier: {VERSION}
+    version: {VERSION}(react@18.2.0)
+
+packages:
+  /{NAME}@{VERSION}(react@18.2.0):
+    resolution:
+      integrity: sha512-UPSTREAMupstream==
+    dev: false
+
+  /react@18.2.0:
+    resolution: {{integrity: sha512-UNTOUCHED==}}
+
+  /{NAME}@{VERSION}(react@17.0.2):
+    resolution: {{integrity: sha512-UPSTREAMupstream==}}
+    dev: true
+"
+    )
+    .replace('\n', "\r\n");
+    std::fs::write(&path, &pristine).unwrap();
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    let pinned = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(pinned.matches("patch.test").count(), 2, "{pinned}");
+    let (code, env) = rollback_json(tmp.path(), &server);
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), pristine);
+}
+
 /// pnpm 11+ records a config dependency bare in the env lockfile document
 /// even under `lockfileIncludeTarballUrl`, so a rollback of a pin in both
 /// documents gives the project entry its `tarball:` back and leaves the env
-/// entry bare.
+/// entry bare. Only a release before #2592 pinned the env document, so
+/// its pin is written here by hand, as that release wrote it.
 #[tokio::test]
 #[serial]
 async fn pnpm_rollback_keeps_the_env_document_bare_under_include_tarball_url() {
@@ -6289,13 +6486,23 @@ async fn pnpm_rollback_keeps_the_env_document_bare_under_include_tarball_url() {
         "packages:\n  - '.'\nlockfileIncludeTarballUrl: true\n",
     )
     .unwrap();
-    let pinned_twice = |root: &Path| {
-        let lock = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
-        lock.matches("patch.test").count()
-    };
+    let lock_path = tmp.path().join("pnpm-lock.yaml");
     let env = run_redirect_subprocess(tmp.path(), &server.uri());
     assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
-    assert_eq!(pinned_twice(tmp.path()), 2, "both documents are pinned");
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert_eq!(
+        lock.matches("patch.test").count(),
+        1,
+        "the scan pins the project document only: {lock}"
+    );
+    let pin = lock.lines().find(|line| line.contains("patch.test"));
+    let both = lock.replacen(
+        "    resolution: {integrity: sha512-UPSTREAMupstream==}",
+        pin.unwrap(),
+        1,
+    );
+    assert_eq!(both.matches("patch.test").count(), 2, "{both}");
+    std::fs::write(&lock_path, both).unwrap();
     let (code, env) = rollback_json(tmp.path(), &server);
     assert_eq!(code, Some(0), "rollback: {env:#}");
     assert_eq!(

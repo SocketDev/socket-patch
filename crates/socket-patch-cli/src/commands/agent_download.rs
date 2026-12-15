@@ -13,7 +13,7 @@ use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::operations::{read_manifest, write_manifest};
 use socket_patch_core::manifest::records::{build_patch_record, files_for_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{is_valid_blob_hash, select_installed_variants_any};
+use socket_patch_core::patch::apply::{is_valid_blob_hash, VariantSelector};
 use socket_patch_core::patch::apply_lock::{LockError, LockGuard};
 use socket_patch_core::utils::concurrent::{api_concurrency_for, ordered_concurrent};
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
@@ -21,7 +21,7 @@ use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::refusals::{
     vendor_refusals, LedgerLoad, RefusalScope, VendorRefusal, VendorRefusals,
 };
-use socket_patch_core::vendor::{load_state, lookup_entry, VendorEntry, VendorState};
+use socket_patch_core::vendor::{entry_lookup, load_state, VendorEntry, VendorState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -530,9 +530,8 @@ pub(crate) async fn filter_to_installed_releases(
 
     // Discover the on-disk path for each multi-variant base. The crawler
     // is queried with base PURLs and the result is fanned back out to
-    // every qualified variant. For PyPI/RubyGems all variants of one
-    // installed package resolve to the same dir; for Maven the variants
-    // share a version dir but target distinct jar files within it.
+    // every qualified variant. RubyGems can install several platforms
+    // side by side. Maven classifiers can share a version directory.
     let all_qualified: Vec<String> = multi
         .iter()
         .flat_map(|(_, variants)| variants.iter().map(|s| s.purl.clone()))
@@ -545,7 +544,13 @@ pub(crate) async fn filter_to_installed_releases(
     // with different classifiers in each, and a gem home can hold several
     // builds of one version (narrowing takes a variant any copy holds);
     // PyPI narrows on its first copy, as before.
-    let paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    let mut paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    // Rollback also finds stale copies. Narrow patches to the copies this
+    // project can load, as apply does, retaining qualified keys here.
+    crate::ecosystem_dispatch::boxed(|| {
+        crate::ecosystem_dispatch::retain_bundler_loaded_gem_copies(&mut paths, crawler_options)
+    })
+    .await;
 
     // Every installed base's variant views, fetched concurrently (at most
     // `api_concurrency` in flight) in the order the loop below consumes
@@ -581,6 +586,7 @@ pub(crate) async fn filter_to_installed_releases(
         }
     }
 
+    let mut selector = VariantSelector::default();
     for (base, variants) in multi {
         // Any variant's resolved paths work — they all map to the same
         // installed package directories. A gem is narrowed on every copy,
@@ -592,7 +598,10 @@ pub(crate) async fn filter_to_installed_releases(
             .find_map(|s| paths.get(&s.purl))
             .filter(|p| !p.is_empty())
             .map(|p| {
-                if base.starts_with("pkg:maven/") || base.starts_with("pkg:gem/") {
+                if matches!(
+                    Ecosystem::from_purl(&base),
+                    Some(Ecosystem::Maven | Ecosystem::Gem)
+                ) {
                     p.clone()
                 } else {
                     p[..1].to_vec()
@@ -651,10 +660,10 @@ pub(crate) async fn filter_to_installed_releases(
             .map(|(purl, files)| (purl.as_str(), files))
             .collect();
 
-        // Keep every variant present on disk. PyPI/RubyGems install one
-        // distribution per env (≤1 match); Maven classifier jars coexist
+        // Keep every variant present on disk. Different gem platforms
+        // and Maven classifiers can coexist in the same installation,
         // so several may match.
-        let matched = select_installed_variants_any(&pkg_paths, &refs).await;
+        let matched = selector.select_any(&pkg_paths, &refs).await;
         if matched.is_empty() {
             // Installed, but no variant matches the on-disk bytes. Fall
             // back to broad rather than silently dropping a package the
@@ -700,6 +709,59 @@ pub(crate) async fn filter_to_installed_releases(
     (kept, warnings, views)
 }
 
+/// What the agent download step keeps of `selected` before it fetches
+/// anything, for a `--dry-run` preview: the selection narrowed to the
+/// installed release ([`filter_to_installed_releases`]) and, without
+/// `--all-releases`, less the PyPI patches no conda build takes
+/// ([`leave_out_patches_no_conda_build_takes`]). The same questions asked
+/// of the same copies, with nothing downloaded or recorded. Returns the
+/// selection in its own order and the warnings the run would raise.
+pub(crate) async fn preview_agent_selection(
+    selected: Vec<PatchSearchResult>,
+    params: &DownloadParams,
+    api_client: &ApiClient,
+) -> (Vec<PatchSearchResult>, Vec<RunWarning>) {
+    // The narrowing reads each variant's view from the API. Both steps
+    // run quiet: their notes are printed below, once the status line is
+    // gone.
+    let mut status = crate::ui::StatusLine::stderr(params.json, params.silent);
+    status.set("Checking installed releases");
+    let (kept, notes, _views) = filter_to_installed_releases(
+        &selected,
+        params.all_releases,
+        &params.crawler_options(),
+        true,
+        api_client,
+    )
+    .await;
+    let (kept, conda_refusals) = if params.all_releases {
+        (kept, Vec::new())
+    } else {
+        leave_out_patches_no_conda_build_takes(kept, &params.crawler_options(), true).await
+    };
+    status.finish();
+    if !params.quiet() {
+        for note in notes.iter().chain(&conda_refusals) {
+            eprintln!("  [note] {note}");
+        }
+    }
+    let kept: std::collections::HashSet<(&str, &str)> = kept
+        .iter()
+        .map(|sr| (sr.purl.as_str(), sr.uuid.as_str()))
+        .collect();
+    let selected = selected
+        .into_iter()
+        .filter(|sr| kept.contains(&(sr.purl.as_str(), sr.uuid.as_str())))
+        .collect();
+    let mut warnings = release_warnings(notes);
+    warnings.extend(
+        conda_refusals
+            .into_iter()
+            .map(|detail| RunWarning::new(CONDA_BUILD_NOT_PYPI_RELEASE, detail)),
+    );
+    (selected, warnings)
+}
+
 pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
 
 /// Whether `purl` is a gem patch written for one platform's gem
@@ -741,9 +803,10 @@ pub(crate) enum RecordStore<'a> {
     /// without a fetch (`skipped`); a fetched patch is `downloaded`, with
     /// `oldUuid` when the ledger wires the purl at another uuid.
     Ledger(&'a HashMap<String, VendorEntry>),
-    /// `.socket/manifest.json` (agent mode): the fetched view is classified
-    /// by [`decide_patch_action`] — `added` / `updated` (+ `oldUuid`) /
-    /// `skipped` (the same uuid is already recorded).
+    /// `.socket/manifest.json` (agent mode): a patch already recorded at
+    /// the selected uuid is `skipped` without a fetch; a fetched view is
+    /// classified by [`decide_patch_action`] — `added` / `updated` (+
+    /// `oldUuid`) / `skipped` (the view names a purl that records it).
     Manifest(&'a PatchManifest),
 }
 
@@ -808,6 +871,20 @@ impl FetchBatch {
             self.mode,
         ));
         self.failed += 1;
+    }
+
+    /// Record a patch the manifest already holds at this uuid. No line of
+    /// its own: the caller has listed the patch, and the run's result says
+    /// it (`Applied 0 of 1 patch: 1 already patched.`, `No changes to
+    /// <manifest> (1 skipped).`).
+    fn skip_recorded(&mut self, purl: &str, uuid: &str) {
+        self.events.push(
+            PatchEvent::new(EventAction::Skipped, purl)
+                .with_uuid(uuid)
+                .with_reason(ALREADY_IN_MANIFEST, "already in manifest"),
+        );
+        self.skipped += 1;
+        self.already_recorded += 1;
     }
 }
 
@@ -1003,7 +1080,7 @@ async fn rollback_pass(
                 announce_empty: false,
                 replacing: true,
             },
-            &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
+            &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
         )
         .await;
@@ -1417,6 +1494,18 @@ pub(crate) fn detached_ledger_record<'a>(
     socket_patch_core::vendor::detached_record_at(entries, purl, uuid)
 }
 
+/// Whether the manifest store already records `purl` at exactly `uuid`:
+/// the manifest store's idempotency skip (no view fetch). Always `false`
+/// for the ledger store.
+fn manifest_records(store: RecordStore<'_>, purl: &str, uuid: &str) -> bool {
+    match store {
+        RecordStore::Manifest(manifest) => {
+            decide_patch_action(manifest, purl, uuid) == PatchAction::Skipped
+        }
+        RecordStore::Ledger(_) => false,
+    }
+}
+
 /// The fetch loop both download engines share: installed-release
 /// narrowing, the caller's vendored refusals, the per-store skip
 /// decision, the view fetch (served from `prefetched` when the narrowing or
@@ -1537,6 +1626,7 @@ pub(crate) async fn fetch_selected_patches(
         .filter(|sr| {
             !refusals.contains_key(&sr.purl)
                 && detached_ledger_record(store, &sr.purl, &sr.uuid).is_none()
+                && !manifest_records(store, &sr.purl, &sr.uuid)
                 && !held.remove(sr.uuid.as_str())
         })
         .map(|sr| sr.uuid.as_str())
@@ -1596,6 +1686,17 @@ pub(crate) async fn fetch_selected_patches(
             // account.
             batch.reused.push((purl.to_string(), record));
             batch.skipped += 1;
+            continue;
+        }
+
+        // Idempotency (manifest store): a record already at this uuid is
+        // what the nested apply reads, so this loop fetches no view for
+        // it. A recorded patch this caller can no longer download (a paid
+        // patch, a run without paid access) is re-applied like any other.
+        // (The release narrowing above still reads the views of a package
+        // with several variants selected.)
+        if manifest_records(store, purl, uuid) {
+            batch.skip_recorded(purl, uuid);
             continue;
         }
 
@@ -1664,16 +1765,7 @@ pub(crate) async fn fetch_selected_patches(
             }
         };
         if action == PatchAction::Skipped {
-            // No line of its own: the caller has listed the patch, and the
-            // run's result says it (`Applied 0 of 1 patch: 1 already
-            // patched.`, `No changes to <manifest> (1 skipped).`).
-            batch.events.push(
-                PatchEvent::new(EventAction::Skipped, patch.purl.as_str())
-                    .with_uuid(patch.uuid.as_str())
-                    .with_reason(ALREADY_IN_MANIFEST, "already in manifest"),
-            );
-            batch.skipped += 1;
-            batch.already_recorded += 1;
+            batch.skip_recorded(&patch.purl, &patch.uuid);
             continue;
         }
 
@@ -1788,6 +1880,21 @@ impl DetachedDownload {
                 .filter(|event| event.action == EventAction::Failed),
             socket_patch_core::telemetry::MODE_VENDORED,
         )
+    }
+
+    /// How many packages the phase failed a patch of: what the vendor
+    /// step's summary line, which counts packages, adds to its own
+    /// failures. Several failed patches of one release (a gem's platform
+    /// builds, a PyPI release's distributions) are one package.
+    pub(crate) fn failed_packages(&self) -> u32 {
+        let packages: std::collections::HashSet<&str> = self
+            .events
+            .iter()
+            .filter(|event| event.action == EventAction::Failed)
+            .filter_map(|event| event.purl.as_deref())
+            .map(socket_patch_core::utils::purl::strip_purl_qualifiers)
+            .collect();
+        packages.len() as u32
     }
 
     /// Fold the phase's events and warnings into `env` (records via
@@ -2028,9 +2135,9 @@ pub(crate) async fn warn_on_vendored_uuid_drift(
     if vendor_state.entries.is_empty() {
         return;
     }
+    let lookup = entry_lookup(&vendor_state.entries);
     for (purl, uuid) in recorded {
-        let entry = lookup_entry(&vendor_state.entries, purl);
-        if let Some(entry) = entry.filter(|e| &e.uuid != uuid) {
+        if let Some(entry) = lookup(purl).filter(|e| &e.uuid != uuid) {
             let w = format!(
                 "{purl} is vendored at patch {} but the manifest now records {uuid}; \
                  run `socket-patch vendor` to refresh the committed artifact",
@@ -2241,8 +2348,22 @@ pub(crate) fn record_apply_outcome(
                     })
             })
     };
+    // So would the warning of a superseded record this run selected.
+    let superseded_as_event = |warning: &RunWarning| {
+        use super::superseded_record::{warning_detail, PATCH_SUPERSEDED};
+        warning.code == PATCH_SUPERSEDED
+            && report.skipped.iter().any(|skip| {
+                skip.error_code.as_deref() == Some(PATCH_SUPERSEDED)
+                    && skip.purl.as_deref().is_some_and(|key| {
+                        recorded.iter().any(|(purl, _)| apply_key_covers(key, purl))
+                            && warning_detail(key, skip.reason.as_deref().unwrap_or_default())
+                                == warning.detail
+                    })
+            })
+    };
     for warning in &report.warnings {
         if !said_as_event(warning)
+            && !superseded_as_event(warning)
             && !env.warnings[..reported]
                 .iter()
                 .any(|w| w.code == warning.code && w.detail == warning.detail)
@@ -2824,7 +2945,23 @@ pub(crate) fn next_steps(
     // No install removes a Go patch, so a Go-only run has nothing to
     // re-apply.
     let reapply = ecosystems.iter().any(|e| *e != Ecosystem::Golang) || ecosystems.is_empty();
-    crate::ui::agent_next_steps(&commit, &installs, save_only, reapply)
+    // A gem library's gemspec that lists the files git tracks packs the
+    // committed manifest into the gem it builds, whatever the patches are
+    // for (#2354). A directory outside the project is not among those
+    // files.
+    let inside = socket_dir.strip_prefix(project_root).is_ok_and(|below| {
+        below
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
+    let mut extra = Vec::new();
+    if inside {
+        extra.extend(super::gemspec_hints::packed_dir_step(
+            project_root,
+            &shown_dir,
+        ));
+    }
+    crate::ui::agent_next_steps(&commit, &installs, save_only, reapply, &extra)
 }
 
 /// The purls of the patches a run recorded in the manifest: its
@@ -2863,6 +3000,27 @@ pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vendor step's summary line counts packages: the failed patches
+    /// of one release are one failed package, and only failures count.
+    #[test]
+    fn failed_packages_counts_each_release_once() {
+        let failed = |purl: &str| PatchEvent::new(EventAction::Failed, purl).with_error("x", "y");
+        let download = DetachedDownload {
+            code: 1,
+            events: vec![
+                failed("pkg:gem/nokogiri@1.18.10?platform=x86_64-linux"),
+                failed("pkg:gem/nokogiri@1.18.10?platform=arm64-darwin"),
+                failed("pkg:npm/is-number@7.0.0"),
+                PatchEvent::new(EventAction::Skipped, "pkg:gem/rack@3.1.8")
+                    .with_reason("gem_version_not_locked", "not locked"),
+            ],
+            warnings: Vec::new(),
+            failed: 3,
+            records: HashMap::new(),
+        };
+        assert_eq!(download.failed_packages(), 2);
+    }
 
     fn steps(recorded: &[&str], root: &Path) -> Vec<String> {
         next_steps(recorded, &root.join(".socket"), root, false)
@@ -3058,5 +3216,55 @@ mod tests {
             elsewhere[1],
             "  1. Commit ops/patches/ to keep the patches."
         );
+    }
+
+    #[test]
+    fn next_steps_name_a_gemspec_that_packs_the_committed_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gemspec = "Gem::Specification.new do |spec|\n  spec.files = `git ls-files -z`.split(\"\\x0\")\nend\n";
+        std::fs::write(root.join("mylib.gemspec"), gemspec).unwrap();
+        let gem = steps(&["pkg:gem/rack@2.2.3"], root);
+        assert_eq!(gem.len(), 4, "{gem:?}");
+        assert_eq!(
+            gem[3],
+            "  3. mylib.gemspec lists the gem's files with `git ls-files`, so `gem build` would \
+             pack the committed .socket/ into the gem. Add `.socket/` to the paths the gemspec \
+             rejects."
+        );
+        // The manifest's own directory is the one named.
+        let elsewhere = next_steps(
+            &["pkg:gem/rack@2.2.3"],
+            &root.join("ops/patches"),
+            root,
+            false,
+        );
+        assert!(
+            elsewhere[3].contains("the committed ops/patches/ into the gem"),
+            "{elsewhere:?}"
+        );
+        // The gemspec packs the manifest whatever the patch is for.
+        assert_eq!(steps(&["pkg:npm/minimist@1.2.2"], root).len(), 4);
+        // A manifest outside the project, or in its root, names no
+        // directory the gemspec could reject.
+        let outside = tempfile::tempdir().unwrap();
+        for socket_dir in [
+            outside.path().to_path_buf(),
+            root.join("../shared/patches"),
+            root.to_path_buf(),
+        ] {
+            let away = next_steps(&["pkg:gem/rack@2.2.3"], &socket_dir, root, false);
+            assert_eq!(away.len(), 3, "{away:?}");
+        }
+        // A gemspec that leaves the directory out is left alone.
+        std::fs::write(
+            root.join("mylib.gemspec"),
+            gemspec.replace(
+                ".split(\"\\x0\")",
+                ".split(\"\\x0\").reject { |f| f.start_with?(\".socket/\") }",
+            ),
+        )
+        .unwrap();
+        assert_eq!(steps(&["pkg:gem/rack@2.2.3"], root).len(), 3);
     }
 }

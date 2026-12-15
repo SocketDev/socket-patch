@@ -967,7 +967,7 @@ pub async fn run(args: RemoveArgs) -> i32 {
             &manifest,
             &vendored_keys,
             InnerSelection::Identifier(Some(&target)),
-            &super::rollback::superseded_by_hosted(&manifest, &hosted_pins),
+            &super::superseded_record::superseded_by_hosted(&manifest, &hosted_pins),
             &api_client,
         )
         .await;
@@ -1632,11 +1632,15 @@ fn kept_error_line(causes: &[KeepCause], retained: &str) -> String {
 /// One remedy per distinct keep cause.
 fn kept_remedies(causes: &[KeepCause]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for cause in [KeepCause::Reference, KeepCause::Drift] {
+    for cause in [
+        KeepCause::Reference,
+        KeepCause::GemReference,
+        KeepCause::Drift,
+    ] {
         if causes.contains(&cause) {
             let remedy = cause.remedy("remove again");
             out.push(match cause {
-                KeepCause::Reference => remedy,
+                KeepCause::Reference | KeepCause::GemReference => remedy,
                 KeepCause::Drift => format!("for a drift-kept entry, {remedy}"),
             });
         }

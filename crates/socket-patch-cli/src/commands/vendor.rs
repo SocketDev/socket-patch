@@ -563,6 +563,24 @@ pub(crate) async fn dispatch_revert_one_opts(
     project_root: &Path,
     opts: RevertOpts,
 ) -> RevertOutcome {
+    dispatch_revert(entry, project_root, opts, false).await
+}
+
+/// A staged hosted takeover drops offline-source advisories. It runs
+/// through the same wiring and symlink preflight as an ordinary revert.
+pub(crate) async fn dispatch_takeover_revert(
+    entry: &VendorEntry,
+    project_root: &Path,
+) -> RevertOutcome {
+    dispatch_revert(entry, project_root, RevertOpts::new(false), true).await
+}
+
+async fn dispatch_revert(
+    entry: &VendorEntry,
+    project_root: &Path,
+    opts: RevertOpts,
+    takeover: bool,
+) -> RevertOutcome {
     // Before any lock edit or delete: the unit removal would reach through
     // a linked vendor dir into another project's artifacts (#664).
     if let Some(link) =
@@ -580,6 +598,9 @@ pub(crate) async fn dispatch_revert_one_opts(
         "npm" => vendor::npm_flavor::revert_npm_any_opts(entry, project_root, opts).await,
         "pypi" => vendor::pypi::revert_pypi_opts(entry, project_root, opts).await,
         "gem" => vendor::gem::revert_gem_opts(entry, project_root, opts).await,
+        "cargo" if takeover => {
+            vendor::cargo::revert_cargo_for_takeover(entry, project_root, opts).await
+        }
         "cargo" => vendor::cargo::revert_cargo_vendor_opts(entry, project_root, opts).await,
         "golang" => vendor::golang::revert_go_vendor_opts(entry, project_root, opts).await,
         "composer" => vendor::composer_lock::revert_composer_opts(entry, project_root, opts).await,
@@ -659,6 +680,12 @@ async fn unwired_check_failure(
     // tarball (pnpm 11.0.0 to 11.0.2 rewrite it so): the lock is not gone,
     // and an install of it fails instead of getting the unpatched package.
     if let Some(diag) = discovery.pnpm_tarball_dropped(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
+    }
+    // A pnpm lock still names the artifact in an entry whose resolution
+    // map the lock grammar refuses: unread is not removed, so the prune
+    // is not the remedy (#2551).
+    if let Some(diag) = discovery.pnpm_resolution_unread(&entry.uuid) {
         return format!("wiring incomplete: {}", diag.detail);
     }
     // Only the npm-family and Python extractors record every lock entry
@@ -803,11 +830,58 @@ pub(crate) fn record_warning(
     common: &GlobalArgs,
 ) {
     if !common.silent && !common.json {
-        if let Some(line) = format_advisory(warning.code, &warning.detail, common.verbose) {
+        if let Some(line) = advisory_line(env, purl, warning, common.verbose) {
             eprintln!("{line}");
         }
     }
     push_advisory_event(env, purl, warning);
+}
+
+/// The human line for `warning`, given the advisories `env` already holds.
+/// A run that newly vendors several crates would repeat the whole
+/// [`vendor::cargo::LINTS_UNCAPPED`] explanation for each: after the first,
+/// a crate gets a short line that points back at it. `--json` keeps the
+/// full detail on every event.
+fn advisory_line(
+    env: &Envelope,
+    purl: &str,
+    warning: &VendorWarning,
+    verbose: bool,
+) -> Option<String> {
+    let lints = vendor::cargo::LINTS_UNCAPPED;
+    if warning.code == lints
+        && env
+            .events
+            .iter()
+            .any(|e| e.error_code.as_deref() == Some(lints))
+    {
+        let krate = normalize_purl(purl);
+        let krate = krate.strip_prefix("pkg:cargo/").unwrap_or(&krate);
+        return Some(format!(
+            "Note: When vendored, {krate} also builds without `--cap-lints allow`."
+        ));
+    }
+    // One line per lock: every gem vendored from the Gemfile names the
+    // same other lock, in the same words.
+    if warning.code == socket_patch_core::crawlers::gem_other_locks::VENDORED_CODE
+        && env.events.iter().any(|e| {
+            e.error_code.as_deref() == Some(warning.code)
+                && e.reason.as_deref() == Some(warning.detail.as_str())
+        })
+    {
+        return None;
+    }
+    format_advisory(warning.code, &warning.detail, verbose)
+}
+
+/// NuGet previews changes explicitly. In Cargo, a preserved copy can have
+/// a matching ledger record after rollback even though it needs new wiring.
+fn preview_can_reuse_ledger(ecosystem: &str, warnings: &[VendorWarning]) -> bool {
+    ecosystem != "nuget"
+        && !(ecosystem == "cargo"
+            && warnings
+                .iter()
+                .any(|w| w.code == vendor::cargo::LINTS_UNCAPPED))
 }
 
 /// The JSON half of [`record_warning`]: the uncounted advisory event,
@@ -841,6 +915,7 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
         | "cargo_version_tagged"
+        | vendor::cargo::LINTS_UNCAPPED
         | vendor::GIT_METADATA_WRITTEN => AdvisoryTier::Note,
         _ => AdvisoryTier::Warning,
     }
@@ -1005,6 +1080,16 @@ impl VendorTally {
                 .saturating_sub(repeats(PatchAction::Failed)),
             restored: restored_packages(env),
         }
+    }
+
+    /// The tally of a run whose command failed or refused a patch of
+    /// `packages` packages before the vendor step (`scan --mode
+    /// vendored`'s download phase: a lock refusal, a patch that did not
+    /// download). The step's envelope holds no event for them, and the run
+    /// did fail them (#2589).
+    fn with_failed_before(mut self, packages: u32) -> Self {
+        self.failed += packages;
+        self
     }
 }
 
@@ -2918,7 +3003,7 @@ async fn run_eject(
                               restored: the project is still hosted, exactly as before";
                 // Nothing the vendored apply did survives the rollback: a
                 // package it vendored is still hosted, not applied (#1005).
-                env.retract_applied(
+                env.retract_vendored(
                     events_start,
                     PatchAction::Skipped,
                     "eject_rolled_back",
@@ -2966,7 +3051,14 @@ async fn run_eject(
         // The vendored summary and its "Next steps:", deferred until the
         // eject is known to stand: a failed one is rolled back (or needs
         // the manual restore its error names), so neither applies.
-        print_vendor_closing(common, &env, 0, &capture.wired_flavors, true, None);
+        print_vendor_closing(
+            common,
+            &env,
+            0,
+            &capture.wired_flavors,
+            true,
+            super::vendored_backend::Closing::default(),
+        );
     }
     note_classic_migration_risk(&mut env, &common.cwd, common);
     // After the rollback, so that the file names no copy the eject made
@@ -3364,7 +3456,6 @@ async fn record_vendor_entry(
     detached: bool,
     record: &PatchRecord,
 ) -> (bool, Vec<StaleArtifact>) {
-    let candidate = candidate.to_string();
     entry.detached = detached;
     // EVERY entry embeds its patch record, not only detached ones, so a
     // checkout whose manifest is gone or was never committed can still
@@ -3387,29 +3478,28 @@ async fn record_vendor_entry(
     // of a fragment only when its own run found it unwired, so whichever
     // has one has the true one), it leaves the ledger and its copy is
     // swept.
-    let replaced = replaced_gem_entries(&state.entries, &candidate, &entry);
-    let prevs: Vec<VendorEntry> = std::iter::once(&candidate)
-        .chain(&replaced)
-        .filter_map(|key| state.entries.get(key).cloned())
-        .collect();
-    for prev in &prevs {
-        vendor::carry_forward_wiring(prev, &mut entry);
+    let key = candidate.to_owned();
+    let replaced = replaced_gem_entries(&state.entries, candidate, &entry);
+    for old_key in std::iter::once(&key).chain(&replaced) {
+        if let Some(prev) = state.entries.get(old_key) {
+            vendor::carry_forward_wiring(prev, &mut entry);
+        }
     }
     let new_uuid = entry.uuid.clone();
     // Persist per-package so a crash mid-run leaves a ledger that matches
     // what's already wired (under a group commit this lands in the run's
     // captured state, committed with the wiring it describes).
-    let key = candidate.clone();
-    if let Err(e) = save_state_shared(&common.cwd, state, move |s| {
-        for replaced in &replaced {
-            s.entries.remove(replaced);
-        }
-        s.entries.insert(key, entry);
+    // Keep the displaced entries for the sweep in the same order as the
+    // carry-forward, without cloning their wiring and file inventories.
+    let mut prevs = Vec::new();
+    if let Err(e) = save_state_shared(&common.cwd, state, |s| {
+        prevs.extend(s.entries.insert(key, entry));
+        prevs.extend(replaced.iter().filter_map(|key| s.entries.remove(key)));
     })
     .await
     {
         env.record(
-            PatchEvent::new(PatchAction::Failed, candidate.clone())
+            PatchEvent::new(PatchAction::Failed, candidate)
                 .with_error("vendor_state_write_failed", e.to_string()),
         );
         return (true, Vec::new());
@@ -3420,7 +3510,7 @@ async fn record_vendor_entry(
         .into_iter()
         .filter(|prev| prev.uuid != new_uuid && swept.insert(prev.uuid.clone()))
         .map(|prev| StaleArtifact {
-            candidate: candidate.clone(),
+            candidate: candidate.to_owned(),
             prev,
         })
         .collect();
@@ -4145,7 +4235,17 @@ pub(crate) async fn vendor_records(
     ledger: std::io::Result<VendorState>,
 ) -> bool {
     vendor_records_reusing(
-        common, records, sources, detached, force, env, service, ledger, None, None, None,
+        common,
+        records,
+        sources,
+        detached,
+        force,
+        env,
+        service,
+        ledger,
+        None,
+        None,
+        super::vendored_backend::Closing::default(),
     )
     .await
 }
@@ -4168,9 +4268,9 @@ pub(crate) async fn vendor_records_reusing(
     ledger: std::io::Result<VendorState>,
     prior: Option<&NpmCrawlSnapshot>,
     mut eject: Option<&mut EjectCapture>,
-    // Lines for the human close to print under its summary line (see
-    // `VendoredBackend::with_closing_lines`).
-    closing_lines: Option<&super::vendored_backend::ClosingLines<'_>>,
+    // What the human close takes from the driving command (see
+    // `VendoredBackend::with_closing`).
+    closing: super::vendored_backend::Closing<'_>,
 ) -> bool {
     let mut has_errors = false;
     // This run's events start here (`scan --mode vendored` hands over an
@@ -4512,6 +4612,7 @@ pub(crate) async fn vendor_records_reusing(
             .then(|| GroupCommit::begin(&common.cwd))
     });
     let mut stale_artifacts: Vec<StaleArtifact> = Vec::new();
+    let mut cargo_records = None;
     // The source of a superseded install (see [`probe_miss`]).
     let uninstalled = common.cwd.join(UNINSTALLED_REL);
     for package in candidate_groups(&all_packages, &variant_groups) {
@@ -4955,6 +5056,37 @@ pub(crate) async fn vendor_records_reusing(
                 }
             }
 
+            // A detached Cargo entry may hold the only record of an
+            // agent patch. Any writer can replace the exact ledger key.
+            // Stage the replacement first so a refused upgrade (including
+            // a pending prebuilt) cannot change the shared cache.
+            let previous_cargo = state.entries.get(candidate).filter(|entry| {
+                !common.dry_run
+                    && entry.detached
+                    && entry.record.is_some()
+                    && entry.uuid != record.uuid
+                    && Ecosystem::from_purl(candidate) == Some(Ecosystem::Cargo)
+            });
+            let cargo_savepoint = if previous_cargo.is_some() && takeover_undo.is_none() {
+                // A hosted takeover already has a savepoint from before
+                // the upstream restore. The normal wet path always has
+                // a group, except when a test switches it off.
+                let Some(group) = group.as_ref() else {
+                    let detail =
+                        "replacing a detached Cargo entry requires the vendor group commit";
+                    has_errors = true;
+                    env.record(
+                        PatchEvent::new(PatchAction::Failed, candidate.clone())
+                            .with_error("cargo_cache_restore_failed", detail),
+                    );
+                    report_vendor_failure(common, candidate, detail);
+                    continue;
+                };
+                Some(group.savepoint())
+            } else {
+                None
+            };
+
             status.set(format_vendor_progress(
                 common.dry_run,
                 &normalize_purl(candidate),
@@ -4978,6 +5110,69 @@ pub(crate) async fn vendor_records_reusing(
             )
             .await;
             status.finish();
+            // An artifact-only rebuild cannot supersede a different
+            // UUID (the same check as record_vendor_entry below).
+            if let Some(previous) = previous_cargo.filter(|previous| {
+                matches!(outcome.as_ref(),
+                    Some(VendorOutcome::Done { result, entry: Some(next), warnings })
+                    if result.success && next.uuid != previous.uuid
+                        && !warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt"))
+            }) {
+                let restored = crate::ecosystem_dispatch::boxed(|| async {
+                    let client = crate::args::RunApiClient::new_with(
+                        service.and_then(|config| config.client.clone()),
+                    );
+                    // An eject can still roll back all its packages.
+                    // Its savepoint cannot undo a shared-cache write.
+                    let copy = VendoredBackend::new(common, service)
+                        .restore_cargo_cache_copy(
+                            previous,
+                            RevertOpts::new(eject.is_some()),
+                            &mut cargo_records,
+                            &client,
+                        )
+                        .await?;
+                    if eject.is_some() && copy.is_some() {
+                        return Err("a previous Cargo patch still lives in the shared cache. \
+                            Revert the previous vendoring before ejecting"
+                            .to_string());
+                    }
+                    Ok(copy)
+                })
+                .await;
+                match restored {
+                    Ok(Some(copy)) => copy.report_handoff(common, env, &previous.base_purl),
+                    Ok(None) => {}
+                    Err(mut detail) => {
+                        if let Some(undo) = takeover_undo.take() {
+                            undo.abandon(group.as_ref());
+                        } else if let Some((group, point)) = group.as_ref().zip(cargo_savepoint) {
+                            group.rollback_to(point);
+                        }
+                        // Artifacts are outside the overlay. Remove
+                        // only this run's unreferenced new UUID dir.
+                        if let Some(dir) = vendor_dirs_before.as_ref().and_then(|before| {
+                            before.new_cargo_dir(&common.cwd, &state, &record.uuid)
+                        }) {
+                            if let Err(e) =
+                                remove_tree_and_prune(&dir, &common.cwd.join(SOCKET_DIR)).await
+                            {
+                                detail.push_str(&format!(
+                                    ". Could not remove {}: {e}",
+                                    dir.display()
+                                ));
+                            }
+                        }
+                        has_errors = true;
+                        env.record(
+                            PatchEvent::new(PatchAction::Failed, candidate.clone())
+                                .with_error("cargo_cache_restore_failed", detail.clone()),
+                        );
+                        report_vendor_failure(common, candidate, &detail);
+                        continue;
+                    }
+                }
+            }
             let vendored =
                 matches!(&outcome, Some(VendorOutcome::Done { result, .. }) if result.success);
             if let Some(undo) = takeover_undo.take() {
@@ -5091,8 +5286,10 @@ pub(crate) async fn vendor_records_reusing(
                     // package the wet run writes.
                     let dry_previewed_in_sync = common.dry_run
                         && event.action == PatchAction::Verified
-                        && lookup_entry(&state.entries, candidate)
-                            .is_some_and(|e| e.uuid == record.uuid && e.ecosystem != "nuget");
+                        && lookup_entry(&state.entries, candidate).is_some_and(|e| {
+                            e.uuid == record.uuid
+                                && preview_can_reuse_ledger(&e.ecosystem, &warnings)
+                        });
                     if dry_previewed_in_sync {
                         dry_in_sync += 1;
                     }
@@ -5301,7 +5498,7 @@ pub(crate) async fn vendor_records_reusing(
                         leftovers.join("; ")
                     );
                 }
-                env.retract_applied(events_start, PatchAction::Failed, &refusal.code, &message);
+                env.retract_vendored(events_start, PatchAction::Failed, &refusal.code, &message);
                 if !common.json {
                     eprintln!("Error: {message}");
                 }
@@ -5337,7 +5534,7 @@ pub(crate) async fn vendor_records_reusing(
                             leftovers.join("; ")
                         );
                     }
-                    env.retract_applied(
+                    env.retract_vendored(
                         events_start,
                         PatchAction::Failed,
                         "vendor_commit_failed",
@@ -5508,32 +5705,34 @@ pub(crate) async fn vendor_records_reusing(
             dry_in_sync,
             &wired_flavors,
             !commit_failed,
-            closing_lines,
+            closing,
         ),
     }
 
     has_errors
 }
 
-/// The human close of a vendor run: the summary line, the caller's
-/// `closing_lines` for the packages the run vendored or found already
-/// vendored, then — when something was vendored and `next_steps` (the run's
-/// commit landed) — the commit and reinstall "Next steps:" for the lockfile
-/// flavors the run wired.
+/// The human close of a vendor run: the summary line (the packages the
+/// driving command failed before the vendor step counted in,
+/// `closing.failed_before`), the caller's `closing.lines` for the packages
+/// the run vendored or found already vendored, then — when something was
+/// vendored and `next_steps` (the run's commit landed) — the commit and
+/// reinstall "Next steps:" for the lockfile flavors the run wired.
 fn print_vendor_closing(
     common: &GlobalArgs,
     env: &Envelope,
     dry_in_sync: u32,
     wired_flavors: &HashSet<String>,
     next_steps: bool,
-    closing_lines: Option<&super::vendored_backend::ClosingLines<'_>>,
+    closing: super::vendored_backend::Closing<'_>,
 ) {
     if common.json || common.silent {
         return;
     }
-    let tally = VendorTally::from_envelope(env, common.dry_run, dry_in_sync);
+    let tally = VendorTally::from_envelope(env, common.dry_run, dry_in_sync)
+        .with_failed_before(closing.failed_before);
     println!("{}", format_vendor_summary(common.dry_run, &tally));
-    if let Some(lines) = closing_lines {
+    if let Some(lines) = closing.lines {
         let vendored: Vec<&str> = env
             .events
             .iter()
@@ -5628,6 +5827,13 @@ fn print_vendor_closing(
         if gems > for_bazel {
             extra.extend(super::docker_hints::gem_layer_step(&common.cwd));
         }
+        // A gem library's gemspec that lists the files git tracks packs
+        // the committed `.socket/` into the gem it builds, whatever was
+        // vendored there (#2354).
+        extra.extend(super::gemspec_hints::packed_dir_step(
+            &common.cwd,
+            SOCKET_DIR,
+        ));
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
@@ -5659,6 +5865,29 @@ fn print_vendor_closing(
 struct VendorDirsBefore {
     dirs: std::collections::BTreeSet<std::path::PathBuf>,
     referenced: Vec<std::path::PathBuf>,
+}
+
+impl VendorDirsBefore {
+    /// Roll back a single Cargo candidate without touching a sibling
+    /// package's artifacts or any directory from before the run.
+    fn new_cargo_dir(
+        &self,
+        root: &Path,
+        state: &VendorState,
+        uuid: &str,
+    ) -> Option<std::path::PathBuf> {
+        let dir = root.join(vendor::path::vendor_uuid_dir_rel("cargo", uuid)?);
+        if self.dirs.contains(&dir)
+            || self.referenced.iter().any(|p| p.starts_with(&dir))
+            || state
+                .entries
+                .values()
+                .any(|e| e.ecosystem == "cargo" && e.uuid == uuid)
+        {
+            return None;
+        }
+        Some(dir)
+    }
 }
 
 /// Remove the vendored artifact dirs that appeared since `before`, except
@@ -5931,7 +6160,7 @@ pub(crate) async fn reconcile_dropped(
                      vendoring; artifacts and ledger entry kept",
                 ),
             ),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => env.record(
+            VendorRevertStep::Kept(cause) => env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.clone()).with_reason(
                     "vendor_revert_kept",
                     format!(
@@ -6062,7 +6291,7 @@ async fn run_revert(
                      — undo the drift and re-run `vendor --revert` to finish",
                 ),
             ),
-            VendorRevertStep::Kept(cause @ KeepCause::Reference) => env.record(
+            VendorRevertStep::Kept(cause) => env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.clone()).with_reason(
                     "vendor_revert_kept",
                     format!(
@@ -6260,7 +6489,8 @@ pub(crate) struct VendorGcSummary {
     /// Also `("cleanup_failed", <detail>)` per orphan dir (c) could not
     /// delete.
     pub write_failures: Vec<(&'static str, String)>,
-    /// The wet reverts' reinstall advisories (`code`, `detail`): Bun's
+    /// The wet reverts' offline Cargo source and reinstall advisories
+    /// (`code`, `detail`). Reinstall advisories include Bun's
     /// `vendor_bun_reinstall_required` (#764) and vlt's
     /// `vendor_vlt_reinstall_required`, and, for a manifest-dropped PyPI
     /// entry under pip, PDM, uv or Pipenv, `vendor_pypi_reinstall_required`
@@ -6277,8 +6507,8 @@ pub(crate) struct VendorGcSummary {
 }
 
 /// The revert warnings `scan --prune` forwards into `gc.warnings[]`: only
-/// the "the installed tree still holds the vendored copy" advisories, and
-/// the patched gem archive Bundler's cache would install again (#1594). The
+/// offline Cargo source checks, installed copies that need a reinstall,
+/// and patched gem archives Bundler's cache would install again (#1594). The
 /// revert's other warnings are routine for a prune and stay out:
 /// `vendor_lock_entry_removed` is the normal leg-(b) case (the dependency
 /// was uninstalled), and a drift keep is already reported through
@@ -6286,19 +6516,20 @@ pub(crate) struct VendorGcSummary {
 /// residual reference forwards the warning that names the file
 /// ([`VendorGcSummary::note_unreclaimed`]).
 const GC_FORWARDED_ADVISORIES: &[&str] = &[
+    socket_patch_core::vendor::cargo::SOURCE_MISSING,
+    socket_patch_core::vendor::cargo::SOURCE_UNVERIFIED,
     socket_patch_core::vendor::bun_lock::REINSTALL_REQUIRED,
     socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED,
     crate::commands::pypi_reinstall::VENDOR_CODE,
     socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE,
+    socket_patch_core::crawlers::gem_other_locks::VENDORED_CODE,
 ];
 
 impl VendorGcSummary {
-    /// Keep a revert's reinstall advisories. Only a revert that actually
-    /// restored the lock can leave a stale installed copy behind: one that
-    /// succeeded and was not drift-kept. A keep for a residual reference
-    /// restored it too.
+    /// Keep source and reinstall advisories for a revert that restored
+    /// the lock, including a keep for a residual reference.
     fn take_advisories(&mut self, outcome: &RevertOutcome) {
-        let drift_kept = outcome.kept_artifact && KeepCause::of(outcome) == KeepCause::Drift;
+        let drift_kept = outcome.kept_artifact && !outcome.kept_for_residual_reference();
         if !outcome.success || drift_kept {
             return;
         }
@@ -6330,8 +6561,8 @@ impl VendorGcSummary {
         if !outcome.kept_artifact {
             return false;
         }
-        let cause = KeepCause::of(outcome);
-        if cause == KeepCause::Reference {
+        let cause = KeepCause::of(purl, outcome);
+        if cause != KeepCause::Drift {
             self.advisories.extend(
                 outcome
                     .warnings
@@ -6472,30 +6703,21 @@ pub(crate) async fn run_vendor_gc(
                 out.dropped_reverted.push(purl);
                 continue;
             }
-            let entry = state.entries.get(&purl).cloned().expect("listed above");
-            let mut outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+            let entry = state.entries.get(&purl).expect("listed above");
+            let mut outcome = dispatch_revert_one(entry, &common.cwd, false).await;
             // The patch left the manifest while the package stays locked:
             // the restored lock pins the version the vendored build is
             // installed as, which pip, PDM, uv and Pipenv keep (#477), and a
             // patched gem archive in Bundler's cache installs again (#1594).
-            if outcome.success && !outcome.kept_artifact {
-                crate::commands::pypi_reinstall::push_vendor_advisory(
-                    &common.cwd,
+            if outcome.success
+                && (!outcome.kept_artifact
+                    || KeepCause::of(&purl, &outcome) == KeepCause::GemReference)
+            {
+                crate::commands::vendored_backend::push_revert_advisories(
+                    common,
                     &purl,
-                    entry.flavor.as_deref(),
-                    &entry
-                        .wiring
-                        .iter()
-                        .map(|w| w.file.clone())
-                        .collect::<Vec<_>>(),
-                    &mut outcome.warnings,
-                )
-                .await;
-                crate::commands::vendored_backend::push_gem_stale_cache(
-                    &common.cwd,
-                    &entry.ecosystem,
-                    &entry.base_purl,
-                    common.offline,
+                    entry,
+                    false,
                     &mut outcome.warnings,
                 )
                 .await;
@@ -6518,32 +6740,30 @@ pub(crate) async fn run_vendor_gc(
     // (a) left it, before (b) reverts anything: a revert rewrites locks,
     // and the entries still to judge must not see a half-pruned state.
     let mut manifest_dirty = false;
-    let candidates: Vec<String> = state
+    let mut candidates = state
         .entries
         .iter()
         .filter(|(purl, entry)| {
             ecosystem_in_scope(common, &entry.ecosystem) && !handled_by_a.contains(*purl)
         })
-        .map(|(purl, _)| purl.clone())
-        .collect();
+        .peekable();
     let mut unused: Vec<String> = Vec::new();
-    if !candidates.is_empty() {
+    if candidates.peek().is_some() {
         let discovery = crate::commands::discover_wiring(common, &common.cwd).await;
-        for purl in candidates {
-            let entry = state.entries.get(&purl).expect("listed above");
+        for (purl, entry) in candidates {
             // In use, or cannot determine — keep.
             if discovery.vendor_entry_in_use(&common.cwd, entry).await == Some(false) {
-                unused.push(purl);
+                unused.push(purl.clone());
             }
         }
     }
     for purl in unused {
-        let entry = state.entries.get(&purl).cloned().expect("listed above");
         if dry_run {
             out.unused_reverted.push(purl);
             continue;
         }
-        let outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+        let entry = state.entries.get(&purl).expect("listed above");
+        let outcome = dispatch_revert_one(entry, &common.cwd, false).await;
         out.take_advisories(&outcome);
         // A kept artifact, same gate as (a) — and the purl's manifest
         // records must survive too: pruning them would make the next
@@ -6552,14 +6772,14 @@ pub(crate) async fn run_vendor_gc(
         if out.note_unreclaimed(&purl, &outcome) {
             continue;
         }
-        state.entries.remove(&purl);
-        ledger_dirty = true;
         if let Some(m) = manifest.as_mut() {
-            for k in unused_vendored_manifest_keys(&m.patches, &purl, &entry) {
+            for k in unused_vendored_manifest_keys(&m.patches, &purl, entry) {
                 m.patches.remove(&k);
                 manifest_dirty = true;
             }
         }
+        state.entries.remove(&purl);
+        ledger_dirty = true;
         out.unused_reverted.push(purl);
     }
 
@@ -7212,6 +7432,98 @@ mod warning_counting_tests {
         GlobalArgs {
             json: true,
             ..GlobalArgs::default()
+        }
+    }
+
+    /// A run that newly vendors several crates explains the uncapped lints
+    /// once: the first crate gets the whole note, each later one a short
+    /// line that points back at it. Every event keeps the full detail, and
+    /// other advisories are not shortened.
+    #[test]
+    fn lints_note_is_explained_once_per_run() {
+        let common = quiet_common();
+        let mut env = Envelope::new(Command::Vendor);
+        let note = |name: &str| {
+            VendorWarning::new(
+                vendor::cargo::LINTS_UNCAPPED,
+                format!("When vendored, {name} builds without capped lints."),
+            )
+        };
+
+        let cfg_if = "pkg:cargo/cfg-if@1.0.4";
+        let first = note("cfg-if@1.0.4");
+        assert!(!preview_can_reuse_ledger(
+            "cargo",
+            std::slice::from_ref(&first)
+        ));
+        assert!(preview_can_reuse_ledger("cargo", &[]));
+        assert!(!preview_can_reuse_ledger("nuget", &[]));
+        env.record(PatchEvent::new(PatchAction::Applied, cfg_if));
+        assert_eq!(
+            advisory_line(&env, cfg_if, &first, false),
+            Some(format!("Note: {}", first.detail)),
+        );
+        record_warning(&mut env, cfg_if, &first, &common);
+
+        let chrono = "pkg:cargo/chrono@0.4.19";
+        let second = note("chrono@0.4.19");
+        env.record(PatchEvent::new(PatchAction::Applied, chrono));
+        assert_eq!(
+            advisory_line(&env, chrono, &second, false).as_deref(),
+            Some("Note: When vendored, chrono@0.4.19 also builds without `--cap-lints allow`."),
+        );
+        record_warning(&mut env, chrono, &second, &common);
+        let details: Vec<&str> = env
+            .events
+            .iter()
+            .filter_map(|e| e.reason.as_deref())
+            .collect();
+        assert_eq!(details, [first.detail.as_str(), second.detail.as_str()]);
+
+        let other = VendorWarning::new("vendor_fetched_missing", "fetched a missing blob");
+        assert_eq!(
+            advisory_line(&env, chrono, &other, false).as_deref(),
+            Some("Note: fetched a missing blob"),
+        );
+
+        // Human notes appear before an eject can roll back. JSON keeps
+        // only the final outcome for each affected crate.
+        env.retract_vendored(0, PatchAction::Skipped, "eject_rolled_back", "undone");
+        assert_eq!(env.events.len(), 2);
+        assert!(env
+            .events
+            .iter()
+            .all(|e| e.error_code.as_deref() == Some("eject_rolled_back")));
+    }
+
+    #[test]
+    fn rolling_back_a_cargo_advisory_preserves_unrelated_skip_counts() {
+        for action in [PatchAction::Skipped, PatchAction::Failed] {
+            let mut env = Envelope::new(Command::Vendor);
+            let first = "pkg:cargo/already@1.0.0";
+            let second = "pkg:cargo/chrono@0.4.19";
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, first)
+                    .with_reason("already_vendored", "unchanged"),
+            );
+            env.record(PatchEvent::new(PatchAction::Applied, second));
+            for code in ["vendor_prebuilt_downloaded", vendor::cargo::LINTS_UNCAPPED] {
+                record_warning(
+                    &mut env,
+                    second,
+                    &VendorWarning::new(code, "note"),
+                    &quiet_common(),
+                );
+            }
+            assert_eq!(env.summary.skipped, 1);
+            assert_eq!(env.retract_vendored(0, action, "rolled_back", "undone"), 1);
+            assert_eq!(env.events.len(), 2);
+            assert_eq!(env.summary.applied, 0);
+            assert_eq!(
+                env.summary.skipped,
+                if action == PatchAction::Skipped { 2 } else { 1 }
+            );
+            assert_eq!(env.summary.failed, u32::from(action == PatchAction::Failed));
         }
     }
 
@@ -8089,6 +8401,67 @@ mod gc_tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn vendor_gc_checks_the_restored_gem_cache_when_the_other_pair_keeps_the_copy() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_GEMFILE", Some("gems.rb")),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.into(),
+            offline: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        let path = format!(".socket/vendor/gem/{UUID}/rack-1.0.0");
+        let wired = format!("gem \"rack\", path: \"{path}\"");
+        std::fs::create_dir_all(root.join(&path)).unwrap();
+        std::fs::create_dir_all(root.join("vendor/cache")).unwrap();
+        std::fs::write(root.join("vendor/cache/rack-1.0.0.gem"), "cached").unwrap();
+        for file in ["Gemfile", "gems.rb"] {
+            std::fs::write(root.join(file), &wired).unwrap();
+        }
+        std::fs::write(root.join("Gemfile.lock"), "PLATFORMS\n  ruby\n").unwrap();
+        std::fs::write(root.join("gems.locked"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n\nPLATFORMS\n  ruby\n").unwrap();
+        let manifest = root.join(".socket/manifest.json");
+        write_manifest(&manifest, &PatchManifest::new())
+            .await
+            .unwrap();
+        let mut state = VendorState::new();
+        state.entries.insert(
+            purl.to_string(),
+            serde_json::from_value(serde_json::json!({
+                "ecosystem": "gem", "basePurl": purl, "uuid": UUID, "artifact": { "path": path },
+                "wiring": [{ "file": "Gemfile", "kind": "gemfile_line", "action": "rewritten",
+                    "key": "rack", "original": "gem \"rack\"", "new": wired }],
+            }))
+            .unwrap(),
+        );
+        save_state(root, &state).await.unwrap();
+        let out = run_vendor_gc(&common, &manifest, false).await;
+        assert_eq!(
+            out.kept,
+            [(purl.to_string(), KeepCause::GemReference)],
+            "{out:?}"
+        );
+        assert!(
+            out.advisories
+                .iter()
+                .any(|(code, _)| *code == "upstream_gem_stale_cache"),
+            "{out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+            wired
+        );
+        assert!(root.join(path).exists());
+    }
+
     /// (b) the dependency left the lockfile graph: revert + drop BOTH the
     /// ledger entry and the manifest entry.
     #[tokio::test]
@@ -8928,6 +9301,20 @@ mod gc_tests {
                 .contains_key(PURL),
             "the wet body reverts under the caller's guard"
         );
+    }
+
+    #[test]
+    fn prune_forwards_cargo_source_advisories_after_a_successful_revert() {
+        use socket_patch_core::vendor::cargo::{SOURCE_MISSING, SOURCE_UNVERIFIED};
+        for code in [SOURCE_MISSING, SOURCE_UNVERIFIED] {
+            let mut outcome = RevertOutcome::ok();
+            outcome
+                .warnings
+                .push(VendorWarning::new(code, "check the source"));
+            let mut out = VendorGcSummary::default();
+            out.take_advisories(&outcome);
+            assert_eq!(out.advisories, [(code, "check the source".to_owned())]);
+        }
     }
 
     /// What the pass keeps of a kept revert follows from why it was kept.
@@ -9915,6 +10302,38 @@ mod ui_format_tests {
         let line = format_advisory(vendor::GIT_METADATA_WRITTEN, &detail, false).unwrap();
         assert!(line.starts_with("Note: restored .socket/vendor/gem/u/.gitignore and "));
         assert!(line.ends_with("Commit them with the rest of .socket/vendor/"));
+    }
+
+    /// The packages the driving command failed before the vendor step
+    /// (#2589) count as failed in the summary line, whatever the step
+    /// itself reports: beside a vendored package, beside the step's own
+    /// failure, and over a run that otherwise found everything in place.
+    #[test]
+    fn tally_counts_the_packages_failed_before_the_vendor_step() {
+        let line = |env: &Envelope, failed_before: u32| {
+            let tally = VendorTally::from_envelope(env, false, 0).with_failed_before(failed_before);
+            format_vendor_summary(false, &tally)
+        };
+        let mut env = Envelope::new(Command::Vendor);
+        env.record(PatchEvent::new(PatchAction::Applied, "pkg:gem/a@1"));
+        assert_eq!(line(&env, 0), "Vendored 1 package.");
+        assert_eq!(line(&env, 1), "Vendored 1 package; 1 failed.");
+        env.record(PatchEvent::new(PatchAction::Failed, "pkg:gem/b@1").with_error("x", "y"));
+        assert_eq!(line(&env, 1), "Vendored 1 package; 2 failed.");
+
+        let mut in_sync = Envelope::new(Command::Vendor);
+        in_sync.record(
+            PatchEvent::new(PatchAction::Skipped, "pkg:gem/a@1")
+                .with_reason("already_vendored", "in sync"),
+        );
+        assert_eq!(
+            line(&in_sync, 0),
+            "1 package is already vendored; nothing to do."
+        );
+        assert_eq!(
+            line(&in_sync, 1),
+            "Vendored 0 packages; 1 already vendored; 1 failed."
+        );
     }
 
     #[test]

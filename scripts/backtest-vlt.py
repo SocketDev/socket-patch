@@ -23,7 +23,7 @@ rollbackByteIdentical and rollbackOriginalBytes.
 Checks (vendored): cliSuccess, publishedPatch, referenceWritten,
 lockFormatPreserved, freshCi, freshOrdinary, vexManifestless,
 repeatStableLock, warmOrdinary / warmCi (the project's own tree, which still
-links the registry copy; from 0.0.0-30 `vlt install` keeps an optional one),
+links the registry copy; 0.0.0-30 … 1.3.8 keep an optional one),
 repair (a deleted payload is rebuilt and installs
 patched),
 rollbackByteIdentical (`vendor --revert`) and rollbackOriginalBytes.
@@ -84,7 +84,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEG_MANIFEST = ROOT / 'crates' / 'socket-patch-cli' / 'tests' / 'vlt-leg-manifest.json'
 HISTORICAL_INTEGRITY = Path(__file__).with_name('vlt-historical-integrity.json')
 
-VERSIONS = ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0']
+VERSIONS = ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0', '1.3.8', '1.4.0']
 MODES = ['hosted', 'vendored', 'agent']
 PURL = 'pkg:npm/minimist@1.2.2'
 UUID = '642d7f02-ebc1-4ab0-99e2-07f5dd8463cb'
@@ -315,11 +315,11 @@ def known_vlt_limitation(version, mode, shape_name):
 
 
 def optional_warm_kept(version, mode, shape_name):
-    """From 0.0.0-30 a plain `vlt install` keeps an installed optional
-    dependency whose spec moved to the vendored `file:` directory; `vlt ci`
-    relinks it (boundary table)."""
-    return mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and at_least(
-        version, '0.0.0-30')
+    """From 0.0.0-30 until 1.4.0, a plain `vlt install` keeps an installed
+    optional dependency whose spec moved to the vendored `file:` directory.
+    `vlt ci` relinks it (boundary table)."""
+    return (mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and
+            at_least(version, '0.0.0-30') and not at_least(version, '1.4.0'))
 
 
 def integrity_enforced(version, optional, code, err, installed, patched_bytes_used):

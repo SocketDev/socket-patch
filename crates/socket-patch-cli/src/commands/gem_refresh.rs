@@ -1,6 +1,7 @@
 //! The gem stale-install refresh as the commands run it: after a hosted
 //! redirect (`scan` / `get --mode hosted`) or its unwind (`rollback`,
-//! `remove`, a withdrawn-patch restore), the gems Bundler already holds for
+//! `remove`, a withdrawn-patch restore; there, just before the restored
+//! files are written), the gems Bundler already holds for
 //! the project are brought to what the lock now pins
 //! ([`socket_patch_core::patch::gem_refresh`]), and whatever is still stale
 //! is reported: one `--json` warning per materialization, one human warning
@@ -14,6 +15,7 @@ use socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy;
 use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::formats::gem::GemBuild;
 use socket_patch_core::manifest::schema::PatchRecord;
+use socket_patch_core::patch::gem_bootsnap::AddedFile;
 use socket_patch_core::patch::gem_ext::RubyEnv;
 use socket_patch_core::patch::gem_refresh::{refresh, Source, Target, Wanted};
 
@@ -213,6 +215,9 @@ pub(crate) struct Attempt {
     /// The gem-home archives among the targets: the upstream archive
     /// beside an install patched in place ([`StaleGem::in_place`]).
     in_place: BTreeSet<PathBuf>,
+    /// The files an install replaced with the patched build holds that the
+    /// copy before it did not.
+    added: Vec<AddedFile>,
 }
 
 impl Attempt {
@@ -239,6 +244,45 @@ impl Attempt {
             Target::CacheArchive(path) => self.in_place.contains(path),
         })
     }
+
+    /// Remove the bootsnap load path cache of the project at `root` when
+    /// the pass put a file into an installed gem that the copy before it
+    /// did not hold, and return the run warning that says so (#2605).
+    /// bootsnap lists a gem directory once, and a refresh replaces the gem
+    /// in that directory, as an agent-mode patch writes into it: the rules
+    /// are [`gem_bootsnap::clear_stale_load_path_cache`]'s.
+    ///
+    /// [`gem_bootsnap::clear_stale_load_path_cache`]: socket_patch_core::patch::gem_bootsnap::clear_stale_load_path_cache
+    pub(crate) async fn clear_stale_bootsnap_cache(
+        &self,
+        root: &Path,
+    ) -> Option<(&'static str, String)> {
+        socket_patch_core::patch::gem_bootsnap::clear_stale_load_path_cache(root, &self.added).await
+    }
+}
+
+/// The files under the gem dir `dir`, relative to it. A symlink is a file
+/// here, whatever it points at, and a directory that cannot be read lists
+/// nothing.
+async fn gem_files(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(dir.join(&rel)).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = rel.join(entry.file_name());
+            match entry.file_type().await {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) => {
+                    files.insert(path);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    files
 }
 
 /// One leaf's part of a pass: the archive, and each target with the purl
@@ -334,10 +378,35 @@ pub(crate) async fn attempt(
             };
             wanted.on_disk.extend(path);
         }
+        // What each install holds now, to tell what the patched build
+        // adds. The upstream build an unwind puts back adds nothing: a
+        // patch changes files and adds them, and removes none.
+        let mut before = Vec::with_capacity(targets.len());
+        for target in &targets {
+            before.push(match target {
+                Target::Installed(dir) if direction == Direction::Patched => {
+                    Some(gem_files(dir).await)
+                }
+                _ => None,
+            });
+        }
         let outcomes = refresh(&wanted, &targets, source, &policy.ruby).await;
-        for ((target, purl), outcome) in targets.into_iter().zip(purls).zip(outcomes) {
+        for (((target, purl), outcome), before) in
+            targets.into_iter().zip(purls).zip(outcomes).zip(before)
+        {
             match outcome {
-                Ok(()) => out.refreshed.push((purl.to_string(), target)),
+                Ok(()) => {
+                    if let (Target::Installed(dir), Some(before)) = (&target, before) {
+                        out.added
+                            .extend(gem_files(dir).await.difference(&before).map(|rel| {
+                                AddedFile {
+                                    path: dir.join(rel),
+                                    written: true,
+                                }
+                            }));
+                    }
+                    out.refreshed.push((purl.to_string(), target))
+                }
                 Err(why) => {
                     out.left
                         .insert(target.path().to_path_buf(), Why::Failed(why));
@@ -1091,6 +1160,105 @@ async fn installed_builds(common: &GlobalArgs, named: &[(String, String)]) -> Ve
     out
 }
 
+/// Whether `builds` (the builds a lock names of one gem) is the
+/// ruby-platform gem alone: `nokogiri (1.18.10)`, with no
+/// `nokogiri (1.18.10-<platform>)` entry beside it.
+pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
+    matches!(builds, [build] if build.platform.is_none())
+}
+
+/// The precompiled platform builds Bundler loads of each gem of `purls`
+/// from the gem homes `homes` (the ones Bundler installs the project's
+/// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
+/// answers `purls[i]`, in name order.
+///
+/// These are the project's builds of a gem its lock names as the
+/// ruby-platform gem alone ([`ruby_gem_alone`]; #2619). For such an entry
+/// Bundler installs the precompiled gem of the machine's platform, says so
+/// ("platform specific gems are getting installed, yet the lockfile
+/// includes only their generic ruby version"), and loads that copy. The
+/// lock never states its name, so the gem homes are what says which
+/// platform builds the project runs. A gem the lock names as platform
+/// builds is not asked about: there the lock says, and a build it does not
+/// name is another project's.
+///
+/// Empty for a gem Bundler certainly installs as its ruby-platform gem
+/// ([`gems_forced_to_ruby_platform`]: the `force_ruby_platform` setting,
+/// or the gem's own unconditional declaration with that option): Bundler
+/// then loads the ruby gem, and a platform copy in a gem home is another
+/// project's or a leftover. Where that is not certain (the option is
+/// conditional, or the manifest cannot be read) the platform copies count,
+/// so both the ruby gem and the platform gem are judged and whichever
+/// Bundler loads is covered.
+/// A platform dir with no gemspec beside a copy of the version that has
+/// one, in the same home, is a leftover nothing loads (#2087: what the
+/// remedy of an earlier warning leaves once the ruby gem is installed) and
+/// is not one of them; see [`loaded_copies`] for the same rule where a
+/// build's dir is looked up home by home.
+///
+/// [`gems_forced_to_ruby_platform`]: socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform
+pub(crate) async fn held_platform_builds(
+    cwd: &Path,
+    homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
+    purls: &[String],
+) -> Vec<Vec<GemBuild>> {
+    use socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform;
+    use socket_patch_core::crawlers::RubyCrawler;
+    use socket_patch_core::utils::purl::purl_parts;
+
+    let mut held: Vec<Vec<GemBuild>> = vec![Vec::new(); purls.len()];
+    if purls.is_empty() {
+        return held;
+    }
+    let names: Vec<String> = purls
+        .iter()
+        .map(|purl| {
+            purl_parts(purl)
+                .map(|(_, name, _)| name)
+                .unwrap_or_default()
+        })
+        .collect();
+    let forced = gems_forced_to_ruby_platform(cwd, &names).await;
+    if forced.iter().all(|forced| *forced) {
+        return held;
+    }
+    let crawler = RubyCrawler::new();
+    let ruby_leaves: Vec<String> = purls
+        .iter()
+        .map(|purl| GemBuild::ruby(purl).map(|b| b.leaf).unwrap_or_default())
+        .collect();
+    for home in homes {
+        let platform = crawler.find_platform_builds(&home.gems_dir, purls).await;
+        let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
+        let found = held.iter_mut().zip(platform).zip(ruby).zip(&forced);
+        for (((held, builds), ruby), _) in found.filter(|(_, forced)| !**forced) {
+            let copies: Vec<PathBuf> = builds
+                .iter()
+                .map(|build| home.gems_dir.join(&build.leaf))
+                .chain(ruby)
+                .collect();
+            let loaded = loaded_copies(copies).await;
+            held.extend(
+                builds
+                    .into_iter()
+                    .filter(|build| loaded.contains(&home.gems_dir.join(&build.leaf))),
+            );
+        }
+    }
+    for builds in &mut held {
+        builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
+        builds.dedup();
+    }
+    held
+}
+
+/// `copies` (the installed dirs of ONE gem version in ONE gem home)
+/// without the leftovers nothing loads: a dir with no gemspec beside a
+/// copy that has one (#2087).
+pub(crate) async fn loaded_copies(copies: Vec<PathBuf>) -> Vec<PathBuf> {
+    socket_patch_core::crawlers::ruby_crawler::retain_loaded_gem_builds(copies).await
+}
+
 /// `(purl, leaf)` of every build in `named` (each gem's builds, by purl)
 /// whose gem `keep` admits, as [`installed_builds`] takes them.
 fn build_leaves(
@@ -1140,10 +1308,11 @@ enum Scope {
 /// judged either, and every installed copy of it is listed.
 ///
 /// `records` holds the patch record of each gem that has one to judge by
-/// (a vendored unwind's ledger entry). An installed copy whose files are
-/// that record's patched ones is stale whatever its archive says, and
-/// whether or not `upstream` has its purl: agent mode patched it in place
-/// beside the upstream archive (#2093).
+/// (a vendored unwind's ledger entry). An installed copy that holds a
+/// patch's bytes in that record's files ([`holds_patch`]) is stale
+/// whatever its archive says, and whether or not `upstream` has its purl:
+/// agent mode patched it in place beside the upstream archive (#2093,
+/// #2587).
 async fn stale_after_restore(
     common: &GlobalArgs,
     named: &BTreeMap<String, Vec<GemBuild>>,
@@ -1220,18 +1389,80 @@ struct Build {
     sha256: Option<String>,
 }
 
-/// Whether the files of the installed `copy` are the patched ones of its
-/// gem's record in `records`: every file the record lists hashes to its
-/// `afterHash`. `false` for a gem with no record.
+/// Whether the installed `copy` holds bytes a patch of its gem left there.
+/// Its gem has a record in `records`, and either
+///
+/// - every file the record lists hashes to its `afterHash` (the copy holds
+///   the record's patch), or
+/// - a source file the record changes is in the copy with content other
+///   than its pre-patch content ([`is_patch_content`]).
+///
+/// So the files need not be the record's own patched ones. The record is
+/// the patch that was vendored, and agent mode may have applied an earlier
+/// patch of the release before the vendored scan took the gem over: the
+/// takeover drops that patch's record and keeps its files (#2587). Either
+/// way the copy is not the upstream build, and no record is left that
+/// could undo it.
+///
+/// `false` for a gem with no record.
 async fn holds_patch(copy: &InstalledCopy, records: &BTreeMap<String, PatchRecord>) -> bool {
-    match records.get(&copy.purl) {
-        Some(record) => {
-            socket_patch_core::vex::verify::judge_installed_record(&copy.dir, record)
-                .await
-                .patched
-        }
-        None => false,
+    use socket_patch_core::patch::apply::verify_file_content;
+
+    let Some(record) = records.get(&copy.purl) else {
+        return false;
+    };
+    if socket_patch_core::vex::verify::judge_installed_record(&copy.dir, record)
+        .await
+        .patched
+    {
+        return true;
     }
+    for (name, info) in &record.files {
+        if is_patch_content(
+            name,
+            info,
+            &verify_file_content(&copy.dir, name, info).await,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `verified` (what [`verify_file_content`] found of the record
+/// file `name`, `info`, in an installed gem) is a file that is there and
+/// is not in its pre-patch state: it hashes to something other than its
+/// `beforeHash`, or the patch adds it.
+///
+/// Three kinds of file say nothing:
+///
+/// - one that is missing or cannot be read (a precompiled platform gem
+///   ships no source for its extension);
+/// - one whose entry has the same content before and after (it fixes the
+///   permissions alone, or changes nothing), which is the upstream content;
+/// - compiled code (a shared library, a jar, a class file). The record is
+///   kept by gem, not by build, and a record written for one precompiled
+///   build lists that build's binaries: another build's copy holds other
+///   bytes at the same path without ever having been patched.
+///
+/// [`verify_file_content`]: socket_patch_core::patch::apply::verify_file_content
+fn is_patch_content(
+    name: &str,
+    info: &socket_patch_core::manifest::schema::PatchFileInfo,
+    verified: &socket_patch_core::patch::apply::VerifyResult,
+) -> bool {
+    use socket_patch_core::patch::apply::VerifyStatus;
+
+    // An entry with one hash on both sides changes no byte, with a `mode`
+    // (permissions alone) or without one.
+    let same_content = info.before_hash == info.after_hash;
+    if same_content || socket_patch_core::patch::gem_ext::is_compiled_code(name) {
+        return false;
+    }
+    // `Ready` is the pre-patch content, or a file the patch adds that is
+    // missing or there with other content.
+    let pre_patch = verified.status == VerifyStatus::Ready && !info.before_hash.is_empty();
+    verified.current_hash.is_some() && !pre_patch
 }
 
 /// What an unwind's refresh did, for [`crate::commands::hosted_unwind`]
@@ -1253,10 +1484,12 @@ pub(crate) struct RestoreRefresh {
     pub(crate) upstream_installs: BTreeSet<String>,
 }
 
-/// After a hosted unwind restored the gems of `pins` to their upstream
+/// As a hosted unwind restores the gems of `pins` to their upstream
 /// entries: bring their installed copies and cached archives back to the
-/// upstream gem, and report what is still the patched build. `staged` is
-/// the restore's staged text (the restored lock). Only installed copies
+/// upstream gem, and report what is still the patched build. It runs
+/// before the restored files are written (#2500, see
+/// `hosted_unwind::refresh_restored_gems`), so `staged`, the restore's
+/// staged text, is where the restored lock is read. Only installed copies
 /// are reported as still stale here: the restore itself names an archive
 /// left in Bundler's cache dir (`upstream_gem_stale_cache`).
 ///
@@ -1453,8 +1686,10 @@ impl PinJudge<'_> {
 /// the takeover moved its manifest record into the vendor ledger and kept
 /// the patched files, so once the ledger entry is gone nothing else could
 /// undo them (#2093). `records` is each unwound gem's ledger record, by
-/// purl; a copy whose files are the record's patched ones is such a copy,
-/// whatever archive its gem home holds.
+/// purl; a copy that holds a patch's bytes in the record's files
+/// ([`holds_patch`]: the record's patch, or an earlier one of the release
+/// that it replaced, #2587) is such a copy, whatever archive its gem home
+/// holds.
 /// Those copies are brought back to the upstream gem exactly as
 /// [`after_restore`] does it. An archive in Bundler's cache dir is not
 /// touched: the vendored unwind names it (`upstream_gem_stale_cache`).
@@ -1476,7 +1711,8 @@ pub(crate) async fn after_vendored_unwind(
     // loads again is `<name>-<version>-<platform>` (#2174). Reading the
     // lock asks no registry.
     let lock = gem_upstream(&common.cwd, &BTreeMap::new(), true).await;
-    let builds = build_leaves(&named_builds(&lock, unwound), |_| true);
+    let named = project_builds(common, &lock, unwound).await;
+    let builds = build_leaves(&named, |_| true);
     let copies = installed_builds(common, &builds).await;
     for copy in &copies {
         if copy.archive.is_file() || holds_patch(copy, records).await {
@@ -1582,6 +1818,43 @@ fn named_builds(
     named
 }
 
+/// [`named_builds`], and for a gem the restored lock names as the
+/// ruby-platform gem alone, the precompiled platform builds Bundler loads
+/// of it as well ([`held_platform_builds`]): the copy Bundler installed
+/// for that entry is one of those.
+async fn project_builds(
+    common: &GlobalArgs,
+    upstream: &socket_patch_core::patch::redirect::upstream::GemUpstream,
+    gems: &[String],
+) -> BTreeMap<String, Vec<GemBuild>> {
+    use socket_patch_core::crawlers::types::CrawlerOptions;
+    use socket_patch_core::crawlers::RubyCrawler;
+
+    let mut named = named_builds(upstream, gems);
+    let alone: Vec<String> = gems
+        .iter()
+        .zip(upstream.builds(gems))
+        .filter(|(_, builds)| ruby_gem_alone(builds))
+        .map(|(purl, _)| purl.clone())
+        .collect();
+    if alone.is_empty() {
+        return named;
+    }
+    let options = CrawlerOptions {
+        cwd: common.cwd.clone(),
+        global: common.global,
+        global_prefix: common.global_prefix.clone(),
+    };
+    let homes = RubyCrawler::new().bundler_install_homes(&options).await;
+    let held = held_platform_builds(&common.cwd, &homes, &alone).await;
+    for (purl, held) in alone.iter().zip(held) {
+        if let Some(builds) = named.get_mut(purl) {
+            builds.extend(held);
+        }
+    }
+    named
+}
+
 async fn refresh_restored(
     common: &GlobalArgs,
     restored: &[String],
@@ -1622,7 +1895,7 @@ async fn refresh_restored(
     // The restored lock, read once, and one registry client for every
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
-    let named = named_builds(&upstream, &gems);
+    let named = project_builds(common, &upstream, &gems).await;
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])
@@ -1872,6 +2145,119 @@ mod tests {
         }
         std::fs::remove_file(dir.join("a.rb")).unwrap();
         assert!(!is_unpatched(dir, &changed).await, "a missing file");
+    }
+
+    /// #2587: what marks an installed gem as holding a patch's bytes. A
+    /// file the record lists is there and is not in its pre-patch state,
+    /// whether or not its content is the record's own.
+    #[tokio::test]
+    async fn holds_patch_is_any_record_file_out_of_its_pre_patch_state() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+
+        let info = |before: &[u8], after: &[u8]| PatchFileInfo {
+            before_hash: if before.is_empty() {
+                String::new()
+            } else {
+                hash(before)
+            },
+            after_hash: hash(after),
+            mode: None,
+        };
+        let purl = "pkg:gem/rack@3.1.24";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rack-3.1.24");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let copy = InstalledCopy {
+            purl: purl.to_string(),
+            leaf: "rack-3.1.24".to_string(),
+            dir: dir.clone(),
+            project_local: true,
+            archive: tmp.path().join("cache").join("rack-3.1.24.gem"),
+        };
+        let record = PatchRecord {
+            uuid: "u".into(),
+            exported_at: String::new(),
+            files: [
+                ("lib/rack.rb".to_string(), info(b"before", b"after")),
+                ("ext/rack.c".to_string(), info(b"source", b"patched source")),
+                ("lib/new.rb".to_string(), info(b"", b"added")),
+            ]
+            .into(),
+            vulnerabilities: Default::default(),
+            description: String::new(),
+            license: String::new(),
+            tier: String::new(),
+        };
+        let records = BTreeMap::from([(purl.to_string(), record)]);
+        let lib = dir.join("lib").join("rack.rb");
+
+        // The upstream build: the changed file at its pre-patch content,
+        // the added file absent, and a file this build does not ship.
+        std::fs::write(&lib, b"before").unwrap();
+        assert!(!holds_patch(&copy, &records).await, "upstream");
+        assert!(
+            !holds_patch(&copy, &BTreeMap::new()).await,
+            "a gem with no record is not judged"
+        );
+
+        // The record's patch, an earlier patch of the release, an edit.
+        for content in [&b"after"[..], b"an earlier patch", b"edited"] {
+            std::fs::write(&lib, content).unwrap();
+            assert!(holds_patch(&copy, &records).await, "{content:?}");
+        }
+
+        // A file the patch adds, with its content or any other.
+        std::fs::write(&lib, b"before").unwrap();
+        for content in [&b"added"[..], b"an earlier patch's"] {
+            std::fs::write(dir.join("lib").join("new.rb"), content).unwrap();
+            assert!(holds_patch(&copy, &records).await, "{content:?}");
+        }
+        std::fs::remove_file(dir.join("lib").join("new.rb")).unwrap();
+
+        // A changed file that is gone says nothing.
+        std::fs::remove_file(&lib).unwrap();
+        assert!(!holds_patch(&copy, &records).await, "a missing file");
+
+        // Nor does an entry for the permissions alone, whose file has the
+        // upstream content, or another build's binary: a record of the
+        // `x86_64-linux` gem judged on the `aarch64-linux` copy.
+        std::fs::write(&lib, b"before").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"aarch64 code").unwrap();
+        std::fs::write(dir.join("lib").join("tool"), b"script").unwrap();
+        std::fs::write(dir.join("lib").join("same"), b"same").unwrap();
+        let mut mode_only = info(b"script", b"script");
+        mode_only.mode = Some(serde_json::from_str("\"0755\"").unwrap());
+        assert!(mode_only.is_permissions_only(), "fixture");
+        let platform = PatchRecord {
+            files: [
+                ("lib/rack.rb".to_string(), info(b"before", b"after")),
+                (
+                    "lib/rack.so".to_string(),
+                    info(b"x86_64 code", b"patched x86_64 code"),
+                ),
+                ("lib/tool".to_string(), mode_only),
+                // The same content on both sides, with no `mode`.
+                ("lib/same".to_string(), info(b"same", b"same")),
+            ]
+            .into(),
+            ..records[purl].clone()
+        };
+        let mut records = BTreeMap::from([(purl.to_string(), platform)]);
+        assert!(
+            !holds_patch(&copy, &records).await,
+            "an upstream copy of another build"
+        );
+        std::fs::write(&lib, b"an earlier patch").unwrap();
+        assert!(holds_patch(&copy, &records).await, "its Ruby file");
+
+        // A copy that holds every file of the record's patch is the old
+        // rule, binaries included.
+        records.get_mut(purl).unwrap().files.remove("lib/tool");
+        records.get_mut(purl).unwrap().files.remove("lib/same");
+        std::fs::write(&lib, b"after").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"patched x86_64 code").unwrap();
+        assert!(holds_patch(&copy, &records).await, "the record's patch");
     }
 
     fn policy(root: &Path, enabled: bool, shared: bool, dry_run: bool) -> Policy {

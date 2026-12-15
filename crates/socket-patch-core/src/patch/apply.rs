@@ -62,9 +62,10 @@ pub enum MismatchPolicy {
     Strict,
     /// [`MismatchPolicy::Strict`], except content a Socket patch wrote
     /// earlier is overwritten like [`MismatchPolicy::Warn`]: a file whose
-    /// hash names a stored blob (`.socket/blobs/<afterHash>`) holds another
-    /// Socket patch's output, as after an update from one patch to a newer
-    /// one for the same release, so no local change is lost (the CLI default).
+    /// hash names a stored blob (`.socket/blobs/<afterHash>`, or an intact
+    /// entry of the legacy `.socket/blob/`) holds another Socket patch's
+    /// output, as after an update from one patch to a newer one for the
+    /// same release, so no local change is lost (the CLI default).
     SocketContent,
     /// [`MismatchPolicy::Warn`] PLUS missing pre-existing files are
     /// skipped instead of failing (`--force`).
@@ -100,6 +101,7 @@ impl AppliedVia {
 /// `blobs_path` is always required; `mem_blobs` is consulted first.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSources<'a> {
+    /// The blob directory: `.socket/blobs`, or a staged mirror of it.
     pub blobs_path: &'a Path,
     /// In-memory blob overlay (`afterHash` → patched bytes), consulted
     /// BEFORE the on-disk blob dir. The vendor flows stage their patch
@@ -109,6 +111,25 @@ pub struct PatchSources<'a> {
 }
 
 impl<'a> PatchSources<'a> {
+    /// The legacy blob folder that goes with `blobs_path`: its sibling
+    /// [`LEGACY_BLOBS_DIR`], as `.socket/blob` is to `.socket/blobs`.
+    /// `None` unless `blobs_path` is a directory named `blobs`, so a
+    /// caller that keeps its blobs in a bare temporary directory is never
+    /// answered from whatever sits beside that. A caller that stages
+    /// `blobs_path` elsewhere mirrors the folder beside it.
+    ///
+    /// Patched bytes are never read through this path (the caller hands
+    /// those over in `mem_blobs`); it only tells whether a file holds
+    /// what an earlier patch wrote (`is_socket_content`).
+    ///
+    /// [`LEGACY_BLOBS_DIR`]: crate::api::blob_fetcher::LEGACY_BLOBS_DIR
+    fn legacy_blobs_path(&self) -> Option<PathBuf> {
+        (self.blobs_path.file_name()? == "blobs").then(|| {
+            self.blobs_path
+                .with_file_name(crate::api::blob_fetcher::LEGACY_BLOBS_DIR)
+        })
+    }
+
     /// Construct a `PatchSources` that only knows about the on-disk
     /// per-file blob directory. All remaining callers are same-crate
     /// tests, hence the `cfg(test)` gate.
@@ -672,23 +693,58 @@ pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
+    VariantSelector::default().select(pkg_path, variants).await
+}
+
+/// Select records for several releases in one read-only pass. This can
+/// reuse complete site-packages listings, so start a new pass after any
+/// change to the installed tree.
+#[derive(Default)]
+pub struct VariantSelector {
+    listings: crate::patch::conda_copy::MetadataListings,
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants`] within this pass.
+    pub async fn select(
+        &mut self,
+        pkg_path: &Path,
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        let matched = matching_variants(&mut self.listings, pkg_path, variants).await;
+        own_platform_alone(pkg_path, variants, matched).await
+    }
+}
+
+/// Match the files in one copy before choosing its preferred platform.
+async fn matching_variants(
+    listings: &mut crate::patch::conda_copy::MetadataListings,
+    pkg_path: &Path,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         let release = variants.iter().map(|(key, _)| *key);
-        if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
-            .await
-            .is_some()
+        if crate::patch::pypi_wheel::anothers_record_in(
+            Some(listings),
+            pkg_path,
+            key,
+            release,
+            files,
+        )
+        .await
+        .is_some()
         {
             continue;
         }
         if crate::patch::gem_ext::record_is_of_another_platform(pkg_path, key).await {
             continue;
         }
-        if variant_installed_at(pkg_path, key, files).await {
+        if variant_installed_at(pkg_path, key, files, variants).await {
             matched.push(idx);
         }
     }
-    own_platform_alone(pkg_path, variants, matched).await
+    matched
 }
 
 /// Of `variants`, the gem records written for another platform's gem than
@@ -771,26 +827,50 @@ pub async fn select_installed_variants_any(
     pkg_paths: &[std::path::PathBuf],
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
-    use crate::crawlers::types::Ecosystem;
-    // Gem and PyPI copies are selected one by one: a gem's takes its own
-    // platform's record alone, and a PyPI copy is asked which artifact of
-    // the release it came from.
-    if variants.iter().any(|(key, _)| {
-        matches!(
-            Ecosystem::from_purl(key),
-            Some(Ecosystem::Gem | Ecosystem::Pypi)
-        )
-    }) {
-        let mut matched = std::collections::BTreeSet::new();
-        for pkg_path in pkg_paths {
-            matched.extend(select_installed_variants(pkg_path, variants).await);
+    VariantSelector::default()
+        .select_any(pkg_paths, variants)
+        .await
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants_any`] within this pass.
+    pub async fn select_any(
+        &mut self,
+        pkg_paths: &[PathBuf],
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        use crate::crawlers::types::Ecosystem;
+        // Gem and PyPI copies are selected one by one: a gem's takes its own
+        // platform's record alone, and a PyPI copy is asked which artifact of
+        // the release it came from.
+        if variants.iter().any(|(key, _)| {
+            matches!(
+                Ecosystem::from_purl(key),
+                Some(Ecosystem::Gem | Ecosystem::Pypi)
+            )
+        }) {
+            if let [path] = pkg_paths {
+                return self.select(path, variants).await;
+            }
+            let mut matched = std::collections::BTreeSet::new();
+            for pkg_path in pkg_paths {
+                matched.extend(self.select(pkg_path, variants).await);
+            }
+            return matched.into_iter().collect();
         }
-        return matched.into_iter().collect();
+        matching_variants_any_copy(pkg_paths, variants).await
     }
+}
+
+/// For variants without per-copy selection rules, the first matching copy is enough.
+async fn matching_variants_any_copy(
+    pkg_paths: &[PathBuf],
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
         for pkg_path in pkg_paths {
-            if variant_installed_at(pkg_path, key, files).await {
+            if variant_installed_at(pkg_path, key, files, variants).await {
                 matched.push(idx);
                 break;
             }
@@ -812,7 +892,9 @@ async fn variant_installed_at(
     pkg_path: &Path,
     key: &str,
     files: &HashMap<String, PatchFileInfo>,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> bool {
+    use crate::crawlers::types::Ecosystem;
     use crate::patch::jvm_jar::{self, RecordShape};
     if let RecordShape::Members { jar_leaf } = jvm_jar::classify(key, files) {
         for dir in jvm_jar::jar_copies(pkg_path, &jar_leaf) {
@@ -847,6 +929,22 @@ async fn variant_installed_at(
     for (dir, copy_files) in crate::crawlers::gradle_cache::installed_copies(pkg_path, &single) {
         for (name, info) in &copy_files {
             let verify = verify_file_patch(&dir, name, info).await;
+            if verify.status == VerifyStatus::HashMismatch
+                && variants.len() > 1
+                && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+            {
+                if let Some(ruby) = crate::patch::gem_ext::RubyRecord::for_graft(
+                    pkg_path,
+                    key,
+                    variants.iter().copied(),
+                )
+                .await
+                {
+                    if ruby.matches_graft(pkg_path, key, files, &verify).await {
+                        return true;
+                    }
+                }
+            }
             // `UnreadableMode` is a file whose content matches: the
             // variant is the installed one, and applying it reports the
             // mode.
@@ -2960,15 +3058,35 @@ pub async fn gem_copy_holds_earlier_patch(
 
 /// Whether `hash` (a file's current content hash) names a blob Socket
 /// stored: content some Socket patch wrote, not a local edit.
+///
+/// Stored means anywhere a run reads patch files from: the in-memory
+/// blobs, `blobs_path`, or the legacy folder beside it
+/// ([`PatchSources::legacy_blobs_path`]). A project in the older commit
+/// layout holds an earlier patch's file only in that folder, and `apply`
+/// patched the tree from it, so a newer patch goes over that output as it
+/// does over one applied from `blobs_path`. The legacy entry counts on
+/// the terms a run reads it on ([`read_legacy_blob`]): a regular file,
+/// not a link, whose bytes hash to its name.
+///
+/// [`read_legacy_blob`]: crate::api::blob_fetcher::read_legacy_blob
 async fn is_socket_content(sources: &PatchSources<'_>, hash: Option<&str>) -> bool {
     let Some(hash) = hash.filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
         return false;
     };
-    sources.mem_blobs.is_some_and(|m| m.contains_key(hash))
+    if sources.mem_blobs.is_some_and(|m| m.contains_key(hash))
         || tokio::fs::symlink_metadata(sources.blobs_path.join(hash))
             .await
             .is_ok_and(|m| m.is_file())
+    {
+        return true;
+    }
+    match sources.legacy_blobs_path() {
+        Some(legacy) => crate::api::blob_fetcher::read_legacy_blob(&legacy, hash)
+            .await
+            .is_some(),
+        None => false,
+    }
 }
 
 /// The on-disk blob source — read `blobs_path/<hash>` fail-closed.
@@ -3002,14 +3120,20 @@ async fn read_blob(blobs_path: &Path, hash: &str) -> Result<Vec<u8>, String> {
 /// `InvalidInput`; every other error keeps its kind (`NotFound` for a
 /// missing blob). Shared with rollback's before-blob read.
 pub(crate) async fn read_blob_entry(blob_path: &Path) -> std::io::Result<Vec<u8>> {
-    let meta = tokio::fs::symlink_metadata(blob_path).await?;
+    let path = blob_path.to_path_buf();
+    crate::utils::fs::asyncify(move || read_blob_entry_sync(&path)).await
+}
+
+/// Keep the entry check and the regular-file read on the same worker.
+pub(crate) fn read_blob_entry_sync(blob_path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(blob_path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", blob_path.display()),
         ));
     }
-    read_regular_to_bytes(blob_path).await
+    crate::utils::fs::read_regular_to_bytes_sync(blob_path)
 }
 
 #[cfg(all(test, unix))]
@@ -4158,6 +4282,97 @@ mod tests {
         let result = run().await;
         assert!(!result.success);
         assert_eq!(tokio::fs::read(&target).await.unwrap(), local);
+    }
+
+    /// The legacy folder beside `blobs_path` holds Socket content too: a
+    /// file an earlier patch wrote is overwritten when that folder holds
+    /// its bytes, and only then. An entry whose bytes are not the ones its
+    /// name says vouches for nothing.
+    #[tokio::test]
+    async fn socket_content_policy_knows_the_legacy_folder_beside_blobs() {
+        use crate::api::blob_fetcher::LEGACY_BLOBS_DIR;
+
+        let pkg_dir = tempfile::tempdir().unwrap();
+        let socket_dir = tempfile::tempdir().unwrap();
+        let blobs_dir = socket_dir.path().join("blobs");
+        let legacy_dir = socket_dir.path().join(LEGACY_BLOBS_DIR);
+        tokio::fs::create_dir(&blobs_dir).await.unwrap();
+        tokio::fs::create_dir(&legacy_dir).await.unwrap();
+        let patched = b"new socket patch";
+        let after_hash = compute_git_sha256_from_bytes(patched);
+        tokio::fs::write(blobs_dir.join(&after_hash), patched)
+            .await
+            .unwrap();
+        let previous = b"old socket patch";
+        tokio::fs::write(
+            legacy_dir.join(compute_git_sha256_from_bytes(previous)),
+            previous,
+        )
+        .await
+        .unwrap();
+        let torn = b"a local edit";
+        tokio::fs::write(
+            legacy_dir.join(compute_git_sha256_from_bytes(torn)),
+            b"not the bytes the name says",
+        )
+        .await
+        .unwrap();
+        let mut files = HashMap::new();
+        files.insert(
+            "index.js".to_string(),
+            PatchFileInfo {
+                before_hash: "aaaa".to_string(),
+                after_hash,
+                mode: None,
+            },
+        );
+        let target = pkg_dir.path().join("index.js");
+        let sources = PatchSources::blobs_only(&blobs_dir);
+        let run = || {
+            apply_package_patch(
+                crate::utils::repo_root::ReadScope::Workspace,
+                "pkg:npm/test@1.0.0",
+                pkg_dir.path(),
+                &files,
+                &sources,
+                false,
+                MismatchPolicy::SocketContent,
+            )
+        };
+
+        tokio::fs::write(&target, previous).await.unwrap();
+        let result = run().await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), patched);
+        let v = &result.files_verified[0];
+        assert!(
+            v.expected_hash.is_some() && v.current_hash != v.expected_hash,
+            "the overwrite keeps its warning signature"
+        );
+
+        tokio::fs::write(&target, torn).await.unwrap();
+        let result = run().await;
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), torn);
+
+        // Only beside a directory named `blobs`: the same entry beside a
+        // blob directory of another name is not asked.
+        let bare = socket_dir.path().join("staged");
+        tokio::fs::rename(&blobs_dir, &bare).await.unwrap();
+        let sources = PatchSources::blobs_only(&bare);
+        tokio::fs::write(&target, previous).await.unwrap();
+        let result = apply_package_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            "pkg:npm/test@1.0.0",
+            pkg_dir.path(),
+            &files,
+            &sources,
+            false,
+            MismatchPolicy::SocketContent,
+        )
+        .await;
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), previous);
     }
 
     /// beforeHash mismatch across the three policies: the DEFAULT (Warn)

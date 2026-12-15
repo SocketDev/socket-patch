@@ -32,7 +32,7 @@ use crate::utils::requirements::{
 };
 use crate::vendor::lock_inventory::ProjectView;
 use crate::vendor::pypi_requirements::{
-    decode_requirements, requirements_includes, NOT_READER_DIRS,
+    decode_requirements, requirements_includes_in, NOT_READER_DIRS,
 };
 
 /// The canonical names of the packages that belong to the project at `cwd`
@@ -42,11 +42,21 @@ use crate::vendor::pypi_requirements::{
 /// dependencies in a way this module does not read in full, or in no place
 /// this module reads; the crawl then stays unscoped.
 pub(super) async fn project_scope(cwd: &Path, sites: &[PathBuf]) -> Option<HashSet<String>> {
-    let declared = declared_names(cwd).await?;
-    let sites = sites.to_vec();
-    let mut scope = run_blocking(move || required_closure(declared, &sites)).await;
+    let mut scope = declared_scope(cwd, sites).await?;
     scope.extend(recorded_names(cwd).await);
     Some(scope)
+}
+
+/// [`project_scope`] without the packages only the patch manifest names:
+/// the ones the project declares and, transitively, the ones those
+/// require. These are the packages whose copy in `sites` is the version
+/// the project uses. A recorded package that nothing declares is in the
+/// crawl so that its patch is kept up to date, but the copy found there
+/// may be the machine's. `None` as for [`project_scope`].
+pub(super) async fn declared_scope(cwd: &Path, sites: &[PathBuf]) -> Option<HashSet<String>> {
+    let declared = declared_names(cwd).await?;
+    let sites = sites.to_vec();
+    Some(run_blocking(move || required_closure(declared, &sites)).await)
 }
 
 /// The canonical names of the PyPI packages the project's patch manifest
@@ -229,7 +239,7 @@ async fn requirements_declare(
         for line in logical_lines(&content) {
             line_declares(strip_comment(&line.text), &rel, names)?;
         }
-        pending.extend(requirements_includes(&rel, &content));
+        pending.extend(requirements_includes_in(*view, &rel, &content));
     }
     Some(())
 }
@@ -1113,6 +1123,10 @@ line-length = 100
             HashSet::from(["flask".to_string(), "werkzeug".to_string()])
         );
         write(&project, "setup.py", "");
+        assert_eq!(
+            declared_scope(&project, std::slice::from_ref(&site)).await,
+            None
+        );
         assert_eq!(project_scope(&project, &[site]).await, None);
     }
 
@@ -1146,10 +1160,18 @@ line-length = 100
                 }}}}"#
             ),
         );
-        let scope = project_scope(&project, &[site]).await.unwrap();
+        let scope = project_scope(&project, std::slice::from_ref(&site))
+            .await
+            .unwrap();
         assert_eq!(
             scope,
             HashSet::from(["flask".to_string(), "requests".to_string()])
+        );
+        // The record puts the package in the crawl. It does not make the
+        // copy found there the version the project uses.
+        assert_eq!(
+            declared_scope(&project, &[site]).await.unwrap(),
+            HashSet::from(["flask".to_string()])
         );
     }
 }

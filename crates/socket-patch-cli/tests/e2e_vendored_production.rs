@@ -43,9 +43,7 @@
 //! # Required production patches
 //!
 //! Pinned to specific free-tier patches on `patches-api.socket.dev`. If Socket
-//! unpublishes one, [`preflight_required_patches_are_published`] fails first
-//! and names it, rather than letting a downstream leg fail with a confusing
-//! symptom.
+//! unpublishes one, [`preflight_required_patches_are_published`] names it.
 //!
 //! | Ecosystem | PURL | Patch UUID | Marker in the patched bytes |
 //! |-----------|------|------------|-----------------------------|
@@ -111,6 +109,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/gem_preflight.rs"]
+mod gem_preflight;
 use common::{binary, hermetic};
 
 use std::path::{Path, PathBuf};
@@ -161,23 +161,14 @@ const PYPI_UUIDS: &[&str] = &[
     "e828efa5-5c6d-43f3-9909-03f5ac232b98",
 ];
 
-/// The gem pin is deliberately UNQUALIFIED. Production publishes the purl as
-/// `pkg:gem/activestorage@6.0.3?platform=ruby`, but nothing client-side
-/// strips qualifiers — the SERVER normalizes both spellings to the same
-/// patch set (verified live against `/patch/by-package`), so this pins the
-/// bare spelling the CLI's own crawler synthesizes.
+/// Use the bare purl the crawler produces. The public catalog also
+/// accepts the equivalent platform-qualified Ruby purl.
 const GEM_PURL: &str = "pkg:gem/activestorage@6.0.3";
 const GEM_NAME: &str = "activestorage";
 const GEM_VERSION: &str = "6.0.3";
-/// Any-of pin set for the gem leg: `(patch uuid, the file its diff marks)`.
-/// Production has published several distinct free 6.0.3 patches (one per
-/// advisory), the manifest holds one patch per PURL, and the CLI's own
-/// ranking (`socket_patch_core::api::ranking`: severity, advisory count,
-/// then newest) picks one — the pick changes whenever
-/// production publishes a new or merged patch, so the leg accepts any pinned patch and probes the marker file that PATCH
-/// actually touches. When production publishes another acceptable 6.0.3
-/// patch, verify its `/patch/view` blobs carry the marker and append it here
-/// (and to the hosted suite's `GEM_UUIDS`).
+/// Each approved patch and an existing file its diff marks. Keep this
+/// list aligned with the hosted proof's `GEM_UUIDS`. Verify the patch
+/// marker in `/patch/view` when accepting a replacement.
 const GEM_PATCHES: &[(&str, &str)] = &[
     // GHSA-m42x-37p3-fv5w / CVE-2020-8162, from the 2026-08-18 catalog
     // republish.
@@ -209,13 +200,9 @@ const GEM_PATCHES: &[(&str, &str)] = &[
         "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
         "lib/active_storage/analyzer/image_analyzer.rb",
     ),
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831, published 2026-11-26T01:43Z
-    // (also touches engine.rb + active_storage.rb). A republish: production
-    // withdrew the earlier patch for this advisory (6c4141c5-…) and the
-    // merged patch that contained it (01019627-…) at the same minute, so
-    // both are gone from this set.
+    // GHSA-w749-p3v6-hccq / CVE-2022-21831, republished 2026-12-14.
     (
-        "146ef6aa-f43e-42aa-9891-0983435220e2",
+        "6646553e-aa76-4140-9a03-3a74897d1bc6",
         "lib/active_storage/transformers/image_processing_transformer.rb",
     ),
 ];
@@ -736,11 +723,9 @@ fn urlencode(s: &str) -> String {
 // Preflight — the catalog canary
 // ===========================================================================
 
-/// Verify every patch this suite depends on is still published and free-tier.
-///
-/// Sorts under `preflight_` so a withdrawn patch produces one clear failure
-/// naming the PURL, instead of N confusing downstream failures that look like
-/// CLI regressions.
+/// Check each fixture for an accepted free patch in the catalog. Only
+/// Bundler also checks the package reference of the top-ranked free patch.
+/// That reference can be withdrawn while the catalog still lists it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
 async fn preflight_required_patches_are_published() {
@@ -753,6 +738,12 @@ async fn preflight_required_patches_are_published() {
 
     let mut failures: Vec<String> = Vec::new();
     for (purl, expected) in &required {
+        if *purl == GEM_PURL {
+            if let Err(error) = gem_preflight::check(PROXY, purl, expected).await {
+                failures.push(error);
+            }
+            continue;
+        }
         match published_uuids(purl).await {
             Err(e) => failures.push(format!("{purl}: production probe failed: {e}")),
             Ok(found) if found.is_empty() => failures.push(format!(
@@ -1632,10 +1623,12 @@ fn bun_vendored_install_proof() {
         pristine,
         "{LEG}: the reinstalled bytes equal the PRISTINE registry bytes"
     );
-    let manifest: serde_json::Value =
-        serde_json::from_str(&read(&fresh.join(".socket/manifest.json"))).unwrap();
-    let record = manifest["patches"][NPM_PURL].clone();
-    bun_manifestless_vex_production(&fresh, &record, "vendored", &lock_before, LEG);
+    assert!(!fresh.join(".socket/manifest.json").exists());
+    let ledger: serde_json::Value =
+        serde_json::from_str(&read(&fresh.join(".socket/vendor/state.json"))).unwrap();
+    let record = &ledger["entries"][NPM_PURL]["record"];
+    assert_eq!(record["uuid"], NPM_UUID);
+    bun_manifestless_vex_production(&fresh, record, "vendored", &lock_before, LEG);
 
     let env2 = scan_vendored(&proj, &[]);
     assert_eq!(
@@ -1663,7 +1656,7 @@ fn bun_vendored_install_proof() {
 
 /// Manifest-less VEX over a PRODUCTION bun checkout (`checkout` holds the
 /// committed state plus a real frozen install of the patched bytes):
-/// with `.socket/manifest.json` deleted, standalone `vex` against the public
+/// without `.socket/manifest.json`, standalone `vex` against the public
 /// patch API attests minimist under the ledger record's uuid with `marker`
 /// (`redirected` / `vendored`) and exactly the record's vulnerability ids;
 /// with both ledgers deleted as well it still attests (lockfile discovery +
@@ -1737,7 +1730,6 @@ fn bun_manifestless_vex_production(
                 .then(|| e["errorCode"].as_str().unwrap_or_default().to_string())
         })
     };
-    let _ = std::fs::remove_file(checkout.join(".socket/manifest.json"));
     let (code, env, doc) = vex(&[]);
     assert_eq!(code, Some(0), "{leg}: manifest-less vex: {env:#}");
     assert_eq!(attested(&doc), want, "{leg}: manifest-less vex: {env:#}");
@@ -2150,20 +2142,16 @@ fn gem_bundler_vendored_install_proof() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(&proj).expect("mkdir proj");
-    // Deployment layout — `vendor/bundle` INSIDE the project: the gem crawler
-    // probes `vendor/bundle/<engine>/*/gems/` in local mode, and the vendor
-    // backend's local-build fallback needs the crawler-visible install (the
-    // `specifications/` sibling carries the local stub gemspec) while
-    // production's served stub is invalid (D4). The app config stays OUTSIDE
-    // the project so no `.bundle/config` joins the committable set.
+    // Keep the deployment install visible to the gem crawler under
+    // vendor/bundle. Store the app config outside the project so no
+    // .bundle/config joins the files copied into the fresh checkout.
     let bundle_path = proj.join("vendor/bundle").display().to_string();
     let bundle_config = tmp.path().join("bundle-config").display().to_string();
-    // mimemagic (pulled via activestorage → marcel) builds against the system
-    // shared-mime-info DB, which not every host installs — use the gem's
-    // bundled placeholder instead of depending on a host package.
     let env = [
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_config.as_str()),
+        // ActiveStorage pulls in mimemagic through marcel. Use its bundled
+        // placeholder on hosts without the shared-mime-info database.
         ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
 
@@ -2207,8 +2195,7 @@ fn gem_bundler_vendored_install_proof() {
     let env_json = scan_vendored(&proj, &[]);
     let gem_uuids: Vec<&str> = GEM_PATCHES.iter().map(|(u, _)| *u).collect();
     assert_download_uuid(&env_json, &gem_uuids, LEG);
-    // Which pinned patch did the resolver wire? The marker probes below are
-    // per-patch — each advisory's diff marks a different file.
+    // Check a marker file touched by the specific patch the resolver chose.
     let wired_uuid = env_json["events"]
         .as_array()
         .cloned()
@@ -2235,37 +2222,24 @@ fn gem_bundler_vendored_install_proof() {
             }),
         "{LEG}: the gem patch download failed.\nenvelope:\n{env_json:#}"
     );
-    // Purl-scoped (NOT run-wide counts): a future free patch on one of the
-    // fixture's transitive Rails gems must not red this leg.
+    // Check the direct dependency even if a transitive gem also has a patch.
     assert_vendor_applied_for(&env_json, &format!("{GEM_NAME}@{GEM_VERSION}"), LEG);
 
-    // Route attribution: EXACTLY one of the two markers must be present for
-    // this purl — the service artifact was used (`vendor_prebuilt_downloaded`)
-    // or the invalid-served-stub fallback built locally
-    // (`vendor_prebuilt_stub_invalid`). Asserting exactly one auto-retires the
-    // fallback expectation the moment the server-side stub fix deploys and the
-    // rebuilt artifacts serve valid stubs (and catches both-or-neither as a
-    // defect either way).
-    let route_markers = env_json["events"]
+    // Invalid stubs fail the apply. Require the successful service fetch.
+    let downloads = env_json["events"]
         .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+        .into_iter()
+        .flatten()
         .filter(|e| {
-            e["purl"]
-                .as_str()
-                .map(|p| p.contains(GEM_NAME))
-                .unwrap_or(false)
-                && matches!(
-                    e["errorCode"].as_str(),
-                    Some("vendor_prebuilt_stub_invalid") | Some("vendor_prebuilt_downloaded")
-                )
+            e["errorCode"] == "vendor_prebuilt_downloaded"
+                && e["purl"]
+                    .as_str()
+                    .is_some_and(|p| p.split('?').next() == Some(GEM_PURL))
         })
         .count();
     assert_eq!(
-        route_markers, 1,
-        "{LEG}: expected exactly one route marker (vendor_prebuilt_downloaded XOR \
-         vendor_prebuilt_stub_invalid) for {GEM_NAME}.\nenvelope:\n{env_json:#}"
+        downloads, 1,
+        "{LEG}: expected exactly one vendor_prebuilt_downloaded event for {GEM_PURL}.\nenvelope:\n{env_json:#}"
     );
 
     // The committable artifact + the mandatory pair edit.
@@ -2313,7 +2287,6 @@ fn gem_bundler_vendored_install_proof() {
         ("BUNDLE_PATH", fresh_bundle.as_str()),
         ("BUNDLE_APP_CONFIG", fresh_bundle.as_str()),
         ("BUNDLE_FROZEN", "true"),
-        // Same shared-mime-info hazard as the upstream install above.
         ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
     let lock_committed = std::fs::read(fresh.join("Gemfile.lock")).unwrap();

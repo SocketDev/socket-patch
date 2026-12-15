@@ -1212,6 +1212,7 @@ async fn vlt_pinned_matrix_hosted_manifestless_vex() {
     let cve = [t.cve.as_str()];
     let vulns = vec![(t.ghsa.as_str(), &cve[..])];
     let case = vlt_vex::VltVexCase {
+        socket_bin: socket_bin(),
         tag: "hosted",
         mode: vlt_vex::VltMode::Hosted,
         purl: &t.purl(),
@@ -1490,7 +1491,7 @@ async fn optional_only_leg(leg: &Leg) {
 /// 1.0.5, before which `vlt ci` leaves it absent). The mixed project's
 /// warm tree is the hosted `vlt ci`; the optional-only one's is the
 /// registry install whose optional copy the hosted heal kept (`vlt ci`
-/// would install nothing there before 1.0.5). 0.0.0-19 … 0.0.0-29 already
+/// would install nothing there before 1.0.5). 0.0.0-19 … 0.0.0-29 and >= 1.4.0
 /// relink the vendored dir on the plain install.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "real vlt: SOCKET_PATCH_VLT_E2E_JS"]
@@ -1547,10 +1548,14 @@ async fn vlt_pinned_matrix_hosted_then_vendored_optional_takeover() {
         let detail = event_reason(&doc, ADVISORY);
         assert_eq!(
             detail,
-            format!(
-                "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed \
-                 copies of the vendored optional dependencies; {OPTIONAL_KEPT}"
-            ),
+            "vendored 1 hosted-pinned packages, but node_modules still holds 1 \
+             installed copies of the vendored optional dependencies. On vlt 1.4.0 and \
+             later, run `vlt install` to relink them to the vendored directories. This \
+             also works on supported vlt releases from 0.0.0-19 through 0.0.0-29. On \
+             vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links, so run \
+             `vlt ci` or delete node_modules and run `vlt install`. On vlt 0.0.0-30 \
+             through 1.0.4 with only optional dependencies, upgrade to vlt 1.0.5 or \
+             later first because both commands remove the installed copy.",
             "{kind}"
         );
         assert!(
@@ -1565,10 +1570,10 @@ async fn vlt_pinned_matrix_hosted_then_vendored_optional_takeover() {
         };
         leg.vlt_ok(&proj, &["install"]);
         let installed_link = link(&proj);
-        if takeover_install_relinks(leg.version()) {
+        if !keeps_optional_link(leg.version()) {
             assert!(
                 installed_link.contains(".socket/vendor/npm/"),
-                "{kind}: 0.0.0-19 … 0.0.0-29 relink on a plain install: {installed_link}"
+                "{kind}: a plain install relinks the vendored directory: {installed_link}"
             );
         } else {
             assert!(

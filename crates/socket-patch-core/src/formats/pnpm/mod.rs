@@ -88,6 +88,14 @@ impl<'a> PnpmPackage<'a> {
             .filter(|token| !token.is_empty())
             .collect()
     }
+
+    /// The fields of the entry's `resolution:` map when a formatter put the
+    /// map on the lines under its key ([`grammar::reflowed_resolution`]):
+    /// `resolution` is `None` for such an entry. For a reader that only
+    /// asks what the entry installs, never for one that splices the map.
+    pub(crate) fn reflowed_resolution(&self) -> Option<Vec<(&'a str, &'a str)>> {
+        grammar::reflowed_resolution(&self.entry)
+    }
 }
 
 /// Every `packages:` entry of a pnpm lock text, in lock order, each tagged
@@ -148,6 +156,21 @@ pub(crate) fn fragment_resolution(block: &[String]) -> Option<(Option<String>, O
         resolution.integrity().map(str::to_string),
         resolution.tarball().map(str::to_string),
     ))
+}
+
+/// Whether a `packages:` block's `resolution:` map is exactly this
+/// `integrity` and this `tarball`, in that order, put on the lines under
+/// its key by a formatter ([`PnpmPackage::reflowed_resolution`]): the
+/// one-line map a vendored backend writes, re-flowed. A map with any other
+/// field is not that map.
+pub(crate) fn fragment_is_reflowed(block: &[String], integrity: &str, tarball: &str) -> bool {
+    let text = format!("packages:\n{}\n", block.join("\n"));
+    let packages = pnpm_packages(&text, Resolve::Yes);
+    let [package] = packages.as_slice() else {
+        return false;
+    };
+    package.reflowed_resolution().as_deref()
+        == Some(&[("integrity", integrity), ("tarball", tarball)][..])
 }
 
 /// How a pnpm packages key names its package.
@@ -973,6 +996,21 @@ mod tests {
             kinds(&two),
             own(&[("a@1.0.0", Project), ("b@1.0.0", Project)])
         );
+        // The env document alone, as pnpm writes it for a project with a
+        // config dependency and nothing installed yet (#2592): the `---`
+        // that closes it tells it, as `split_project_document` reads it.
+        let closed = format!("---\n{env}---\n");
+        for text in [closed.clone(), closed.replace('\n', "\r\n")] {
+            assert_eq!(kinds(&text), own(&[("cfg-dep@2.0.0", Env)]), "{text:?}");
+        }
+        assert_eq!(
+            lines::split_project_document(&closed),
+            Ok((closed.as_str(), ""))
+        );
+        // With no `---` after it, the one document is the project lock.
+        for open in [env.to_string(), format!("---\n{env}")] {
+            assert_eq!(kinds(&open), own(&[("cfg-dep@2.0.0", Project)]), "{open:?}");
+        }
         // A third document is read too, CRLF and a BOM included.
         let three = format!("---\n{env}---\n{}---\n{}", project("a"), project("b"));
         for text in [

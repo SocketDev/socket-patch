@@ -7,7 +7,6 @@ use std::path::Path;
 use crate::crawlers::ruby_crawler::{bundler_loaded_lock_diagnosed_in, bundler_loaded_lock_in};
 pub(super) use crate::formats::gem::gem_download_url;
 use crate::formats::gem::GemfileLock;
-use crate::utils::fs::read_regular_to_string;
 
 use super::view::ProjectView;
 use super::{dedup_prefer_integrity, LockfileEntry, UnsupportedNpmLayout};
@@ -147,6 +146,23 @@ pub async fn gem_checkout_sources_in(
         .unwrap_or_default()
 }
 
+/// The versions the Bundler lock bundler loads lists each gem at, by name
+/// ([`locked_versions`](crate::formats::gem::locked_versions)). `None`
+/// when bundler loads no lock here, the file cannot be read, or it is a
+/// lock Bundler would refuse: nothing then says which version of a gem
+/// the project runs.
+///
+/// The lock is decoded leniently, as [`gem_checkout_sources_in`] decodes
+/// it: gem names and versions are ASCII, so a byte that is not UTF-8 (a
+/// `remote:` whose path carries a Latin-1 name) changes no spec line.
+pub async fn gem_locked_versions_in(
+    view: &ProjectView<'_>,
+) -> Option<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
+    let lock = bundler_loaded_lock_in(view).await?;
+    let bytes = view.read_bytes(lock).await.ok()?;
+    crate::formats::gem::locked_versions(&String::from_utf8_lossy(&bytes))
+}
+
 /// Why the project's Bundler lock was not inventoried, when it holds gem
 /// files ([`GEM_FILES`]) but bundler loads no lock socket-patch reads
 /// ([`bundler_loaded_lock_diagnosed_in`]): an unsupported `BUNDLE_GEMFILE`
@@ -188,7 +204,7 @@ pub(super) async fn gem_remotes(project_root: &Path) -> Vec<String> {
     let Some(lock) = bundler_loaded_lock_in(&ProjectView::Disk(project_root)).await else {
         return Vec::new();
     };
-    let Ok(text) = read_regular_to_string(&project_root.join(lock)).await else {
+    let Ok(text) = crate::utils::fs::read_regular_to_string(&project_root.join(lock)).await else {
         return Vec::new();
     };
     GemfileLock::parse(&text)

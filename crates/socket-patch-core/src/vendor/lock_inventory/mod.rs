@@ -56,9 +56,10 @@
 //! lockfile is committed, tamperable input that later feeds filesystem paths
 //! and download URLs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::crawlers::Ecosystem;
 use crate::utils::purl_key::PurlKey;
 
 pub(crate) mod bun;
@@ -77,13 +78,14 @@ pub(crate) mod yarn;
 
 pub use self::bun::{bun_binary_lock_drives, bun_text_lock_drives};
 pub use self::gem::{
-    gem_checkout_sources_in, gem_lock_read_in, gem_locked_builds_in, gem_platform_only_purls_in,
-    gem_resolved_builds_in,
+    gem_checkout_sources_in, gem_lock_read_in, gem_locked_builds_in, gem_locked_versions_in,
+    gem_platform_only_purls_in, gem_resolved_builds_in,
 };
 pub(crate) use self::npm::{
-    npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
-    NpmLockEntry, NpmLockNode, NpmLockSection,
+    npm_install_entries, npm_legacy_entries, npm_lock_entries, npm_lock_legacy_mirror_nodes,
+    npm_package_entries, NpmLockEntry, NpmLockNode, NpmLockSection,
 };
+pub use self::npm_family::npm_bundled_purls_in;
 #[cfg(test)]
 pub(crate) use self::npm_family::{inventory_npm_lock, inventory_npm_trees};
 pub(crate) use self::pypi::pipfile_lock_entries;
@@ -309,7 +311,7 @@ enum Instances {
 pub async fn inventory_project_diagnosed_in(
     view: &ProjectView<'_>,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
-    union_views_in(view, Instances::Collapsed).await
+    union_views_in(view, Instances::Collapsed, None).await
 }
 
 /// The union of the per-format views, in the one precedence order.
@@ -317,44 +319,70 @@ async fn union_views(
     project_root: &Path,
     instances: Instances,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
-    union_views_in(&ProjectView::Disk(project_root), instances).await
+    union_views_in(&ProjectView::Disk(project_root), instances, None).await
+}
+
+/// The same inventory restricted to the requested ecosystems.
+pub async fn inventory_selected_in(
+    view: &ProjectView<'_>,
+    selected: &HashSet<Ecosystem>,
+) -> Vec<LockfileEntry> {
+    union_views_in(view, Instances::Collapsed, Some(selected))
+        .await
+        .0
 }
 
 async fn union_views_in(
     view: &ProjectView<'_>,
     instances: Instances,
+    selected: Option<&HashSet<Ecosystem>>,
 ) -> (Vec<LockfileEntry>, Vec<UnsupportedNpmLayout>) {
+    let include = |ecosystem| selected.is_none_or(|set| set.contains(&ecosystem));
     let every = instances == Instances::Every;
     let mut out: Vec<LockfileEntry> = Vec::new();
     let mut unsupported: Vec<UnsupportedNpmLayout> = Vec::new();
-    match npm_family::inventory_npm_trees_raw_in(view).await {
-        Ok(entries) if every => out.extend(entries),
-        Ok(entries) => out.extend(dedup_prefer_integrity(entries)),
-        Err(diag) => unsupported.push(diag),
+    if include(Ecosystem::Npm) {
+        match npm_family::inventory_npm_trees_raw_in(view).await {
+            Ok(entries) if every => out.extend(entries),
+            Ok(entries) => out.extend(dedup_prefer_integrity(entries)),
+            Err(diag) => unsupported.push(diag),
+        }
     }
-    unsupported.extend(gem::unsupported_gem_layout_in(view).await);
+    if include(Ecosystem::Gem) {
+        unsupported.extend(gem::unsupported_gem_layout_in(view).await);
+    }
     let views = [
-        if every {
+        if !include(Ecosystem::Cargo) {
+            None
+        } else if every {
             cargo::inventory_cargo_lock_raw_in(view).await
         } else {
             cargo::inventory_cargo_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Golang) {
+            None
+        } else if every {
             golang::inventory_go_sum_raw_in(view).await
         } else {
             golang::inventory_go_sum_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Composer) {
+            None
+        } else if every {
             composer::inventory_composer_lock_raw_in(view).await
         } else {
             composer::inventory_composer_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Gem) {
+            None
+        } else if every {
             gem::inventory_gemfile_lock_raw_in(view).await
         } else {
             gem::inventory_gemfile_lock_in(view).await
         },
-        if every {
+        if !include(Ecosystem::Pypi) {
+            None
+        } else if every {
             pypi::inventory_pypi_locks_raw_in(view).await
         } else {
             pypi::inventory_pypi_locks_in(view).await
@@ -444,8 +472,15 @@ mod architecture_tests {
         "hosted_patch_uuid",
     ];
 
+    // Some readers have test-only imports and helpers before the entry
+    // model. Stop at the test module so those do not hide production code.
+    fn before_tests(src: &str) -> &str {
+        src.split_once("#[cfg(test)]\nmod ")
+            .map_or(src, |(prod, _)| prod)
+    }
+
     fn check(name: &str, src: &str) {
-        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(src);
         let fs_at = prod.find(FILE_SELECTION);
         let view_at = prod.find(REGISTRY_VIEW);
         if let (Some(f), Some(v)) = (fs_at, view_at) {
@@ -455,11 +490,12 @@ mod architecture_tests {
             );
         }
         let model_end = fs_at.or(view_at).unwrap_or(prod.len());
-        // Skip the module docs and imports: the model starts after them.
+        // Imports can pull in I/O and host policy too. Keep those uses
+        // in the registry view.
         let model = &prod[..model_end];
         let model_code: String = model
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//") && !l.starts_with("use "))
+            .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         for needle in IMPURE {
@@ -478,6 +514,45 @@ mod architecture_tests {
                      and list (module docs)"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn a_test_only_import_does_not_hide_io_in_the_entry_model() {
+        check(
+            "example.rs",
+            "#[cfg(test)]\nuse std::path::Path;\nfn read() { std::fs::read(path); }\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn an_imported_filesystem_is_still_io() {
+        check(
+            "example.rs",
+            "use std::fs;\nfn read() { fs::read_to_string(path); }\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `crate::origin::`")]
+    fn imported_origin_policy_is_not_part_of_a_model() {
+        check(
+            "example.rs",
+            "use crate::origin::same_hosted_base;\nfn accepts() { same_hosted_base(a, b); }\n",
+        );
+    }
+
+    #[test]
+    fn named_and_external_test_modules_end_the_production_section() {
+        for module in ["mod reader_tests { async fn read() {} }", "mod cases;"] {
+            let src = format!("{PURE_READER}\nfn parse() {{}}\n#[cfg(test)]\n{module}");
+            assert_eq!(
+                before_tests(&src),
+                format!("{PURE_READER}\nfn parse() {{}}\n")
+            );
+            assert!(pure_reader_violations(&src).is_empty());
         }
     }
 
@@ -538,7 +613,7 @@ mod architecture_tests {
     /// The impure needles used inside `// ── pure reader ──` regions of
     /// `text`'s production part.
     fn pure_reader_violations(text: &str) -> Vec<&'static str> {
-        let prod = text.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(text);
         let mut found = Vec::new();
         let mut rest = prod;
         while let Some(at) = rest.find(PURE_READER) {

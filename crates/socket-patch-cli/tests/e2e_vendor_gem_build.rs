@@ -1990,6 +1990,11 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
         !proj.join(".socket/vendor/gem").exists(),
         "no vendored copy is written"
     );
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on the frozen install below; the install after the remedy runs from
+    // the committed config, as a developer's does.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
     for frozen in [false, true] {
         let install = bundle(&proj, &["install"], frozen);
         assert!(
@@ -1998,6 +2003,7 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
             String::from_utf8_lossy(&install.stderr)
         );
     }
+    std::fs::write(&bundle_config, &committed_config).unwrap();
 
     // #2151: the refusal names its way out, and following it works. The
     // literal line takes the hidden declaration's place: left next to it,
@@ -2419,6 +2425,17 @@ fn gem_vendor_refuses_a_trailing_options_hash() {
             "source \"https://rubygems.org\"\n\nOPTS = { require: false, group: :web }\ngem \"rack\", \"~> 3.1\", OPTS\n",
             "not loaded | [:web] | []",
         ),
+        // #2614: the same below Ruby that prints a message with an
+        // apostrophe, as a `%( … )` string and as a heredoc after a
+        // command call.
+        (
+            "source \"https://rubygems.org\"\n\nputs %(Don't run bundler as root) if ENV[\"WARN_ROOT\"]\ngem \"rack\", \"~> 3.1\", { require: false }\n",
+            "not loaded | [:default] | []",
+        ),
+        (
+            "source \"https://rubygems.org\"\n\nOPTS = { require: false, group: :web }\nwarn <<MSG if ENV[\"WARN_ROOT\"]\nDon't run bundler as root\nMSG\ngem \"rack\", \"~> 3.1\", OPTS\n",
+            "not loaded | [:web] | []",
+        ),
     ] {
         let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("options hash") else {
             return;
@@ -2824,16 +2841,49 @@ fn gem_vendor_keeps_a_crlf_gemfile_crlf() {
 
 /// The gem library a #985 project builds: its gemspec declares rack as a
 /// development dependency. Writes `Gemfile` (the given body), the gemspec
-/// and its lib, then installs unfrozen.
+/// and its lib, then installs unfrozen (see [`gemspec_library_declaring`]).
 fn gemspec_library(proj: &Path, gemfile: &str) {
+    gemspec_library_declaring(
+        proj,
+        gemfile,
+        "s.add_development_dependency \"rack\", \">= 3\"",
+    );
+}
+
+/// [`gemspec_library`] with the gemspec's development-dependency code
+/// spelled as `declaration` (inside the `Gem::Specification.new do |s|`
+/// block).
+///
+/// The install is a developer's unfrozen one, whatever ran before it.
+/// Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+/// when an install runs frozen, and would then refuse the Gemfile this
+/// writes whenever it changes the dependencies (#2648, #2680). So the
+/// setting is taken back out of the config first, here and not in each
+/// test that follows a frozen install with another library.
+fn gemspec_library_declaring(proj: &Path, gemfile: &str, declaration: &str) {
+    let bundle_config = proj.join(".bundle/config");
+    let config = match std::fs::read_to_string(&bundle_config) {
+        Ok(config) => config,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("read {}: {e}", bundle_config.display()),
+    };
+    let unfrozen: String = config
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("BUNDLE_FROZEN:"))
+        .collect();
+    if unfrozen != config {
+        std::fs::write(&bundle_config, unfrozen).unwrap();
+    }
     std::fs::write(proj.join("Gemfile"), gemfile).unwrap();
     std::fs::create_dir_all(proj.join("lib")).unwrap();
     std::fs::write(proj.join("lib/mylib.rb"), "module Mylib; end\n").unwrap();
     std::fs::write(
         proj.join("mylib.gemspec"),
-        "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  s.version = \"0.1.0\"\n  \
-         s.summary = \"x\"\n  s.authors = [\"x\"]\n  s.files = [\"lib/mylib.rb\"]\n  \
-         s.add_development_dependency \"rack\", \">= 3\"\nend\n",
+        format!(
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  s.version = \"0.1.0\"\n  \
+             s.summary = \"x\"\n  s.authors = [\"x\"]\n  s.files = [\"lib/mylib.rb\"]\n  \
+             {declaration}\nend\n"
+        ),
     )
     .unwrap();
     let relock = bundle(proj, &["install"], false);
@@ -2989,6 +3039,386 @@ fn gem_vendor_gemspec_dev_dependency_refuses_or_installs_frozen() {
     );
 }
 
+/// #2548: the #985 project, with the gemspec's development dependency on
+/// rack declared through a loop, or in a call broken after `(`. Bundler
+/// merges it all the same, but the gemspec read as declaring none, so
+/// `vendor` exited 0 over a pair whose frozen install exited 16. Vendoring
+/// now refuses before any write, for each spelling, and names the remedy.
+/// The remedy holds whatever the gemspec says: with the `gem` line above
+/// `gemspec`, each of the same gemspecs vendors and installs frozen.
+/// Bundler < 2.7 never merges and vendors either order.
+///
+/// A gemspec that cannot be read refuses nothing where the lock answers
+/// for it: a `gem` line below `gemspec` that the lock already pins to the
+/// vendored requirement vendors and installs frozen.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() {
+    let Some((_tmp, proj, bundler, purl)) = staged_rack_project("gemspec dev dependency in code")
+    else {
+        return;
+    };
+    let after = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"~> 3.1\"\n";
+    let before = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n\ngemspec\n";
+    let declarations = [
+        "{ \"rack\" => \">= 3\" }.each { |n, v| s.add_development_dependency n, v }",
+        "%w[rack].each { |g| s.add_development_dependency g }",
+        "dev = { \"rack\" => [\">= 3\"] }\n  dev.each do |name, reqs|\n    \
+         s.add_development_dependency(name, *reqs)\n  end",
+        "s.add_development_dependency(\n    \"rack\", \">= 3\"\n  )",
+    ];
+    let vendor = |proj: &Path| {
+        run_socket(
+            proj,
+            &[
+                "vendor",
+                "--json",
+                "--offline",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
+        )
+    };
+    let version = purl.rsplit('@').next().unwrap();
+
+    for declaration in declarations {
+        if bundler.at_least(2, 7) {
+            gemspec_library_declaring(&proj, after, declaration);
+            let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+            // The premise: bundler merged the development dependency.
+            assert!(
+                !lock_before.contains("\n  rack (~> 3.1)\n"),
+                "bundler merges `{declaration}` into the Gemfile's requirement:\n{lock_before}"
+            );
+            let (code, stdout, stderr) = vendor(&proj);
+            assert_ne!(
+                code, 0,
+                "vendor must refuse `{declaration}`.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let env = parse_json_envelope(&stdout);
+            assert_eq!(env["summary"]["applied"], 0, "nothing vendored: {env}");
+            let event = env["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["purl"] == purl)
+                .unwrap_or_else(|| panic!("an event for {purl}: {env}"));
+            assert_eq!(
+                event["errorCode"], "gemfile_declaration_not_editable",
+                "event: {event}"
+            );
+            assert!(
+                event["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("cannot tell") && e.contains("above `gemspec`")),
+                "the refusal names the remedy: {event}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+                after
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+                lock_before
+            );
+            assert!(
+                !proj.join(".socket/vendor/gem").exists(),
+                "no vendored copy is written"
+            );
+        }
+
+        // The remedy (and, on bundler < 2.7, either order): vendored, frozen.
+        let gemfile = if bundler.at_least(2, 7) {
+            before
+        } else {
+            after
+        };
+        gemspec_library_declaring(&proj, gemfile, declaration);
+        let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+        let (code, stdout, stderr) = vendor(&proj);
+        assert_eq!(
+            code, 0,
+            "vendor failed for `{declaration}`.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["summary"]["applied"], 1, "{env}");
+        let wired = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            wired.contains(&format!("  rack (= {version})!\n")),
+            "exact pin:\n{wired}"
+        );
+        let install = bundle(&proj, &["install"], true);
+        assert!(
+            install.status.success(),
+            "frozen install of the vendored pair failed for `{declaration}`:\n{wired}\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            wired,
+            "the frozen install keeps the lock byte-identical"
+        );
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &[
+                "vendor",
+                "--revert",
+                "--json",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            code, 0,
+            "revert failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            gemfile,
+            "revert restores the Gemfile byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            lock_before,
+            "revert restores Gemfile.lock byte-identical"
+        );
+    }
+
+    // The gemspec loops over development dependencies that do not include
+    // rack, and the Gemfile pins rack exactly below `gemspec`: the lock
+    // bundler wrote already reads `rack (= <version>)`.
+    let pinned =
+        format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"{version}\"\n");
+    gemspec_library_declaring(
+        &proj,
+        &pinned,
+        "%w[].each { |g| s.add_development_dependency g }",
+    );
+    let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        lock_before.contains(&format!("\n  rack (= {version})\n")),
+        "test premise:\n{lock_before}"
+    );
+    let (code, stdout, stderr) = vendor(&proj);
+    assert_eq!(
+        code, 0,
+        "vendor failed over an exact pin.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let wired = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        wired.contains(&format!("  rack (= {version})!\n")),
+        "exact pin:\n{wired}"
+    );
+    let install = bundle(&proj, &["install"], true);
+    assert!(
+        install.status.success(),
+        "frozen install of the vendored exact pin failed:\n{wired}\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        wired,
+        "the frozen install keeps the lock byte-identical"
+    );
+}
+
+/// #2644: the #985 project, with the gemspec's development dependency on
+/// rack declared where the gemspec's own text does not state it: in a
+/// file the gemspec loads (`require_relative`, `eval File.read`), or
+/// pushed onto `dependencies`. Bundler merges it all the same, the
+/// gemspec read as declaring none, and `vendor` exited 0 over a pair
+/// whose frozen install exited 16. The lock bundler wrote states the
+/// merged requirement, so vendoring now refuses before any write, for
+/// each spelling, and names the remedy. With the `gem` line above
+/// `gemspec`, each of the same gemspecs vendors and installs frozen.
+/// Bundler < 2.7 never merges and vendors either order.
+///
+/// A gemspec with no development dependency on rack refuses nothing: the
+/// `gem` line below `gemspec` vendors and installs frozen.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_gemspec_dev_dependency_out_of_its_text_refuses_or_installs_frozen() {
+    let Some((_tmp, proj, bundler, purl)) =
+        staged_rack_project("gemspec dev dependency out of its text")
+    else {
+        return;
+    };
+    let after = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"~> 3.1\"\n";
+    let bare = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\"\n";
+    let before = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n\ngemspec\n";
+    std::fs::write(
+        proj.join("dev_deps.rb"),
+        "module DevDeps\n  def self.add(s)\n    s.add_development_dependency \"rack\", \">= 3\"\n  \
+         end\n\n  def self.add_any(s)\n    s.add_development_dependency \"rack\"\n  end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("deps.rb"),
+        "s.add_development_dependency \"rack\", \">= 3\"\n",
+    )
+    .unwrap();
+    // (the Gemfile, the gemspec's code, the entry bundler locks)
+    let declarations = [
+        (
+            after,
+            "require_relative \"dev_deps\"\n  DevDeps.add(s)",
+            "rack (~> 3.1, >= 3)",
+        ),
+        (
+            after,
+            "require_relative \"dev_deps\"\n  DevDeps.add_any(s)",
+            "rack (~> 3.1, >= 0)",
+        ),
+        (
+            after,
+            "eval File.read(File.join(__dir__, \"deps.rb\"))",
+            "rack (~> 3.1, >= 3)",
+        ),
+        (
+            after,
+            "s.dependencies << Gem::Dependency.new(\"rack\", \">= 3\", :development)",
+            "rack (~> 3.1, >= 3)",
+        ),
+        (
+            bare,
+            "s.dependencies << Gem::Dependency.new(\"rack\", \">= 3\", :development)",
+            "rack (>= 3, >= 0)",
+        ),
+    ];
+    let vendor = |proj: &Path| {
+        run_socket(
+            proj,
+            &[
+                "vendor",
+                "--json",
+                "--offline",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
+        )
+    };
+    let version = purl.rsplit('@').next().unwrap();
+    // `vendor` over the project as it stands, then a frozen install of the
+    // pair and a revert back to `gemfile` and the lock bundler wrote.
+    let vendors_and_installs_frozen = |gemfile: &str, what: &str| {
+        let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+        let (code, stdout, stderr) = vendor(&proj);
+        assert_eq!(
+            code, 0,
+            "vendor failed for `{what}`.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["summary"]["applied"], 1, "{env}");
+        let wired = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            wired.contains(&format!("  rack (= {version})!\n")),
+            "exact pin:\n{wired}"
+        );
+        let install = bundle(&proj, &["install"], true);
+        assert!(
+            install.status.success(),
+            "frozen install of the vendored pair failed for `{what}`:\n{wired}\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            wired,
+            "the frozen install keeps the lock byte-identical"
+        );
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &[
+                "vendor",
+                "--revert",
+                "--json",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            code, 0,
+            "revert failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            gemfile,
+            "revert restores the Gemfile byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            lock_before,
+            "revert restores Gemfile.lock byte-identical"
+        );
+    };
+
+    for (below, declaration, entry) in declarations {
+        if bundler.at_least(2, 7) {
+            gemspec_library_declaring(&proj, below, declaration);
+            let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+            // The premise: bundler merged the development dependency.
+            assert!(
+                lock_before.contains(&format!("\n  {entry}\n")),
+                "bundler merges `{declaration}` into the Gemfile's requirement as `{entry}`:\n\
+                 {lock_before}"
+            );
+            let (code, stdout, stderr) = vendor(&proj);
+            assert_ne!(
+                code, 0,
+                "vendor must refuse `{declaration}`.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let env = parse_json_envelope(&stdout);
+            assert_eq!(env["summary"]["applied"], 0, "nothing vendored: {env}");
+            let event = env["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["purl"] == purl)
+                .unwrap_or_else(|| panic!("an event for {purl}: {env}"));
+            assert_eq!(
+                event["errorCode"], "gemfile_declaration_not_editable",
+                "event: {event}"
+            );
+            assert!(
+                event["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(&format!("Gemfile.lock lists `{entry}`"))
+                        && e.contains("above `gemspec`")),
+                "the refusal shows the lock's entry and names the remedy: {event}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+                below
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+                lock_before
+            );
+            assert!(
+                !proj.join(".socket/vendor/gem").exists(),
+                "no vendored copy is written"
+            );
+        }
+
+        // The remedy (and, on bundler < 2.7, either order): vendored, frozen.
+        let gemfile = if bundler.at_least(2, 7) {
+            before
+        } else {
+            below
+        };
+        gemspec_library_declaring(&proj, gemfile, declaration);
+        vendors_and_installs_frozen(gemfile, declaration);
+    }
+
+    // No development dependency on rack, in the gemspec's text or out of
+    // it: the lock states what the `gem` line below `gemspec` states.
+    for gemfile in [after, bare] {
+        gemspec_library_declaring(&proj, gemfile, "s.add_development_dependency \"rake\"");
+        vendors_and_installs_frozen(gemfile, "a development dependency on another gem");
+    }
+}
+
 /// #2151: a gem only the gemspec declares (a development dependency of a
 /// gem library) is refused, and both ways out the refusal names work when
 /// followed. Hosted mode's warning used to send the user here, where the
@@ -3011,8 +3441,6 @@ fn gem_vendor_gemspec_only_dependency_refusal_names_remedies_that_work() {
         locked_gem_version(&lock, DEP)
     };
 
-    let bundle_config = proj.join(".bundle/config");
-    let committed_config = std::fs::read(&bundle_config).unwrap();
     gemspec_library(&proj, hidden);
     assert_eq!(locked(&proj).as_deref(), Some(version), "test premise");
     let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
@@ -3118,11 +3546,7 @@ fn gem_vendor_gemspec_only_dependency_refusal_names_remedies_that_work() {
         "revert restores Gemfile.lock byte-identical"
     );
 
-    // The second way out: agent mode, with the Gemfile as it was. Bundler
-    // <= 2.0 persisted `BUNDLE_FROZEN: "true"` into `.bundle/config` on the
-    // frozen install above and would refuse the changed Gemfile; a
-    // developer's unfrozen install runs from the committed config.
-    std::fs::write(&bundle_config, &committed_config).unwrap();
+    // The second way out: agent mode, with the Gemfile as it was.
     gemspec_library(&proj, hidden);
     assert_eq!(locked(&proj).as_deref(), Some(version), "test premise");
     let installed_rb = PathBuf::from(gem_path(&proj)).join("lib/rack.rb");
@@ -3294,7 +3718,12 @@ require "fileutils"
 out = Dir.pwd
 local = Gem::Platform.local
 own = Gem::Platform.new([local.cpu, local.os, nil]).to_s
-platforms = ([own] + %w[x86_64-linux arm64-darwin x64-mingw-ucrt]).uniq.first(3)
+# A universal-darwin Ruby also accepts arm64-darwin.
+foreign = %w[x86_64-linux arm64-darwin x64-mingw-ucrt aarch64-linux x64-mingw32].select do |token|
+  platform = Gem::Platform.new(token)
+  platform.to_s == token && !(platform === local)
+end
+platforms = [own] + foreign.first(2)
 bodies = { "upstream" => File.read("pristine.rb"), "patched" => File.read("patched.rb") }
 
 build = lambda do |dir, name, platform, body, deps|
@@ -5104,4 +5533,128 @@ async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leav
         );
         assert!(!proj.join(".socket/vendor").exists(), "{what}");
     }
+}
+
+/// The `vendor_gem_other_lock_out_of_date` advisories of a JSON envelope.
+fn other_lock_advisories(env: &serde_json::Value) -> Vec<String> {
+    env["events"]
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|e| e["errorCode"] == "vendor_gem_other_lock_out_of_date")
+                .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2715: a dual boot whose `Gemfile.next` loads the `Gemfile` with
+/// `eval_gemfile` keeps a second lock, `Gemfile.next.lock`. Vendoring
+/// rack edits `Gemfile` and `Gemfile.lock`, so the second lock is out of
+/// date and its frozen install fails; the run said nothing. It now names
+/// that lock and the command that updates it, the command works, and
+/// `vendor --revert`, which leaves the updated second lock on the
+/// vendored copy, names it again.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_and_revert_name_a_dual_boot_lock_they_leave_out_of_date() {
+    let Some((_tmp, proj, _bundler, _purl)) = staged_rack_project("second lock") else {
+        return;
+    };
+    let cwd = proj.to_str().unwrap();
+    let bundle_next = |frozen: bool| {
+        let mut cmd = Command::new("bundle");
+        cmd.arg("install").current_dir(&proj);
+        hermetic::scrub_socket_vars(&mut cmd);
+        hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Bundle]);
+        cache_env::isolate(&mut cmd);
+        cmd.env("BUNDLE_APP_CONFIG", proj.join(".bundle"));
+        cmd.env("BUNDLE_GEMFILE", "Gemfile.next");
+        if frozen {
+            cmd.env("BUNDLE_FROZEN", "true");
+        }
+        cmd.output().expect("failed to run bundle")
+    };
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    const REMEDY: &str =
+        "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock";
+
+    std::fs::write(proj.join("Gemfile.next"), "eval_gemfile \"Gemfile\"\n").unwrap();
+    let lock = bundle_next(false);
+    assert!(lock.status.success(), "{}", text(&lock));
+    let original_next_lock = std::fs::read(proj.join("Gemfile.next.lock")).unwrap();
+    let frozen = bundle_next(true);
+    assert!(frozen.status.success(), "{}", text(&frozen));
+
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor failed.\n{stdout}\n{stderr}");
+    let env = parse_json_envelope(&stdout);
+    let warned = other_lock_advisories(&env);
+    assert_eq!(warned.len(), 1, "vendor names the second lock once: {env}");
+    assert!(
+        warned[0].starts_with(
+            "Gemfile.next.lock is also resolved from Gemfile (Gemfile.next loads it with \
+             `eval_gemfile`)"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+    assert_eq!(
+        std::fs::read(proj.join("Gemfile.next.lock")).unwrap(),
+        original_next_lock,
+        "vendor leaves the second lock to Bundler"
+    );
+    let broken = bundle_next(true);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after vendor (test premise):\n{}",
+        text(&broken)
+    );
+
+    // The command it names updates the lock, and a re-run is quiet.
+    let update = bundle_next(false);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_next(true);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor re-run failed.\n{stdout}\n{stderr}");
+    assert_eq!(
+        other_lock_advisories(&parse_json_envelope(&stdout)),
+        [] as [&str; 0],
+        "an updated second lock is not warned about"
+    );
+
+    // The way back: the second lock still names the vendored copy.
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert", "--json", "--cwd", cwd]);
+    assert_eq!(code, 0, "revert failed.\n{stdout}\n{stderr}");
+    let env = parse_json_envelope(&stdout);
+    let warned = other_lock_advisories(&env);
+    assert_eq!(warned.len(), 1, "revert names the second lock once: {env}");
+    assert!(
+        warned[0].contains("still names the patch source"),
+        "{}",
+        warned[0]
+    );
+    assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+    let broken = bundle_next(true);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the revert (test premise):\n{}",
+        text(&broken)
+    );
+    let update = bundle_next(false);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_next(true);
+    assert!(fixed.status.success(), "{}", text(&fixed));
 }
