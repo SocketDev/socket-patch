@@ -277,6 +277,49 @@ async fn parity_requirements() {
     assert_parity(case("pypi/requirements/basic")).await;
 }
 
+/// A requirements-only project can inherit uv's wheel policy without a
+/// uv or PEP 751 lock. Selection must hand that policy to the engine.
+#[tokio::test]
+async fn parity_nested_requirements_with_ancestor_uv_settings() {
+    let dir = fixtures_root().join("redirect/pypi/requirements/basic");
+    let server = MockServer::start().await;
+    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    for (package, blocked) in [("requests", true), ("idna", false)] {
+        let files = BTreeMap::from([
+            (
+                "app/requirements.txt".into(),
+                b"requests==2.28.1\n".to_vec(),
+            ),
+            (
+                "uv.toml".into(),
+                format!("[pip]\nno-binary = [\"{package}\"]\n").into_bytes(),
+            ),
+        ]);
+        let disk = run_disk_in(&server, &files, "app", false);
+        assert_eq!(disk.changed.is_empty(), blocked, "{}", disk.redirect);
+        if blocked {
+            assert!(
+                disk.redirect["warnings"]
+                    .as_array()
+                    .is_some_and(|warnings| {
+                        warnings
+                            .iter()
+                            .any(|w| w["code"] == "redirect_requirements_no_binary")
+                    }),
+                "{}",
+                disk.redirect
+            );
+        } else {
+            assert!(disk.changed.contains_key("app/requirements.txt"));
+        }
+        let memory = run_engine(&server, selected_input(&files)).await;
+        let app = memory.projects.iter().find(|p| p.root == "app").unwrap();
+        assert_eq!(sorted_redirect(&app.redirect), disk.redirect);
+        assert_eq!(engine_changed(&memory), disk.changed);
+    }
+}
+
 #[tokio::test]
 async fn parity_cargo() {
     assert_parity(case("cargo/cargo/basic")).await;

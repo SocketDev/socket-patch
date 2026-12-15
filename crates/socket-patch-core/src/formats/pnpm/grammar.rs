@@ -7,7 +7,11 @@
 //! hosted unwind) call it directly (see `architecture_tests` in
 //! `formats/pnpm/mod.rs`).
 
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::formats::text::strip_bom;
 
@@ -108,13 +112,21 @@ pub enum PnpmDocument {
 /// cannot hide entries by adding documents, since each one is read. CRLF
 /// reads like LF.
 pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
+    // Search for the literal prefix in bulk. Only the first line (which
+    // may have a BOM) and lines starting with `---` can be separators.
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("\n---").unwrap());
+    let starts = std::iter::once(0).chain(PREFIX.find_iter(content).map(|m| m.start() + 1));
+
     // Each span, and whether a `---` line closes it.
     let mut spans = Vec::new();
     let mut start = 0;
-    let mut offset = 0;
-    for (i, line) in content.split_inclusive('\n').enumerate() {
+    for offset in starts {
+        let line = content[offset..]
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or_default();
         let text = line.trim_end_matches(['\r', '\n']);
-        let text = if i == 0 { strip_bom(text) } else { text };
+        let text = if offset == 0 { strip_bom(text) } else { text };
         if text
             .strip_prefix("---")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
@@ -122,7 +134,9 @@ pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
             spans.push((start..offset, true));
             start = offset + line.len();
         }
-        offset += line.len();
+    }
+    if spans.is_empty() {
+        return vec![(0..content.len(), PnpmDocument::Project)];
     }
     spans.push((start..content.len(), false));
     spans.retain(|(span, _)| {
@@ -295,8 +309,8 @@ pub(crate) fn hosted_suffix<'a>(key: &'a str, name: &str, version: &str) -> Opti
 pub(crate) struct Resolution<'a> {
     pub range: Range<usize>,
     pub fields: Vec<(&'a str, &'a str)>,
-    block: bool,
-    newline: &'static str,
+    /// Newline and indentation before each block field. Flow maps use `None`.
+    block_prefix: Option<&'static str>,
 }
 
 impl<'a> Resolution<'a> {
@@ -317,70 +331,52 @@ impl<'a> Resolution<'a> {
             .map(|(_, v)| unquote(v.trim()))
     }
 
-    pub fn rewrite(&self, integrity: &str, url: &str) -> String {
-        // JSON strings are also YAML scalars. Keep the usual URL/SRI spelling
-        // byte-compatible, but quote flow delimiters and whitespace.
-        let scalar = |s: &str| {
+    /// Rebuild the resolution in its original style. Omit `tarball` when
+    /// restoring a registry entry whose URL pnpm derives. Other fields
+    /// keep their original spelling and relative order.
+    pub fn rewrite(&self, integrity: &str, tarball: Option<&str>) -> String {
+        // Only replacement values are new scalars. JSON strings are
+        // valid YAML and protect flow delimiters and whitespace.
+        fn scalar(s: &str) -> Cow<'_, str> {
             if s.chars()
                 .any(|c| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}' | '\'' | '"'))
             {
-                serde_json::to_string(s).expect("string serializes")
+                Cow::Owned(serde_json::to_string(s).expect("string serializes"))
             } else {
-                s.to_string()
+                Cow::Borrowed(s)
             }
-        };
-        let mut fields = vec![
-            format!("integrity: {}", scalar(integrity)),
-            format!("tarball: {}", scalar(url)),
-        ];
-        fields.extend(
-            self.fields
-                .iter()
-                .filter(|(k, _)| !matches!(*k, "integrity" | "tarball"))
-                .map(|(k, v)| format!("{k}: {v}")),
-        );
-        if self.block {
-            format!(
-                "{}      {}",
-                self.newline,
-                fields.join(&format!("{}      ", self.newline))
-            )
-        } else {
-            format!("{{{}}}", fields.join(", "))
         }
-    }
-}
 
-impl Resolution<'_> {
-    /// The default-registry spelling of this resolution: `integrity` only
-    /// (pnpm omits `tarball` for a package the configured registry serves),
-    /// every other field kept in place — the inverse of
-    /// [`Resolution::rewrite`] for the v5 upstream restore.
-    pub fn restore(&self, integrity: &str) -> String {
-        let scalar = if integrity
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}' | '\'' | '"'))
-        {
-            serde_json::to_string(integrity).expect("string serializes")
-        } else {
-            integrity.to_string()
+        let integrity = scalar(integrity);
+        let tarball = tarball.map(scalar);
+        let other = self
+            .fields
+            .iter()
+            .copied()
+            .filter(|(k, _)| !matches!(*k, "integrity" | "tarball"));
+        let fields = std::iter::once(("integrity", integrity.as_ref()))
+            .chain(tarball.as_deref().map(|url| ("tarball", url)))
+            .chain(other);
+
+        let (mut prefix, separator, close) = match self.block_prefix {
+            Some(indent) => (indent, indent, ""),
+            None => ("{", ", ", "}"),
         };
-        let mut fields = vec![format!("integrity: {scalar}")];
-        fields.extend(
-            self.fields
-                .iter()
-                .filter(|(k, _)| !matches!(*k, "integrity" | "tarball"))
-                .map(|(k, v)| format!("{k}: {v}")),
-        );
-        if self.block {
-            format!(
-                "{}      {}",
-                self.newline,
-                fields.join(&format!("{}      ", self.newline))
-            )
-        } else {
-            format!("{{{}}}", fields.join(", "))
+        // In flow style the two braces take the place of one separator.
+        let len = fields
+            .clone()
+            .map(|(k, v)| separator.len() + k.len() + ": ".len() + v.len())
+            .sum();
+        let mut out = String::with_capacity(len);
+        for (key, value) in fields {
+            out.push_str(prefix);
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(value);
+            prefix = separator;
         }
+        out.push_str(close);
+        out
     }
 }
 
@@ -614,8 +610,13 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
         return Some(Resolution {
             range,
             fields,
-            block,
-            newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
+            block_prefix: block.then(|| {
+                if line.ends_with("\r\n") {
+                    "\r\n      "
+                } else {
+                    "\n      "
+                }
+            }),
         });
     }
     None
@@ -624,6 +625,51 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_keeps_other_fields_verbatim_and_quotes_new_scalars() {
+        let flow = "packages:\n  a@1.0.0:\n    resolution: {type: tarball, tarball: old, \
+                    id: 'one, two', integrity: old}\n";
+        let map = resolution(&entries(flow)[0]).unwrap();
+        assert_eq!(
+            map.rewrite("sha512-new", Some("https://example.test/[a,b]")),
+            r#"{integrity: sha512-new, tarball: "https://example.test/[a,b]", type: tarball, id: 'one, two'}"#
+        );
+        assert_eq!(
+            map.rewrite("a b", None),
+            r#"{integrity: "a b", type: tarball, id: 'one, two'}"#
+        );
+    }
+
+    #[test]
+    fn rewrite_keeps_crlf_and_indentation_with_or_without_a_tarball() {
+        let block = "packages:\r\n  a@1.0.0:\r\n    resolution:\r\n      integrity: old\r\n      id: 'a b'\r\n";
+        let map = resolution(&entries(block)[0]).unwrap();
+        assert_eq!(
+            map.rewrite("sha512-new", Some("https://example.test/a")),
+            "\r\n      integrity: sha512-new\r\n      tarball: https://example.test/a\r\n      id: 'a b'"
+        );
+        assert_eq!(
+            map.rewrite("sha512-new", None),
+            "\r\n      integrity: sha512-new\r\n      id: 'a b'"
+        );
+    }
+
+    #[test]
+    fn document_spans_keep_only_whole_column_zero_markers_out_of_the_text() {
+        let env = "importers:\r\n  .:\r\n    configDependencies: {}\r\n";
+        let project = "name: café---\r\n  ---\r\n---suffix: x\r\n\u{feff}---\r\n";
+        let lock = format!("\u{feff}---\r\n{env}---\t# project\r\n{project}---\n---");
+        let docs: Vec<_> = documents(&lock)
+            .into_iter()
+            .map(|(span, kind)| (&lock[span], kind))
+            .collect();
+        assert_eq!(
+            docs,
+            [(env, PnpmDocument::Env), (project, PnpmDocument::Project)]
+        );
+        assert_eq!(project_documents(&lock), [project]);
+    }
 
     /// `entry_bundled` of a lock whose first packages entry ends in `field`.
     fn assert_bundled(field: &str, expected: Option<Bundled<'_>>) {

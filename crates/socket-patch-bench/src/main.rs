@@ -44,6 +44,8 @@ enum Cmd {
     #[cfg(target_os = "linux")]
     #[command(name = "__measure", hide = true)]
     Measure {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
         capture: PathBuf,
         bin: PathBuf,
         #[arg(last = true)]
@@ -255,9 +257,17 @@ fn main_inner() -> Result<i32, String> {
     let cli = Cli::parse();
     match cli.command {
         #[cfg(target_os = "linux")]
-        Cmd::Measure { capture, bin, args } => {
+        Cmd::Measure {
+            cwd,
+            capture,
+            bin,
+            args,
+        } => {
             let mut cmd = std::process::Command::new(bin);
-            cmd.args(args);
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            cmd.env_remove("LLVM_PROFILE_FILE").args(args);
             let result = process::measure(cmd, &capture).map_err(|e| e.to_string())?;
             println!(
                 "{}",

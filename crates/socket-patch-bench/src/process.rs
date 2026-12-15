@@ -26,8 +26,11 @@ pub struct Outcome {
     pub stderr: Vec<u8>,
 }
 
-/// Each prepared command has a clean environment and an absolute capture
-/// directory. Only the CLI writes to the two capture files.
+/// Run a command prepared by the benchmark engine. It clears the inherited
+/// environment and explicitly sets every variable for the CLI. The capture
+/// directory must be absolute. On Linux, invoke the harness directly so
+/// `/proc/self/exe` names it. A worker failure may follow a completed scan,
+/// so it invalidates the sample without retrying the CLI.
 pub fn run(cmd: Command, capture_dir: &Path) -> std::io::Result<Outcome> {
     #[cfg(target_os = "linux")]
     let (code, usage) = isolated(cmd, capture_dir)?;
@@ -47,21 +50,42 @@ pub fn run(cmd: Command, capture_dir: &Path) -> std::io::Result<Outcome> {
 // the CLI. Its own startup and the transfer of the result stay untimed.
 #[cfg(target_os = "linux")]
 fn isolated(cmd: Command, capture_dir: &Path) -> std::io::Result<(Option<i32>, Usage)> {
-    let mut worker = Command::new(std::env::current_exe()?);
+    // Re-exec this exact image even if a concurrent build replaced the
+    // executable on disk. Resolving the symlink to a path would race it.
+    let mut worker = Command::new("/proc/self/exe");
+    worker.arg("__measure");
+    if let Some(cwd) = cmd.get_current_dir() {
+        worker.arg("--cwd").arg(cwd);
+    }
     worker
-        .arg("__measure")
         .arg(capture_dir)
         .arg(cmd.get_program())
         .arg("--")
         .args(cmd.get_args());
-    if let Some(cwd) = cmd.get_current_dir() {
-        worker.current_dir(cwd);
-    }
-    // Prepared::command explicitly sets the entire fixture environment.
+    // Only the CLI runs in the fixture. A coverage build of the harness
+    // must write its profile outside the tree checked for drift.
     worker
         .env_clear()
         .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
-    let result = worker.output()?;
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        worker.env("LLVM_PROFILE_FILE", profile);
+    }
+    let result = match worker.output() {
+        Ok(result) => result,
+        // Linux can run without procfs. Still measure wall and CPU time,
+        // but never report the harness's inherited pages as the CLI peak.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (code, mut usage) = measure(cmd, capture_dir)?;
+            usage.max_rss_kib = None;
+            return Ok((code, usage));
+        }
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("measurement worker: {e}"),
+            ))
+        }
+    };
     if !result.status.success() {
         return Err(std::io::Error::other(format!(
             "measurement worker {}: {}",

@@ -520,9 +520,8 @@ pub(crate) async fn filter_to_installed_releases(
 
     // Discover the on-disk path for each multi-variant base. The crawler
     // is queried with base PURLs and the result is fanned back out to
-    // every qualified variant. For PyPI/RubyGems all variants of one
-    // installed package resolve to the same dir; for Maven the variants
-    // share a version dir but target distinct jar files within it.
+    // every qualified variant. RubyGems can install several platforms
+    // side by side. Maven classifiers can share a version directory.
     let all_qualified: Vec<String> = multi
         .iter()
         .flat_map(|(_, variants)| variants.iter().map(|s| s.purl.clone()))
@@ -530,10 +529,14 @@ pub(crate) async fn filter_to_installed_releases(
     // Release-variant PURLs only (PyPI / RubyGems / Maven); partition_purls
     // splits them by ecosystem, so no filter is needed.
     let partitioned = partition_purls(&all_qualified, None);
-    // Every copy: a Maven base can sit in `~/.m2` and in each Gradle cache,
-    // with different classifiers in each (narrowing takes a variant any copy
-    // holds); the other ecosystems narrow on their first copy, as before.
-    let paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    // Different installs can hold different classifiers or gem platforms.
+    let mut paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    // Rollback also finds stale copies. Narrow patches to the copies this
+    // project can load, as apply does, retaining qualified keys here.
+    crate::ecosystem_dispatch::boxed(|| {
+        crate::ecosystem_dispatch::retain_bundler_loaded_gem_copies(&mut paths, crawler_options)
+    })
+    .await;
 
     // Every installed base's variant views, fetched concurrently (at most
     // `api_concurrency` in flight) in the order the loop below consumes
@@ -564,7 +567,10 @@ pub(crate) async fn filter_to_installed_releases(
             .find_map(|s| paths.get(&s.purl))
             .filter(|p| !p.is_empty())
             .map(|p| {
-                if base.starts_with("pkg:maven/") {
+                if matches!(
+                    Ecosystem::from_purl(&base),
+                    Some(Ecosystem::Maven | Ecosystem::Gem)
+                ) {
                     p.clone()
                 } else {
                     p[..1].to_vec()
@@ -623,8 +629,8 @@ pub(crate) async fn filter_to_installed_releases(
             .map(|(purl, files)| (purl.as_str(), files))
             .collect();
 
-        // Keep every variant present on disk. PyPI/RubyGems install one
-        // distribution per env (≤1 match); Maven classifier jars coexist
+        // Keep every variant present on disk. Different gem platforms
+        // and Maven classifiers can coexist in the same installation,
         // so several may match.
         let matched = selector.select_any(&pkg_paths, &refs).await;
         if matched.is_empty() {

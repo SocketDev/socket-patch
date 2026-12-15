@@ -39,9 +39,19 @@ mkdir -p "$DIR"
 zip="$DIR/gradle-$VERSION-bin.zip"
 file="gradle-$VERSION-bin.zip"
 
-# python, not sha256sum: the macOS runners have only shasum.
+# Check that the interpreter runs. A Windows app execution alias can
+# be on PATH even when that Python is not installed.
+python_probe='import hashlib, sys, zipfile; sys.exit(sys.version_info.major != 3)'
+if python3 -c "$python_probe" >/dev/null 2>&1; then
+  python_bin=python3
+elif python -c "$python_probe" >/dev/null 2>&1; then
+  python_bin=python
+else
+  echo "install-gradle.sh: Python 3 is required to verify the Gradle archive" >&2
+  exit 1
+fi
 verify() {
-  python -c 'import hashlib, sys; d = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(); sys.exit(0 if d == sys.argv[2] else "sha256 mismatch: got " + d)' "$zip" "$sha"
+  "$python_bin" -c 'import hashlib, sys; d = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(); sys.exit(0 if d == sys.argv[2] else "sha256 mismatch: got " + d)' "$zip" "$sha"
 }
 
 fetched=""
@@ -72,7 +82,12 @@ if [ -z "$fetched" ]; then
 fi
 
 verify
-unzip -oq "$zip" -d "$DIR"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -oq "$zip" -d "$DIR"
+else
+  "$python_bin" -m zipfile -e "$zip" "$DIR"
+  chmod +x "$DIR/gradle-$VERSION/bin/gradle"
+fi
 launcher="$DIR/gradle-$VERSION/bin/gradle"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) launcher="$launcher.bat" ;; esac
 echo "SOCKET_PATCH_GRADLE_E2E_GRADLE=$launcher"

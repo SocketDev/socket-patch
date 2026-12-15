@@ -66,6 +66,8 @@ invocation because a child's peak includes memory inherited before `exec`.
 This keeps the harness's fixture allocations out of the CLI's peak. The
 worker starts the timer just before spawning the CLI and stops it when the
 CLI exits. Worker startup and reporting are outside the timed interval.
+On Linux without `/proc/self/exe` the harness measures wall and CPU time
+directly and omits peak RSS because the inherited pages cannot be excluded.
 
 ### Making sure a timing means something
 

@@ -706,6 +706,67 @@ mod tests {
         purls.iter().map(|purl| (*purl).to_string()).collect()
     }
 
+    const BUNDLED_LOCK: &str = r#"{"lockfileVersion":3,"packages":{
+                "node_modules/host":{"version":"1.0.0","bundleDependencies":["widget"]},
+                "node_modules/host/node_modules/widget":{"version":"2.0.0","inBundle":true}
+            }}"#;
+
+    #[tokio::test]
+    async fn scoped_locks_include_bundled_copies_only_for_npm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        std::fs::write(tmp.path().join("package-lock.json"), BUNDLED_LOCK).unwrap();
+        std::fs::write(tmp.path().join("requirements.txt"), "httpx==0.28.1\n").unwrap();
+        let mut npm = locked_releases(&args, HashSet::from([Ecosystem::Npm])).await;
+        npm.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        assert_eq!(npm, keys(&["pkg:npm/host@1.0.0", "pkg:npm/widget@2.0.0"]));
+        assert_eq!(
+            locked_releases(&args, HashSet::from([Ecosystem::Pypi])).await,
+            keys(&["pkg:pypi/httpx@0.28.1"])
+        );
+    }
+
+    /// Apply and prune use the same lock evidence. The stale check also
+    /// sees the Gemfile.lock sections for gems from a checkout.
+    #[tokio::test]
+    async fn all_scoped_locks_match_apply_and_prune_plus_bundler_checkout_sources() {
+        use crate::commands::context::ProjectContext;
+        let tmp = tempfile::tempdir().unwrap();
+        let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        let write = |file: &str, body: &str| std::fs::write(tmp.path().join(file), body).unwrap();
+        write("package-lock.json", BUNDLED_LOCK);
+        write("requirements.txt", "httpx==0.28.1\n");
+        write("Cargo.lock", "version = 3\n[[package]]\nname = \"bytes\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+        write(
+            "go.sum",
+            "example.org/lib v1.0.0 h1:4idEAncQnU5cB7BeOkPtxjfCSye0AAm1R0RVIqJ+Jmg=\n",
+        );
+        write(
+            "composer.lock",
+            r#"{"packages":[{"name":"example/lib","version":"v3.5.0",
+            "dist":{"type":"zip","url":"https://example.org/lib.zip"}}]}"#,
+        );
+        write("Gemfile.lock", "GIT\n  remote: https://example.org/remote.git\n  specs:\n    remote (1.0.0)\n\n\
+            PATH\n  remote: .\n  specs:\n    local (2.0.0)\n\n\
+            GEM\n  remote: https://rubygems.org/\n  specs:\n    native (2.0.0-arm64-darwin)\n    rack (2.2.8)\n");
+        let mut expected = ProjectContext::new(&args).lock_resolved().await;
+        for key in keys(&[
+            "pkg:npm/widget@2.0.0",
+            "pkg:gem/native@2.0.0",
+            "pkg:gem/rack@2.2.8",
+            "pkg:cargo/bytes@1.0.0",
+            "pkg:golang/example.org/lib@v1.0.0",
+            "pkg:composer/example/lib@3.5.0",
+            "pkg:pypi/httpx@0.28.1",
+        ]) {
+            assert!(expected.contains(&key), "missing {key:?} from {expected:?}");
+        }
+        expected.extend(keys(&["pkg:gem/local@2.0.0", "pkg:gem/remote@1.0.0"]));
+        let all = Ecosystem::all().iter().copied().collect();
+        let actual: HashSet<_> = locked_releases(&args, all).await.into_iter().collect();
+        assert_eq!(actual, expected);
+    }
+
     #[tokio::test]
     async fn scoped_locks_keep_gem_platforms_and_non_registry_sections() {
         let tmp = tempfile::tempdir().unwrap();
