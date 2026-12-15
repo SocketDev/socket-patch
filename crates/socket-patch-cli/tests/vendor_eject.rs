@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ORG: &str = "test-org";
@@ -563,4 +563,229 @@ async fn no_manifest_and_no_hosted_pins_is_a_noop() {
         stdout.contains("No manifest found, nothing to vendor."),
         "{stdout}"
     );
+}
+
+// ── The eject, then a newer patch (#2822, #2828) ──────────────────────
+
+const SCOPED: &str = "@socktest/scoped-pkg";
+/// [`SCOPED`] 1.0.0 as the patch service names it, percent-encoded.
+const SCOPED_SERVED: &str = "pkg:npm/%40socktest/scoped-pkg@1.0.0";
+/// [`SCOPED`] 1.0.0 as lockfile discovery names it.
+const SCOPED_LOCKED: &str = "pkg:npm/@socktest/scoped-pkg@1.0.0";
+const UUID_NEWER: &str = "bbbbbbbb-2222-4222-8222-222222222222";
+const PATCHED_NEWER: &[u8] = b"module.exports = () => 'patched again';\n";
+
+/// [`hosted_project`] for [`SCOPED`], with the registry's version document.
+async fn hosted_scoped_project() -> Project {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = Project { tmp, server };
+    let root = project.root();
+    std::fs::write(
+        root.join("package.json"),
+        format!(
+            r#"{{"name":"fixture","version":"1.0.0","private":true,"dependencies":{{"{SCOPED}":"1.0.0"}}}}"#
+        ),
+    )
+    .unwrap();
+    let pkg = root.join("node_modules").join(SCOPED);
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        format!(r#"{{"name":"{SCOPED}","version":"1.0.0"}}"#),
+    )
+    .unwrap();
+    std::fs::write(pkg.join("index.js"), ORIG_INDEX).unwrap();
+    let uri = project.server.uri();
+    let lock = json!({
+        "name": "fixture",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "fixture", "version": "1.0.0", "dependencies": { SCOPED: "1.0.0" } },
+            format!("node_modules/{SCOPED}"): {
+                "version": "1.0.0",
+                "resolved": format!(
+                    "{uri}/patch/npm/%40socktest/scoped-pkg/1.0.0/{GRANT}/{UUID}/scoped-pkg-1.0.0.tgz"
+                ),
+                "integrity": HOSTED_INTEGRITY,
+                "license": "MIT"
+            }
+        }
+    });
+    let mut bytes = serde_json::to_vec_pretty(&lock).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(root.join("package-lock.json"), bytes).unwrap();
+    Mock::given(method("GET"))
+        .and(path_regex("^/@socktest(%2[fF]|/)scoped-pkg/1.0.0$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": SCOPED,
+            "version": "1.0.0",
+            "dist": {
+                "tarball": scoped_upstream_tarball(&project),
+                "integrity": UPSTREAM_INTEGRITY,
+                "shasum": "0000000000000000000000000000000000000000"
+            }
+        })))
+        .mount(&project.server)
+        .await;
+    project
+}
+
+fn scoped_upstream_tarball(p: &Project) -> String {
+    format!("{}/{SCOPED}/-/scoped-pkg-1.0.0.tgz", p.server.uri())
+}
+
+/// Patch `uuid` of [`SCOPED`] on the service, every record of it under
+/// [`SCOPED_SERVED`]: the record, its prebuilt artifact and discovery,
+/// which answers the purl the crawler asked about. Of two patches,
+/// discovery answers the one with the lower `priority`.
+async fn mount_scoped_patch(p: &Project, uuid: &str, patched: &[u8], priority: u8) {
+    let view = json!({
+        "uuid": uuid,
+        "purl": SCOPED_SERVED,
+        "publishedAt": "2026-01-01T00:00:00Z",
+        "files": {
+            "package/index.js": {
+                "beforeHash": compute_git_sha256_from_bytes(ORIG_INDEX),
+                "afterHash": compute_git_sha256_from_bytes(patched),
+                "blobContent": base64::engine::general_purpose::STANDARD.encode(patched)
+            }
+        },
+        "vulnerabilities": {},
+        "description": "eject fixture",
+        "license": "MIT",
+        "tier": "free"
+    });
+    prebuilt_common::mount_view(&p.server, &view, None).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(view))
+        .mount(&p.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [{ "purl": SCOPED_LOCKED, "patches": [{
+                "uuid": uuid, "purl": SCOPED_SERVED, "tier": "free", "cveIds": [],
+                "ghsaIds": [], "severity": "high", "title": "eject fixture"
+            }]}],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(priority)
+        .mount(&p.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/v0/orgs/{ORG}/patches/by-package/.+$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": [{
+                "uuid": uuid, "purl": SCOPED_SERVED, "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(priority)
+        .mount(&p.server)
+        .await;
+}
+
+/// `(key, patch uuid)` of every vendor ledger entry, sorted.
+fn vendor_ledger(p: &Project) -> Vec<(String, String)> {
+    let Ok(bytes) = std::fs::read(p.root().join(".socket/vendor/state.json")) else {
+        return Vec::new();
+    };
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut entries: Vec<(String, String)> = state["entries"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, entry)| (key.clone(), entry["uuid"].as_str().unwrap().to_string()))
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// #2828: the eject filed a scoped package under the purl as the lock
+/// spells it (`pkg:npm/@scope/…`), and the next patch update filed it
+/// again under the purl the patch record names (`pkg:npm/%40scope/…`),
+/// beside the first entry. `vendor --check` then failed over the entry
+/// nothing wires, and `rollback` refused both entries and restored
+/// nothing. The update replaces the eject's entry, whether this release
+/// filed it or an earlier one did, and `rollback` restores the registry
+/// entry.
+#[tokio::test]
+async fn a_newer_patch_after_the_eject_replaces_the_entry_of_a_scoped_package() {
+    for earlier in [true, false] {
+        let tag = if earlier {
+            "ejected by an earlier release"
+        } else {
+            "ejected now"
+        };
+        let p = hosted_scoped_project().await;
+        mount_scoped_patch(&p, UUID, PATCHED_INDEX, 5).await;
+        let (code, env) = p.run_json(&["vendor", "--yes"]);
+        assert_eq!(code, 0, "{tag}: the eject: {env:#}");
+        if earlier {
+            // The ledger as the eject wrote it before it filed a record
+            // under the purl its patch names: under the lock's.
+            let path = p.root().join(".socket/vendor/state.json");
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let entries = state["entries"].as_object_mut().unwrap();
+            if let Some(mut entry) = entries.remove(SCOPED_SERVED) {
+                entry["basePurl"] = json!(SCOPED_LOCKED);
+                entries.insert(SCOPED_LOCKED.to_string(), entry);
+            }
+            std::fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        }
+        let filed = if earlier {
+            SCOPED_LOCKED
+        } else {
+            SCOPED_SERVED
+        };
+        assert_eq!(
+            vendor_ledger(&p),
+            [(filed.to_string(), UUID.to_string())],
+            "{tag}: the eject's entry"
+        );
+
+        mount_scoped_patch(&p, UUID_NEWER, PATCHED_NEWER, 1).await;
+        let (code, env) = p.run_json(&["scan", "--mode", "vendored", "--yes"]);
+        assert_eq!(
+            code, 0,
+            "{tag}: scan --mode vendored at the newer patch: {env:#}"
+        );
+        assert_eq!(
+            vendor_ledger(&p),
+            [(SCOPED_SERVED.to_string(), UUID_NEWER.to_string())],
+            "{tag}: the newer patch's entry replaces the eject's"
+        );
+        let entry = &p.lock()["packages"][format!("node_modules/{SCOPED}")];
+        assert_eq!(
+            entry["resolved"],
+            format!("file:.socket/vendor/npm/{UUID_NEWER}/{SCOPED}-1.0.0.tgz"),
+            "{tag}: the lock installs the newer patch"
+        );
+        assert!(
+            !p.root().join(format!(".socket/vendor/npm/{UUID}")).exists(),
+            "{tag}: the first patch's copy is swept"
+        );
+        let (code, env) = p.run_json(&["vendor", "--check"]);
+        assert_eq!(code, 0, "{tag}: vendor --check: {env:#}");
+
+        let (code, env) = p.run_json(&["rollback", "--yes"]);
+        assert_eq!(code, 0, "{tag}: rollback: {env:#}");
+        let entry = &p.lock()["packages"][format!("node_modules/{SCOPED}")];
+        assert_eq!(
+            (&entry["resolved"], &entry["integrity"]),
+            (
+                &json!(scoped_upstream_tarball(&p)),
+                &json!(UPSTREAM_INTEGRITY)
+            ),
+            "{tag}: rollback restores the registry entry"
+        );
+        assert_eq!(vendor_ledger(&p), [], "{tag}: no ledger entry is left");
+    }
 }

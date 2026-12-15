@@ -51,11 +51,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::maven_scope::{is_import, normalize, Chain, Node, Reads, Walk};
+use super::maven_scope::{is_import, Chain, Node, Reads, Walk};
 use crate::formats::maven::version::{MavenVersion, VersionRange};
 use crate::formats::maven::{
     interpolate_strict, lookup_property, maven_config_properties, split_socket_version, PomLayer,
 };
+use crate::utils::relpath::relative_inside;
 use crate::vendor::jvm::maven_reactor::MAVEN_CONFIG;
 
 /// Most distinct nodes one module's graph may hold; a bigger one is left
@@ -668,17 +669,13 @@ fn select(cwd: &Path, repo: &Path, reads: &Reads) -> MavenSelection {
             selector.reactor.entry(gav).or_insert(chain[0].clone());
         }
     }
-    let root = normalize(cwd);
     let mut modules = Vec::new();
     for chain in &chains {
-        let rel = normalize(&chain[0].path)
-            .zip(root.as_ref())
-            .and_then(|(path, root)| {
-                let rel = path.strip_prefix(root).ok()?;
-                let parts: Option<Vec<&str>> =
-                    rel.components().map(|c| c.as_os_str().to_str()).collect();
-                Some(parts?.join("/"))
-            });
+        let rel = relative_inside(cwd, &chain[0].path).and_then(|rel| {
+            let parts: Option<Vec<&str>> =
+                rel.components().map(|c| c.as_os_str().to_str()).collect();
+            Some(parts?.join("/"))
+        });
         let Some(pom) = rel else { continue };
         let module = selector.module(pom, chain);
         if selector.walk.work.spent() {
