@@ -4504,8 +4504,8 @@ fn dep_map_refs(block: &[String]) -> Vec<(usize, &str, &str, &str)> {
     let mut in_dep_map = false;
     for (i, line) in block.iter().enumerate().skip(1) {
         if let Some((field, _repr, rest)) = parse_key_line(line, 4) {
-            in_dep_map =
-                rest.is_empty() && matches!(field, "dependencies" | "optionalDependencies");
+            in_dep_map = workspace::strip_comment(rest).trim().is_empty()
+                && matches!(field, "dependencies" | "optionalDependencies");
             continue;
         }
         if in_dep_map {

@@ -593,14 +593,23 @@ async fn registry_lock_scope(
     roots: &[PathBuf],
 ) -> Option<Vec<(String, String)>> {
     if project_registry {
-        let pnpm = roots.iter().any(|p| pnpm::is_directory(p));
-        let lock = lock_scope(&options.cwd, pnpm).await;
-        // A malformed or absent lock never authorizes walking old links
-        // left by pnpm in a project-local directory.
-        if pnpm {
-            return Some(lock.unwrap_or_default());
+        if let Some(dir) = roots.iter().find(|p| pnpm::is_directory(p)) {
+            // Cargo members inherit the generated source and its workspace
+            // lock. Authorize the same (root, lock) pair the patcher checks.
+            let Some(root) = dir.ancestors().nth(3) else {
+                return Some(Vec::new());
+            };
+            if !crate::utils::repo_root::upward_readable(
+                options.read_scope(),
+                &options.cwd,
+                &root.join("Cargo.lock"),
+            ) {
+                return Some(Vec::new());
+            }
+            // An absent or malformed lock cannot authorize stale links.
+            return Some(lock_scope(root, true).await.unwrap_or_default());
         }
-        lock
+        lock_scope(&options.cwd, false).await
     } else {
         None
     }
@@ -803,6 +812,23 @@ mod tests {
             ),
         )
         .unwrap();
+        let member = root.join("crates/app");
+        create_dir_all(&member).unwrap();
+        write(
+            member.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['crates/app']\n",
+        )
+        .unwrap();
+        let member = CrawlerOptions {
+            cwd: member,
+            global: false,
+            global_prefix: None,
+        };
         for direct in [false, true] {
             if direct {
                 write(
@@ -811,12 +837,15 @@ mod tests {
                 )
                 .unwrap();
             }
-            let crates = crawler.crawl_all(&options).await;
-            assert_eq!(crates.len(), 1);
-            assert_eq!(crates[0].name, "kept");
+            for scope in [&options, &member] {
+                let crates = crawler.crawl_all(scope).await;
+                assert_eq!(crates.len(), 1);
+                assert_eq!(crates[0].name, "kept");
+            }
         }
         write(root.join("Cargo.lock"), "invalid").unwrap();
         assert!(crawler.crawl_all(&options).await.is_empty());
+        assert!(crawler.crawl_all(&member).await.is_empty());
     }
 
     #[test]

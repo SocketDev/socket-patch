@@ -69,7 +69,7 @@ async fn normalized_purl_uses_the_published_spelling_for_both_crate_paths() {
     );
     fs::write(p.link.join("src/lib.rs"), "original").unwrap();
     relink_if_pristine(key, &p.link).await;
-    assert_eq!(fs::read_link(&p.link).unwrap(), p.slot);
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot);
 }
 
 #[tokio::test]
@@ -96,10 +96,10 @@ async fn pnpm_cargo_preview_drop_and_concurrent_install_leave_the_original_alone
     drop(stage);
     assert_eq!(count(), 1);
     let stage = Stage::prepare(KEY, &p.link, false).await.unwrap().unwrap();
-    fs::remove_file(&p.link).unwrap();
+    crate::utils::fs::remove_link(&p.link).await.unwrap();
     symlink_dir(&p.slot.join("src"), &p.link).unwrap();
     assert!(stage.publish().await.is_err());
-    assert_eq!(fs::read_link(&p.link).unwrap(), p.slot.join("src"));
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot.join("src"));
     assert_eq!(
         fs::read_to_string(p.slot.join("src/lib.rs")).unwrap(),
         "original"
@@ -122,10 +122,12 @@ async fn pnpm_cargo_will_not_patch_a_foreign_link_checksum_or_source() {
     fs::write(&p.lock, lock).unwrap();
     symlink_dir(&p.slot, &p.slot.join("nested")).unwrap();
     assert!(Stage::prepare(KEY, &p.link, false).await.is_err());
-    fs::remove_file(p.slot.join("nested")).unwrap();
+    crate::utils::fs::remove_link(&p.slot.join("nested"))
+        .await
+        .unwrap();
     fs::write(p.slot.join(CHECKSUM), "{}").unwrap();
     assert!(Stage::prepare(KEY, &p.link, true).await.is_err());
-    fs::remove_file(&p.link).unwrap();
+    crate::utils::fs::remove_link(&p.link).await.unwrap();
     symlink_dir(p.lock.parent().unwrap(), &p.link).unwrap();
     assert!(Stage::prepare(KEY, &p.link, false).await.is_err());
     assert_eq!(
@@ -153,6 +155,25 @@ async fn pnpm_cargo_relink_preserves_local_edits_and_restores_only_a_pristine_co
     assert!(!p.slot.join("extra").exists());
     fs::remove_file(private.join("extra")).unwrap();
     relink_if_pristine(KEY, &p.link).await;
-    assert_eq!(fs::read_link(&p.link).unwrap(), p.slot);
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot);
     assert!(!private.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_swap_recovers_the_original_after_failure_or_a_concurrent_install() {
+    let p = Project::new();
+    let old = fs::read_link(&p.link).unwrap();
+    let next = p.link.with_file_name("new");
+    assert!(swap_junction(&next, &p.link, &old).is_err());
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot);
+    symlink_dir(p.slot.join("src"), &next).unwrap();
+    assert!(swap_junction(&next, &p.link, &p.slot.join("src")).is_err());
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot);
+    swap_junction(&next, &p.link, &old).unwrap();
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot.join("src"));
+    assert_eq!(
+        fs::read_to_string(p.slot.join("src/lib.rs")).unwrap(),
+        "original"
+    );
 }

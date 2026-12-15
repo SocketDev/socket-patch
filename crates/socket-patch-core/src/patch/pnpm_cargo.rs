@@ -37,9 +37,27 @@ pub(super) fn is_slot(dir: &Path) -> bool {
         })
 }
 
-/// A private copy is reached only through a relative link to a sibling
-/// of crates-io, with no links between that sibling and the crate.
+/// A private copy is reached only through a link to a sibling of
+/// crates-io, with no links between that sibling and the crate.
 fn private_dir(link: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
+    let crates = link.parent().and_then(Path::parent).ok_or_else(bad_entry)?;
+    // Junctions store absolute paths. Accept only the same sibling
+    // layout as a relative link, including the exact checkout root.
+    #[cfg(windows)]
+    let relative;
+    #[cfg(windows)]
+    let target = if target.is_absolute() {
+        use crate::utils::pnpm_workspace::without_verbatim_prefix;
+        let base = without_verbatim_prefix(crates.canonicalize()?);
+        let absolute = without_verbatim_prefix(target.to_owned());
+        let Ok(suffix) = absolute.strip_prefix(&base) else {
+            return Ok(None);
+        };
+        relative = Path::new("..").join(suffix);
+        relative.as_path()
+    } else {
+        target
+    };
     let Some(dir) = target
         .strip_prefix("..")
         .ok()
@@ -52,7 +70,6 @@ fn private_dir(link: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
     if target != Path::new("..").join(dir).join("source") {
         return Ok(None);
     }
-    let crates = link.parent().and_then(Path::parent).ok_or_else(bad_entry)?;
     let private = crates.join(dir);
     ensure_unlinked(crates, &private.join("source"), "patch pnpm crate")?;
     // The original link is also the ownership marker. It may dangle
@@ -216,7 +233,7 @@ impl Stage {
                     "pnpm replaced the Cargo source during patching",
                 ));
             }
-            fs::rename(dir.join("next"), &self.link)?;
+            replace_link(&dir.join("next"), &self.link, &self.original)?;
             if reusable.is_none() {
                 let _ = self.directory.keep();
             }
@@ -229,7 +246,64 @@ impl Stage {
 #[cfg(unix)]
 use std::os::unix::fs::symlink as symlink_dir;
 #[cfg(windows)]
-use std::os::windows::fs::symlink_dir;
+fn symlink_dir(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    // pnpm uses junctions on Windows so a normal user can install
+    // without the symbolic-link privilege. Resolve relative targets
+    // from the link's parent, never the process working directory.
+    let link = link.as_ref();
+    let target = link
+        .parent()
+        .ok_or_else(bad_entry)?
+        .join(target)
+        .canonicalize()?;
+    junction::create(target, link)
+}
+
+#[cfg(unix)]
+fn replace_link(next: &Path, live: &Path, _expected: &Path) -> io::Result<()> {
+    fs::rename(next, live)
+}
+
+#[cfg(windows)]
+fn replace_link(next: &Path, live: &Path, expected: &Path) -> io::Result<()> {
+    // Prefer an atomic replace on filesystems supporting FileRenameInfoEx.
+    // Older Windows filesystems can rename a junction only to a free name.
+    if fs::rename(next, live).is_ok() {
+        return Ok(());
+    }
+    swap_junction(next, live, expected)
+}
+
+#[cfg(windows)]
+fn swap_junction(next: &Path, live: &Path, expected: &Path) -> io::Result<()> {
+    let crates = live.parent().and_then(Path::parent).ok_or_else(bad_entry)?;
+    let backup = tempfile::tempdir_in(crates)?;
+    let saved = backup.path().join("previous");
+    fs::rename(live, &saved)?;
+    let publish = || {
+        if fs::read_link(&saved)? != expected {
+            return Err(Error::other(
+                "pnpm replaced the Cargo source during patching",
+            ));
+        }
+        fs::rename(next, live)
+    };
+    if let Err(err) = publish() {
+        // Never destroy a competing install or discard the old link
+        // if a filesystem error also prevents putting it back.
+        if !fs::symlink_metadata(live).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            || fs::rename(&saved, live).is_err()
+        {
+            let _ = backup.keep();
+            return Err(Error::other(format!(
+                "{err}. Previous Cargo link kept at {}",
+                saved.display()
+            )));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
 
 /// If the private crate is pristine again, give pnpm its exact link
 /// back. If the user has also edited it, or the store was pruned,
@@ -254,7 +328,7 @@ pub(crate) async fn relink_if_pristine(key: &str, link: &Path) {
         {
             return Ok(());
         }
-        fs::rename(original, link)?;
+        replace_link(&original, &link, &target)?;
         fs::remove_dir_all(source)?;
         fs::remove_dir(dir)
     })
@@ -305,5 +379,5 @@ fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(count == walkdir::WalkDir::new(b).into_iter().count())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

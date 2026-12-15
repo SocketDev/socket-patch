@@ -344,8 +344,21 @@ pub fn registry_route_pins(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
 ) -> RegistryRoutePins {
+    registry_route_settings(package_json, modules_yaml).0
+}
+
+/// A pin can move to pnpm 13 before the next install migrates the v9 lock.
+/// Check both committed pins and, for a local scan, the installed version.
+pub(crate) fn registry_route_settings(
+    package_json: Option<&str>,
+    modules_yaml: Option<&str>,
+) -> (RegistryRoutePins, bool) {
     let pins = pnpm_pins(package_json, modules_yaml);
-    if pins.is_empty() {
+    let prefixes = pins.iter().any(|(_, spec)| {
+        spec.split("||")
+            .any(|range| alternative_floor(range).is_some_and(|floor| floor >= (13, 0)))
+    });
+    let eligibility = if pins.is_empty() {
         RegistryRoutePins::Unpinned
     } else if pins
         .iter()
@@ -354,7 +367,8 @@ pub fn registry_route_pins(
         RegistryRoutePins::Proven
     } else {
         RegistryRoutePins::NotProven
-    }
+    };
+    (eligibility, prefixes)
 }
 
 /// How the pnpm that installs a project matches an `allowBuilds` approval

@@ -5775,7 +5775,7 @@ fn pnpm_registry_route(
     let all_v13 = texts
         .iter()
         .all(|(_, text)| pnpm_lock_version_major(text) == Some(13));
-    let pinned = pnpm_route_pins(view);
+    let (pinned, pin_needs_prefix) = pnpm_route_pins(view);
     if pinned == RegistryRoutePins::NotProven {
         blocked.push(
             "the project's pnpm pins (package.json `packageManager`, \
@@ -5857,9 +5857,10 @@ fn pnpm_registry_route(
     let mut wanted = Wanted::default();
     // pnpm 13 dropped namedRegistries. The URL-keyed prefix also works
     // on pnpm 12 with the opt-in v13 project format.
-    let use_prefixes = texts
-        .iter()
-        .any(|(_, text)| pnpm_lock_version_major(text) == Some(13));
+    let use_prefixes = pin_needs_prefix
+        || texts
+            .iter()
+            .any(|(_, text)| pnpm_lock_version_major(text) == Some(13));
     let mut alias_of: BTreeMap<&str, String> = BTreeMap::new();
     for pin in pins.iter().flat_map(|(_, routed)| routed) {
         if alias_of.contains_key(pin.uuid.as_str()) {
@@ -6470,9 +6471,9 @@ fn pnpm_trust_env_set_detail(server: &str, source: &str) -> String {
 /// What the project's pnpm pins say about the registry route's floor (see
 /// [`crate::formats::pnpm::registry_route_pins`]), read from the files
 /// [`root_only_workspace_breaks_add`] reads.
-fn pnpm_route_pins(view: &ProjectView<'_>) -> RegistryRoutePins {
+fn pnpm_route_pins(view: &ProjectView<'_>) -> (RegistryRoutePins, bool) {
     let read = |rel: &str| read_advisory_text(view, rel);
-    crate::formats::pnpm::registry_route_pins(
+    crate::formats::pnpm::registry_route_settings(
         read(crate::hosted::memory::select::NPM_MANIFEST_REL).as_deref(),
         read("node_modules/.modules.yaml").as_deref(),
     )
@@ -10790,6 +10791,31 @@ snapshots:
     }
 
     #[tokio::test]
+    async fn pnpm_13_uses_registry_prefixes_before_migrating_a_v9_lock() {
+        let candidates = [left_pad_registry_candidate()];
+        for manifest in [true, false] {
+            let mut project = pnpm12_project(LEFT_PAD_V9_LOCK);
+            if manifest {
+                project.insert_text(
+                    "package.json",
+                    PNPM_12_MANIFEST.replace("12.22.0", "13.0.0-alpha.0"),
+                );
+            } else {
+                project.insert_text(
+                    "node_modules/.modules.yaml",
+                    "packageManager: pnpm@13.0.0\n",
+                );
+            }
+            let done = registry_rewrite(&project, &candidates).await;
+            let ws = workspace_of(&done).unwrap();
+            assert!(ws.contains(&format!("prefix: {LEFT_PAD_ALIAS}")), "{ws}");
+            assert!(!ws.contains("namedRegistries"), "{ws}");
+            let again = registry_rewrite(&after(&project, &done), &candidates).await;
+            assert!(again.rewrite.files.is_empty(), "{:?}", again.rewrite.files);
+        }
+    }
+
+    #[tokio::test]
     async fn v13_proves_the_registry_and_build_key_format_without_a_version_pin() {
         let mut root = left_pad_project(
             r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#,
@@ -12814,6 +12840,7 @@ snapshots:
         #[derive(Clone, Copy, PartialEq, Debug)]
         enum Want {
             Routed,
+            Prefix,
             Trust,
             TrustWithHint,
         }
@@ -12910,7 +12937,7 @@ snapshots:
             (
                 Some(r#"{"packageManager":"pnpm@13.1.0+sha512.abc"}"#),
                 None,
-                Want::Routed,
+                Want::Prefix,
             ),
             (None, Some("packageManager: pnpm@12.22.0\n"), Want::Routed),
             (
@@ -12928,13 +12955,15 @@ snapshots:
             }
             let done = registry_rewrite(&root, &candidates).await;
             let case = format!("{manifest:?} {modules_yaml:?}");
-            assert_eq!(done.pnpm_named_registries, want == Want::Routed, "{case}");
-            if want == Want::Routed {
-                assert_eq!(
-                    workspace_of(&done),
-                    Some(left_pad_routed_workspace().as_str()),
-                    "{case}"
-                );
+            let routed = matches!(want, Want::Routed | Want::Prefix);
+            assert_eq!(done.pnpm_named_registries, routed, "{case}");
+            if routed {
+                let expected = if want == Want::Prefix {
+                    format!("packages:\n  - '.'\nregistries:\n  '{}': {{prefix: {LEFT_PAD_ALIAS}}}\noverrides:\n{LEFT_PAD_OVERRIDE}\n", registry_address(&left_pad_url()))
+                } else {
+                    left_pad_routed_workspace()
+                };
+                assert_eq!(workspace_of(&done), Some(expected.as_str()), "{case}");
                 assert_eq!(
                     lock_of(&done),
                     Some(left_pad_routed_lock().as_str()),

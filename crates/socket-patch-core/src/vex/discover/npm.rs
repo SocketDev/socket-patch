@@ -1148,11 +1148,6 @@ async fn confirm_pnpm_routes(
         return;
     }
     let workspace = workspace.as_deref().map(strip_bom);
-    let v13 = crate::formats::pnpm::lock_version_major(lock.text()) == Some(13);
-    if workspace.is_some_and(|text| routes_unreadable(text, v13)) {
-        return;
-    }
-    let owned = Owned::of(workspace, &|origin| ctx.on_patch_server(origin));
     // The routes the lock records: its `overrides:` entries onto a
     // registry named as hosted mode names one. The name is all a lock
     // says, and whose registry the workspace file makes of that name
@@ -1166,6 +1161,19 @@ async fn confirm_pnpm_routes(
     if recorded.is_empty() {
         return;
     }
+    let v13 = crate::formats::pnpm::lock_version_major(lock.text()) == Some(13)
+        || ctx
+            .read_advisory_text_if_present(PNPM_MANIFEST)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|manifest| {
+                crate::formats::pnpm::registry_route_settings(Some(&manifest), None).1
+            });
+    if workspace.is_some_and(|text| routes_unreadable(text, v13)) {
+        return;
+    }
+    let owned = Owned::of(workspace, &|origin| ctx.on_patch_server(origin));
     let kept = workspace
         .map(|text| routes(text, &owned))
         .unwrap_or_default();
@@ -1307,6 +1315,7 @@ async fn confirm_pnpm_overrides(
     // reads (the backend's own predicate).
     let lock_version = crate::formats::pnpm::lock_version_major(lock.text());
     let vendor_skips_manifest = lock_version == Some(13)
+        || lock.tar_integrity()
         || lock_version == Some(9)
             && crate::vendor::pnpm_lock::workspace_overrides_govern(
                 maps.manifest_doc.as_ref().unwrap_or(&Value::Null),
@@ -1428,6 +1437,10 @@ impl PnpmOverrideReader {
             Some(13) => (
                 OverrideSource::Workspace,
                 "the pnpm 12 or newer that wrote the v13 lockfile",
+            ),
+            Some(12) => (
+                OverrideSource::Workspace,
+                "the pnpm 12 or newer that wrote the tar-integrity lockfile",
             ),
             Some(major) if major >= 11 => (
                 OverrideSource::Workspace,
@@ -6174,6 +6187,25 @@ mod tests {
         let workspace = format!("packages:\n  - '.'\noverrides:\n  left-pad@1.3.0: file:{rel}\n");
         let detail = |out: &Discovery| out.diagnostics[0].detail.clone();
 
+        // A tar target proves the workspace override governs even if
+        // the project still carries a package.json table for older pnpm.
+        let tar = Project::new();
+        tar.write(
+            "pnpm-lock.yaml",
+            pnpm_vendored_lock("").replace(
+                "overrides:\n",
+                "settings:\n  integrityTarget: tar\n\noverrides:\n",
+            ),
+        );
+        tar.write("package.json", manifest(""));
+        assert_refs(&run(&tar).await, &[]);
+        tar.write(
+            "package.json",
+            bare(r#""pnpm":{"overrides":{"other":"1.0.0"}},"#),
+        );
+        tar.write("pnpm-workspace.yaml", &workspace);
+        assert_refs(&run(&tar).await, &wired);
+
         // The install record is machine-local: whichever pnpm installed
         // this checkout last decides nothing.
         for record in [
@@ -7757,45 +7789,48 @@ packages:
                 "resolution":{"tarball":url},"integrity":SRI
             }}
         });
-        for (setting, wired) in [
-            (
-                format!("registries:\n  '{registry}': {{prefix: socket-7c8d9e0f}}"),
-                true,
-            ),
-            (
-                format!("registries:\n  '{registry}':\n    prefix: socket-7c8d9e0f"),
-                true,
-            ),
-            (
-                format!("registries:\n  '{registry}': {{prefix: company}}"),
-                false,
-            ),
-            (
-                format!("namedRegistries:\n  socket-7c8d9e0f: {registry}"),
-                false,
-            ),
-            (
-                format!("namedRegistries: {{socket-7c8d9e0f: '{registry}'}}"),
-                false,
-            ),
-        ] {
-            let project = Project::new();
-            project.write("package.json", r#"{"name":"app","packageManager":"pnpm@13.0.0-alpha.0","dependencies":{"leaf":"1.0.0"}}"#);
-            project.write("pnpm-lock.yaml", &lock.to_string());
-            project.write(
-                "pnpm-workspace.yaml",
-                &format!("{setting}\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n"),
-            );
-            let out = run(&project).await;
-            assert_eq!(out.refs.len(), 1, "{out:?}");
-            assert_eq!(out.refs[0].lockfile_basis_ok(), wired, "{setting}: {out:?}");
-            assert_eq!(
-                out.diagnostics
-                    .iter()
-                    .any(|d| d.detail.contains(super::PNPM_ROUTE_UNDECLARED)),
-                !wired,
-                "{out:?}"
-            );
+        let v9 = format!("lockfileVersion: '9.0'\n\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n\nimporters:\n  .: {{}}\n\npackages:\n  leaf@socket-7c8d9e0f:1.0.0:\n    resolution: {{integrity: {SRI}, tarball: {url}}}\n\nsnapshots:\n  leaf@socket-7c8d9e0f:1.0.0: {{}}\n");
+        for lock in [lock.to_string(), v9] {
+            for (setting, wired) in [
+                (
+                    format!("registries:\n  '{registry}': {{prefix: socket-7c8d9e0f}}"),
+                    true,
+                ),
+                (
+                    format!("registries:\n  '{registry}':\n    prefix: socket-7c8d9e0f"),
+                    true,
+                ),
+                (
+                    format!("registries:\n  '{registry}': {{prefix: company}}"),
+                    false,
+                ),
+                (
+                    format!("namedRegistries:\n  socket-7c8d9e0f: {registry}"),
+                    false,
+                ),
+                (
+                    format!("namedRegistries: {{socket-7c8d9e0f: '{registry}'}}"),
+                    false,
+                ),
+            ] {
+                let project = Project::new();
+                project.write("package.json", r#"{"name":"app","packageManager":"pnpm@13.0.0-alpha.0","dependencies":{"leaf":"1.0.0"}}"#);
+                project.write("pnpm-lock.yaml", &lock);
+                project.write(
+                    "pnpm-workspace.yaml",
+                    &format!("{setting}\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n"),
+                );
+                let out = run(&project).await;
+                assert_eq!(out.refs.len(), 1, "{out:?}");
+                assert_eq!(out.refs[0].lockfile_basis_ok(), wired, "{setting}: {out:?}");
+                assert_eq!(
+                    out.diagnostics
+                        .iter()
+                        .any(|d| d.detail.contains(super::PNPM_ROUTE_UNDECLARED)),
+                    !wired,
+                    "{out:?}"
+                );
+            }
         }
     }
 

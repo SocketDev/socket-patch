@@ -164,9 +164,31 @@ pub(super) fn parent_keys(
                     i = block.end;
                     let mut hit = false;
                     let mut other = false;
-                    for (_, dep, _, value) in dep_map_refs(&lines[block.header..block.end]) {
+                    let body = &lines[block.header..block.end];
+                    // An inline map cannot be edited as a list of lines.
+                    // Never infer that its previous selector is obsolete.
+                    for line in body {
+                        if let Some(("dependencies" | "optionalDependencies", _, rest)) =
+                            parse_key_line(line, 4)
+                        {
+                            if !matches!(workspace::strip_comment(rest).trim(), "" | "{}") {
+                                return Err(format!(
+                                    "cannot identify dependencies of {} in an inline map",
+                                    block.key
+                                ));
+                            }
+                        }
+                    }
+                    for (_, dep, _, value) in dep_map_refs(body) {
                         if dep == name {
-                            if matches_child(unquote_value(value)) {
+                            let decoded = ws_override_value(value);
+                            if matches_child(decoded) && value != decoded {
+                                return Err(format!(
+                                    "cannot rewrite the quoted or commented {name} reference in {}",
+                                    block.key
+                                ));
+                            }
+                            if matches_child(decoded) {
                                 hit = true;
                             } else {
                                 other = true;

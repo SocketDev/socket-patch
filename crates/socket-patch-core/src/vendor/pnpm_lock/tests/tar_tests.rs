@@ -87,6 +87,38 @@ async fn v9_tar_parent_selectors_must_be_unambiguous_and_owned() {
 }
 
 #[tokio::test]
+async fn a_commented_snapshot_header_does_not_retire_a_live_override() {
+    let fx = fixture_with(P1_BEFORE_PKG, &tar_lock()).await;
+    let (result, _, _) = expect_done(fx.vendor(false).await);
+    assert!(result.success, "{result:?}");
+    let ws = fx.read(PNPM_WORKSPACE).await;
+    let header = "    optionalDependencies:";
+    let text = fx
+        .read(PNPM_LOCK)
+        .await
+        .replace(header, &format!("{header} # keep"));
+    assert!(text.contains("# keep"));
+    tokio::fs::write(fx.root().join(PNPM_LOCK), &text)
+        .await
+        .unwrap();
+    let (result, _, _) = expect_done(fx.vendor(false).await);
+    assert!(result.success, "{result:?}");
+    assert_eq!(fx.read(PNPM_LOCK).await, text);
+    assert_eq!(fx.read(PNPM_WORKSPACE).await, ws);
+    let inline = text.replace(
+        &format!("{header} # keep\n      left-pad: file:{}", fx.rel_tgz()),
+        &format!("{header} {{left-pad: file:{}}}", fx.rel_tgz()),
+    );
+    assert_ne!(inline, text);
+    tokio::fs::write(fx.root().join(PNPM_LOCK), &inline)
+        .await
+        .unwrap();
+    expect_refused(fx.vendor(false).await, "vendor_lock_entry_unsupported");
+    assert_eq!(fx.read(PNPM_LOCK).await, inline);
+    assert_eq!(fx.read(PNPM_WORKSPACE).await, ws);
+}
+
+#[tokio::test]
 async fn parent_selectors_follow_parent_upgrades_without_taking_user_overrides() {
     let v13 = include_str!("../../../../tests/fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml")
         .replace("\"settings\": {", "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",")

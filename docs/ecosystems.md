@@ -206,6 +206,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   lockfileVersion 5.x (pnpm 3–7), 6.0 (pnpm 8), 9.0 (pnpm 9–12), and 13.0
   (pnpm 13.0.0-alpha.0 and pnpm 12 with `lockfile.format: v13`).
   **pnpm 13** keeps the name `pnpm-lock.yaml` for its JSON project lock.
+  When the project pins pnpm 13, hosted registry routes use URL-keyed
+  `registries` prefixes even before the first install migrates a v9 lock.
+  Run pnpm once to update the lock when changing package-manager versions
+  before requiring frozen installs.
   Hosted and vendored mode read the project and keep any preceding YAML
   bootstrap document intact. A patched release keeps its peer variants.
   Vendoring writes the override to `pnpm-workspace.yaml` and the lock's
@@ -1493,7 +1497,9 @@ environment is active, and updates the installed files and `RECORD`. For crates.
 dependencies it checks the pin in `Cargo.lock`, copies the source into
 the project's `.pnpm/crates` directory, updates `.cargo-checksum.json` and
 switches only that project's link. Other projects keep using the shared
-store. Rollback restores the original link when the copy matches the
+store. A scan from a Cargo member uses the lock beside pnpm's generated
+source. On Windows the project-local link uses an NTFS junction.
+Rollback restores the original link when the copy matches the
 store again. Local edits keep the copy in place.
 
 **Keep patches across installs** by scanning each ecosystem in its own

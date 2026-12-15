@@ -1325,6 +1325,11 @@ pub(crate) fn pnpm_settings_major(text: &str, pm_major: Option<u32>) -> Option<u
     if version == Some(13) {
         return Some(13);
     }
+    // The v9 tar target also requires a pnpm that reads overrides
+    // from pnpm-workspace.yaml, even without an env document.
+    if version == Some(9) && matches!(crate::formats::pnpm::tar_project(text), Ok(Some(_))) {
+        return Some(12);
+    }
     let legacy_lock = version.is_some_and(|major| major < 9)
         || text
             .lines()

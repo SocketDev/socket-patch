@@ -325,6 +325,7 @@ pub(super) async fn restore(
             }
         }
 
+        let migrated = record.original.as_ref().is_some_and(|v| !is_metadata(v));
         let mut specs: BTreeMap<String, String> = BTreeMap::new();
         let mut ranges = BTreeMap::new();
         for record in records().filter(|r| r.kind == KIND_LOCK_IMPORTER_DEP) {
@@ -338,6 +339,15 @@ pub(super) async fn restore(
                     .as_ref()
                     .and_then(|v| v["specifier"].as_str())
                 {
+                    if migrated {
+                        // v9 keeps the original YAML spelling for a lossless
+                        // revert. In JSON the specifier is the scalar itself.
+                        let value = serde_saphyr::from_str::<String>(s).map_err(|_| {
+                            format!("invalid recorded YAML specifier for {name} in {project}")
+                        })?;
+                        specs.insert(project.to_owned(), value);
+                        continue;
+                    }
                     if let Some(id) = graph::catalog_name(s) {
                         let range = record
                             .original

@@ -52,9 +52,13 @@ async fn v13_vendoring_rotates_the_file_id_and_preserves_the_boot_document_and_b
 #[tokio::test]
 async fn v13_reverts_a_lock_migrated_after_v9_vendoring() {
     let before = include_str!("../../../../tests/fixtures/pnpm-hosted/9.15.9/pnpm-lock.yaml");
-    let pkg = r#"{"dependencies":{"left-pad":"1.3.0"}}"#;
-    for tar in [false, true] {
-        let (yaml, json) = if tar {
+    for (tar, wildcard) in [(false, false), (true, false), (false, true), (true, true)] {
+        let pkg = if wildcard {
+            r#"{"dependencies":{"left-pad":"*"}}"#
+        } else {
+            r#"{"dependencies":{"left-pad":"1.3.0"}}"#
+        };
+        let (mut yaml, mut json) = if tar {
             (
                 before.replace("settings:\n", "settings:\n  integrityTarget: tar\n"),
                 CAPTURED.replace(
@@ -65,6 +69,10 @@ async fn v13_reverts_a_lock_migrated_after_v9_vendoring() {
         } else {
             (before.to_owned(), CAPTURED.to_owned())
         };
+        if wildcard {
+            yaml = yaml.replace("specifier: 1.3.0", "specifier: '*'");
+            json = json.replace("\"left-pad\": \"1.3.0\",", "\"left-pad\": {\n\t\t\t\t\t\"specifier\": \"*\",\n\t\t\t\t\t\"version\": \"1.3.0\",\n\t\t\t\t},");
+        }
         let fx = fixture_with(pkg, &yaml).await;
         let (result, entry, _) = expect_done(fx.vendor(false).await);
         assert!(result.success, "{result:?}");
