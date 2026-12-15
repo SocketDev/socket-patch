@@ -2713,7 +2713,7 @@ pub(crate) async fn install_staged(
 /// Every regular file under `dir`, relative and `/`-separated, sorted.
 /// Links are neither followed nor listed.
 fn tree_files(dir: &Path) -> Vec<String> {
-    walkdir::WalkDir::new(dir)
+    crate::utils::fs::walk_dir(dir)
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
@@ -3143,7 +3143,7 @@ fn try_tree_files(dir: &Path) -> std::io::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(dir)
+    for entry in crate::utils::fs::walk_dir(dir)
         .follow_links(false)
         .sort_by_file_name()
     {

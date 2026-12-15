@@ -2616,7 +2616,7 @@ impl ShippedFile {
         let mut all: Vec<String> = Vec::new();
         // Links are not followed (and none is extracted): only the
         // regular files of the tree itself.
-        for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
+        for entry in crate::utils::fs::walk_dir(root).sort_by_file_name() {
             let entry = entry?;
             if !entry.file_type().is_file() {
                 continue;
