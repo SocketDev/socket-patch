@@ -5644,6 +5644,53 @@ writes no statement for the gem. Where the lock keeps the gem in a `GEM` section
 registry alone (Bundler 2.2 and later), its warning names this state and the same way back.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
 
+## Ruby gems: a second lock for the same Gemfile
+
+Hosted and vendored mode edit one pair: the `Gemfile` (or `gems.rb`) Bundler
+loads by default, and its lock. Some projects keep another lock that Bundler
+resolves from the same `Gemfile`:
+
+- a dual boot, where `Gemfile.next` is a link to the `Gemfile` or loads it
+  with `eval_gemfile`, and has `Gemfile.next.lock`;
+- bootboot's `Gemfile_next.lock` (`<manifest>_next.lock`), selected with
+  `DEPENDENCIES_NEXT=1`;
+- a nested project, or a gemfile under `gemfiles/`, whose manifest loads the
+  root `Gemfile` with `eval_gemfile` and has a lock of its own (looked for up
+  to three directories below the project).
+
+socket-patch doesn't write that lock. The line a scan adds for a transitive
+gem pins one version, and the other lock may resolve another, so only Bundler
+can bring it in line. Until it does, a frozen or deployment install under the
+other lock fails ("The list of sources changed").
+
+The run names each such lock that is out of step, with the command that
+updates it:
+
+```text
+Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it),
+and socket-patch edits only Gemfile and its own lock: [...] Run
+`BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock
+```
+
+- A hosted scan (`redirect_gem_other_lock_out_of_date`) and a vendored run
+  (`vendor_gem_other_lock_out_of_date`) warn while the other lock doesn't name
+  the patch source the `Gemfile` now has. Once the lock is updated, the next
+  run is quiet.
+- `rollback`, `remove` and `vendor --revert` warn, under the same codes, when
+  the other lock still names the source they took out of the `Gemfile`. A lock
+  that was never updated needs nothing and isn't named.
+
+When the project's `.bundle/config` sets `BUNDLE_GEMFILE`, that setting
+outranks the environment variable, so the command is
+`bundle install --gemfile=Gemfile.next` instead. Only the project is searched:
+a link that leads out of it isn't followed.
+
+The warning doesn't change the exit code. A `Gemfile.next` that is a separate
+file with its own declarations is another manifest: its lock isn't affected
+and isn't named. A path that `eval_gemfile` computes isn't followed. The
+warning prints a command, so a lock whose path holds anything but letters,
+digits and `. _ - + @ /` isn't named either.
+
 ## Ruby gems: gems already installed
 
 Bundler keeps a gem it has already installed, whatever source `Gemfile.lock` names for it. After

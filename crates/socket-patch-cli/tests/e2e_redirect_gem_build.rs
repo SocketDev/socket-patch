@@ -8501,3 +8501,177 @@ async fn gem_vendored_unwind_restores_a_platform_install_without_checksums() {
     )
     .await;
 }
+
+/// The `redirect_gem_other_lock_out_of_date` warnings of a JSON envelope.
+fn other_lock_warnings(env: &serde_json::Value) -> Vec<String> {
+    env["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter(|w| w["code"] == "redirect_gem_other_lock_out_of_date")
+                .map(|w| w["detail"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2715: a dual boot keeps a second lock for the one Gemfile
+/// (`Gemfile.next` is a link to it, the layout `next --init` sets up). The
+/// hosted scan edits `Gemfile` and `Gemfile.lock`, so `Gemfile.next.lock`
+/// is out of date and its frozen install fails; the scan said nothing.
+/// It now names that lock and the command that updates it, the command
+/// works, and a scan of the updated project is quiet. `rollback` then
+/// leaves the updated second lock on the patch registry: it names the
+/// lock too, and the same command brings it back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_date() {
+    let Some(fx) = redirect_scanned_project(
+        "dual-boot-second-lock",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const NEXT: [(&str, &str); 1] = [("BUNDLE_GEMFILE", "Gemfile.next")];
+    const FROZEN_NEXT: [(&str, &str); 2] = [
+        ("BUNDLE_GEMFILE", "Gemfile.next"),
+        ("BUNDLE_FROZEN", "true"),
+    ];
+    let api = fx._server.uri();
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // The scanned pair, and the second lock as Bundler resolved it from
+    // the same Gemfile before the scan.
+    let dir = stage_fresh_checkout(&fx, "dual-boot-second-lock");
+    std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
+    std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
+    let install = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(install.status.success(), "{}", text(&install));
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the scan (test premise):\n{}",
+        text(&broken)
+    );
+
+    // The scan names the lock it did not write, and does not write it.
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("scan: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "scan: {env}\n{stderr}");
+    let warned = other_lock_warnings(&env);
+    assert_eq!(warned.len(), 1, "scan names the second lock once: {env}");
+    assert!(
+        warned[0].starts_with(
+            "Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it)"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert!(
+        warned[0].ends_with(
+            "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("Gemfile.next.lock")).unwrap(),
+        fx.pristine_lock,
+        "the scan leaves the second lock to Bundler"
+    );
+
+    // The command it names updates the lock, and the scan is quiet again.
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("re-scan: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "re-scan: {env}\n{stderr}");
+    assert_eq!(
+        other_lock_warnings(&env),
+        [] as [&str; 0],
+        "an updated second lock is not warned about: {env}"
+    );
+
+    // The way back: the second lock still names the patch registry.
+    let upstream = format!("{api}/upstream");
+    let cwd = dir.to_str().expect("utf8 tmp path");
+    let (code, stdout, stderr) = run_socket_env(
+        &dir,
+        &[
+            "rollback",
+            PURL,
+            "--json",
+            "--cwd",
+            cwd,
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ],
+        &[("SOCKET_RUBYGEMS_URL", &upstream)],
+    );
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("rollback: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "rollback: {env}\n{stderr}");
+    assert_eq!(
+        std::fs::read(dir.join(fx.lock_name)).unwrap(),
+        fx.pristine_lock,
+        "rollback restores the project's own lock"
+    );
+    let warned = other_lock_warnings(&env);
+    assert_eq!(
+        warned.len(),
+        1,
+        "rollback names the second lock once: {env}"
+    );
+    assert!(
+        warned[0].contains("still names the patch source"),
+        "{}",
+        warned[0]
+    );
+    assert!(
+        warned[0].ends_with(
+            "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock"
+        ),
+        "{}",
+        warned[0]
+    );
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the rollback (test premise):\n{}",
+        text(&broken)
+    );
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("Gemfile.next.lock")).unwrap()),
+        String::from_utf8_lossy(&fx.pristine_lock),
+        "the second lock is the pre-scan one again"
+    );
+}

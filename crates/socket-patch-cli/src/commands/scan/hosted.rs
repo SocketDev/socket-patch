@@ -2940,6 +2940,29 @@ async fn run_redirect_selected_untracked(
                 .push(socket_patch_core::patch::redirect::RewriteWarning { code, detail });
         }
     }
+    // Another lock resolved from the Gemfile this run wired (a dual
+    // boot's `Gemfile.next.lock`) is not written: name each one that does
+    // not hold the patch sources yet, with the command that updates it
+    // (#2715).
+    {
+        use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+        // The uuid the lock names for a gem: its one source's patch.
+        let gem_uuids: std::collections::BTreeSet<&str> = confirmed
+            .iter()
+            .filter(|(purl, _)| purl.starts_with("pkg:gem/"))
+            .map(|(_, uuid)| rewrite.gem_anchor_uuids.get(uuid).unwrap_or(uuid).as_str())
+            .collect();
+        let gem_uuids: Vec<&str> = gem_uuids.into_iter().collect();
+        let step = Step::Wired {
+            written: !common.dry_run,
+        };
+        for detail in details(&common.cwd, &gem_uuids, step).await {
+            engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
+                code: HOSTED_CODE.into(),
+                detail,
+            });
+        }
+    }
     // A run that took the lock may have removed a vendored Go copy (a
     // takeover). One that took none may write no file (`socket.yml`).
     let ignored = match &lock {
