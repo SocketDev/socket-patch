@@ -130,20 +130,26 @@ pub(crate) fn split_dep_id(id: &str) -> Option<DepId> {
             .find(|(name, _)| *name == type_field)
             .map(|(_, kind)| *kind)?,
     };
-    let first = decode_segment(fields.next()?, era)?;
+    // Neither decoder turns a nonempty segment into an empty one. Reject
+    // missing and empty fields as we read them, and check the field count
+    // before allocating any decoded strings.
+    let first = fields.next()?;
     if kind != DepIdKind::Registry && first.is_empty() {
         return None;
     }
     let second = match kind {
-        DepIdKind::Registry | DepIdKind::Git => {
-            Some(decode_segment(fields.next()?, era).filter(|s| !s.is_empty())?)
-        }
+        DepIdKind::Registry | DepIdKind::Git => Some(fields.next().filter(|s| !s.is_empty())?),
         DepIdKind::File | DepIdKind::Remote | DepIdKind::Workspace => None,
     };
     let extra = fields.next();
     if fields.next().is_some() {
         return None;
     }
+    let first = decode_segment(first, era)?;
+    let second = match second {
+        Some(raw) => Some(decode_segment(raw, era)?),
+        None => None,
+    };
     if let Some(extra) = extra {
         decode_segment(extra, era)?;
     }
