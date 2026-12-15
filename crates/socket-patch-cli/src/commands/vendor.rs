@@ -563,6 +563,24 @@ pub(crate) async fn dispatch_revert_one_opts(
     project_root: &Path,
     opts: RevertOpts,
 ) -> RevertOutcome {
+    dispatch_revert(entry, project_root, opts, false).await
+}
+
+/// A staged hosted takeover drops offline-source advisories. It runs
+/// through the same wiring and symlink preflight as an ordinary revert.
+pub(crate) async fn dispatch_takeover_revert(
+    entry: &VendorEntry,
+    project_root: &Path,
+) -> RevertOutcome {
+    dispatch_revert(entry, project_root, RevertOpts::new(false), true).await
+}
+
+async fn dispatch_revert(
+    entry: &VendorEntry,
+    project_root: &Path,
+    opts: RevertOpts,
+    takeover: bool,
+) -> RevertOutcome {
     // Before any lock edit or delete: the unit removal would reach through
     // a linked vendor dir into another project's artifacts (#664).
     if let Some(link) =
@@ -580,6 +598,9 @@ pub(crate) async fn dispatch_revert_one_opts(
         "npm" => vendor::npm_flavor::revert_npm_any_opts(entry, project_root, opts).await,
         "pypi" => vendor::pypi::revert_pypi_opts(entry, project_root, opts).await,
         "gem" => vendor::gem::revert_gem_opts(entry, project_root, opts).await,
+        "cargo" if takeover => {
+            vendor::cargo::revert_cargo_for_takeover(entry, project_root, opts).await
+        }
         "cargo" => vendor::cargo::revert_cargo_vendor_opts(entry, project_root, opts).await,
         "golang" => vendor::golang::revert_go_vendor_opts(entry, project_root, opts).await,
         "composer" => vendor::composer_lock::revert_composer_opts(entry, project_root, opts).await,
@@ -6458,7 +6479,8 @@ pub(crate) struct VendorGcSummary {
     /// Also `("cleanup_failed", <detail>)` per orphan dir (c) could not
     /// delete.
     pub write_failures: Vec<(&'static str, String)>,
-    /// The wet reverts' reinstall advisories (`code`, `detail`): Bun's
+    /// The wet reverts' offline Cargo source and reinstall advisories
+    /// (`code`, `detail`). Reinstall advisories include Bun's
     /// `vendor_bun_reinstall_required` (#764) and vlt's
     /// `vendor_vlt_reinstall_required`, and, for a manifest-dropped PyPI
     /// entry under pip, PDM, uv or Pipenv, `vendor_pypi_reinstall_required`
@@ -6475,8 +6497,8 @@ pub(crate) struct VendorGcSummary {
 }
 
 /// The revert warnings `scan --prune` forwards into `gc.warnings[]`: only
-/// the "the installed tree still holds the vendored copy" advisories, and
-/// the patched gem archive Bundler's cache would install again (#1594). The
+/// offline Cargo source checks, installed copies that need a reinstall,
+/// and patched gem archives Bundler's cache would install again (#1594). The
 /// revert's other warnings are routine for a prune and stay out:
 /// `vendor_lock_entry_removed` is the normal leg-(b) case (the dependency
 /// was uninstalled), and a drift keep is already reported through
@@ -6484,6 +6506,8 @@ pub(crate) struct VendorGcSummary {
 /// residual reference forwards the warning that names the file
 /// ([`VendorGcSummary::note_unreclaimed`]).
 const GC_FORWARDED_ADVISORIES: &[&str] = &[
+    socket_patch_core::vendor::cargo::SOURCE_MISSING,
+    socket_patch_core::vendor::cargo::SOURCE_UNVERIFIED,
     socket_patch_core::vendor::bun_lock::REINSTALL_REQUIRED,
     socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED,
     crate::commands::pypi_reinstall::VENDOR_CODE,
@@ -6491,10 +6515,8 @@ const GC_FORWARDED_ADVISORIES: &[&str] = &[
 ];
 
 impl VendorGcSummary {
-    /// Keep a revert's reinstall advisories. Only a revert that actually
-    /// restored the lock can leave a stale installed copy behind: one that
-    /// succeeded and was not drift-kept. A keep for a residual reference
-    /// restored it too.
+    /// Keep source and reinstall advisories for a revert that restored
+    /// the lock, including a keep for a residual reference.
     fn take_advisories(&mut self, outcome: &RevertOutcome) {
         let drift_kept = outcome.kept_artifact && !outcome.kept_for_residual_reference();
         if !outcome.success || drift_kept {
@@ -9268,6 +9290,20 @@ mod gc_tests {
                 .contains_key(PURL),
             "the wet body reverts under the caller's guard"
         );
+    }
+
+    #[test]
+    fn prune_forwards_cargo_source_advisories_after_a_successful_revert() {
+        use socket_patch_core::vendor::cargo::{SOURCE_MISSING, SOURCE_UNVERIFIED};
+        for code in [SOURCE_MISSING, SOURCE_UNVERIFIED] {
+            let mut outcome = RevertOutcome::ok();
+            outcome
+                .warnings
+                .push(VendorWarning::new(code, "check the source"));
+            let mut out = VendorGcSummary::default();
+            out.take_advisories(&outcome);
+            assert_eq!(out.advisories, [(code, "check the source".to_owned())]);
+        }
     }
 
     /// What the pass keeps of a kept revert follows from why it was kept.
