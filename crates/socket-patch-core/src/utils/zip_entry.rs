@@ -30,20 +30,34 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use zip::read::ZipFile;
 
+#[derive(Clone, Copy)]
+enum NameEncoding {
+    /// JVM member names are UTF-8 regardless of bit 11.
+    Utf8,
+    /// Read unflagged names as CP437 for package inventories.
+    Header,
+}
+
 /// The JVM and wheel installers use the name in the central header. Even
 /// the zip reader's raw index can use a Unicode Path in its place and
 /// coalesce entries. Inspect the original directory in one buffered pass,
 /// without seeking to local headers or inflating any members.
-pub(crate) fn check_directory_names(reader: impl Read, mut remaining: u64) -> io::Result<()> {
+pub(crate) fn check_directory_names(reader: impl Read, limit: u64) -> io::Result<()> {
+    directory_bytes(reader, limit, NameEncoding::Utf8).map(|_| ())
+}
+
+/// Return the bytes occupied by the headers and their variable fields.
+fn directory_bytes(reader: impl Read, limit: u64, encoding: NameEncoding) -> io::Result<u64> {
     use crate::patch::archive_limits::MAX_ENTRIES;
 
+    let mut remaining = limit;
     let mut input = io::BufReader::new(reader);
     let mut fields = Vec::new();
     for index in 0..=MAX_ENTRIES {
         let mut header = [0; 46];
         input.read_exact(&mut header[..4])?;
         if !header.starts_with(b"PK\x01\x02") {
-            return Ok(());
+            return Ok(limit - remaining);
         }
         if index == MAX_ENTRIES {
             return Err(io::Error::new(
@@ -66,20 +80,24 @@ pub(crate) fn check_directory_names(reader: impl Read, mut remaining: u64) -> io
             })?;
         fields.resize(len, 0);
         input.read_exact(&mut fields)?;
-        if replaces_name(&fields[..name], &fields[name..name + extra]) {
+        // A Unicode Path can change the decoded name even if the bytes
+        // match. The reader sets bit 11 on a valid replacement.
+        let flags = u16::from_le_bytes([header[8], header[9]]);
+        let uses_utf8 = matches!(encoding, NameEncoding::Utf8) || flags & UTF8_NAME_FLAG != 0;
+        if replaces_name(&fields[..name], &fields[name..name + extra], uses_utf8) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "a Unicode Path field disagrees with the member name",
             ));
         }
     }
-    Ok(())
+    Ok(limit - remaining)
 }
 
 /// Info-ZIP records the CRC32 of the original header name so a rename
 /// leaves a harmless stale field. Match zip's two checks before treating
 /// the extra field as a replacement. Compute the CRC at most once per name.
-fn replaces_name(name: &[u8], mut extra: &[u8]) -> bool {
+fn replaces_name(name: &[u8], mut extra: &[u8], uses_utf8: bool) -> bool {
     let mut crc = None;
     while let [id0, id1, lo, hi, rest @ ..] = extra {
         let size = usize::from(u16::from_le_bytes([*lo, *hi]));
@@ -92,7 +110,7 @@ fn replaces_name(name: &[u8], mut extra: &[u8]) -> bool {
         }
         // A version byte and a little-endian CRC precede the UTF-8 name.
         let path = &value[5..];
-        if path == name || std::str::from_utf8(path).is_err() {
+        if (path == name && (uses_utf8 || name.is_ascii())) || std::str::from_utf8(path).is_err() {
             continue;
         }
         let expected = crc.get_or_insert_with(|| {
@@ -107,6 +125,34 @@ fn replaces_name(name: &[u8], mut extra: &[u8]) -> bool {
     false
 }
 
+/// Keep a package installer that takes the last end record and a
+/// reader that can fall back to an earlier one on the same directory.
+/// Only records in the reader's bounded search window can be selected.
+/// Start after the central headers so a stored ZIP member or a member
+/// comment with the same signature does not count.
+fn check_package_end(reader: &mut (impl Read + Seek), start: u64, end: u64) -> io::Result<()> {
+    const RECORD: usize = 22;
+    const WINDOW: u64 = RECORD as u64 + 4 + (1 << 16);
+    if end.saturating_sub(start) <= RECORD as u64 {
+        return Ok(());
+    }
+    let from = end.saturating_sub(WINDOW).max(start);
+    reader.seek(SeekFrom::Start(from))?;
+    let mut tail = vec![0; end.saturating_sub(from) as usize];
+    reader.read_exact(&mut tail)?;
+    let mut ends = tail.windows(RECORD).enumerate().filter(|(at, record)| {
+        record.starts_with(b"PK\x05\x06")
+            && at + RECORD + usize::from(u16::from_le_bytes([record[20], record[21]])) <= tail.len()
+    });
+    if ends.nth(1).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the package has multiple possible ZIP end records",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the directory chosen by the reader before using any of its
 /// names. The inputs here are a borrowed file handle or a cursor over a
 /// slice, so cloning never copies the archive into memory.
@@ -114,12 +160,11 @@ pub(crate) fn package_archive<R: Read + Seek + Clone>(
     mut reader: R,
 ) -> zip::result::ZipResult<zip::ZipArchive<R>> {
     let archive = zip::ZipArchive::new(reader.clone())?;
-    if !archive.is_empty() {
-        let start = archive.central_directory_start();
-        let end = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(start))?;
-        check_directory_names(reader, end.saturating_sub(start))?;
-    }
+    let start = archive.central_directory_start();
+    let end = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(start))?;
+    let size = directory_bytes(&mut reader, end.saturating_sub(start), NameEncoding::Header)?;
+    check_package_end(&mut reader, start + size, end)?;
     Ok(archive)
 }
 
@@ -215,16 +260,22 @@ pub(crate) mod testing {
     /// An Info-ZIP Unicode Path for "note.txt". A stale field describes
     /// the file before a rename, so its CRC no longer matches.
     pub(crate) fn with_unicode_path(path: &[u8], stale: bool) -> Vec<u8> {
+        named_with_unicode_path("note.txt", path, stale)
+    }
+
+    pub(super) fn named_with_unicode_path(name: &str, path: &[u8], stale: bool) -> Vec<u8> {
         use std::io::{Cursor, Write as _};
 
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let mut options = zip::write::FullFileOptions::default();
-        let crc: u32 = if stale { 0 } else { 0xbf47_b85c };
+        let mut crc = flate2::Crc::new();
+        crc.update(name.as_bytes());
+        let crc = if stale { 0 } else { crc.sum() };
         let mut field = vec![1];
         field.extend_from_slice(&crc.to_le_bytes());
         field.extend_from_slice(path);
         options.add_extra_field(0x7075, field, false).unwrap();
-        writer.start_file("note.txt", options).unwrap();
+        writer.start_file(name, options).unwrap();
         writer.write_all(b"notes").unwrap();
         writer.finish().unwrap().into_inner()
     }
@@ -252,6 +303,45 @@ mod tests {
     use super::*;
     use crate::patch::jar_members::testing::{rename_raw, without_utf8_flag};
     use std::io::{Cursor, Write as _};
+
+    #[test]
+    fn a_unicode_path_cannot_change_the_encoding_of_a_package_name() {
+        let name = "café.txt";
+        let zip = |stale| testing::named_with_unicode_path(name, name.as_bytes(), stale);
+        package_archive(Cursor::new(zip(false))).unwrap();
+        package_archive(Cursor::new(without_utf8_flag(zip(true)))).unwrap();
+        let unflagged = without_utf8_flag(zip(false));
+        // The same bytes mean something different in CP437.
+        assert!(package_archive(Cursor::new(&unflagged)).is_err());
+        // The JVM takes the bytes as UTF-8 either way.
+        crate::patch::jar_members::Jar::of_bytes(&unflagged).unwrap();
+    }
+
+    #[test]
+    fn package_end_check_ignores_member_comments_and_stored_archives() {
+        let inner = zip_of(&[("note.txt", b"notes", 0o644)]);
+        let mut outer = zip_of(&[("data.zip", &inner, 0o644)]);
+        let end = outer.len() - 22;
+        let start = u32::from_le_bytes(outer[end + 16..end + 20].try_into().unwrap()) as usize;
+        let size = end - start + 22;
+        // The entry comment is data, even if it looks like an end record.
+        let comment = inner[inner.len() - 22..].to_vec();
+        outer[start + 32..start + 34].copy_from_slice(&22u16.to_le_bytes());
+        outer[end + 12..end + 16].copy_from_slice(&(size as u32).to_le_bytes());
+        outer.splice(end..end, comment);
+        let archive = package_archive(Cursor::new(&outer)).unwrap();
+        assert_eq!(archive.len(), 1);
+    }
+
+    #[test]
+    fn package_directories_cannot_fall_back_past_a_second_end_record() {
+        let mut zip = zip_of(&[("note.txt", b"notes", 0o644)]);
+        package_archive(Cursor::new(&zip)).unwrap();
+        let mut extra = zip[zip.len() - 22..].to_vec();
+        extra[4] = 1;
+        zip.extend(extra);
+        assert!(package_archive(Cursor::new(&zip)).is_err());
+    }
 
     /// A zip of `members`, each `(name, bytes, unix mode)`. A member whose
     /// mode is a symlink's is written as a link to its bytes.
