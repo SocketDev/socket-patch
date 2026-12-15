@@ -68,20 +68,20 @@ impl RepoPolicy {
 pub(crate) fn dir_markers(dir: &Path) -> Vec<String> {
     let mut markers = lock_markers(dir);
     if markers.is_empty() {
-        // No lockfile: the manifests say what the project is. Every name
-        // here, JVM build files included, must be a regular file: the
-        // root-marker report lists files, so it deliberately keeps
-        // `is_file` rather than `layout::marker_present` (which lets a
-        // directory named like a build file mark a JVM build).
-        markers = MANIFEST_MARKERS
-            .iter()
-            .chain(socket_patch_core::vendor::jvm::layout::JVM_PROJECT_MARKERS)
-            .filter(|name| dir.join(name).is_file())
-            .map(|name| name.to_string())
-            .collect();
+        markers = manifest_markers(dir).map(str::to_owned).collect();
     }
     markers.sort();
     markers
+}
+
+/// The manifests that mark a project even without a lock. The report
+/// lists files, so a directory named like a JVM build file does not count.
+pub(crate) fn manifest_markers(dir: &Path) -> impl Iterator<Item = &'static str> + '_ {
+    MANIFEST_MARKERS
+        .iter()
+        .chain(socket_patch_core::vendor::jvm::layout::JVM_PROJECT_MARKERS)
+        .copied()
+        .filter(move |name| dir.join(name).is_file())
 }
 
 /// The lockfile markers in `dir` (unsorted): what makes a directory a
@@ -221,6 +221,10 @@ struct PatchState {
     /// `(purl, uuid)` of each patch a store holds. A vendored entry is
     /// named by its ledger key and by its base purl.
     patches: Vec<(String, String)>,
+    /// `(purl, uuid)` of each hosted pin the lockfiles wire. A pin carries
+    /// no qualifier, so a target selects it by
+    /// [`Target::matches_hosted_pin`].
+    pins: Vec<(String, String)>,
     /// The manifest holds records.
     manifest: bool,
     /// The vendor ledger holds entries.
@@ -275,7 +279,7 @@ impl PatchState {
         let mut state = Self::read_local(common).await;
         let inventory = crate::commands::hosted_inventory(common, &common.project_root()).await;
         state.hosted = !inventory.is_empty();
-        state.patches.extend(
+        state.pins.extend(
             inventory
                 .unwindable()
                 .into_iter()
@@ -333,6 +337,11 @@ impl PatchedProject {
             .patches
             .iter()
             .any(|(purl, uuid)| target.matches_patch(purl, uuid))
+            || self
+                .state
+                .pins
+                .iter()
+                .any(|(purl, uuid)| target.matches_hosted_pin(purl, uuid))
     }
 }
 
@@ -789,11 +798,13 @@ mod tests {
 
     /// A project in agent mode (a manifest) or hosted mode (lockfile pins).
     fn project(cwd: &str, shown: &str, patch: (&str, &str), manifest: bool) -> PatchedProject {
+        let held = vec![(patch.0.to_string(), patch.1.to_string())];
         PatchedProject {
             dir: Path::new(cwd).join(shown),
             shown: shown.to_string(),
             state: PatchState {
-                patches: vec![(patch.0.to_string(), patch.1.to_string())],
+                patches: if manifest { held.clone() } else { Vec::new() },
+                pins: if manifest { Vec::new() } else { held },
                 manifest,
                 vendored: false,
                 hosted: !manifest,
@@ -1122,6 +1133,11 @@ mod tests {
         assert!(api.holds(&Target::parse("pkg:npm/is-odd@3.0.1")));
         assert!(web.holds(&Target::parse("55555555-5555-4555-8555-555555555555")));
         assert!(!web.holds(&Target::parse("is-odd")));
+        // #2792: a hosted pin carries no qualifier, so a qualified purl
+        // names the pin of its release; a manifest record's key is exact.
+        assert!(web.holds(&Target::parse("pkg:npm/left-pad@1.2.3?variant=x")));
+        assert!(!web.holds(&Target::parse("pkg:npm/left-pad@1.2.4?variant=x")));
+        assert!(!api.holds(&Target::parse("pkg:npm/is-odd@3.0.1?variant=x")));
 
         // The local read parses no lockfile: hosted pins are not seen.
         assert_eq!(names(&patched(&common, Depth::Local).await), ["api"]);

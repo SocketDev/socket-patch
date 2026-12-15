@@ -236,6 +236,26 @@ impl Attempt {
             })
     }
 
+    /// Only a complete refresh can suppress the unwind's reinstall advice.
+    fn fully_refreshed_installs(
+        &self,
+        unresolved: &[StaleGem],
+        uncertain: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut refreshed: BTreeSet<_> = self
+            .refreshed
+            .iter()
+            .filter(|(purl, target)| {
+                matches!(target, Target::Installed(_)) && !uncertain.contains(purl)
+            })
+            .map(|(purl, _)| purl.clone())
+            .collect();
+        for gem in unresolved {
+            refreshed.remove(&gem.purl);
+        }
+        refreshed
+    }
+
     /// Whether the pass brought an installed copy in line with the lock:
     /// it replaced the copy, or the archive beside one patched in place.
     pub(crate) fn refreshed_an_install(&self) -> bool {
@@ -858,6 +878,84 @@ pub(crate) struct Report {
     pub(crate) summary: Option<Summary>,
 }
 
+impl Report {
+    /// A human unwind summarizes stale installs and reports refreshes as
+    /// progress. A project cache archive affects only a future install, so
+    /// both output modes keep its own warning code and package.
+    pub(crate) fn into_unwind_warnings(mut self, json: bool) -> Vec<(&'static str, String)> {
+        if !json {
+            use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
+            self.warnings.retain(|(code, _)| *code == GEM_STALE_CACHE);
+            if let Some(summary) = self.summary {
+                self.warnings
+                    .push((Direction::Upstream.stale_code(), summary.paragraph()));
+            }
+        }
+        self.warnings
+    }
+
+    /// The lock restore checks only the archives its entries name. Bundler
+    /// can also install a cached prebuild it selected for a ruby entry.
+    /// Leave that project file alone, as the scan does.
+    async fn unlisted_cache(&mut self, common: &GlobalArgs, checks: BTreeMap<&str, &Build>) {
+        use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
+        if checks.is_empty() || common.dry_run {
+            return;
+        }
+        let cache =
+            socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
+        for (leaf, build) in checks {
+            let Some(sha) = &build.sha256 else {
+                continue;
+            };
+            let path = cache.join(format!("{leaf}.gem"));
+            let Some(got) = socket_patch_core::vendor::file_sha256_hex(&path).await else {
+                continue;
+            };
+            if got.eq_ignore_ascii_case(sha) {
+                continue;
+            }
+            let detail = format!(
+                "{} differs from the upstream platform gem. The lock does not name this build, \
+                 so the archive was left in place. Delete it, then run `bundle cache` to cache \
+                 the upstream gem before reinstalling.",
+                path.display()
+            );
+            // Vendored unwind routes each archive warning by its leading purl.
+            self.warnings
+                .push((GEM_STALE_CACHE, format!("{}: {detail}", build.purl)));
+        }
+    }
+
+    /// A prebuild may belong to another project. Report the uncertainty
+    /// without prescribing removal of an installation we cannot identify.
+    fn unchecked_prebuilds(&mut self, purls: &BTreeSet<String>) {
+        if purls.is_empty() {
+            return;
+        }
+        let reason = "Bundler's active manifest or its `force_ruby_platform` setting is unclear";
+        let remedy = "Check which copy Bundler loads and install into a clean project-local gem home if necessary.";
+        for purl in purls {
+            self.warnings.push((
+                Direction::Upstream.stale_code(),
+                format!(
+                    "{purl}: an installed prebuild may still be patched. It was left unchecked because {reason}. {remedy}"
+                ),
+            ));
+        }
+        self.summary
+            .get_or_insert_with(|| Summary {
+                headline: "Bundler may still load a patched prebuild".into(),
+                bullets: Vec::new(),
+            })
+            .bullets
+            .push(format!(
+                "Unchecked prebuilds of {}: {reason}. {remedy}",
+                labels(purls.iter().map(String::as_str))
+            ));
+    }
+}
+
 /// Why `gem` (its installed copy, else its cache-dir archive) is still
 /// stale after `attempt`.
 fn why_stale(gem: &StaleGem, attempt: &Attempt) -> Why {
@@ -1123,7 +1221,11 @@ pub(crate) fn report(
 /// this project's: a ruby-platform dir must not stand in for the platform
 /// build Bundler loads, nor a build the lock does not name be judged or
 /// replaced.
-async fn installed_builds(common: &GlobalArgs, named: &[(String, String)]) -> Vec<InstalledCopy> {
+async fn installed_builds(
+    common: &GlobalArgs,
+    named: &[(String, String)],
+    loaded: &LoadedBuilds,
+) -> Vec<InstalledCopy> {
     use socket_patch_core::crawlers::types::CrawlerOptions;
     use socket_patch_core::crawlers::RubyCrawler;
 
@@ -1144,6 +1246,15 @@ async fn installed_builds(common: &GlobalArgs, named: &[(String, String)]) -> Ve
         for ((purl, leaf), dir) in named.iter().zip(found) {
             let Some(dir) = dir else {
                 continue;
+            };
+            // A registered build in one home does not make an
+            // unregistered leftover of the same name active in another.
+            let leaf = match loaded.get(purl) {
+                Some(dirs) => match dirs.get(&dir) {
+                    Some(archive) => &archive.leaf,
+                    None => continue,
+                },
+                None => leaf,
             };
             let Some(archive) = home_cache_archive(&dir) else {
                 continue;
@@ -1167,14 +1278,28 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
     matches!(builds, [build] if build.platform.is_none())
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct HeldBuilds {
+    pub(crate) builds: Vec<GemBuild>,
+    /// A computed or conditional setting leaves the choice unresolved.
+    pub(crate) uncertain:
+        Option<socket_patch_core::crawlers::ruby_crawler::BundlerPlatformUncertainty>,
+    /// Active directory to archive build, including a retained ruby copy.
+    /// Two homes can install different Linux archives under the same name.
+    pub(crate) loaded: BTreeMap<PathBuf, GemBuild>,
+}
+
+type LoadedBuilds = BTreeMap<String, BTreeMap<PathBuf, GemBuild>>;
+
 /// The precompiled platform builds Bundler loads of each gem of `purls`
 /// from the gem homes `homes` (the ones Bundler installs the project's
 /// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
 /// answers `purls[i]`, in name order.
 ///
-/// These are the project's builds of a gem its lock names as the
-/// ruby-platform gem alone ([`ruby_gem_alone`]; #2619). For such an entry
-/// Bundler installs the precompiled gem of the machine's platform, says so
+/// These can be the project's builds when the lock has only a generic
+/// ruby platform and names the ruby-platform gem alone
+/// ([`ruby_gem_alone`], #2619). For such an entry Bundler installs
+/// the precompiled gem of the machine's platform, says so
 /// ("platform specific gems are getting installed, yet the lockfile
 /// includes only their generic ruby version"), and loads that copy. The
 /// lock never states its name, so the gem homes are what says which
@@ -1182,70 +1307,84 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 /// builds is not asked about: there the lock says, and a build it does not
 /// name is another project's.
 ///
-/// Empty for a gem Bundler certainly installs as its ruby-platform gem
-/// ([`gems_forced_to_ruby_platform`]: the `force_ruby_platform` setting,
-/// or the gem's own unconditional declaration with that option): Bundler
-/// then loads the ruby gem, and a platform copy in a gem home is another
-/// project's or a leftover. Where that is not certain (the option is
-/// conditional, or the manifest cannot be read) the platform copies count,
-/// so both the ruby gem and the platform gem are judged and whichever
-/// Bundler loads is covered.
+/// Empty for each gem for which the project forces the ruby platform
+/// ([`bundler_ruby_platforms`]): Bundler then loads the ruby gem,
+/// and a platform copy in a gem home is another project's or a leftover.
+/// For uncertain settings, retain the candidate builds so the caller
+/// can warn without attesting to or replacing an unidentified copy.
 /// A platform dir with no gemspec beside a copy of the version that has
 /// one, in the same home, is a leftover nothing loads (#2087: what the
 /// remedy of an earlier warning leaves once the ruby gem is installed) and
 /// is not one of them; see [`loaded_copies`] for the same rule where a
 /// build's dir is looked up home by home.
 ///
-/// [`gems_forced_to_ruby_platform`]: socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform
+/// [`bundler_ruby_platforms`]: socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms
 pub(crate) async fn held_platform_builds(
     cwd: &Path,
     homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
     purls: &[String],
-) -> Vec<Vec<GemBuild>> {
-    use socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform;
+) -> Vec<HeldBuilds> {
+    use socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms;
     use socket_patch_core::crawlers::RubyCrawler;
-    use socket_patch_core::utils::purl::purl_parts;
 
-    let mut held: Vec<Vec<GemBuild>> = vec![Vec::new(); purls.len()];
+    let mut held = vec![HeldBuilds::default(); purls.len()];
     if purls.is_empty() {
         return held;
     }
-    let names: Vec<String> = purls
+    let Some(platforms) = bundler_ruby_platforms(cwd).await else {
+        return held;
+    };
+    let indices: Vec<_> = purls
         .iter()
-        .map(|purl| {
-            purl_parts(purl)
-                .map(|(_, name, _)| name)
-                .unwrap_or_default()
+        .enumerate()
+        .filter_map(|(i, purl)| {
+            let (_, name, _) = socket_patch_core::utils::purl::purl_parts(purl)?;
+            let forced = platforms.forces_ruby(&name);
+            held[i].uncertain = platforms.uncertainty(&name);
+            (forced != Some(true)).then_some(i)
         })
         .collect();
-    let forced = gems_forced_to_ruby_platform(cwd, &names).await;
-    if forced.iter().all(|forced| *forced) {
+    if indices.is_empty() {
         return held;
     }
+    let selected: Vec<_> = indices.iter().map(|&i| purls[i].clone()).collect();
     let crawler = RubyCrawler::new();
-    let ruby_leaves: Vec<String> = purls
+    let ruby_leaves: Vec<String> = selected
         .iter()
         .map(|purl| GemBuild::ruby(purl).map(|b| b.leaf).unwrap_or_default())
         .collect();
     for home in homes {
-        let platform = crawler.find_platform_builds(&home.gems_dir, purls).await;
+        let platform = crawler
+            .find_platform_builds(&home.gems_dir, &selected)
+            .await;
         let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
-        let found = held.iter_mut().zip(platform).zip(ruby).zip(&forced);
-        for (((held, builds), ruby), _) in found.filter(|(_, forced)| !**forced) {
+        for ((&index, builds), ruby) in indices.iter().zip(platform).zip(ruby) {
+            let held = &mut held[index];
             let copies: Vec<PathBuf> = builds
                 .iter()
                 .map(|build| home.gems_dir.join(&build.leaf))
                 .chain(ruby)
                 .collect();
-            let loaded = loaded_copies(copies).await;
-            held.extend(
+            for dir in loaded_copies(copies).await {
+                let Some(leaf) = dir.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let alias =
+                    socket_patch_core::patch::gem_refresh::installed_linux_alias(&dir).await;
+                if let Some(archive) =
+                    GemBuild::of_leaf(&purls[index], alias.as_deref().unwrap_or(leaf))
+                {
+                    held.loaded.insert(dir, archive);
+                }
+            }
+            held.builds.extend(
                 builds
                     .into_iter()
-                    .filter(|build| loaded.contains(&home.gems_dir.join(&build.leaf))),
+                    .filter(|build| held.loaded.contains_key(&home.gems_dir.join(&build.leaf))),
             );
         }
     }
-    for builds in &mut held {
+    for HeldBuilds { builds, .. } in &mut held {
         builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
         builds.dedup();
     }
@@ -1259,13 +1398,21 @@ pub(crate) async fn loaded_copies(copies: Vec<PathBuf>) -> Vec<PathBuf> {
     socket_patch_core::crawlers::ruby_crawler::retain_loaded_gem_builds(copies).await
 }
 
+/// Keep the install-only builds separate from lock entries. Bundler's
+/// committed cache can only be rewritten for a build named in the lock.
+#[derive(Default)]
+struct ProjectBuilds {
+    by_purl: BTreeMap<String, Vec<GemBuild>>,
+    unnamed: BTreeSet<String>,
+    loaded: LoadedBuilds,
+    uncertain: BTreeSet<String>,
+}
+
 /// `(purl, leaf)` of every build in `named` (each gem's builds, by purl)
 /// whose gem `keep` admits, as [`installed_builds`] takes them.
-fn build_leaves(
-    named: &BTreeMap<String, Vec<GemBuild>>,
-    keep: impl Fn(&str) -> bool,
-) -> Vec<(String, String)> {
+fn build_leaves(named: &ProjectBuilds, keep: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     named
+        .by_purl
         .iter()
         .filter(|(purl, _)| keep(purl))
         .flat_map(|(purl, builds)| {
@@ -1315,7 +1462,7 @@ enum Scope {
 /// #2587).
 async fn stale_after_restore(
     common: &GlobalArgs,
-    named: &BTreeMap<String, Vec<GemBuild>>,
+    named: &ProjectBuilds,
     upstream: &BTreeMap<String, Build>,
     records: &BTreeMap<String, PatchRecord>,
     scope: Scope,
@@ -1329,7 +1476,7 @@ async fn stale_after_restore(
         .collect();
     let builds = build_leaves(named, |purl| judged.contains(purl));
     let mut out = Vec::new();
-    for copy in installed_builds(common, &builds).await {
+    for copy in installed_builds(common, &builds, &named.loaded).await {
         // With no upstream sha256 (the registry that would give it was
         // refused) nothing can be judged, so the copy is listed whether
         // or not its archive is still in the home's cache. With one,
@@ -1360,6 +1507,9 @@ async fn stale_after_restore(
     let app_cache =
         socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
     for (leaf, build) in upstream {
+        if named.unnamed.contains(leaf) {
+            continue;
+        }
         let Some(sha) = &build.sha256 else {
             continue;
         };
@@ -1612,13 +1762,14 @@ impl PinJudge<'_> {
     async fn probe(
         &mut self,
         builds: &[(String, String)],
+        loaded: &LoadedBuilds,
         by_archive: &BTreeSet<String>,
     ) -> (Vec<StaleGem>, Vec<(StaleGem, String)>) {
         use socket_patch_core::vendor::file_sha256_hex;
         use socket_patch_core::vex::verify::judge_installed_record;
 
         let (mut stale, mut unjudged) = (Vec::new(), Vec::new());
-        for copy in installed_builds(self.common, builds).await {
+        for copy in installed_builds(self.common, builds, loaded).await {
             // The same test as `stale_after_restore`'s: an archive it can
             // hash is its to judge the copy by, when it has the upstream
             // sha256 to hold that archive against.
@@ -1713,7 +1864,7 @@ pub(crate) async fn after_vendored_unwind(
     let lock = gem_upstream(&common.cwd, &BTreeMap::new(), true).await;
     let named = project_builds(common, &lock, unwound).await;
     let builds = build_leaves(&named, |_| true);
-    let copies = installed_builds(common, &builds).await;
+    let copies = installed_builds(common, &builds, &named.loaded).await;
     for copy in &copies {
         if copy.archive.is_file() || holds_patch(copy, records).await {
             installed.insert(copy.purl.clone());
@@ -1735,6 +1886,14 @@ pub(crate) async fn after_vendored_unwind(
     };
     refresh.upstream_installs =
         upstream_installs(unwound, &copies, &refresh.upstream_sha256, ledger).await;
+    refresh
+        .upstream_installs
+        .retain(|purl| !named.uncertain.contains(purl));
+    // An uncertain prebuild may be the only installed copy. It never
+    // enters the refresh pass, even with shared refresh enabled.
+    if !common.dry_run {
+        refresh.report.unchecked_prebuilds(&named.uncertain);
+    }
     refresh
 }
 
@@ -1826,11 +1985,14 @@ async fn project_builds(
     common: &GlobalArgs,
     upstream: &socket_patch_core::patch::redirect::upstream::GemUpstream,
     gems: &[String],
-) -> BTreeMap<String, Vec<GemBuild>> {
+) -> ProjectBuilds {
     use socket_patch_core::crawlers::types::CrawlerOptions;
     use socket_patch_core::crawlers::RubyCrawler;
 
-    let mut named = named_builds(upstream, gems);
+    let mut named = ProjectBuilds {
+        by_purl: named_builds(upstream, gems),
+        ..Default::default()
+    };
     let alone: Vec<String> = gems
         .iter()
         .zip(upstream.builds(gems))
@@ -1847,9 +2009,27 @@ async fn project_builds(
     };
     let homes = RubyCrawler::new().bundler_install_homes(&options).await;
     let held = held_platform_builds(&common.cwd, &homes, &alone).await;
-    for (purl, held) in alone.iter().zip(held) {
-        if let Some(builds) = named.get_mut(purl) {
-            builds.extend(held);
+    for (purl, mut held) in alone.iter().zip(held) {
+        if held.builds.is_empty() {
+            continue;
+        }
+        if held.uncertain.is_some() {
+            named.uncertain.insert(purl.clone());
+            continue;
+        }
+        if let Some(builds) = named.by_purl.get_mut(purl) {
+            // Discover copies by their installed names. Query upstream by
+            // their archives' names, including a GNU suffix RubyGems lost.
+            for archive in held.loaded.values() {
+                if archive.platform.is_some() && !held.builds.contains(archive) {
+                    held.builds.push(archive.clone());
+                }
+            }
+            named.loaded.insert(purl.clone(), held.loaded);
+            named
+                .unnamed
+                .extend(held.builds.iter().map(|build| build.leaf.clone()));
+            builds.extend(held.builds);
         }
     }
     named
@@ -1872,7 +2052,8 @@ async fn refresh_restored(
     // and cached as `<name>-<version>-<platform>`, and each build has its
     // own upstream archive.
     let mut shas: BTreeMap<String, Build> = BTreeMap::new();
-    let mut urls: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // Installed leaf to registry leaf and download URL.
+    let mut downloads = BTreeMap::new();
     // The builds whose upstream sha256 the registry is not asked for, each
     // with why: their installed copies are reported, not passed over.
     let mut unverified: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -1896,6 +2077,8 @@ async fn refresh_restored(
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
     let named = project_builds(common, &upstream, &gems).await;
+    // Vendored unwind reports its entire set in after_vendored_unwind.
+    let report_uncertain = scope == Scope::All && !policy.dry_run && !named.uncertain.is_empty();
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])
@@ -1903,6 +2086,7 @@ async fn refresh_restored(
     // archive. One crawl of the gem homes and one look at the cache dir
     // answer for every gem; a run with no platform build does neither.
     let platform_builds: Vec<(String, String)> = named
+        .by_purl
         .iter()
         .flat_map(|(purl, builds)| {
             builds
@@ -1911,7 +2095,7 @@ async fn refresh_restored(
                 .map(move |build| (purl.clone(), build.leaf.clone()))
         })
         .collect();
-    let mut held: BTreeSet<String> = installed_builds(common, &platform_builds)
+    let mut held: BTreeSet<String> = installed_builds(common, &platform_builds, &named.loaded)
         .await
         .into_iter()
         .map(|copy| copy.leaf)
@@ -1920,18 +2104,18 @@ async fn refresh_restored(
         let app_cache =
             socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
         for (_, leaf) in &platform_builds {
-            if app_cache.join(format!("{leaf}.gem")).is_file() {
+            if !named.unnamed.contains(leaf) && app_cache.join(format!("{leaf}.gem")).is_file() {
                 held.insert(leaf.clone());
             }
         }
     }
     for purl in &gems {
-        for build in named.get(purl).into_iter().flatten() {
+        for build in named.by_purl.get(purl).into_iter().flatten() {
             if build.platform.is_some() && !held.contains(&build.leaf) {
                 continue;
             }
-            match upstream.archive(purl, build).await {
-                Some(UpstreamArchive::Known { sha256, url }) => {
+            match upstream.archive_for_install(purl, build).await {
+                Some((leaf, UpstreamArchive::Known { sha256, url })) => {
                     // A vendored revert does not prove where the lock
                     // resolves the gem from: an entry vendored over hosted
                     // wiring before v5 reverts to its hosted pin, whose
@@ -1947,7 +2131,7 @@ async fn refresh_restored(
                         sha256: Some(sha256),
                     };
                     shas.insert(build.leaf.clone(), known);
-                    urls.insert(build.leaf.clone(), url);
+                    downloads.insert(build.leaf.clone(), (leaf, url));
                     if let Some(record) = records.get(purl) {
                         judged.insert(purl.clone(), record.clone());
                     }
@@ -1958,7 +2142,7 @@ async fn refresh_restored(
                 // (Only a gem the lock resolves from rubygems.org comes
                 // back unverified, so the vendored unwind's rule holds for
                 // it too.)
-                Some(UpstreamArchive::Unverified(why)) => {
+                Some((_, UpstreamArchive::Unverified(why))) => {
                     unverified.insert(build.leaf.clone(), (purl.clone(), why));
                 }
                 None => {
@@ -1974,7 +2158,12 @@ async fn refresh_restored(
             }
         }
     }
-    if shas.is_empty() && unverified.is_empty() && judged.is_empty() && pinned.is_empty() {
+    if !report_uncertain
+        && shas.is_empty()
+        && unverified.is_empty()
+        && judged.is_empty()
+        && pinned.is_empty()
+    {
         return RestoreRefresh::default();
     }
     // A hosted unwind's copies that no archive judges (none in the gem
@@ -1983,7 +2172,11 @@ async fn refresh_restored(
     let pinned_builds = build_leaves(&named, |purl| pinned.iter().any(|p| p == purl));
     let by_archive: BTreeSet<String> = shas.keys().chain(unverified.keys()).cloned().collect();
     let (pin_stale, no_record) = match &mut pin_judge {
-        Some(judge) => judge.probe(&pinned_builds, &by_archive).await,
+        Some(judge) => {
+            judge
+                .probe(&pinned_builds, &named.loaded, &by_archive)
+                .await
+        }
         None => Default::default(),
     };
     let pin_stale_any = !pin_stale.is_empty();
@@ -2011,18 +2204,42 @@ async fn refresh_restored(
         .iter()
         .filter_map(|(leaf, build)| Some((leaf.clone(), build.sha256.clone()?)))
         .collect();
-    if stale.is_empty() && unchecked.is_empty() && no_record.is_empty() {
+    let mut cache_checks = BTreeMap::new();
+    for leaf in &named.unnamed {
+        if let (Some(build), Some((listed, _))) = (shas.get(leaf), downloads.get(leaf)) {
+            cache_checks.insert(leaf.as_str(), build);
+            cache_checks.insert(listed.as_str(), build);
+        }
+    }
+    // Bundler can cache an inferred build under its installed name.
+    for (dir, archive) in named.loaded.values().flatten() {
+        if let (Some(leaf), Some(build)) = (
+            dir.file_name().and_then(|s| s.to_str()),
+            shas.get(&archive.leaf),
+        ) {
+            if leaf != archive.leaf {
+                cache_checks.entry(leaf).or_insert(build);
+            }
+        }
+    }
+    if !report_uncertain
+        && cache_checks.is_empty()
+        && stale.is_empty()
+        && unchecked.is_empty()
+        && no_record.is_empty()
+    {
         return RestoreRefresh {
             upstream_sha256,
             ..RestoreRefresh::default()
         };
     }
     let wanted = |gem: &StaleGem| {
+        let (leaf, url) = downloads.get(&gem.leaf)?;
         Some(Wanted {
-            leaf: gem.leaf.clone(),
+            leaf: leaf.clone(),
             kind: direction.wanted(),
             sha256: BTreeSet::from([shas.get(&gem.leaf)?.sha256.clone()?]),
-            urls: urls.get(&gem.leaf)?.iter().cloned().collect(),
+            urls: url.iter().cloned().collect(),
             on_disk: Vec::new(),
         })
     };
@@ -2038,7 +2255,12 @@ async fn refresh_restored(
         let mut still = stale_after_restore(common, &named, &shas, &judged, scope).await;
         // (A copy no record judged is not one the pass could change.)
         if let Some(judge) = pin_judge.as_mut().filter(|_| pin_stale_any) {
-            still.extend(judge.probe(&pinned_builds, &by_archive).await.0);
+            still.extend(
+                judge
+                    .probe(&pinned_builds, &named.loaded, &by_archive)
+                    .await
+                    .0,
+            );
         }
         still
     } else {
@@ -2047,16 +2269,6 @@ async fn refresh_restored(
     let mut installed: Vec<StaleGem> = still
         .into_iter()
         .filter(|gem| gem.installed.is_some())
-        .collect();
-    let refreshed_installs = pass
-        .refreshed
-        .iter()
-        .filter(|(purl, target)| {
-            matches!(target, Target::Installed(_))
-                && !installed.iter().any(|gem| &gem.purl == purl)
-                && !no_record.iter().any(|(gem, _)| &gem.purl == purl)
-        })
-        .map(|(purl, _)| purl.clone())
         .collect();
     for gem in unchecked {
         if let (Some((dir, _)), Some((_, why))) = (&gem.installed, unverified.get(&gem.leaf)) {
@@ -2071,11 +2283,16 @@ async fn refresh_restored(
             installed.push(gem);
         }
     }
+    let mut report = report(direction, &installed, &pass, &policy);
+    report.unlisted_cache(common, cache_checks).await;
+    if report_uncertain {
+        report.unchecked_prebuilds(&named.uncertain);
+    }
     RestoreRefresh {
-        refreshed_installs,
+        refreshed_installs: pass.fully_refreshed_installs(&installed, &named.uncertain),
         upstream_sha256,
         upstream_installs: BTreeSet::new(),
-        report: report(direction, &installed, &pass, &policy),
+        report,
         replaced_archives: if policy.dry_run {
             Vec::new()
         } else {
@@ -2087,6 +2304,218 @@ async fn refresh_restored(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_one_build_does_not_clear_reinstall_advice_for_unchecked_prebuilds() {
+        let purl = "pkg:gem/rack@1.0.0".to_string();
+        let pass = Attempt {
+            refreshed: vec![(purl.clone(), Target::Installed("gems/rack-1.0.0".into()))],
+            ..Default::default()
+        };
+        let prebuild = StaleGem {
+            purl: purl.clone(),
+            leaf: "rack-1.0.0-java".into(),
+            installed: Some(("gems/rack-1.0.0-java".into(), true)),
+            cache_archive: None,
+            in_place: false,
+        };
+        assert!(pass
+            .fully_refreshed_installs(&[], &BTreeSet::new())
+            .contains(&purl));
+        assert!(pass
+            .fully_refreshed_installs(&[prebuild], &BTreeSet::new())
+            .is_empty());
+        assert!(pass
+            .fully_refreshed_installs(&[], &BTreeSet::from([purl]))
+            .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rollback_limits_inferred_prebuilds_to_active_copies_in_each_home() {
+        use socket_patch_core::patch::redirect::upstream::gem_upstream;
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+            ("BUNDLE_FORCE_RUBY_PLATFORM", None),
+            ("BUNDLE_GEMFILE", None),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_PATH", None),
+            ("BUNDLE_CACHE_PATH", None),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.to_path_buf(),
+            offline: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        let leaf = "rack-1.0.0-x86_64-linux";
+        std::fs::write(
+            root.join("Gemfile"),
+            "source 'https://rubygems.org'\ngem 'rack'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Gemfile.lock"), "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n").unwrap();
+        let active = root.join("vendor/bundle/ruby/3.3.0");
+        let other = root.join("vendor/bundle/ruby/3.4.0");
+        let install = |home: &Path, name: &str, registered: bool| {
+            let dir = home.join("gems").join(name);
+            for path in [
+                dir.join("lib"),
+                home.join("cache"),
+                home.join("specifications"),
+            ] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            std::fs::write(dir.join("lib/rack.rb"), b"patched").unwrap();
+            std::fs::write(home.join(format!("cache/{name}.gem")), b"patched").unwrap();
+            if registered {
+                std::fs::write(
+                    home.join(format!("specifications/{name}.gemspec")),
+                    b"Gem::Specification.new {}",
+                )
+                .unwrap();
+            }
+        };
+        install(&active, leaf, true);
+        install(&other, "rack-1.0.0", true);
+        install(&other, leaf, false);
+        let archive = root.join(format!("vendor/cache/{leaf}.gem"));
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"project archive").unwrap();
+        let lock = gem_upstream(root, &BTreeMap::new(), true).await;
+        let mut named = project_builds(&common, &lock, &[purl.to_string()]).await;
+        assert!(named.unnamed.contains(leaf));
+        let builds = BTreeMap::from([(
+            leaf.to_string(),
+            Build {
+                purl: purl.to_string(),
+                sha256: Some("0".repeat(64)),
+            },
+        )]);
+        let stale =
+            stale_after_restore(&common, &named, &builds, &BTreeMap::new(), Scope::All).await;
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            stale[0].installed.as_ref().unwrap().0,
+            active.join("gems").join(leaf)
+        );
+        assert!(stale[0].cache_archive.is_none());
+        // The same archive is eligible if the lock names the build.
+        named.unnamed.clear();
+        let stale =
+            stale_after_restore(&common, &named, &builds, &BTreeMap::new(), Scope::All).await;
+        assert!(stale
+            .iter()
+            .any(|gem| gem.cache_archive.as_ref() == Some(&archive)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unlisted_cache_warnings_identify_the_unwound_gem_for_each_spelling() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+            ("BUNDLE_CACHE_PATH", None),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let common = GlobalArgs {
+            cwd: tmp.path().to_path_buf(),
+            offline: true,
+            json: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        let cache = common.cwd.join("vendor/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let build = Build {
+            purl: purl.to_string(),
+            sha256: Some("0".repeat(64)),
+        };
+        let mut checks = BTreeMap::new();
+        for leaf in ["rack-1.0.0-x86_64-linux", "rack-1.0.0-x86_64-linux-gnu"] {
+            std::fs::write(cache.join(format!("{leaf}.gem")), b"patched").unwrap();
+            checks.insert(leaf, &build);
+        }
+        for json in [false, true] {
+            let mut report = Report::default();
+            report.unlisted_cache(&common, checks.clone()).await;
+            assert!(
+                report.summary.is_none(),
+                "a cache alone is not a stale install"
+            );
+            let warnings = report.into_unwind_warnings(json);
+            assert_eq!(warnings.len(), 2);
+            for (code, detail) in warnings {
+                assert_eq!(code, "upstream_gem_stale_cache");
+                assert!(detail.starts_with(&format!("{purl}: ")), "{detail}");
+            }
+        }
+
+        // A genuine install warning still gets its own human summary.
+        let mut report = Report::default();
+        report.unchecked_prebuilds(&BTreeSet::from([purl.to_string()]));
+        report.unlisted_cache(&common, checks).await;
+        let warnings = report.into_unwind_warnings(false);
+        assert_eq!(warnings.len(), 3);
+        let installs: Vec<_> = warnings
+            .iter()
+            .filter(|(code, _)| *code == "upstream_gem_stale_install")
+            .collect();
+        assert_eq!(installs.len(), 1);
+        assert!(!installs[0].1.contains("bundle cache"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn vendored_unwind_reports_an_uncertain_prebuild_even_without_a_ruby_install() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+            ("BUNDLE_FORCE_RUBY_PLATFORM", None),
+            ("BUNDLE_GEMFILE", None),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_PATH", None),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.to_path_buf(),
+            offline: true,
+            gem_refresh_shared: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        std::fs::write(root.join("Gemfile"), "gem 'rack', **opts").unwrap();
+        std::fs::write(
+            root.join("Gemfile.lock"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n",
+        )
+        .unwrap();
+        let home = root.join("vendor/bundle/ruby/3.3.0");
+        let leaf = "rack-1.0.0-x86_64-linux";
+        let lib = home.join("gems").join(leaf).join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("rack.rb"), b"patched").unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        std::fs::write(home.join(format!("specifications/{leaf}.gemspec")), b"").unwrap();
+        let result =
+            after_vendored_unwind(&common, &[purl.into()], &BTreeMap::new(), &BTreeMap::new())
+                .await;
+        assert!(result.refreshed_installs.is_empty());
+        assert!(result.upstream_installs.is_empty());
+        let [(code, detail)] = result.report.warnings.as_slice() else {
+            panic!("{:?}", result.report);
+        };
+        assert_eq!(*code, "upstream_gem_stale_install");
+        assert!(
+            detail.contains(purl) && detail.contains("prebuild"),
+            "{detail}"
+        );
+        assert!(!detail.contains("remove"), "{detail}");
+        assert!(result.report.summary.unwrap().paragraph().contains("rack"));
+        assert_eq!(std::fs::read(lib.join("rack.rb")).unwrap(), b"patched");
+    }
 
     /// #2214: what proves an installed gem never got its patch. Each record
     /// file is at its `beforeHash`, or the patch adds it and it is absent.
@@ -2700,7 +3129,7 @@ mod tests {
                     .then(|| "rack-1.0.0".to_string())
                     .into_iter()
                     .collect();
-                let (stale, unjudged) = judge.probe(&builds, &by_archive).await;
+                let (stale, unjudged) = judge.probe(&builds, &BTreeMap::new(), &by_archive).await;
                 assert!(api.get().is_none(), "an offline probe builds no client");
                 (stale.len(), unjudged)
             }
