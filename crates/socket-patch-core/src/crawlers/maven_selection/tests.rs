@@ -761,6 +761,58 @@ fn what_a_profile_may_change_is_undetermined() {
 }
 
 #[test]
+fn only_the_main_jar_supplies_the_selected_version() {
+    let f = Fixture::new();
+    f.app(&deps(&[
+        x(A, "1"),
+        dep(G, A, Some("2"), "<classifier>sources</classifier>"),
+        dep(G, A, Some("3"), "<type>pom</type>"),
+        dep(G, "other", Some("1"), "<type>test-jar</type>"),
+    ]))
+    .cache(A, "1", &[])
+    .cache(A, "2", &[])
+    .cache(A, "3", &[])
+    .cache("other", "1", &[]);
+    let selection = f.select();
+    assert_eq!(selection.verdict("pom.xml", G, A, "1"), Verdict::Selected);
+    assert_eq!(
+        selection.standing(G, A, "2"),
+        Standing::NotSelected(vec!["1".into()])
+    );
+    assert_eq!(
+        selection.verdict("pom.xml", G, "other", "1"),
+        Verdict::Absent
+    );
+    assert_eq!(
+        selection.verdict("pom.xml", "org.y", A, "1"),
+        Verdict::Absent
+    );
+}
+
+#[test]
+fn changing_either_the_project_or_the_repository_replaces_the_kept_answer() {
+    let first = Fixture::new();
+    first
+        .app(&deps(&[x("lib", "1")]))
+        .cache("lib", "1", &[x(A, "1")])
+        .cache(A, "1", &[])
+        .cache(A, "2", &[]);
+    let second = Fixture::new();
+    second
+        .app(&deps(&[x(A, "2")]))
+        .cache("lib", "1", &[x(A, "2")])
+        .cache(A, "2", &[]);
+    let mut last = None;
+    let mut check = |project: &Path, repo: &Path| {
+        Kept::or_read(&mut last, project, repo).verdict("pom.xml", G, A, "1")
+    };
+    assert_eq!(check(&first.cwd, &first.repo), Verdict::Selected);
+    assert_eq!(check(&second.cwd, &first.repo), other("2"));
+    assert_eq!(check(&first.cwd, &first.repo), Verdict::Selected);
+    assert_eq!(check(&first.cwd, &second.repo), other("2"));
+}
+
+#[test]
 fn duplicate_pom_paths_keep_the_first_answer_in_all_queries() {
     let module = |pom: &str, unknown| Module {
         pom: pom.to_string(),
