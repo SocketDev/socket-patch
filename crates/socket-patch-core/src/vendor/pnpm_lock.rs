@@ -1389,8 +1389,8 @@ pub(super) async fn revert_pnpm_dialect(
     // The dependency lines pnpm saved go back to the specifier the lock
     // held before vendoring, the root's in the document the override left.
     if let Some((doc, _)) = pkg_state.as_mut() {
-        for (map, dep, specifier) in root_saved.iter().flat_map(|(_, lines)| lines) {
-            set_dependency(doc, map, dep, specifier);
+        for line in root_saved.iter().flat_map(|(_, lines)| lines) {
+            set_dependency(doc, line.map, &line.dep, &line.specifier);
             pkg_dirty = true;
         }
     }
@@ -1406,8 +1406,8 @@ pub(super) async fn revert_pnpm_dialect(
     };
     let mut member_out: Vec<(String, Vec<u8>)> = Vec::new();
     for (mut manifest, lines) in member_saved {
-        for (map, dep, specifier) in &lines {
-            manifest.set(map, dep, specifier);
+        for line in &lines {
+            manifest.set(line.map, &line.dep, &line.specifier);
         }
         let rel = manifest.rel();
         match splice_manifest(&rel, &manifest.bytes, &manifest.doc) {
@@ -4536,12 +4536,16 @@ struct ImporterManifest {
 }
 
 /// One dependency line of an [`ImporterManifest`] that installs from a
-/// vendored npm tarball of this project.
+/// vendored npm tarball.
 struct SavedLine {
     map: &'static str,
     dep: String,
     value: String,
     artifact: VendorPathParts,
+    /// The path is machine-absolute, as pnpm 8 and 9.0.0 to 9.0.4 save it,
+    /// not anchored at this project's root from the importer's directory.
+    /// Only its uuid then says whose store it names.
+    absolute: bool,
 }
 
 impl ImporterManifest {
@@ -4587,10 +4591,10 @@ impl ImporterManifest {
                 .is_some()
     }
 
-    /// The dependency lines that install from a vendored npm tarball of
-    /// this project, in file order.
-    fn saved_lines(&self, dialect: PnpmDialect) -> Vec<SavedLine> {
-        saved_lines(&self.doc, &self.importer, dialect)
+    /// The dependency lines that install from a vendored npm tarball, in
+    /// file order.
+    fn saved_lines(&self) -> Vec<SavedLine> {
+        saved_lines(&self.doc, &self.importer)
     }
 
     /// Set the value of `dep` under `map`; both exist (they were read from
@@ -4602,7 +4606,7 @@ impl ImporterManifest {
 
 /// [`ImporterManifest::saved_lines`] over the parsed manifest `doc` of
 /// `importer`.
-fn saved_lines(doc: &Value, importer: &str, dialect: PnpmDialect) -> Vec<SavedLine> {
+fn saved_lines(doc: &Value, importer: &str) -> Vec<SavedLine> {
     let base = match importer {
         "." => "",
         dir => dir,
@@ -4616,12 +4620,11 @@ fn saved_lines(doc: &Value, importer: &str, dialect: PnpmDialect) -> Vec<SavedLi
             let Some(value) = value.as_str() else {
                 continue;
             };
-            // The lock's own ownership parse: root-anchored from the
-            // importer's directory, or for pnpm <= 8 the machine-absolute
-            // spelling that pnpm saves.
-            let artifact = match dialect {
-                PnpmDialect::V9 => parse_vendor_path_from(base, value),
-                PnpmDialect::Legacy => parse_vendor_path_or_machine_absolute(value),
+            // Root-anchored from the importer's directory, as the lock's
+            // importer `specifier:` is; else the machine-absolute spelling.
+            let (artifact, absolute) = match parse_vendor_path_from(base, value) {
+                Some(parts) => (Some(parts), false),
+                None => (parse_vendor_path_or_machine_absolute(value), true),
             };
             if let Some(artifact) = artifact.filter(|parts| parts.eco == "npm") {
                 found.push(SavedLine {
@@ -4629,6 +4632,7 @@ fn saved_lines(doc: &Value, importer: &str, dialect: PnpmDialect) -> Vec<SavedLi
                     dep: dep.clone(),
                     value: value.to_string(),
                     artifact,
+                    absolute,
                 });
             }
         }
@@ -4667,13 +4671,20 @@ fn importers_of(lines: Option<&[String]>, dialect: PnpmDialect, name: &str) -> V
     importers
 }
 
+/// A saved line to put back: `dep` under `map` gets the `specifier` the
+/// lock held for it before vendoring.
+struct LineRestore {
+    map: &'static str,
+    dep: String,
+    specifier: String,
+}
+
 /// What a revert of `entry` does about the dependency lines that install
 /// from its tarball ([`ImporterManifest`]).
 #[derive(Default)]
 struct SavedLineRestores {
-    /// Each manifest with a line to put back, and for each line its map,
-    /// its key and the specifier the lock held before vendoring.
-    restores: Vec<(ImporterManifest, Vec<(&'static str, String, String)>)>,
+    /// Each manifest with a line to put back.
+    restores: Vec<(ImporterManifest, Vec<LineRestore>)>,
     /// The lines with nothing to put back, as a refusal names them.
     stranded: Vec<String>,
 }
@@ -4693,8 +4704,10 @@ impl SavedLineRestores {
             let Some(manifest) = ImporterManifest::read(project_root, importer).await else {
                 continue;
             };
+            // The entry's uuid binds a line to its tarball in either
+            // spelling.
             let lines: Vec<SavedLine> = manifest
-                .saved_lines(dialect)
+                .saved_lines()
                 .into_iter()
                 .filter(|line| line.artifact.uuid.eq_ignore_ascii_case(&entry.uuid))
                 .collect();
@@ -4707,19 +4720,22 @@ impl SavedLineRestores {
             for line in lines {
                 let recorded = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
                 match recorded.filter(|_| !linked) {
-                    Some(specifier) => restores.push((line.map, line.dep, specifier)),
-                    None => plan.stranded.push(format!(
-                        "{rel} installs {} from the vendored tarball (`{}`: `{}`, a path                          `pnpm update` saves there), and {}",
-                        line.dep,
-                        line.map,
-                        line.value,
-                        match linked {
-                            true => "the file is reached through a symlink, which is not \
-                                     written through",
-                            false => "the vendor ledger records no specifier to put back \
-                                      for it",
-                        }
-                    )),
+                    Some(specifier) => restores.push(LineRestore {
+                        map: line.map,
+                        dep: line.dep,
+                        specifier,
+                    }),
+                    None => {
+                        let why = match linked {
+                            true => "the file is reached through a symlink, which is not written through",
+                            false => "the vendor ledger records no specifier to put back for it",
+                        };
+                        plan.stranded.push(format!(
+                            "{rel} installs {} from the vendored tarball (`{}`: `{}`, a path \
+                             `pnpm update` saves there), and {why}",
+                            line.dep, line.map, line.value
+                        ));
+                    }
                 }
             }
             if !restores.is_empty() {
@@ -4774,9 +4790,11 @@ pub(super) struct ManifestWrite {
 /// Move the dependency lines of the parsed manifest `doc` of `importer`
 /// that install from a vendored tarball of this release (`leaf`) under
 /// another patch's uuid onto `uuid`, the patch being wired: the same move
-/// the lock's importer `specifier:` they mirror gets. The spelling pnpm
-/// saved (relative to the importer, or absolute) is kept; only the uuid
-/// level changes. Returns whether a line moved.
+/// the lock's importer `specifier:` they mirror gets, by the same
+/// ownership rule (a machine-absolute path is this project's only under a
+/// legacy lock, see [`parse_vendor_path_or_machine_absolute`]). The
+/// spelling pnpm saved is kept; only the uuid level changes. Returns
+/// whether a line moved.
 fn move_saved_lines(
     doc: &mut Value,
     importer: &str,
@@ -4785,9 +4803,12 @@ fn move_saved_lines(
     uuid: &str,
 ) -> bool {
     let mut moved = false;
-    for line in saved_lines(doc, importer, dialect) {
+    for line in saved_lines(doc, importer) {
         let stale = &line.artifact.uuid;
-        if line.artifact.leaf != leaf || stale.eq_ignore_ascii_case(uuid) {
+        if line.artifact.leaf != leaf
+            || stale.eq_ignore_ascii_case(uuid)
+            || (line.absolute && dialect == PnpmDialect::V9)
+        {
             continue;
         }
         // The uuid level is the last occurrence: the leaf below it is the
@@ -13250,37 +13271,35 @@ snapshots:
         entry.unwrap()
     }
 
-    /// The root's dependency line names the tarball after `pnpm update`.
-    /// The revert puts back the specifier the lock held before vendoring,
-    /// in the dry run's promise and in the wet run, and the project is
-    /// byte for byte the one before vendoring.
+    /// The root's dependency line names the tarball after `pnpm update`,
+    /// relative to the project or (pnpm 9.0.0 to 9.0.4) by its absolute
+    /// path. The revert puts back the specifier the lock held before
+    /// vendoring, in the dry run's promise and in the wet run, and the
+    /// project is byte for byte the one before vendoring.
     #[tokio::test]
     async fn revert_restores_the_dependency_line_pnpm_update_saved() {
-        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
-        let entry = vendored(&fx).await;
-        save_tarball_path(
-            &fx,
-            PACKAGE_JSON,
-            "1.3.0",
-            &format!("file:{}", fx.rel_tgz()),
-        )
-        .await;
-        let saved = fx.read(PACKAGE_JSON).await;
+        for root in ["", "/home/ci/checkout/"] {
+            let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+            let entry = vendored(&fx).await;
+            let spec = format!("file:{root}{}", fx.rel_tgz());
+            save_tarball_path(&fx, PACKAGE_JSON, "1.3.0", &spec).await;
+            let saved = fx.read(PACKAGE_JSON).await;
 
-        let dry = revert_pnpm(&entry, fx.root(), true).await;
-        assert!(dry.success, "{:?}", dry.error);
-        assert_eq!(
-            fx.read(PACKAGE_JSON).await,
-            saved,
-            "a dry run writes nothing"
-        );
+            let dry = revert_pnpm(&entry, fx.root(), true).await;
+            assert!(dry.success, "{spec}: {:?}", dry.error);
+            assert_eq!(
+                fx.read(PACKAGE_JSON).await,
+                saved,
+                "a dry run writes nothing"
+            );
 
-        let outcome = revert_pnpm(&entry, fx.root(), false).await;
-        assert!(outcome.success, "{:?}", outcome.error);
-        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
-        assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
-        assert_eq!(fx.read(PNPM_LOCK).await, P1_BEFORE_LOCK);
-        assert!(!fx.root().join(".socket/vendor").exists());
+            let outcome = revert_pnpm(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{spec}: {:?}", outcome.error);
+            assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG, "{spec}");
+            assert_eq!(fx.read(PNPM_LOCK).await, P1_BEFORE_LOCK, "{spec}");
+            assert!(!fx.root().join(".socket/vendor").exists());
+        }
     }
 
     /// A workspace member's line is spelled relative to the member. It goes
@@ -13340,7 +13359,8 @@ snapshots:
             assert!(
                 refusal.detail.contains("package.json installs left-pad")
                     && refusal.detail.contains("devDependencies")
-                    && refusal.detail.contains("nothing was reverted"),
+                    && refusal.detail.contains("nothing was reverted")
+                    && !refusal.detail.contains("  "),
                 "{}",
                 refusal.detail
             );
@@ -13416,20 +13436,25 @@ snapshots:
         }
     }
 
-    /// A line that names a tarball of another release of the package, or
-    /// another project's vendor store, is not this entry's: neither the
-    /// vendor run nor the revert touches it.
+    /// A line that names a tarball of another release of the package,
+    /// another project's vendor store, or (under a 9.0 lock, whose
+    /// ownership rule takes no absolute path) an absolute path under
+    /// another patch's uuid is not this entry's: neither the vendor run
+    /// nor the revert touches it.
     #[tokio::test]
     async fn a_dependency_line_of_another_tarball_is_left_alone() {
         let fx = p7_fixture().await;
         let other_release =
             format!("file:../../.socket/vendor/npm/{NEWER_UUID}/left-pad-1.2.0.tgz");
         let other_store = format!("file:../../../{}", fx.rel_tgz());
+        let other_patch =
+            format!("file:/home/ci/other/.socket/vendor/npm/{NEWER_UUID}/left-pad-1.3.0.tgz");
         let member = P7_MEMBER_PKG.replace(
             "\"left-pad\": \"^1.3.0\"",
             &format!(
                 "\"left-pad\": \"^1.3.0\",\n    \"left-pad-old\": \"{other_release}\",\n    \
-                 \"left-pad-elsewhere\": \"{other_store}\""
+                 \"left-pad-elsewhere\": \"{other_store}\",\n    \
+                 \"left-pad-absolute\": \"{other_patch}\""
             ),
         );
         tokio::fs::write(fx.root().join(P7_MEMBER), &member)
