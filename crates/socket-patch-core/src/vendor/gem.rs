@@ -9319,6 +9319,220 @@ mod tests {
         }
     }
 
+    /// #2782: `rubocop -a` wraps the over-long line of a managed block
+    /// onto the next one. The declaration still wires the gem to this
+    /// patch's copy at the vendored version, so the block goes whole, in
+    /// either line ending.
+    #[tokio::test]
+    async fn revert_wrapped_managed_block_removes_the_block() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let managed_line = format!("{rack_line}, require: false");
+        let cases = [
+            (
+                "rubocop -a: requoted, the last option wrapped",
+                format!(
+                    "{},\n                        require: false",
+                    rack_line.replace('"', "'")
+                ),
+            ),
+            (
+                "wrapped, an option added",
+                format!("{rack_line},\n  require: false, group: :web"),
+            ),
+            (
+                "one option per line",
+                format!("{rack_line},\n  require: false,\n  group: :web"),
+            ),
+            (
+                "wrapped, a comment after the last line",
+                format!("{rack_line},\n  require: false # managed, keep"),
+            ),
+            (
+                "wrapped and indented",
+                format!("  {rack_line},\n\trequire: false"),
+            ),
+        ];
+        for nl in ["\n", "\r\n"] {
+            let gemfile = GEMFILE_TRANSITIVE.replace('\n', nl);
+            for (what, edited_lines) in &cases {
+                let edited_lines = edited_lines.replace('\n', nl);
+                let (outcome, left, lock) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_TRANSITIVE, |wired| {
+                        assert!(wired.contains(&managed_line), "{wired}");
+                        wired.replace(&managed_line, &edited_lines)
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: {:?}",
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(left, gemfile, "{what}");
+                assert_eq!(lock, LOCK_TRANSITIVE, "{what}");
+            }
+        }
+    }
+
+    /// #2782: a rewritten declaration the user (or a formatter) wrapped is
+    /// restored as the one line it was, around the edit, in either line
+    /// ending.
+    #[tokio::test]
+    async fn revert_wrapped_wired_gemfile_line_restores_one_line() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let cases = [
+            (
+                "an option added on the next line",
+                format!("{rack_line},\n         require: false"),
+                "gem \"rack\", \"~> 3.1\", require: false".to_string(),
+            ),
+            (
+                "requoted, one option per line, a comment",
+                format!(
+                    "{},\n  require: false,\n  group: :web # lazy",
+                    rack_line.replace('"', "'")
+                ),
+                "gem 'rack', '~> 3.1', require: false, group: :web # lazy".to_string(),
+            ),
+            (
+                "moved into a group block and wrapped",
+                format!("group :test do\n  {rack_line},\n      require: false\nend"),
+                "group :test do\n  gem \"rack\", \"~> 3.1\", require: false\nend".to_string(),
+            ),
+        ];
+        for nl in ["\n", "\r\n"] {
+            let gemfile = GEMFILE_DIRECT.replace('\n', nl);
+            for (what, edited_lines, restored_lines) in &cases {
+                let edited_lines = edited_lines.replace('\n', nl);
+                let (outcome, left, lock) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_DIRECT, |wired| {
+                        assert!(wired.contains(&rack_line), "{wired}");
+                        wired.replace(&rack_line, &edited_lines)
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: {:?}",
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(
+                    left,
+                    gemfile.replace(
+                        "gem \"rack\", \"~> 3.1\"",
+                        &restored_lines.replace('\n', nl)
+                    ),
+                    "{what}"
+                );
+                assert_eq!(lock, LOCK_DIRECT, "{what}");
+            }
+        }
+    }
+
+    /// #2782: a wrapped declaration the unwind cannot read as the one
+    /// statement vendor wrote stays drift, and neither file is written: a
+    /// comment or a blank line inside the statement, a statement modifier
+    /// on its last line, a bracket left open across lines, or a line
+    /// between the statement and the closing fence.
+    #[tokio::test]
+    async fn revert_wrapped_but_unreadable_gemfile_writes_neither_file() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let managed_line = format!("{rack_line}, require: false");
+        let cases = [
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line}, # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false if ENV[\"RACK\"]"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line}, platforms: [\n  :mri]"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false\ngem \"base64\""),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false,"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line}, # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line},\n  require: false if ENV[\"RACK\"]"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line},\n  \">= 3\""),
+            ),
+        ];
+        for (gemfile, lock, wired_line, edited_lines) in cases {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, lock).await;
+            let (result, entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            let edited = wired.replace(wired_line.as_str(), &edited_lines);
+            assert_ne!(edited, wired, "{edited_lines}");
+            tokio::fs::write(root.join(GEMFILE), &edited).await.unwrap();
+            let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{edited_lines}: {:?}", outcome.error);
+            assert!(
+                outcome.drift_skipped(),
+                "{edited_lines}: {:?}",
+                outcome.warnings
+            );
+            assert!(outcome.kept_artifact, "{edited_lines}");
+            assert_eq!(
+                read_pair(&root).await,
+                (edited, wired_lock),
+                "{edited_lines}"
+            );
+            assert!(root.join(copy_rel()).exists(), "{edited_lines}");
+        }
+    }
+
     /// What `bundle remove rack` and a move to rack 3.2.7 leave of the
     /// [`GEMFILE_DIRECT`] / [`LOCK_DIRECT`] pair: `(what, Gemfile, lock)`.
     fn dropped_gem_pairs() -> [(&'static str, &'static str, &'static str); 2] {
