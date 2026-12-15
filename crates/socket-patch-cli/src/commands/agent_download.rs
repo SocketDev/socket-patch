@@ -851,6 +851,9 @@ pub(crate) struct ReplacedRollback {
     pub(crate) partial: std::collections::HashSet<String>,
     /// Purl -> how many files were restored, over every installed copy.
     pub(crate) restored: HashMap<String, usize>,
+    /// On a dry run, the purls a wet run would roll back: each has a copy
+    /// the recorded patch is on, and none was refused. Sorted.
+    pub(crate) pending: Vec<String>,
     /// The rollback engine's run warnings `(code, detail)`.
     pub(crate) warnings: Vec<(String, String)>,
 }
@@ -1120,7 +1123,6 @@ pub(crate) async fn roll_back_replaced_patches(
     replaced: &[(&str, &HashMap<String, PatchFileInfo>)],
     api_client: &ApiClient,
 ) -> ReplacedRollback {
-    let mut rollback = ReplacedRollback::default();
     let mut records = PatchManifest::new();
     for (purl, new_files) in replaced {
         let Some(old) = manifest.patches.get(*purl) else {
@@ -1133,6 +1135,26 @@ pub(crate) async fn roll_back_replaced_patches(
             records.patches.insert((*purl).to_string(), old.clone());
         }
     }
+    let api_client = crate::args::RunApiClient::new_with(Some(api_client.clone()));
+    roll_back_records(common, socket_dir, manifest, records, api_client).await
+}
+
+/// The two passes of [`roll_back_replaced_patches`] over `records` (taken
+/// from `manifest`), for any caller about to take those records out of
+/// the manifest while a copy may still hold their patch: the purls in
+/// `refused` keep their record.
+///
+/// With `common.dry_run` only the verifying pass runs: nothing is
+/// restored, and `pending` lists the purls a wet run would roll back.
+/// `api_client` is built only if a missing original has to be downloaded.
+pub(crate) async fn roll_back_records(
+    common: &GlobalArgs,
+    socket_dir: &Path,
+    manifest: &PatchManifest,
+    mut records: PatchManifest,
+    api_client: crate::args::RunApiClient,
+) -> ReplacedRollback {
+    let mut rollback = ReplacedRollback::default();
     if records.patches.is_empty() {
         return rollback;
     }
@@ -1161,7 +1183,7 @@ pub(crate) async fn roll_back_replaced_patches(
         } else {
             Vec::new()
         },
-        api_client: crate::args::RunApiClient::new_with(Some(api_client.clone())),
+        api_client,
     };
 
     let verify = GlobalArgs {
@@ -1199,6 +1221,11 @@ pub(crate) async fn roll_back_replaced_patches(
         .patches
         .retain(|purl, _| verified.patched.contains(purl) && !rollback.refused.contains_key(purl));
     if records.patches.is_empty() {
+        return rollback;
+    }
+    if common.dry_run {
+        rollback.pending = records.patches.into_keys().collect();
+        rollback.pending.sort();
         return rollback;
     }
     let wet = GlobalArgs {
