@@ -1,5 +1,5 @@
 //! Real-pnpm capstone e2e for `socket-patch vendor` — the committability
-//! proof for the pnpm (lockfileVersion 9.0) flavor.
+//! proof for the pnpm (lockfileVersions 9.0 and 13.0) flavor.
 //!
 //! Drives the REAL `corepack pnpm@10` (and pnpm@9 / pnpm@11 when fetchable —
 //! all three emit byte-identical single-document 9.0 locks, spike P1/P2 +
@@ -48,8 +48,8 @@
 //! as the documented limitation).
 //!
 //! `pnpm_pinned_matrix_vendored_lifecycle_and_manifestless_vex` is the
-//! required pnpm-compatibility.yml leg (one exact pnpm per job, pnpm 1-12):
-//! the 9.0 capstone (both drivers) on pnpm >= 9, the legacy lifecycle on
+//! required pnpm-compatibility.yml leg (one exact pnpm per job, pnpm 1-13):
+//! the modern capstone (both drivers) on pnpm >= 9, the legacy lifecycle on
 //! 7 / 8, and the byte-untouched refusal on 1-6. Measured spelling quirks
 //! it pins: pnpm 7.0-7.17 keep a `file:` override specifier relative and
 //! 9.0.0-9.0.4 absolutize it, so `--frozen-lockfile` refuses the wiring on
@@ -444,8 +444,9 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
     let pkg_before = std::fs::read(&pkg_path).expect("package.json");
     let lock_before_str = String::from_utf8(lock_before.clone()).unwrap();
     assert!(
-        lock_before_str.contains("lockfileVersion: '9.0'"),
-        "fixture must be a lockfileVersion 9.0 lock:\n{lock_before_str}"
+        lock_before_str.contains("lockfileVersion: '9.0'")
+            || lock_before_str.contains("\"lockfileVersion\": \"13.0\""),
+        "fixture must be a modern pnpm lock:\n{lock_before_str}"
     );
 
     // 3. Vendor — via the driver's front door (same engine by construction).
@@ -629,27 +630,38 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
     // relative>` with no `./`).
     let pkg_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&pkg_path).unwrap()).unwrap();
-    assert_eq!(
-        pkg_json["pnpm"]["overrides"][format!("{DEP}@{DEP_VERSION}")].as_str(),
-        Some(format!("file:{tgz_rel}").as_str()),
-        "package.json must gain pnpm.overrides: {pkg_json}"
-    );
+    let v13 = lock_before_str.contains("\"lockfileVersion\": \"13.0\"");
+    if v13 {
+        assert_eq!(std::fs::read(&pkg_path).unwrap(), pkg_before);
+    } else {
+        assert_eq!(
+            pkg_json["pnpm"]["overrides"][format!("{DEP}@{DEP_VERSION}")].as_str(),
+            Some(format!("file:{tgz_rel}").as_str()),
+            "package.json must gain pnpm.overrides: {pkg_json}"
+        );
+    }
 
     // pnpm-lock.yaml carries the file: resolution (overrides section +
     // rekeyed packages entry).
     let lock_after = std::fs::read_to_string(&lock_path).unwrap();
-    assert!(
-        lock_after.contains(&format!("{DEP}@{DEP_VERSION}: file:{tgz_rel}")),
-        "lock `overrides:` must point at the vendored tarball; got:\n{lock_after}"
-    );
-    assert!(
-        lock_after.contains(&format!("{DEP}@file:{tgz_rel}:")),
-        "lock packages entry must be rekeyed to the file: tarball; got:\n{lock_after}"
-    );
-    assert!(
-        lock_after.contains(&format!("tarball: file:{tgz_rel}")),
-        "lock resolution must carry the file: tarball key; got:\n{lock_after}"
-    );
+    if v13 {
+        assert!(lock_after.contains(&format!("\"{DEP}@{DEP_VERSION}\": \"file:{tgz_rel}\"")));
+        assert!(lock_after.contains(&format!("\"{DEP}@file:{tgz_rel}\":")));
+        assert!(lock_after.contains(&format!("\"tarball\": \"file:{tgz_rel}\"")));
+    } else {
+        assert!(
+            lock_after.contains(&format!("{DEP}@{DEP_VERSION}: file:{tgz_rel}")),
+            "lock `overrides:` must point at the vendored tarball; got:\n{lock_after}"
+        );
+        assert!(
+            lock_after.contains(&format!("{DEP}@file:{tgz_rel}:")),
+            "lock packages entry must be rekeyed to the file: tarball; got:\n{lock_after}"
+        );
+        assert!(
+            lock_after.contains(&format!("tarball: file:{tgz_rel}")),
+            "lock resolution must carry the file: tarball key; got:\n{lock_after}"
+        );
+    }
     // The recomputed integrity is OUR tarball's sha512, never the inherited
     // registry one.
     assert!(
@@ -915,6 +927,11 @@ fn assert_in_place_install_verifies(
             store.to_str().unwrap(),
         ];
         args.extend(flag);
+        // This check deliberately inspects stale entries in the project
+        // store. The main and fresh installs exercise pnpm 13's default.
+        if pnpm_major(pm).is_some_and(|major| major >= 13) {
+            args.push("--config.virtual-store-type=project");
+        }
         let out = corepack(&warm, pm, &args);
         assert!(
             out.status.success(),
@@ -1328,7 +1345,9 @@ fn assert_manifestless_vendored_vex(
             // The lock pnpm just rewrote wires the artifact again (pnpm
             // 9 and later write the tarball beside the integrity).
             assert!(
-                pnpm_major(pm).is_none_or(|major| major < 9) || relocked.contains("tarball: file:"),
+                pnpm_major(pm).is_none_or(|major| major < 9)
+                    || relocked.contains("tarball: file:")
+                    || relocked.contains("\"tarball\": \"file:"),
                 "[{tag}] the lock pnpm rewrote must record the tarball:\n{relocked}"
             );
             let out = run_vex(&bin, fresh, &VexRun::online(&api));

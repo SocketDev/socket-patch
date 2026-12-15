@@ -1789,6 +1789,11 @@ pub async fn read_candidate_files_in(
     // unsatisfiable. Keyed `<dir>/Cargo.toml` for the cargo rewriter.
     let cargo = candidates.iter().any(|c| c.dep.ecosystem == "cargo");
     if out.files.contains_key("Cargo.toml") && cargo {
+        // A clean checkout may not have pnpm's generated Cargo config
+        // yet. The workspace setting is already enough to identify it.
+        if !out.files.contains_key(PNPM_WORKSPACE_REL) {
+            out.read(view, unreadable, PNPM_WORKSPACE_REL).await;
+        }
         for rel in crate::utils::cargo_workspace::member_manifests_in(view).await {
             out.read(view, unreadable, &rel).await;
         }
@@ -3090,6 +3095,92 @@ fn classic_registry_copies(lock: &str) -> HashSet<(String, String)> {
                 .then(|| (name.to_string(), version.to_string()))
         })
         .collect()
+}
+
+/// Both clients use this selection for npm archives that need more
+/// than a grant's digest. Only pnpm locks that pin uncompressed bytes
+/// need the extra download. A project with both locks fetches it once.
+pub fn npm_artifact_targets<'a>(
+    stated: &ReferenceMetadata,
+    manifests: &mut BTreeMap<String, String>,
+    candidates: &'a [Candidate],
+    files: &BTreeMap<String, String>,
+    yarn_outer: &OuterYarnMirror,
+) -> Vec<(
+    &'a DepOverride,
+    crate::hosted::npm_manifest::NpmArtifactNeeds,
+)> {
+    use crate::formats::pnpm::{self, plan::planned_locks, PnpmLock};
+    use crate::hosted::npm_manifest::NpmArtifactNeeds;
+    let yarn: HashSet<_> = stated
+        .answer_classic_artifacts(
+            yarn_classic_artifact_targets(candidates, files, yarn_outer),
+            manifests,
+        )
+        .into_iter()
+        .map(|dep| dep.artifact_url.as_str())
+        .collect();
+    let mut packages = HashSet::new();
+    for path in planned_locks(files) {
+        let text = &files[path];
+        if !text.contains("integrityTarget") {
+            continue;
+        }
+        let Ok(Some(project)) = pnpm::tar_project(text) else {
+            continue;
+        };
+        packages.extend(
+            PnpmLock::parse_keys(project)
+                .packages()
+                .iter()
+                .filter_map(|package| pnpm::pnpm_registry_key(package.key)),
+        );
+    }
+    let mut wanted = BTreeMap::new();
+    for dep in candidates
+        .iter()
+        .map(|c| &c.dep)
+        .filter(|d| d.ecosystem == "npm")
+    {
+        let Some(sha512) = &dep.integrity.sha512 else {
+            continue;
+        };
+        let yarn_classic = yarn.contains(dep.artifact_url.as_str());
+        let pnpm_tar = !packages.is_empty()
+            && packages.contains(&(
+                crate::patch::redirect::full_name(dep).as_str(),
+                dep.version.as_str(),
+            ));
+        if yarn_classic || pnpm_tar {
+            let (_, needs) = wanted
+                .entry((&dep.artifact_url, sha512))
+                .or_insert((dep, NpmArtifactNeeds::default()));
+            needs.yarn_classic |= yarn_classic;
+            needs.pnpm_tar |= pnpm_tar;
+        }
+    }
+    wanted.into_values().collect()
+}
+
+/// Attach the results only to grants that authenticated the same bytes.
+pub fn record_npm_artifact(
+    candidates: &mut Vec<Candidate>,
+    manifests: &mut BTreeMap<String, String>,
+    url: &str,
+    artifact: &crate::hosted::npm_manifest::HostedNpmArtifact,
+    skipped: &mut Vec<SkippedPatch>,
+) {
+    if let Some(classic) = &artifact.classic {
+        record_checked_classic_artifact(candidates, manifests, url, classic, skipped);
+    }
+    if let Some(tar) = &artifact.tar_sha512 {
+        for candidate in candidates.iter_mut().filter(|c| {
+            c.dep.artifact_url == url
+                && c.dep.integrity.sha512.as_ref() == Some(&artifact.verified_sha512)
+        }) {
+            candidate.dep.integrity.pnpm_tar_sha512 = Some(tar.clone());
+        }
+    }
 }
 
 /// Record a downloaded classic tarball after checking its cache key.
@@ -4914,7 +5005,7 @@ fn respell_earlier_route(
         let Some(text) = files.get(key) else {
             continue;
         };
-        if !may_key_route(text) || pnpm_lock_version_major(text) != Some(9) {
+        if !may_key_route(text) || !matches!(pnpm_lock_version_major(text), Some(9 | 13)) {
             continue;
         }
         let Ok(mut lock) = OverrideLock::parse(text, &owned) else {
@@ -5016,7 +5107,7 @@ fn workspace_route_edits(
         FileEdit {
             path: PNPM_WORKSPACE_REL.into(),
             kind: match change.map {
-                MapKind::Registry => REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND,
+                MapKind::Registry | MapKind::Prefix => REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND,
                 MapKind::Override => REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND,
                 MapKind::Build => REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
             }
@@ -5591,7 +5682,7 @@ fn pnpm_registry_route(
 
     if !texts
         .iter()
-        .all(|(_, text)| pnpm_lock_version_major(text) == Some(9))
+        .all(|(_, text)| matches!(pnpm_lock_version_major(text), Some(9 | 13)))
     {
         return Err(RouteBlock::NotEligible);
     }
@@ -5655,6 +5746,13 @@ fn pnpm_registry_route(
             &mirrored,
         ));
     }
+    // A v13 project lock is itself evidence of pnpm >= 12.19, even
+    // in a checkout without a manifest pin or an installed tree. Every
+    // reader understands URL-keyed registries and id-based build keys.
+    // Keep an explicit conflicting pin on the conservative path.
+    let all_v13 = texts
+        .iter()
+        .all(|(_, text)| pnpm_lock_version_major(text) == Some(13));
     let pinned = pnpm_route_pins(view);
     if pinned == RegistryRoutePins::NotProven {
         blocked.push(
@@ -5689,7 +5787,7 @@ fn pnpm_registry_route(
     if pins.iter().all(|(_, routed)| routed.is_empty()) {
         return Err(RouteBlock::NotEligible);
     }
-    if pinned == RegistryRoutePins::Unpinned {
+    if !all_v13 && pinned == RegistryRoutePins::Unpinned {
         return Err(RouteBlock::Unpinned);
     }
     let existing = match workspace {
@@ -5726,7 +5824,7 @@ fn pnpm_registry_route(
              a package version to one registry"
         )]));
     }
-    let approved = routed_build_approvals(view, existing, &pins)?;
+    let approved = routed_build_approvals(view, existing, &pins, all_v13)?;
     // Each patch's registry, under its name: the one the file already
     // routes a release this run was not granted through, else the name
     // the patch's UUID gives it among the project's patches.
@@ -5735,6 +5833,11 @@ fn pnpm_registry_route(
         .flat_map(|(_, routed)| routed.iter().map(|pin| pin.uuid.as_str()))
         .collect();
     let mut wanted = Wanted::default();
+    // pnpm 13 dropped namedRegistries. The URL-keyed prefix also works
+    // on pnpm 12 with the opt-in v13 project format.
+    let use_prefixes = texts
+        .iter()
+        .any(|(_, text)| pnpm_lock_version_major(text) == Some(13));
     let mut alias_of: BTreeMap<&str, String> = BTreeMap::new();
     for pin in pins.iter().flat_map(|(_, routed)| routed) {
         if alias_of.contains_key(pin.uuid.as_str()) {
@@ -5753,7 +5856,12 @@ fn pnpm_registry_route(
                 )
             })?,
         };
-        wanted.registries.insert(alias.clone(), pin.address.clone());
+        let registries = if use_prefixes {
+            &mut wanted.prefixes
+        } else {
+            &mut wanted.registries
+        };
+        registries.insert(alias.clone(), pin.address.clone());
         alias_of.insert(pin.uuid.as_str(), alias);
     }
 
@@ -5893,6 +6001,7 @@ fn routed_build_approvals<'a>(
     view: &ProjectView<'_>,
     existing: Option<&str>,
     pins: &'a [(&str, Vec<crate::hosted::guidance::RoutedPin>)],
+    all_v13: bool,
 ) -> Result<BTreeSet<(&'a str, &'a str)>, RouteBlock> {
     use crate::formats::pnpm::named_registries::{build_decision, BuildDecision};
     use crate::formats::pnpm::{routed_build_keys, RoutedBuildKeys};
@@ -5901,8 +6010,12 @@ fn routed_build_approvals<'a>(
     let Some(text) = existing else {
         return Ok(approved);
     };
-    let manifest = read_advisory_text(view, crate::hosted::memory::select::NPM_MANIFEST_REL);
-    let keys = routed_build_keys(manifest.as_deref());
+    let keys = if all_v13 {
+        RoutedBuildKeys::ById
+    } else {
+        let manifest = read_advisory_text(view, crate::hosted::memory::select::NPM_MANIFEST_REL);
+        routed_build_keys(manifest.as_deref())
+    };
     if keys == RoutedBuildKeys::ByName {
         return Ok(approved);
     }
@@ -7951,6 +8064,53 @@ mod tests {
         // A sha256 no lock can pin is the download's to report.
         let left = metadata.answer_wheels(vec![(&deps[0], "short")], &mut BTreeMap::new());
         assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn pnpm_tar_grants_sharing_a_url_need_their_own_resource_digest() {
+        use crate::hosted::npm_manifest::decode_hosted_npm_artifact;
+        use crate::utils::digest::sha512_sri_of;
+        let mut a = classic_candidate("a", "1.0.0", None);
+        let mut b = classic_candidate("b", "1.0.0", None);
+        let url = a.dep.artifact_url.clone();
+        b.dep.artifact_url.clone_from(&url);
+        let digest = sha512_sri_of(b"archive");
+        a.dep.integrity.sha512 = Some(digest.clone());
+        b.dep.integrity.sha512 = Some(sha512_sri_of(b"another"));
+        let files = BTreeMap::from([(
+            "pnpm-lock.yaml".to_string(),
+            r#"{
+            "lockfileVersion": "13.0",
+            "settings": {"integrityTarget":"tar"},
+            "packages": {
+                "a@1.0.0": {"integrity": "sha512-old"},
+                "b@1.0.0": {"integrity": "sha512-old"}
+            }
+        }"#
+            .to_string(),
+        )]);
+        let mut candidates = vec![a.clone(), b, a];
+        let wanted = npm_artifact_targets(
+            &ReferenceMetadata::default(),
+            &mut BTreeMap::new(),
+            &candidates,
+            &files,
+            &OuterYarnMirror::default(),
+        );
+        assert_eq!(wanted.len(), 2);
+        let verified = decode_hosted_npm_artifact(b"archive", &digest, wanted[0].1).unwrap();
+        record_npm_artifact(
+            &mut candidates,
+            &mut BTreeMap::new(),
+            &url,
+            &verified,
+            &mut Vec::new(),
+        );
+        let hashes = candidates
+            .iter()
+            .map(|c| c.dep.integrity.pnpm_tar_sha512.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(hashes, [Some(digest.as_str()), None, Some(digest.as_str())]);
     }
 
     #[test]
@@ -10247,7 +10407,7 @@ snapshots:
         for said in [
             "repointed at the hosted patch server (patch.test)",
             "a new pnpm-workspace.yaml now declares the patch server's registry of each patched package",
-            "(`namedRegistries`, the `socket-<id>` entries, one per patch)",
+            "(`namedRegistries` for v9 or a `registries` prefix for v13, one `socket-<id>` per patch)",
             "(`overrides`, `<name>@<version>` to `socket-<id>:<version>`)",
             "pnpm >=11.20 verifies those entries against their registry",
             "keeps them when it resolves again (`pnpm add`, `update`, `dedupe`)",
@@ -10574,6 +10734,30 @@ snapshots:
             assert!(detail.contains(&blocked(&why)), "{said}: {detail}");
             assert!(!detail.contains(FIXTURE_TOKEN), "{detail}");
         }
+    }
+
+    #[tokio::test]
+    async fn v13_proves_the_registry_and_build_key_format_without_a_version_pin() {
+        let mut root = left_pad_project(
+            r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#,
+            LEFT_PAD_APPROVED,
+        );
+        root.insert_text(
+            "pnpm-lock.yaml",
+            include_str!("../../tests/fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml"),
+        );
+        let candidates = [left_pad_registry_candidate()];
+        let done = registry_rewrite(&root, &candidates).await;
+        let ws = workspace_of(&done).unwrap();
+        assert!(done.pnpm_named_registries, "{ws}");
+        assert!(ws.contains(&format!("prefix: {LEFT_PAD_ALIAS}")), "{ws}");
+        assert!(
+            ws.contains(&format!("'left-pad@{LEFT_PAD_ALIAS}:1.3.0': true")),
+            "{ws}"
+        );
+        assert!(!ws.contains("trustLockfile"), "{ws}");
+        let again = registry_rewrite(&after(&root, &done), &candidates).await;
+        assert!(again.rewrite.files.is_empty(), "{:?}", again.rewrite.files);
     }
 
     /// A project an earlier run routed without the approval, or under a

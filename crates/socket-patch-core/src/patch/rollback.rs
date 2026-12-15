@@ -397,10 +397,14 @@ pub async fn rollback_package_patch(
     // One copy's engine runs behind a pointer, as apply's does (see
     // `apply::boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        crate::patch::apply::boxed(|| {
+        let result = crate::patch::apply::boxed(|| {
             rollback_package_patch_at(scope, package_key, &path, files, blobs_path, dry_run)
         })
-        .await
+        .await;
+        if result.success && !dry_run && super::pnpm_cargo::is_entry(package_key, &path) {
+            super::pnpm_cargo::relink_if_pristine(package_key, &path).await;
+        }
+        result
     })
     .await
 }
@@ -680,7 +684,8 @@ async fn rollback_package_patch_at(
     // symlink cache, pnpm's global virtual store) would silently unpatch
     // them. Refused whenever a write would happen, dry run included; an
     // already-original shared copy needs no write and passes.
-    if !all_original {
+    let ecosystem = crate::crawlers::Ecosystem::from_purl(package_key);
+    if !all_original || ecosystem == Some(crate::crawlers::Ecosystem::Cargo) {
         if let Some(store) = crate::patch::shared_store::shared_store_of_patch_dirs(
             scope,
             pkg_path,
@@ -688,6 +693,12 @@ async fn rollback_package_patch_at(
         )
         .await
         {
+            // pnpm may already have reinstalled the pristine source.
+            // Even a sidecar refresh would write into the shared slot.
+            if all_original {
+                result.success = true;
+                return result;
+            }
             result.error = Some(store.refusal(crate::patch::shared_store::ROLL_BACK_ACTION));
             return result;
         }
@@ -710,8 +721,7 @@ async fn rollback_package_patch_at(
         .filter(|v| v.status == VerifyRollbackStatus::AlreadyOriginal)
         .filter_map(|v| Some((v.file.clone(), files.get(&v.file)?.after_hash.clone())))
         .collect();
-    let pypi_pre_applies = crate::crawlers::Ecosystem::from_purl(package_key)
-        == Some(crate::crawlers::Ecosystem::Pypi);
+    let pypi_pre_applies = ecosystem == Some(crate::crawlers::Ecosystem::Pypi);
     if all_original || dry_run {
         // This run restores nothing, so it never reaches the sidecar
         // resync below; an earlier rollback that died after its last

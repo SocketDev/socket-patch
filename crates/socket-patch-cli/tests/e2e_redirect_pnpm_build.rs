@@ -26,7 +26,7 @@
 //! fresh install must FAIL on the integrity check — the lockfile pin is
 //! enforcement, not decoration.
 //!
-//! The required CI matrix provisions exact pnpm versions across majors 1–12
+//! The required CI matrix provisions exact pnpm versions across majors 1–13
 //! and runs `pnpm_pinned_matrix_*` with setup failures treated as failures.
 //! It covers warm-cache verification, clean reinstall, fresh frozen install,
 //! ordinary install, lock-only discovery, rollback and tamper rejection. A
@@ -58,9 +58,9 @@
 //!
 //! THE REGISTRY ROUTE: when every grant carries a registry address and the
 //! project's pnpm pins prove pnpm >= 11.20, the scan routes each patched
-//! package through the named registry of its patch (`namedRegistries` plus
+//! package through the named registry of its patch (a v13 registry prefix or `namedRegistries` plus
 //! `overrides` in pnpm-workspace.yaml, and the lock in the shape pnpm
-//! writes for them) instead of trusting the lock. The pnpm@12 and pnpm@11
+//! writes for them) instead of trusting the lock. The pnpm 11–13
 //! legs prove it against the real pnpm with no network beyond two loopback
 //! servers: pnpm re-locks the scan's files without changing a byte, a
 //! fresh checkout frozen-installs the patched bytes with lockfile
@@ -91,6 +91,8 @@ mod fs_tree;
 mod cache_env;
 #[path = "common/hermetic.rs"]
 mod hermetic;
+#[path = "e2e_redirect_pnpm_build/multiecosystem.rs"]
+mod multiecosystem;
 #[path = "common/pnpm_links.rs"]
 mod pnpm_links;
 #[path = "vex_e2e_common/mod.rs"]
@@ -613,8 +615,8 @@ async fn redirect_scanned_pnpm_project(
     // integrity is gone" can be asserted against whatever the registry served.
     let upstream_resolution = lock_before
         .lines()
-        .find(|l| l.contains("integrity:"))
-        .expect("pristine lock must carry an inline resolution")
+        .find(|l| l.contains("integrity:") || l.contains("\"integrity\":"))
+        .expect("pristine lock must carry a registry integrity")
         .to_string();
 
     let scan_extra: &[&str] = if no_trust_config {
@@ -666,16 +668,17 @@ async fn redirect_scanned_pnpm_project(
         env["summary"]["applied"], 1,
         "exactly one dep redirected: {env}"
     );
-    // The zero-touch trustLockfile auto-config fires only for root v9 locks
+    // The zero-touch trustLockfile auto-config fires only for modern locks
     // (and not under `--no-trust-lockfile-config`): pnpm 7/8 (5.x/6.0) have
     // neither the lockfile policy nor the setting, so legacy runs rewrite
     // ONLY the lock and keep the manual flag guidance.
-    let v9_lock = lock_before.starts_with("lockfileVersion: '9.0'");
+    let v13 = lock_before.contains("\"lockfileVersion\": \"13.0\"");
+    let modern = v13 || lock_before.starts_with("lockfileVersion: '9.0'");
     // pnpm 9.0–10.4 (as the install recorded it) get no pnpm-workspace.yaml:
     // a root-only workspace breaks `pnpm add` there and they never read
     // `trustLockfile` (#734).
     let pre_10_5 = installed_pnpm_pre_10_5(&proj);
-    let auto_trust = v9_lock && !no_trust_config && !pre_10_5;
+    let auto_trust = modern && !no_trust_config && !pre_10_5;
     let expected_rewrites = if auto_trust {
         serde_json::json!(["pnpm-lock.yaml", "pnpm-workspace.yaml"])
     } else {
@@ -704,13 +707,13 @@ async fn redirect_scanned_pnpm_project(
             trust_detail.contains("trustLockfile: true"),
             "the v9 warning must name the auto-configured trustLockfile key; got: {trust_detail}"
         );
-    } else if v9_lock && !no_trust_config {
+    } else if modern && !no_trust_config {
         assert!(
             trust_detail.contains("ERR_PNPM_ADDING_TO_ROOT"),
             "the pnpm 9.0–10.4 warning must say why no workspace file was created; \
              got: {trust_detail}"
         );
-    } else if v9_lock {
+    } else if modern {
         // Opted out on a v9 lock: the manual two-recovery guidance stands.
         assert!(
             trust_detail.contains("trust-lockfile"),
@@ -759,8 +762,15 @@ async fn redirect_scanned_pnpm_project(
     // (hosted mode edits only the lock).
     let lock_after = std::fs::read_to_string(&lock_path).unwrap();
     assert!(
-        lock_after.contains(&format!("integrity: {sri}"))
-            && lock_after.contains(&format!("tarball: {hosted_url}")),
+        if v13 {
+            lock_after.contains(&format!("\"integrity\": \"{sri}\""))
+                && lock_after.contains(&format!(
+                    "\"resolution\": {{\"tarball\": \"{hosted_url}\"}}"
+                ))
+        } else {
+            lock_after.contains(&format!("integrity: {sri}"))
+                && lock_after.contains(&format!("tarball: {hosted_url}"))
+        },
         "resolution must be spliced to the patched sri + hosted tarball; got:\n{lock_after}"
     );
     assert!(
@@ -1481,7 +1491,8 @@ async fn config_dependency_stays_on_the_registry(pm: &str, tag: &str, shape: Con
     if project_dependency {
         assert_eq!(env["summary"]["applied"], 1, "{tag}: {env:#}");
         assert!(
-            lock.contains(&format!("tarball: {}", fx.hosted_url)),
+            lock.contains(&format!("tarball: {}", fx.hosted_url))
+                || lock.contains(&format!("\"tarball\": \"{}\"", fx.hosted_url)),
             "{tag}: the project document is pinned:\n{lock}"
         );
     } else {
@@ -1680,6 +1691,15 @@ impl RoutePatch {
             self.alias(),
             server.uri(),
             self.registry_path()
+        )
+    }
+
+    fn prefix_line(&self, server: &MockServer) -> String {
+        format!(
+            "  '{}{}': {{prefix: {}}}\n",
+            server.uri(),
+            self.registry_path(),
+            self.alias()
         )
     }
 
@@ -2093,6 +2113,7 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     let ws_path = proj.join("pnpm-workspace.yaml");
     let read = |path: &Path| std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
     let lock_before = read(&lock_path);
+    let v13 = lock_before.contains("\"lockfileVersion\": \"13.0\"");
     assert!(!ws_path.exists(), "the fixture has no workspace file");
 
     let scan = || {
@@ -2106,15 +2127,31 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     let [leaf, peer_user] = &ROUTE_PATCHES;
     // The workspace file a scan leaves, with the patches in that order.
     let workspace_of = |patches: &[&RoutePatch]| {
-        let registries: String = patches.iter().map(|p| p.registry_line(&server)).collect();
+        let setting = if v13 { "registries" } else { "namedRegistries" };
+        let registries: String = patches
+            .iter()
+            .map(|p| {
+                if v13 {
+                    p.prefix_line(&server)
+                } else {
+                    p.registry_line(&server)
+                }
+            })
+            .collect();
         let overrides: String = patches.iter().map(|p| p.override_line()).collect();
-        format!("packages:\n  - '.'\nnamedRegistries:\n{registries}overrides:\n{overrides}")
+        format!("packages:\n  - '.'\n{setting}:\n{registries}overrides:\n{overrides}")
     };
     let routed_workspace = workspace_of(&[leaf, peer_user]);
     let assert_routed = |lock: &str, names: &[&str], when: &str| {
         for patch in &ROUTE_PATCHES {
             // The `packages:` entry: its key, then its resolution.
-            let entry = |key: String| lock.contains(&format!("\n  {key}:\n    resolution: "));
+            let entry = |key: String| {
+                if v13 {
+                    lock.contains(&format!("\n\t\t\"{key}\": {{"))
+                } else {
+                    lock.contains(&format!("\n  {key}:\n    resolution: "))
+                }
+            };
             let routed = entry(format!("{}@{}", patch.name, patch.routed_version()));
             let plain = entry(format!("{}@1.0.0", patch.name));
             let want = names.contains(&patch.name);
@@ -2179,19 +2216,34 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     assert_eq!(read(&ws_path), routed_workspace, "{tag}");
     let routed_lock = read(&lock_path);
     assert_routed(&routed_lock, &["leaf", "peer-user"], "after the scan");
-    for said in [
-        format!(
-            "overrides:\n{}{}\n",
-            leaf.lock_override(),
-            peer_user.lock_override()
-        ),
-        format!(
-            "specifier: {routed}\n        version: {routed}(host@1.0.0)\n",
-            routed = peer_user.routed_version()
-        ),
-        format!("      leaf: {}\n", leaf.routed_version()),
-    ] {
-        assert!(routed_lock.contains(&said), "{tag}: {said}\n{routed_lock}");
+    if v13 {
+        for patch in &ROUTE_PATCHES {
+            assert!(routed_lock.contains(&format!(
+                "\"{}@1.0.0\": \"{}\"",
+                patch.name,
+                patch.routed_version()
+            )));
+            assert!(routed_lock.contains(&format!(
+                "\"{}\": \"{}\"",
+                patch.name,
+                patch.routed_version()
+            )));
+        }
+    } else {
+        for said in [
+            format!(
+                "overrides:\n{}{}\n",
+                leaf.lock_override(),
+                peer_user.lock_override()
+            ),
+            format!(
+                "specifier: {routed}\n        version: {routed}(host@1.0.0)\n",
+                routed = peer_user.routed_version()
+            ),
+            format!("      leaf: {}\n", leaf.routed_version()),
+        ] {
+            assert!(routed_lock.contains(&said), "{tag}: {said}\n{routed_lock}");
+        }
     }
 
     // ── pnpm writes the same lock for that workspace file ──
@@ -2307,6 +2359,10 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
             let mut args = vec!["install"];
             args.extend_from_slice(flags);
             args.push(&flag);
+            // This leg inspects the stale project-store entries by name.
+            if v13 {
+                args.push("--config.virtual-store-type=project");
+            }
             let out = route_pnpm(&cache, &warm, pm, &args);
             assert!(out.status.success(), "{tag} {what}:\n{}", chatter(&out));
         };
@@ -2424,7 +2480,11 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
         }
     }
     assert!(
-        read(&fresh.join("pnpm-lock.yaml")).contains("\n  extra@1.0.0:"),
+        read(&fresh.join("pnpm-lock.yaml")).contains(if v13 {
+            "\"extra@1.0.0\":"
+        } else {
+            "\n  extra@1.0.0:"
+        }),
         "{tag}: `pnpm add` added its package"
     );
 
@@ -2450,7 +2510,14 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     let lock = read(&lock_path);
     assert_routed(&lock, &["peer-user"], "after the rollback of leaf");
     assert!(
-        lock.contains(&format!("overrides:\n{}\n", peer_user.lock_override())),
+        if v13 {
+            lock.contains(&format!(
+                "\"peer-user@1.0.0\": \"{}\"",
+                peer_user.routed_version()
+            ))
+        } else {
+            lock.contains(&format!("overrides:\n{}\n", peer_user.lock_override()))
+        },
         "{tag}:\n{lock}"
     );
     assert_eq!(
@@ -2497,7 +2564,8 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     let lock = read(&lock_path);
     assert_routed(&lock, &[], "after the fall back to trust");
     assert!(
-        !lock.contains("@socket-") && !lock.contains("overrides:"),
+        !lock.contains("@socket-")
+            && !lock.contains(if v13 { "\"overrides\":" } else { "overrides:" }),
         "{tag}:\n{lock}"
     );
     assert!(
@@ -2520,6 +2588,247 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[ignore = "wall-bound real-pnpm installs (~90s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm_pinned_matrix_registry_route_v13() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") {
+        registry_route_survives_resolution_and_cleans_up(
+            &format!("pnpm@{version}"),
+            "pnpm13-route",
+        )
+        .await;
+    }
+}
+
+/// The boot lock still uses v9 YAML on pnpm 13. A package present in
+/// both documents must change in the JSON project alone.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires the pinned pnpm toolchain"]
+async fn pnpm_pinned_matrix_v13_boot_document() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") {
+        config_dependency_stays_on_the_registry(
+            &format!("pnpm@{version}"),
+            "pnpm13-config",
+            ConfigShape::AlsoADependency,
+        )
+        .await;
+    }
+}
+
+/// The SRI in this lock names the uncompressed tar, while the registry
+/// and grant both publish the SRI of the gzip resource. Check both
+/// directions against pnpm on an empty store.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires the pinned pnpm toolchain"]
+async fn pnpm_pinned_matrix_tar_integrity() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") || version.starts_with("12.25.") || version.starts_with("12.29.")
+    {
+        let pm = format!("pnpm@{version}");
+        install_and_rollback(&pm, LockInstall::TarV13).await;
+        if version.starts_with("12.") {
+            install_and_rollback(&pm, LockInstall::TarV9).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires the pinned pnpm toolchain"]
+async fn pnpm_pinned_matrix_v13_catalog_and_directory() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") {
+        install_and_rollback(&format!("pnpm@{version}"), LockInstall::Local).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LockInstall {
+    TarV9,
+    TarV13,
+    Local,
+}
+
+async fn install_and_rollback(pm: &str, case: LockInstall) {
+    let patches = if matches!(case, LockInstall::TarV9) {
+        &ROUTE_PATCHES[..1]
+    } else {
+        &ROUTE_PATCHES[..]
+    };
+    let registry = MockServer::start().await;
+    mount_route_registry(&registry).await;
+    let server = MockServer::start().await;
+    mount_patch_server_of(&server, &route_packages(), patches).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let (settings, manifest) = match case {
+        LockInstall::TarV9 => (
+            "lockfile:\n  integrityTarget: tar\n",
+            r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"mid":"1.0.0"}}"#,
+        ),
+        LockInstall::TarV13 => (
+            "lockfile:\n  format: v13\n  integrityTarget: tar\n",
+            r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"host":"1.0.0","mid":"1.0.0","peer-user":"1.0.0"}}"#,
+        ),
+        LockInstall::Local => {
+            std::fs::create_dir(root.join("local")).unwrap();
+            std::fs::write(
+                root.join("local/package.json"),
+                r#"{"name":"local","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#,
+            )
+            .unwrap();
+            (
+                "catalog:\n  leaf: ^1.0.0\n",
+                r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"leaf":"catalog:","local":"file:local","host":"1.0.0","mid":"1.0.0","peer-user":"1.0.0"}}"#,
+            )
+        }
+    };
+    std::fs::write(root.join("pnpm-workspace.yaml"), settings).unwrap();
+    std::fs::write(root.join("package.json"), manifest).unwrap();
+    std::fs::write(
+        root.join(".npmrc"),
+        format!("registry={}/\n", registry.uri()),
+    )
+    .unwrap();
+    let install = |dir: &Path, label: &str, flag: &str| {
+        let store = format!("--store-dir={}", tmp.path().join(label).display());
+        let installed = route_pnpm(
+            &tmp.path().join("cache"),
+            dir,
+            pm,
+            &["install", flag, &store],
+        );
+        assert!(
+            installed.status.success(),
+            "{label}: {}",
+            output_text(&installed)
+        );
+    };
+    install(&root, "before", "--no-frozen-lockfile");
+    let lock = root.join("pnpm-lock.yaml");
+    let before = std::fs::read_to_string(&lock).unwrap();
+    match case {
+        LockInstall::TarV9 => assert!(before.contains("  integrityTarget: tar")),
+        LockInstall::TarV13 => assert!(before.contains("\"integrityTarget\": \"tar\"")),
+        LockInstall::Local => assert!(before.contains("\"leaf\": \"catalog:\"")),
+    }
+    let env = vec![
+        ("SOCKET_PATCH_SERVER_URL".to_string(), server.uri()),
+        ("SOCKET_NPM_REGISTRY".to_string(), registry.uri()),
+    ];
+    for (mode, key) in [
+        ("hosted", "@socket-"),
+        ("vendored", "@file:.socket/vendor/"),
+    ] {
+        if matches!(case, LockInstall::Local) && mode == "hosted" {
+            continue;
+        }
+        let (code, stdout, stderr) = run_socket_env(
+            &root,
+            &[
+                "scan",
+                "--mode",
+                mode,
+                "--yes",
+                "--json",
+                "--cwd",
+                root.to_str().unwrap(),
+                "--api-url",
+                &server.uri(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+            ],
+            &env,
+        );
+        assert_eq!(code, 0, "{mode}: {stdout}\n{stderr}");
+        let after = std::fs::read_to_string(&lock).unwrap();
+        assert!(after.contains(key), "{mode}: {stdout}\n{stderr}\n{after}");
+        let fresh = tmp.path().join(format!("fresh-{mode}"));
+        std::fs::create_dir_all(&fresh).unwrap();
+        for file in [
+            "package.json",
+            ".npmrc",
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+        ] {
+            std::fs::copy(root.join(file), fresh.join(file)).unwrap();
+        }
+        if mode == "vendored" {
+            fs_tree::copy_tree(&root.join(".socket/vendor"), &fresh.join(".socket/vendor"));
+        }
+        if matches!(case, LockInstall::Local) {
+            assert!(!after.contains("\"catalogs\":"), "{after}");
+            assert!(
+                stdout.contains("vendor_pnpm_directory_absolute_specifier")
+                    || stderr.contains("vendor_pnpm_directory_absolute_specifier"),
+                "{stdout}\n{stderr}"
+            );
+            install(&root, "before", "--frozen-lockfile");
+            assert!(installed_index(&root, "local", "leaf").starts_with(MARKER));
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), after);
+
+            // Refresh only the directory's checkout-specific path, using
+            // the first install's store with the network disabled.
+            fs_tree::copy_tree(&root.join("local"), &fresh.join("local"));
+            let store = format!("--store-dir={}", tmp.path().join("before").display());
+            let refreshed = route_pnpm(
+                &tmp.path().join("cache"),
+                &fresh,
+                pm,
+                &["install", "--offline", "--no-frozen-lockfile", &store],
+            );
+            assert!(refreshed.status.success(), "{}", output_text(&refreshed));
+            install(&fresh, "before", "--frozen-lockfile");
+            for through in ["leaf", "local"] {
+                assert!(installed_index(&fresh, through, "leaf").starts_with(MARKER));
+            }
+        } else {
+            install(&fresh, mode, "--frozen-lockfile");
+        }
+        assert!(installed_index(&fresh, "mid", "leaf").starts_with(MARKER));
+        if !matches!(case, LockInstall::TarV9) {
+            assert!(installed_index(&fresh, "peer-user", "peer-user").starts_with(MARKER));
+        }
+        let (code, statements, stderr) = route_vex(&fresh, &server);
+        assert_eq!(code, 0, "{mode}: {stderr}");
+        for patch in patches {
+            assert!(
+                statements.contains(&(patch.advisory(), "not_affected".into())),
+                "{mode}: {statements:?}\n{stderr}"
+            );
+        }
+        let (code, stdout, stderr) = run_socket_env(
+            &root,
+            &[
+                "rollback",
+                "--yes",
+                "--json",
+                "--cwd",
+                root.to_str().unwrap(),
+            ],
+            &env,
+        );
+        assert_eq!(code, 0, "{mode}: {stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&lock).unwrap(),
+            before,
+            "{mode}: {stdout}\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("pnpm-workspace.yaml")).unwrap(),
+            settings
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires a real pnpm and loopback registries"]
 async fn pnpm12_registry_route_survives_resolution_and_cleans_up() {
     registry_route_survives_resolution_and_cleans_up(PNPM_NAMED_REGISTRY, "pnpm12-route").await;
 }
@@ -2580,6 +2889,7 @@ async fn routed_package_keeps_its_approved_install_script(
         println!("SKIP {tag}: `corepack {pm}` unavailable");
         return;
     }
+    let v13 = pm.starts_with("pnpm@13.");
     let routed = engines.is_some();
     let packages = [built_package()];
     let registry = MockServer::start().await;
@@ -2694,9 +3004,13 @@ async fn routed_package_keeps_its_approved_install_script(
         } else {
             String::new()
         };
+        let (setting, line) = if v13 {
+            ("registries", BUILT_PATCH.prefix_line(&server))
+        } else {
+            ("namedRegistries", BUILT_PATCH.registry_line(&server))
+        };
         format!(
-            "{approved}{approval}namedRegistries:\n{}overrides:\n{}",
-            BUILT_PATCH.registry_line(&server),
+            "{approved}{approval}{setting}:\n{line}overrides:\n{}",
             BUILT_PATCH.override_line()
         )
     } else {
@@ -2705,7 +3019,11 @@ async fn routed_package_keeps_its_approved_install_script(
     assert_eq!(workspace, want, "{tag}: the scan's workspace file.\n{env}");
     let lock = read(&lock_path);
     assert_eq!(
-        lock.contains(&format!("\n  {key}:\n    resolution: ")),
+        if v13 {
+            lock.contains(&format!("\n\t\t\"{key}\": {{"))
+        } else {
+            lock.contains(&format!("\n  {key}:\n    resolution: "))
+        },
         routed,
         "{tag}:\n{lock}"
     );
@@ -2949,6 +3267,27 @@ async fn hosted_patch_over_a_vendored_dependency(pm: &str, tag: &str, hosted_fir
     );
     frozen_install("both-hosted", &["peer-user", "leaf"]);
 
+    // The v13 graph keeps a release's peer variants together. It can
+    // vendor the parent and preserve its edge to the vendored child.
+    if pm.starts_with("pnpm@13.") {
+        let (code, stdout, stderr) = socket(&["vendor"]);
+        assert_eq!(code, 0, "{tag}: {stdout}\n{stderr}");
+        frozen_install("both-vendored", &["peer-user", "leaf"]);
+        let vendored = committed();
+        let out = route_pnpm(
+            &cache,
+            &proj,
+            pm,
+            &["install", "--lockfile-only", &store("store-fixture")],
+        );
+        assert!(out.status.success(), "{tag}: {}", chatter(&out));
+        assert_eq!(committed(), vendored, "pnpm must retain both vendored pins");
+        let (code, stdout, stderr) = socket(&["rollback"]);
+        assert_eq!(code, 0, "{tag}: {stdout}\n{stderr}");
+        frozen_install("rolled-back", &[]);
+        return;
+    }
+
     // A takeover that cannot vendor `peer-user` (its snapshot key carries a
     // peer context) does not vendor `leaf` under it either: both stay
     // hosted.
@@ -2964,6 +3303,39 @@ async fn hosted_patch_over_a_vendored_dependency(pm: &str, tag: &str, hosted_fir
         std::fs::read_to_string(proj.join("pnpm-lock.yaml")).unwrap()
     );
     frozen_install("takeover-refused", &["peer-user", "leaf"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires the pinned pnpm toolchain"]
+async fn pnpm_pinned_matrix_v13_approved_install_script() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") {
+        routed_package_keeps_its_approved_install_script(
+            &format!("pnpm@{version}"),
+            "pnpm13-build",
+            Some(">=12"),
+            true,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "requires the pinned pnpm toolchain"]
+async fn pnpm_pinned_matrix_v13_peer_parent_and_child() {
+    let version = std::env::var("SOCKET_PATCH_PNPM_E2E_VERSION").expect("matrix version");
+    if version.starts_with("13.") {
+        for hosted_first in [true, false] {
+            hosted_patch_over_a_vendored_dependency(
+                &format!("pnpm@{version}"),
+                "pnpm13-mixed",
+                hosted_first,
+            )
+            .await;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5023,7 +5395,7 @@ async fn unwind_env_for(
     patch_origin: &str,
     lock_before: &str,
 ) -> Vec<(String, String)> {
-    let integrity = regex::Regex::new(r"integrity: (sha512-[A-Za-z0-9+/=]+)")
+    let integrity = regex::Regex::new(r#"integrity"?: "?(sha512-[A-Za-z0-9+/=]+)"#)
         .unwrap()
         .captures(lock_before)
         .map(|c| c[1].to_string())

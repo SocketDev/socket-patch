@@ -21,7 +21,7 @@
 //! | eco      | leaf                                   |
 //! |----------|----------------------------------------|
 //! | npm      | `[@scope/]<name>-<version>.tgz`; vlt: `[@scope/]<bare>-<version>/node_modules/<name>/` |
-//! | cargo    | `<name>-<version>/`                    |
+//! | cargo    | `[.pnpm/]<name>-<version>/`            |
 //! | golang   | `<module>@<version>/` (nested dirs)    |
 //! | composer | `<vendor>/<name>@<version>/`           |
 //! | gem      | `<name>-<version>/`                    |
@@ -423,6 +423,13 @@ fn split_nuget_leaf(stem: &str) -> Option<(&str, &str)> {
     Some((name, version))
 }
 
+/// A Cargo copy sits under its UUID, optionally inside the one directory
+/// pnpm skips during project discovery. No other nesting names a crate.
+pub(crate) fn cargo_copy_leaf(leaf: &str) -> Option<&str> {
+    let leaf = leaf.strip_prefix(".pnpm/").unwrap_or(leaf);
+    is_safe_single_segment(leaf).then_some(leaf)
+}
+
 /// Reconstruct the base PURL from a vendored leaf. This is the orphan-sweep
 /// FALLBACK identification (state.json is the ledger of record); `None` means
 /// "unrecognisable — report, never delete by guess".
@@ -444,7 +451,7 @@ pub(crate) fn leaf_to_purl(eco: &str, leaf: &str) -> Option<String> {
             }
         },
         "cargo" => {
-            let (name, version) = split_name_version(leaf)?;
+            let (name, version) = split_name_version(cargo_copy_leaf(leaf)?)?;
             Some(format!("pkg:cargo/{name}@{version}"))
         }
         "gem" => {
@@ -979,6 +986,12 @@ mod tests {
             leaf_to_purl("npm", "foo-1.0.0-beta.1.tgz").as_deref(),
             Some("pkg:npm/foo@1.0.0-beta.1")
         );
+        assert_eq!(
+            leaf_to_purl("cargo", ".pnpm/serde-1.0.190").as_deref(),
+            Some("pkg:cargo/serde@1.0.190")
+        );
+        assert_eq!(leaf_to_purl("cargo", "nested/serde-1.0.190"), None);
+        assert_eq!(leaf_to_purl("cargo", ".pnpm/.pnpm/serde-1.0.190"), None);
         // cargo / gem
         assert_eq!(
             leaf_to_purl("cargo", "serde-1.0.190").as_deref(),

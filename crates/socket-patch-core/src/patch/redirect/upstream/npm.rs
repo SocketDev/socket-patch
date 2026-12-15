@@ -1320,7 +1320,12 @@ pub(crate) fn pnpm_settings_major(text: &str, pm_major: Option<u32>) -> Option<u
     if pm_major.is_some() {
         return pm_major;
     }
-    let legacy_lock = lock_version_major(text).is_some_and(|major| major < 9)
+    let version = lock_version_major(text);
+    // pnpm 12 (opt-in) and 13 read settings from the workspace file.
+    if version == Some(13) {
+        return Some(13);
+    }
+    let legacy_lock = version.is_some_and(|major| major < 9)
         || text
             .lines()
             .any(|line| line.starts_with("shrinkwrapVersion:"));
@@ -1361,6 +1366,25 @@ fn yaml_block_value(text: &str, section: &str, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// pnpm 12+ also accepts a URL-keyed declaration. Only `scopes` routes a
+/// bare npm dependency. A prefix by itself (including our own) never does.
+fn pnpm_scope_routes(text: &str) -> Option<BTreeMap<String, String>> {
+    if !text.contains("scopes") {
+        return None;
+    }
+    let workspace: serde_json::Value = serde_saphyr::from_str(text).ok()?;
+    let mut routes = BTreeMap::new();
+    for (url, declaration) in workspace["registries"].as_object()? {
+        let Some(scopes) = declaration.get("scopes") else {
+            continue;
+        };
+        for scope in scopes.as_array()? {
+            routes.insert(scope.as_str()?.to_owned(), url.clone());
+        }
+    }
+    Some(routes)
+}
+
 /// The registry pnpm resolves `name` against (`None`: the default
 /// registry). pnpm both reads the version document from it and derives
 /// conventional tarball URLs under it (#919). Which settings file names it
@@ -1399,8 +1423,14 @@ fn pnpm_lookup_registry(
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
-    let registries =
-        |key: &str| workspace.and_then(|text| yaml_block_value(text, "registries", key));
+    let modern = major.is_none_or(|m| m >= 12);
+    let routes = workspace.filter(|_| modern).and_then(pnpm_scope_routes);
+    let registries = |key: &str| {
+        routes
+            .as_ref()
+            .and_then(|r| r.get(key).cloned())
+            .or_else(|| workspace.and_then(|text| yaml_block_value(text, "registries", key)))
+    };
     let from_npmrc = || {
         scope
             .as_ref()
@@ -1427,6 +1457,7 @@ fn pnpm_lookup_registry(
             .as_ref()
             .and_then(|scope| registries(scope).or_else(|| rc(&format!("{scope}:registry"))))
             .or_else(|| workspace.and_then(|text| yaml_top_level_value(text, "registry")))
+            .or_else(|| modern.then(|| registries("@")).flatten())
             .or_else(|| registries("default"))
             .or_else(|| rc("registry"))
     };
@@ -1927,6 +1958,7 @@ pub(crate) async fn restore_pnpm_locks(
         // Keep each matched resolution in lock order, including peer variants
         // and copies of the same pin in different documents.
         let mut hits = Vec::new();
+        let tar_integrity = lock.tar_integrity();
         for package in lock.packages() {
             let (entry, Some(resolution)) = (&package.entry, &package.resolution) else {
                 continue;
@@ -2098,6 +2130,22 @@ pub(crate) async fn restore_pnpm_locks(
                     format!("the registry records no integrity for {name}@{version}"),
                 );
                 continue;
+            };
+            let tar_sri;
+            let integrity = if tar_integrity && !in_env {
+                tar_sri = match ctx.client.npm_tar_sri(dist).await {
+                    Ok(sri) => sri,
+                    Err(why) => {
+                        result.refuse(
+                            &uuid,
+                            format!("cannot verify the tarball of {name}@{version}: {why}"),
+                        );
+                        continue;
+                    }
+                };
+                tar_sri.as_str()
+            } else {
+                integrity
             };
             // pnpm records `tarball:` under lockfileIncludeTarballUrl and for
             // a URL it cannot derive from the registry (#557).
@@ -4362,6 +4410,18 @@ mod tests {
         let plain = "https://m.example/npm/a/-/a-1.0.0.tgz";
         assert!(derives(false, "a", plain));
         assert!(derives(true, "a", plain));
+    }
+
+    #[test]
+    fn pnpm_url_keyed_registries_route_scopes_and_leave_prefixes_alone() {
+        let workspace = "registries:\n  'https://explicit.example/': {prefix: example}\n  'https://scope.example/':\n    scopes: ['@s', '@t']\n  'https://mirror.example/': {scopes: ['@']}\n";
+        let npmrc = "@s:registry=https://old.example/\n@u:registry=https://other.example/\n";
+        let registry = |name| pnpm_lookup_registry(Some(workspace), Some(npmrc), Some(13), name);
+        assert_eq!(registry("@s/a").as_deref(), Some("https://scope.example/"));
+        assert_eq!(registry("@t/a").as_deref(), Some("https://scope.example/"));
+        assert_eq!(registry("@u/a").as_deref(), Some("https://other.example/"));
+        assert_eq!(registry("a").as_deref(), Some("https://mirror.example/"));
+        assert_eq!(registry("@v/a").as_deref(), Some("https://mirror.example/"));
     }
 
     #[test]

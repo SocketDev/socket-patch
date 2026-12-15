@@ -191,6 +191,187 @@ async fn parity_pnpm_v9_trust_lockfile() {
 }
 
 #[tokio::test]
+async fn parity_pnpm_tar_locks_download_and_verify_the_granted_archive() {
+    for (file, settings, target) in [
+        (
+            "redirect/npm/pnpm/basic/input/pnpm-lock.yaml",
+            "importers:",
+            "settings:\n  integrityTarget: tar\n\nimporters:",
+        ),
+        (
+            "pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml",
+            "\"settings\": {",
+            "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",",
+        ),
+    ] {
+        let lock = String::from_utf8(read_fixture(file))
+            .unwrap()
+            .replace(settings, target);
+        assert!(lock.contains("integrityTarget"));
+        assert_parity(Case {
+            extra: vec![("pnpm-lock.yaml", lock.into_bytes())],
+            serve_npm_tarballs: true,
+            ..case("npm/pnpm/basic")
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn pnpm_archive_grants_are_verified_separately_across_project_roots() {
+    let dir = fixtures_root().join("redirect/npm/pnpm/basic");
+    let server = MockServer::start().await;
+    let mut patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    serve_npm_tarballs(&server, &mut patches).await;
+    let mut other = patches[0].clone();
+    other.purl = "pkg:npm/other@1.3.0".into();
+    other.uuid = "33333333-3333-3333-3333-333333333333".into();
+    // The same URL, but these bytes cannot authenticate the other grant.
+    other.reference["artifacts"][0]["integrity"]["sha512"] = format!(
+        "sha512-{}",
+        base64::engine::general_purpose::STANDARD.encode([0xcf; 64])
+    )
+    .into();
+    patches.push(other);
+    mount_api(&server, &patches).await;
+    let json = String::from_utf8(read_fixture("pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml"))
+        .unwrap()
+        .replace(
+            "\"settings\": {",
+            "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",",
+        );
+    let yaml = std::fs::read_to_string(dir.join("input/pnpm-lock.yaml"))
+        .unwrap()
+        .replace(
+            "importers:",
+            "settings:\n  integrityTarget: tar\n\nimporters:",
+        )
+        .replace("left-pad", "other");
+    let files = BTreeMap::from([
+        ("a/pnpm-lock.yaml".to_string(), json.into_bytes()),
+        ("b/pnpm-lock.yaml".to_string(), yaml.into_bytes()),
+    ]);
+    let result = run_engine(&server, selected_input(&files)).await;
+    let changed = engine_changed(&result);
+    assert!(changed.contains_key("a/pnpm-lock.yaml"));
+    assert!(!changed.keys().any(|path| path.starts_with("b/")));
+    let b = result.projects.iter().find(|p| p.root == "b").unwrap();
+    assert!(
+        b.redirect["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["reason"] == "npm_tarball_unavailable"),
+        "{}",
+        b.redirect
+    );
+}
+
+#[tokio::test]
+async fn parity_pnpm_python_keeps_the_wheel_and_input_together() {
+    let lock = format!(
+        r#"lock-version = "1.0"
+created-by = "pnpm"
+environments = ["python_version == '3.12'"]
+
+[[packages]]
+name = "requests"
+version = "2.28.1"
+[[packages.wheels]]
+name = "requests-2.28.1-py3-none-any.whl"
+url = "https://files.pythonhosted.org/requests-2.28.1-py3-none-any.whl"
+[packages.wheels.hashes]
+sha256 = "{}"
+
+[tool.pnpm]
+requirements = ["requests==2.28.1 ; python_version >= '3.7'"]
+index = "https://pypi.org/simple/"
+"#,
+        "a".repeat(64)
+    );
+    let result = assert_parity(Case {
+        extra: vec![
+            (
+                "pnpm-workspace.yaml",
+                b"python:\n  enabled: true\n".to_vec(),
+            ),
+            ("pylock.toml", lock.into_bytes()),
+            (
+                "requirements.txt",
+                b"requests==2.28.1 ; python_version >= '3.7'\n".to_vec(),
+            ),
+        ],
+        ..case("pypi/requirements/basic")
+    })
+    .await;
+    for path in ["pylock.toml", "requirements.txt"] {
+        assert!(
+            result["rewrittenFiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == path),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parity_pnpm_cargo_keeps_the_registry_when_pnpm_owns_the_sources() {
+    let result = assert_parity(Case {
+        extra: vec![("pnpm-workspace.yaml", b"cargo:\n  enabled: true\n".to_vec())],
+        expect_redirect: false,
+        ..case("cargo/cargo/basic")
+    })
+    .await;
+    assert_eq!(result["redirected"], 0, "{result}");
+    assert!(
+        result["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "redirect_cargo_pnpm_registry"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn nested_cargo_respects_the_nearest_pnpm_installer_before_the_first_install() {
+    let dir = fixtures_root().join("redirect/cargo/cargo/basic");
+    let server = MockServer::start().await;
+    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    let mut repo: BTreeMap<_, _> = fixture_files(&dir.join("input"))
+        .into_iter()
+        .map(|(path, bytes)| (format!("apps/rust/{path}"), bytes))
+        .collect();
+    repo.insert(
+        "pnpm-workspace.yaml".into(),
+        b"cargo: {enabled: true}\n".to_vec(),
+    );
+    let memory = run_engine(&server, selected_input(&repo)).await;
+    assert_eq!(memory.projects.len(), 1);
+    let project = &memory.projects[0];
+    assert_eq!(project.root, "apps/rust");
+    assert!(project.error.is_none(), "{:?}", project.error);
+    assert!(project.redirected.is_empty());
+    assert!(engine_changed(&memory).is_empty());
+    assert!(sorted_redirect(&project.redirect)["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "redirect_cargo_pnpm_registry"));
+
+    for path in ["apps/pnpm-workspace.yaml", "apps/rust/pnpm-workspace.yaml"] {
+        repo.insert(path.into(), b"cargo: {enabled: false}\n".to_vec());
+        let memory = run_engine(&server, selected_input(&repo)).await;
+        assert_eq!(memory.projects[0].redirected.len(), 1, "{path}");
+        assert!(engine_changed(&memory).contains_key("apps/rust/Cargo.lock"));
+        repo.remove(path);
+    }
+}
+
+#[tokio::test]
 async fn parity_pnpm_existing_workspace() {
     assert_parity(Case {
         extra: vec![("pnpm-workspace.yaml", b"packages:\n  - 'apps/*'\n".to_vec())],

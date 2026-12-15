@@ -38,6 +38,22 @@ use crate::vendor::lock_inventory::view::ProjectView;
 /// pnpm's workspace and settings file.
 pub const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 
+/// Whether the nearest workspace enables pnpm's Cargo installer. A
+/// workspace closer to the project takes precedence over any ancestor.
+pub(crate) fn cargo_enabled_at(root: &Path) -> bool {
+    use crate::utils::repo_root::{search_dirs, upward_readable, ReadScope};
+    for dir in search_dirs(root) {
+        let path = dir.join(PNPM_WORKSPACE);
+        if !path.is_file() {
+            continue;
+        }
+        return upward_readable(ReadScope::Workspace, root, &path)
+            && crate::utils::fs::read_regular_to_string_sync(&path)
+                .is_ok_and(|s| crate::formats::pnpm::cargo::enabled(&s));
+    }
+    false
+}
+
 /// pnpm's lock basename.
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
 

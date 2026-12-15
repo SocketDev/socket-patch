@@ -135,6 +135,10 @@ pub use state::{
 #[serde(rename_all = "camelCase")]
 pub struct Integrity {
     pub sha512: Option<String>,
+    /// Derived locally from the grant-verified npm archive for pnpm
+    /// projects which pin the uncompressed tar.
+    #[serde(skip)]
+    pub pnpm_tar_sha512: Option<String>,
     pub sha256: Option<String>,
     pub sha1: Option<String>,
     pub md5: Option<String>,
@@ -2267,6 +2271,27 @@ fn rewrite_cargo_with(
         .cloned()
         .map(|t| to_lf(cargo_config_key, t))
         .unwrap_or_default();
+    // pnpm accepts crates.io and the workspace's single configured index.
+    // Cargo's per-patch registry pin would break the next frozen install.
+    if crate::formats::pnpm::cargo::managed(&cargo_config)
+        || matches!(cargo_outer, CratesIoSource::Directory(dir) if crate::formats::pnpm::cargo::is_directory(dir))
+        || files
+            .get("pnpm-workspace.yaml")
+            .is_some_and(|text| crate::formats::pnpm::cargo::enabled(text))
+    {
+        for dep in &cargo {
+            result.warnings.push(RewriteWarning {
+                code: "redirect_cargo_pnpm_registry".into(),
+                detail: format!(
+                    "{}@{}: pnpm installs Cargo.lock from a single configured index and cannot \
+                     use a separate patch registry. Use `scan --mode vendored --ecosystems cargo` \
+                     for a local Cargo path patch",
+                    dep.name, dep.version
+                ),
+            });
+        }
+        return;
+    }
     // A `cargo vendor` or `cargo local-registry` project: crates.io is
     // replaced by an on-disk source, so cargo builds every crates.io
     // dependency from it with no network. A Socket registry pin moves the
@@ -7349,12 +7374,14 @@ fn rewrite_uv_lock(
     // lock does not record (read once, as the unwind reads them).
     let project_cutoff = distribution_project_cutoff(&settings);
     for (path, original) in locks {
-        let mut content = original.clone();
-        let mut session = PythonLockSession::new(original);
+        // The requirements pass may have already staged pnpm's direct
+        // inputs and their wheels. Continue with the remaining packages.
+        let mut content = result.files.get(path).unwrap_or(original).clone();
+        let mut session = PythonLockSession::new(&content);
         let pep751 = is_pep751_lock_name(path);
         let pipenv_reads = pipenv_reads_pylock(path, |rel| files.contains_key(rel));
-        // `uv pip` reads uv's settings for PEP 751 locks. Pipenv reads none.
-        let uv_pip_settings = (pep751 && !pipenv_reads).then_some(&settings);
+        // `uv pip` reads uv's settings for PEP 751 locks. Pipenv and pnpm read none.
+        let uv_pip_settings = (pep751 && !pipenv_reads && !session.is_pnpm()).then_some(&settings);
         for &(dep, sha256) in &usable {
             let artifact = ArtifactSource::Url(&dep.artifact_url);
             let planned = session.plan(&dep.name, &dep.version, artifact);
@@ -22822,6 +22849,44 @@ source = { registry = "https://pypi.org/simple" }
         }
     }
 
+    #[test]
+    fn pnpm_cargo_preserves_native_sources_and_recommends_vendoring() {
+        let mut files = BTreeMap::from([
+            (
+                "Cargo.toml".to_string(),
+                "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nserde='1.0.190'\n"
+                    .to_string(),
+            ),
+            (
+                "pnpm-workspace.yaml".to_string(),
+                "cargo: {enabled: true}\n".to_string(),
+            ),
+        ]);
+        let overrides = [cargo_sparse_override()];
+        let refused = |files: &BTreeMap<String, String>| {
+            let out = rewrite_registry_redirect(files, &overrides);
+            assert!(out.edits.is_empty() && out.files.is_empty());
+            assert!(out
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_cargo_pnpm_registry"
+                    && w.detail.contains("--mode vendored")));
+        };
+        refused(&files);
+        files.insert(
+            "pnpm-workspace.yaml".into(),
+            "python: {enabled: true}\n".into(),
+        );
+        assert!(!rewrite_registry_redirect(&files, &overrides)
+            .edits
+            .is_empty());
+        files.insert(
+            ".cargo/config.toml".into(),
+            "[[include]]\npath='../.pnpm/crates/config.toml'\noptional=true\n".into(),
+        );
+        refused(&files);
+    }
+
     /// A root package spelled exactly as the folded purl (`lazy-static`
     /// 0.1.0) is not the registry dependency (`lazy_static` 1.4.0) the
     /// patch targets: the lock entry at the patch's version decides.
@@ -32268,6 +32333,33 @@ snapshots:
             second.edits,
             second.warnings
         );
+    }
+
+    #[test]
+    fn pnpm_registry_revision_preserves_all_sibling_locks() {
+        let ordinary = "lockfileVersion: '9.0'\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-ORIGINAL}\n";
+        let overrides = [npm_override(
+            "left-pad",
+            "1.3.0",
+            "https://patch.test/pkg.tgz",
+            "sha512-PATCH",
+        )];
+        for pinned in [
+            ordinary.replace("sha512-ORIGINAL", "sha512-ORIGINAL, revision: 3"),
+            ordinary.replace("{integrity: sha512-ORIGINAL}", "\n      integrity: sha512-ORIGINAL\n      revision: 3"),
+            r#"{"lockfileVersion":"13.0","projects":{".":{}},"packages":{"left-pad@1.3.0":{"integrity":"sha512-ORIGINAL","revision":3}}}"#.into(),
+        ] {
+            let files = BTreeMap::from([
+                ("pnpm-lock.yaml".into(), ordinary.to_owned()),
+                ("app/pnpm-lock.yaml".into(), pinned),
+            ]);
+            let r = rewrite_registry_redirect(&files, &overrides);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+            assert!(r.refused_pnpm_uuids.contains(&overrides[0].patch_uuid));
+            assert!(r.warnings.iter().any(|w| w.code == "redirect_pnpm_unsupported_lock_key"
+                && w.detail.contains("app/pnpm-lock.yaml")
+                && w.detail.contains("revision-specific")), "{:?}", r.warnings);
+        }
     }
 
     /// pnpm lockfileVersion 6 embeds resolved peers in the `packages:` key

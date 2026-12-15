@@ -1,5 +1,6 @@
 //! `pnpm-lock.yaml` in every generation (pnpm <= 2's `shrinkwrap.yaml`,
-//! lockfile 5.x block resolutions, 5.4 / 6.0 / 9.0 flow resolutions) and
+//! lockfile 5.x block resolutions, 5.4 / 6.0 / 9.0 flow resolutions,
+//! and the 13.0 JSON project document) and
 //! Rush's nested pnpm locks: the ONE model of the format.
 //!
 //! [`PnpmLock`] parses a lock text once and answers every question the
@@ -17,13 +18,14 @@
 //!   (both vendored backends' revert guards and ledger liveness);
 //! * [`plan_hosted`] — the hosted planner (the redirect rewriter's pnpm
 //!   leg: resolution splices over the whole lock set);
-//! * the vendored planners (`vendor::pnpm_lock` for lockfileVersion 9.0,
-//!   `vendor::pnpm_lock_legacy` for 5.4 / 6.0) splice with [`lines`] and
+//! * the vendored planners (`vendor::pnpm_lock` for lockfileVersions 9.0 and 13.0,
+//!   `vendor::pnpm_lock_legacy` for 5.4 / 6.0)
 //!   route on [`sniff_lock_grammar`];
 //!
 //! Everything here is pure (text in, answers out); the callers own the
 //! reads.
 
+pub(crate) mod cargo;
 pub(crate) mod grammar;
 pub(crate) mod hosted;
 pub(crate) mod lines;
@@ -31,6 +33,7 @@ pub(crate) mod modules_yaml;
 pub(crate) mod named_registries;
 pub(crate) mod plan;
 pub(crate) mod registry_alias;
+pub(crate) mod v13;
 mod version;
 pub(crate) mod workspace;
 
@@ -178,7 +181,7 @@ pub(crate) fn fragment_is_reflowed(block: &[String], integrity: &str, tarball: &
 pub(crate) enum PnpmKey<'a> {
     /// A registry key in any lock generation ([`pnpm_registry_key`]).
     Registry { name: &'a str, version: &'a str },
-    /// v9's rekeyed vendored entry `name@file:<rel>` (`vendor::pnpm_lock`);
+    /// v9 and v13's rekeyed vendored entry `name@file:<rel>` (`vendor::pnpm_lock`);
     /// `path` is the raw `file:<rel>` spec, peer suffix stripped.
     V9File { name: &'a str, path: &'a str },
     /// v5.4 / v6.0's rekeyed vendored entry, the bare `file:<rel>` key
@@ -315,6 +318,8 @@ fn split_pnpm_key(base: &str, legacy: bool) -> Option<(&str, &str)> {
 /// Which vendorable pnpm lock grammar a `pnpm-lock.yaml` head declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmLockGrammar {
+    /// pnpm 13's JSON project document, optionally after a v9 boot document.
+    V13,
     /// `lockfileVersion: '9.0'` — the `vendor::pnpm_lock` backend.
     V9,
     /// `lockfileVersion: 5.4` (pnpm 7, bare float spelling).
@@ -327,6 +332,7 @@ impl PnpmLockGrammar {
     /// Human name for diagnostics (`pnpm 7 (lockfileVersion 5.4)`).
     pub fn describe(self) -> &'static str {
         match self {
+            PnpmLockGrammar::V13 => "pnpm lockfileVersion 13.0",
             PnpmLockGrammar::V9 => "pnpm >= 9 (lockfileVersion 9.0)",
             PnpmLockGrammar::V54 => "pnpm 7 (lockfileVersion 5.4)",
             PnpmLockGrammar::V60 => "pnpm 8 (lockfileVersion 6.0)",
@@ -337,6 +343,9 @@ impl PnpmLockGrammar {
 /// The `lockfileVersion:` a lock head (its first five lines) declares,
 /// unquoted. A leading BOM is encoding, not key text (#903).
 fn head_lock_version(text: &str) -> Option<String> {
+    if let Some(doc) = json_project(text) {
+        return v13::version(doc).map(str::to_string);
+    }
     strip_bom(text)
         .lines()
         .take(5)
@@ -344,7 +353,65 @@ fn head_lock_version(text: &str) -> Option<String> {
         .map(|rest| rest.trim().trim_matches(['\'', '"']).to_string())
 }
 
-/// The full vendor allowlist sniff (5.4 / 6.0 / 9.0) the flavor router
+/// The last document determines the project's grammar. A pnpm 13
+/// packageManager pin still writes a v9 boot document first.
+fn json_project(text: &str) -> Option<&str> {
+    if !v13::may_have_json(text) {
+        return None;
+    }
+    grammar::project_documents(text)
+        .into_iter()
+        .next_back()
+        .filter(|doc| v13::is_json(doc))
+}
+
+/// The tar target predates the switch to JSON. pnpm 12 can record it
+/// in a v9 project, independently of any bootstrap document before it.
+/// Return the project alone so archive requests never include boot pins.
+pub(crate) fn tar_project(text: &str) -> Result<Option<&str>, String> {
+    if let Some(project) = v13::checked_project(text)? {
+        return Ok(v13::tar_integrity(project)?.then_some(project));
+    }
+    if !text.contains("integrityTarget") {
+        return Ok(None);
+    }
+    let projects = grammar::project_documents(text);
+    let [project] = projects.as_slice() else {
+        return Err("has an ambiguous set of project documents".into());
+    };
+    Ok(yaml_tar_integrity(project.lines())?.then_some(*project))
+}
+
+/// Only direct children of the lock's settings map select a digest.
+pub(crate) fn yaml_tar_integrity<'a>(lines: impl Iterator<Item = &'a str>) -> Result<bool, String> {
+    let mut settings = false;
+    let mut target = None;
+    for line in lines {
+        if !settings {
+            if line.starts_with("settings:") && line.contains("integrityTarget") {
+                return Err("has an unsupported inline integrityTarget setting".into());
+            }
+            settings = line.trim_end() == "settings:";
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with([' ', '#']) {
+            break;
+        }
+        if let Some(("integrityTarget", _, value)) = lines::parse_key_line(line, 2) {
+            if target.is_some() {
+                return Err("has duplicate integrityTarget settings".into());
+            }
+            target = Some(match lines::unquote_value(value.trim()) {
+                "tar" => true,
+                "resource" => false,
+                _ => return Err("has an unknown lockfile.integrityTarget".into()),
+            });
+        }
+    }
+    Ok(target.unwrap_or(false))
+}
+
+/// The full vendor allowlist sniff (5.4 / 6.0 / 9.0 / 13.0) the flavor router
 /// uses; anything else refuses with a version-aware remedy: pre-allowlist
 /// versions (pnpm <= 6's 5.x line) are fixed by upgrading pnpm, but a
 /// FUTURE version means the user's pnpm already outgrew this build —
@@ -353,9 +420,10 @@ fn head_lock_version(text: &str) -> Option<String> {
 pub fn sniff_lock_grammar(text: &str) -> Result<PnpmLockGrammar, String> {
     let version = head_lock_version(text);
     match version.as_deref() {
-        Some("9.0") => Ok(PnpmLockGrammar::V9),
-        Some("5.4") => Ok(PnpmLockGrammar::V54),
-        Some("6.0") => Ok(PnpmLockGrammar::V60),
+        Some("13.0") if json_project(text).is_some() => Ok(PnpmLockGrammar::V13),
+        Some("9.0") if !v13::may_have_json(text) => Ok(PnpmLockGrammar::V9),
+        Some("5.4") if !v13::may_have_json(text) => Ok(PnpmLockGrammar::V54),
+        Some("6.0") if !v13::may_have_json(text) => Ok(PnpmLockGrammar::V60),
         v => {
             // An old (or missing) version is fixed by upgrading pnpm; a newer or
             // unreadable one means pnpm outgrew this build.
@@ -367,12 +435,12 @@ pub fn sniff_lock_grammar(text: &str) -> Result<PnpmLockGrammar, String> {
             Err(match old {
                 false => format!(
                     "{PNPM_LOCK} has {v}; this socket-patch build supports \
-                     lockfileVersions 5.4, 6.0, and 9.0 — re-lock with a pnpm release that \
+                     lockfileVersions 5.4, 6.0, 9.0 and 13.0 — re-lock with a pnpm release that \
                      emits one of them, or update socket-patch"
                 ),
                 true => format!(
                     "{PNPM_LOCK} has {v}; supported versions are 5.4 (pnpm 7), 6.0 \
-                     (pnpm 8), and 9.0 (pnpm >= 9) — re-lock with pnpm >= 9"
+                     (pnpm 8), 9.0 and 13.0 — re-lock with pnpm >= 9"
                 ),
             })
         }
@@ -396,7 +464,8 @@ fn lock_versions(text: &str) -> impl Iterator<Item = (Option<u32>, u32)> + '_ {
     })
 }
 
-/// `lockfileVersion` major of a pnpm lock. pnpm 9-12 emit
+/// `lockfileVersion` major of the project. The JSON project in v13
+/// takes precedence over any v9 boot document. pnpm 9-12 default to
 /// `lockfileVersion: '9.0'` (first line; pnpm >= 11 with config
 /// dependencies or a `packageManager` pin writes two documents, each with
 /// its own version line after a `---`); pnpm 8 emits `'6.0'`, pnpm 7 an
@@ -405,6 +474,9 @@ fn lock_versions(text: &str) -> impl Iterator<Item = (Option<u32>, u32)> + '_ {
 /// stays hands-off (fail closed: never write config for a lock it can't
 /// read).
 pub fn lock_version_major(text: &str) -> Option<u32> {
+    if let Some(doc) = json_project(text) {
+        return v13::version(doc)?.split('.').next()?.parse().ok();
+    }
     lock_versions(text).find_map(|(major, _)| major)
 }
 
@@ -480,6 +552,10 @@ impl<'t> PnpmLock<'t> {
         is_pnpm_lock_text(self.text)
     }
 
+    pub(crate) fn tar_integrity(&self) -> bool {
+        self.text.contains("integrityTarget") && matches!(tar_project(self.text), Ok(Some(_)))
+    }
+
     /// Every `packages:` entry of every document, in lock order, each
     /// tagged with its [`PnpmDocument`].
     pub(crate) fn packages(&self) -> &[PnpmPackage<'t>] {
@@ -503,6 +579,9 @@ impl<'t> PnpmLock<'t> {
     }
 
     fn has_packages_section(&self) -> bool {
+        if let Some(doc) = json_project(self.text) {
+            return !self.packages.is_empty() || v13::has_packages(doc);
+        }
         self.text
             .lines()
             .any(|l| l.trim_end_matches('\r') == "packages:")
@@ -518,6 +597,7 @@ impl<'t> PnpmLock<'t> {
         if !self.has_packages_section() {
             return None;
         }
+        let tar = tar_project(self.text).ok()?.is_some();
         let mut out = Vec::new();
         for package in &self.packages {
             // Only plain registry versions: `file:`/`link:`/`https:`/git
@@ -528,7 +608,13 @@ impl<'t> PnpmLock<'t> {
             let resolution = package.resolution.as_ref();
             let integrity = resolution
                 .and_then(|r| r.integrity())
-                .map(|i| LockIntegrity::Sri(i.to_string()))
+                .map(|i| {
+                    if tar && package.document == PnpmDocument::Project {
+                        LockIntegrity::TarSri(i.to_string())
+                    } else {
+                        LockIntegrity::Sri(i.to_string())
+                    }
+                })
                 .unwrap_or(LockIntegrity::None);
             let tarball = resolution.and_then(|r| r.tarball());
             if tarball
@@ -562,7 +648,12 @@ impl<'t> PnpmLock<'t> {
             .into_iter()
             .filter(|(_, kind)| *kind == PnpmDocument::Project)
             .flat_map(|(span, _)| {
-                crate::vendor::pnpm_lock::override_section_entries(&self.text[span])
+                let doc = &self.text[span];
+                if v13::is_json(doc) {
+                    v13::overrides(doc)
+                } else {
+                    crate::vendor::pnpm_lock::override_section_entries(doc)
+                }
             })
             .collect()
     }
@@ -629,6 +720,14 @@ impl InstalledPackages {
         let lock = PnpmLock::parse_keys(text);
         let mut out = Self::default();
         for package in lock.packages() {
+            if package.entry.body.starts_with('{') {
+                out.insert_entry(
+                    package.key,
+                    entry_field(&package.entry, "name"),
+                    entry_field(&package.entry, "version"),
+                )?;
+                continue;
+            }
             let (mut name, mut version) = (None, None);
             for line in package.entry.body.split('\n') {
                 let line = line.strip_suffix('\r').unwrap_or(line);
@@ -700,6 +799,13 @@ impl InstalledPackages {
 /// declaration alone never counts: pnpm keeps it mirrored from
 /// package.json even when nothing matches it.
 pub(crate) fn vendored_npm_uuids(text: &str) -> HashSet<String> {
+    if v13::may_have_json(text) {
+        return PnpmLock::parse_keys(text)
+            .packages()
+            .iter()
+            .filter_map(|p| vendored_npm_uuid(p.key))
+            .collect();
+    }
     let mut out = HashSet::new();
     let mut in_section = false;
     for line in text.split('\n') {
@@ -723,6 +829,32 @@ pub(crate) fn vendored_npm_uuids(text: &str) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v9_tar_integrity_is_scoped_to_the_project_settings() {
+        let boot = "---\nlockfileVersion: '9.0'\nimporters:\n  .:\n    configDependencies: {}\npackages:\n  dep@1.0.0:\n    resolution: {integrity: sha512-BOOT}\n---\n";
+        let project = "lockfileVersion: '9.0'\nsettings:\n  integrityTarget: 'tar'\npackages:\n  dep@1.0.0:\n    resolution: {integrity: sha512-PROJECT}\n";
+        let text = format!("{boot}{project}").replace('\n', "\r\n");
+        let lock = PnpmLock::parse(&text);
+        let inventory = lock.entries().unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(
+            inventory[0].integrity,
+            LockIntegrity::Sri("sha512-BOOT".into())
+        );
+        assert_eq!(
+            inventory[1].integrity,
+            LockIntegrity::TarSri("sha512-PROJECT".into())
+        );
+        assert!(lock.tar_integrity());
+        for target in ["future", "resource\n  integrityTarget: tar"] {
+            let invalid = project.replace("'tar'", target);
+            assert!(tar_project(&invalid).is_err());
+            assert!(PnpmLock::parse(&invalid).entries().is_none());
+        }
+        let nested = project.replace("  integrityTarget:", "  other:\n    integrityTarget:");
+        assert!(!PnpmLock::parse(&nested).tar_integrity());
+    }
 
     /// A key is read through a named registry only when the registry has
     /// the name hosted mode gives one today, `socket-` and 8 to 32 hex
@@ -1222,8 +1354,8 @@ mod architecture_tests {
             "vendored planner (both dialects): the shared lookup and rekey \
              over line blocks (`lock_has_target_package`, `edit_packages`, \
              `LockIndex`), keys read with `plan::match_key`; the ref gate's \
-             look at a dependent's block on the lines it gates, when they \
-             have no index (`check_hosted_dependents`); and the revert's \
+             unindexed check of a target's registry revision and its \
+             dependents' resolutions on the lines it gates; and the revert's \
              check, on the lines it is editing, that the registry entry is \
              back before references are pointed at it \
              (`restore_unrecorded_refs`)",
