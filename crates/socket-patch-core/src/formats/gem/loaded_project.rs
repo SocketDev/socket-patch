@@ -9,16 +9,20 @@
 //! adds for the same gem is a second declaration of it, and Bundler
 //! reports the gem as listed more than once from then on.
 //!
-//! So the gem rewriter leaves a gem it would add a line for to the loaded
-//! project when that project's lock locks the gem too, in whatever
-//! version: the line the loaded project gets pins one version, and the
-//! nested lock follows it with `bundle install`.
+//! So the gem rewriter adds no line for a gem the loaded project's lock
+//! locks too. At the same version the loaded project's scan wires it and
+//! the nested lock follows with `bundle install`. At another version a
+//! line here would pin what the loaded project's own line contradicts as
+//! soon as its version has a patch, and Bundler refuses a gem declared
+//! twice with different requirements, so the gem is left alone as well.
 //!
-//! A loaded manifest counts as a project when the lock Bundler keeps for
-//! it is beside it. One with no lock (a shared `Gemfile.common`) is part
-//! of the project that loads it.
+//! A loaded manifest counts as a project when it is one a scan can run
+//! in, a `Gemfile` or a `gems.rb`, with the lock Bundler keeps for it
+//! beside it. Any other loaded file (a shared `Gemfile.common`, with or
+//! without a lock) is part of the project that loads it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,55 +42,96 @@ pub(crate) struct LoadedProject {
     pub manifest: String,
     /// The lock Bundler keeps for that manifest, spelled the same way.
     pub lock: String,
-    /// The names of the gems that lock locks, in any section.
-    pub gems: BTreeSet<String>,
+    /// The gems that lock locks, in any section, with their versions.
+    pub gems: BTreeMap<String, BTreeSet<String>>,
+    /// The gems the loaded manifest declares with a literal `gem` call.
+    /// Empty when the manifest could not be read.
+    pub declares: BTreeSet<String>,
 }
 
 impl LoadedProject {
-    /// The project of `manifest` as its lock `lock_text` describes it.
-    pub(crate) fn new(manifest: &str, lock: String, lock_text: &str) -> Self {
+    /// The project of `manifest` as its lock `lock_text` and, where it
+    /// could be read, its own text describe it.
+    pub(crate) fn new(
+        manifest: &str,
+        lock: String,
+        lock_text: &str,
+        manifest_text: Option<&str>,
+    ) -> Self {
         let parsed = super::parse(lock_text);
-        let gems = parsed
+        let mut gems: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let specs = parsed
             .sections
             .iter()
-            .flat_map(|section| section.specs.iter().filter_map(|line| line.parsed))
-            .map(|spec| spec.name.to_string())
-            .collect();
+            .flat_map(|section| section.specs.iter().filter_map(|line| line.parsed));
+        for spec in specs {
+            gems.entry(spec.name.to_string())
+                .or_default()
+                .insert(spec.version.to_string());
+        }
+        let declares = manifest_text
+            .map(|text| {
+                let declared = super::declarations::declarations(text).literal;
+                declared.into_iter().map(|decl| decl.name).collect()
+            })
+            .unwrap_or_default();
         Self {
             manifest: manifest.to_string(),
             lock,
             gems,
+            declares,
         }
     }
 
-    /// Why hosted mode adds no declaration of `name` to `gemfile_name`,
-    /// and what to run instead.
-    pub(crate) fn hosted_detail(&self, name: &str, gemfile_name: &str, lock_name: &str) -> String {
+    /// Why hosted mode adds no declaration of `name`, locked here at
+    /// `version`, to `gemfile_name`, and what to do instead.
+    pub(crate) fn hosted_detail(
+        &self,
+        (name, version): (&str, &str),
+        gemfile_name: &str,
+        lock_name: &str,
+    ) -> String {
+        let (manifest, lock) = (&self.manifest, &self.lock);
+        let theirs = self.gems.get(name).cloned().unwrap_or_default();
+        let opening = format!(
+            "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} locks {name} too"
+        );
+        if theirs.contains(version) {
+            return format!(
+                "{opening}: {manifest} is the manifest of another project, and the hosted \
+                 scan of that project gives {name} its patch source there. A declaration \
+                 added to {gemfile_name} would then be a second one, which Bundler refuses \
+                 when the two name different sources, so nothing was changed for {name}. \
+                 Run the hosted scan in the project of {manifest}, then run `bundle install` \
+                 here and commit {lock_name}"
+            );
+        }
+        let theirs: Vec<&str> = theirs.iter().map(String::as_str).collect();
         format!(
-            "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} locks {name} too: \
-             {manifest} is the manifest of another project, and the hosted scan of that \
-             project gives {name} its patch source there. A declaration added to \
-             {gemfile_name} would then be a second one, and Bundler reports a gem that is \
-             listed more than once, so nothing was changed for {name}. Run the hosted scan \
-             in the project of {manifest}, then run `bundle install` here and commit \
-             {lock_name}",
-            manifest = self.manifest,
-            lock = self.lock,
+            "{opening}, at {theirs} where {lock_name} locks {version}: {manifest} is the \
+             manifest of another project, and a line added to {gemfile_name} for {version} \
+             would contradict the one the hosted scan of that project adds once its \
+             version has a patch. Bundler refuses a gem declared twice with different \
+             requirements, so nothing was changed for {name}. Bring both locks to one \
+             version of {name} and scan again, or patch it with `--mode agent`",
+            theirs = theirs.join(", "),
         )
     }
 }
 
-/// The lock Bundler keeps for the manifest at `manifest`: `gems.locked`
-/// beside a `gems.rb`, `<manifest>.lock` beside any other.
-pub(crate) fn lock_beside(manifest: &str) -> String {
-    let (dir, file) = match manifest.rfind(['/', '\\']) {
-        Some(at) => manifest.split_at(at + 1),
-        None => ("", manifest),
+/// The lock Bundler keeps for the loaded manifest at `manifest`, when the
+/// manifest is one a scan can run in: `Gemfile.lock` beside a `Gemfile`,
+/// `gems.locked` beside a `gems.rb`. `None` for any other file.
+pub(crate) fn project_lock(manifest: &str) -> Option<String> {
+    let file = Path::new(manifest).file_name()?.to_str()?;
+    let lock = match file {
+        "Gemfile" => "Gemfile.lock",
+        "gems.rb" => "gems.locked",
+        _ => return None,
     };
-    match file {
-        "gems.rb" => format!("{dir}gems.locked"),
-        _ => format!("{manifest}.lock"),
-    }
+    // The spelling is kept: only its last segment changes.
+    let dir = manifest.strip_suffix(file)?;
+    Some(format!("{dir}{lock}"))
 }
 
 /// Hand the loaded projects to the gem rewriter.
@@ -104,7 +149,7 @@ pub(crate) fn locking(files: &BTreeMap<String, String>, name: &str) -> Option<Lo
         serde_json::from_str(files.get(LOADED_PROJECTS_KEY)?).ok()?;
     projects
         .into_iter()
-        .find(|project| project.gems.contains(name))
+        .find(|project| project.gems.contains_key(name))
 }
 
 #[cfg(test)]
@@ -117,53 +162,77 @@ mod tests {
                         sinatra (4.1.1)\n      rack (>= 3.0.0)\n      tilt (~> 2.0)\n    \
                         tilt (2.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  forked!\n  \
                         sinatra (~> 4.1)\n\nBUNDLED WITH\n   2.5.23\n";
+    const MANIFEST: &str = "source \"https://rubygems.org\"\n\ngem \"sinatra\", \"~> 4.1\"\n\
+                            gem \"forked\", git: \"https://example.test/forked.git\"\n\
+                            # gem \"commented\"\n";
 
-    #[test]
-    fn the_lock_beside_a_manifest_is_the_one_bundler_keeps() {
-        assert_eq!(lock_beside("../../Gemfile"), "../../Gemfile.lock");
-        assert_eq!(lock_beside("Gemfile.common"), "Gemfile.common.lock");
-        assert_eq!(lock_beside("gems.rb"), "gems.locked");
-        assert_eq!(lock_beside("../shared/gems.rb"), "../shared/gems.locked");
-        assert_eq!(lock_beside("..\\gems.rb"), "..\\gems.locked");
-        assert_eq!(
-            lock_beside("gemfiles/rails_7.gemfile"),
-            "gemfiles/rails_7.gemfile.lock"
-        );
+    fn root() -> LoadedProject {
+        let lock = "../../Gemfile.lock".to_string();
+        LoadedProject::new("../../Gemfile", lock, LOCK, Some(MANIFEST))
     }
 
     #[test]
-    fn a_loaded_project_holds_every_gem_its_lock_locks() {
-        let project = LoadedProject::new("../../Gemfile", "../../Gemfile.lock".into(), LOCK);
-        let gems: Vec<&str> = project.gems.iter().map(String::as_str).collect();
-        // Spec lines only: a gem's own dependency lines name no locked gem
-        // that the spec lines do not, and every section counts.
+    fn only_a_manifest_a_scan_runs_in_is_a_project() {
+        let lock = |manifest: &str| project_lock(manifest);
+        assert_eq!(lock("../../Gemfile").as_deref(), Some("../../Gemfile.lock"));
+        assert_eq!(lock("Gemfile").as_deref(), Some("Gemfile.lock"));
+        assert_eq!(lock("gems.rb").as_deref(), Some("gems.locked"));
+        assert_eq!(
+            lock("../shared/gems.rb").as_deref(),
+            Some("../shared/gems.locked")
+        );
+        assert_eq!(
+            lock("/srv/app/Gemfile").as_deref(),
+            Some("/srv/app/Gemfile.lock")
+        );
+        // A scan runs in none of these, whatever lock is beside them.
+        for other in [
+            "Gemfile.common",
+            "gemfiles/rails_7.gemfile",
+            "Gemfile.next",
+            "lib/Gemfile/",
+            "",
+        ] {
+            assert_eq!(lock(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_loaded_project_holds_what_its_lock_locks_and_its_manifest_declares() {
+        let project = root();
+        let gems: Vec<&str> = project.gems.keys().map(String::as_str).collect();
+        // Spec lines only, in every section: a gem's own dependency lines
+        // name no locked gem that the spec lines do not.
         assert_eq!(gems, ["forked", "nokogiri", "rack", "sinatra", "tilt"]);
+        assert!(project.gems["tilt"].contains("2.10.0"));
+        let declares: Vec<&str> = project.declares.iter().map(String::as_str).collect();
+        assert_eq!(declares, ["forked", "sinatra"]);
+        // A manifest that could not be read declares nothing known.
+        let lock = "../../Gemfile.lock".to_string();
+        let unread = LoadedProject::new("../../Gemfile", lock, LOCK, None);
+        assert!(unread.declares.is_empty());
+        assert_eq!(unread.gems, project.gems);
     }
 
     #[test]
     fn the_rewriter_finds_the_project_that_locks_a_gem() {
         let mut files = BTreeMap::new();
         assert_eq!(locking(&files, "tilt"), None, "nothing was read");
-        let other = LoadedProject::new("Gemfile.shared", "Gemfile.shared.lock".into(), "");
-        let root = LoadedProject::new("../../Gemfile", "../../Gemfile.lock".into(), LOCK);
-        record(&mut files, &[other, root.clone()]);
-        assert_eq!(locking(&files, "tilt"), Some(root));
+        let other = LoadedProject::new("lib/Gemfile", "lib/Gemfile.lock".into(), "", None);
+        record(&mut files, &[other, root()]);
+        assert_eq!(locking(&files, "tilt"), Some(root()));
         assert_eq!(locking(&files, "rake"), None, "no loaded project locks it");
         files.insert(LOADED_PROJECTS_KEY.to_string(), "not json".into());
         assert_eq!(locking(&files, "tilt"), None);
     }
 
     #[test]
-    fn the_detail_names_both_projects_and_the_commands() {
-        let project = LoadedProject::new("../../Gemfile", "../../Gemfile.lock".into(), LOCK);
-        let detail = project.hosted_detail("tilt", "Gemfile", "Gemfile.lock");
-        assert!(
-            detail.starts_with(
-                "Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock \
-                 locks tilt too:"
-            ),
-            "{detail}"
-        );
+    fn the_detail_names_both_projects_and_a_way_on_that_works() {
+        let opening = "Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock \
+                       locks tilt too";
+        // The version the loaded project locks: its scan wires the gem.
+        let detail = root().hosted_detail(("tilt", "2.10.0"), "Gemfile", "Gemfile.lock");
+        assert!(detail.starts_with(&format!("{opening}: ")), "{detail}");
         assert!(
             detail.ends_with(
                 "Run the hosted scan in the project of ../../Gemfile, then run `bundle \
@@ -171,5 +240,21 @@ mod tests {
             ),
             "{detail}"
         );
+        // Another version: that scan has nothing for this one.
+        let detail = root().hosted_detail(("tilt", "2.9.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            detail.starts_with(&format!(
+                "{opening}, at 2.10.0 where Gemfile.lock locks 2.9.0: "
+            )),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(
+                "Bring both locks to one version of tilt and scan again, or patch it with \
+                 `--mode agent`"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("Run the hosted scan"), "{detail}");
     }
 }

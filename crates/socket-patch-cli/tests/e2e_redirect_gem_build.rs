@@ -8771,11 +8771,18 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         )
     };
 
-    // The monorepo before any scan: the root pair, and a nested project
-    // whose Gemfile is the root one. Both are installed.
+    // The monorepo before any scan: a git checkout (a project file above
+    // the scanned project is read only inside one) with the root pair and
+    // a nested project whose Gemfile is the root one. Both are installed.
     let mono = fx.tmp.path().join("mono");
     let nested = mono.join(NESTED);
     std::fs::create_dir_all(&nested).unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&mono)
+        .output()
+        .expect("failed to run git init");
+    assert!(init.status.success(), "git init: {}", text(&init));
     std::fs::write(mono.join("Gemfile"), &fx.pristine_gemfile).unwrap();
     std::fs::write(mono.join("Gemfile.lock"), &fx.pristine_lock).unwrap();
     std::fs::write(nested.join("Gemfile"), LOADS_ROOT).unwrap();
