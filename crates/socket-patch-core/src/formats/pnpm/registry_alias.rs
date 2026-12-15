@@ -43,7 +43,7 @@ use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lines::{
-    indent_of, next_block_ref, parse_key_line, section_bounds, split_lines, split_project_document,
+    indent_of, next_block_ref, parse_key_line, section_bounds, split_project_document,
     unquote_value, yaml_key, yaml_value,
 };
 use super::named_registries::{HostedOverride, Owned, ALIAS_KEY_PREFIX, ALIAS_PREFIX};
@@ -129,9 +129,9 @@ enum Specifier<'a> {
 /// A lockfileVersion 9 lock under edit: the project document's lines, with
 /// whatever precedes it (pnpm >= 11's env document) kept aside.
 #[derive(Debug, Clone)]
-pub(crate) struct OverrideLock {
+pub(crate) struct OverrideLock<'src> {
     prefix: String,
-    lines: Vec<String>,
+    lines: Vec<Cow<'src, str>>,
     crlf: bool,
     /// Which registries a key may name are hosted mode's.
     owned: Owned,
@@ -260,22 +260,22 @@ struct Blocks {
 }
 
 impl Blocks {
-    fn iter(mut self, lines: &[String]) -> impl Iterator<Item = (usize, usize, &str)> {
+    fn iter(mut self, lines: &[impl AsRef<str>]) -> impl Iterator<Item = (usize, usize, &str)> {
         std::iter::from_fn(move || self.next(lines))
     }
 
-    fn next<'a>(&mut self, lines: &'a [String]) -> Option<(usize, usize, &'a str)> {
+    fn next<'a>(&mut self, lines: &'a [impl AsRef<str>]) -> Option<(usize, usize, &'a str)> {
         let block = next_block_ref(lines, self.at, self.end)?;
         self.at = block.end;
         Some((block.header, block.end, block.key))
     }
 }
 
-impl OverrideLock {
+impl<'src> OverrideLock<'src> {
     /// Skip locks with no possible cleanup. Even an empty `overrides:`
     /// section can change when a workspace leaves the route. A lock we
     /// cannot read that still names a route blocks the whole cleanup.
-    pub(crate) fn for_cleanup(text: &str, owned: &Owned) -> Result<Option<Self>, String> {
+    pub(crate) fn for_cleanup(text: &'src str, owned: &Owned) -> Result<Option<Self>, String> {
         let named = names_a_route(text);
         if !named && !may_key_route(text) && !text.contains("overrides:") {
             return Ok(None);
@@ -290,7 +290,7 @@ impl OverrideLock {
     /// Read a lock for the override edits; `owned` says which registries
     /// its keys may name are hosted mode's. `Err` completes "the lock …"
     /// with why it is not one these edits were captured against.
-    pub(crate) fn parse(text: &str, owned: &Owned) -> Result<Self, String> {
+    pub(crate) fn parse(text: &'src str, owned: &Owned) -> Result<Self, String> {
         let crlf = match LineEndings::of(text) {
             LineEndings::Crlf => true,
             LineEndings::Lf | LineEndings::None => false,
@@ -305,7 +305,13 @@ impl OverrideLock {
         if lock_version_major(project) != Some(9) {
             return Err("is not a lockfileVersion 9 lock".to_string());
         }
-        let lines = split_lines(project);
+        // Skip the environment document in the original buffer. The
+        // prefix consists of whole lines, including their terminators.
+        let lines: Vec<_> = text
+            .split('\n')
+            .skip(prefix.lines().count())
+            .map(|line| Cow::Borrowed(line.strip_suffix('\r').unwrap_or(line)))
+            .collect();
         let [packages, snapshots] = SECTIONS.map(|section| section_bounds(&lines, section));
         if packages.is_some() && snapshots.is_none() {
             return Err("has `packages:` but no `snapshots:`".to_string());
@@ -341,6 +347,18 @@ impl OverrideLock {
         })
     }
 
+    /// Keep a parsed lock after the temporary file contents go out of scope.
+    pub(crate) fn into_owned(self) -> OverrideLock<'static> {
+        OverrideLock {
+            lines: self
+                .lines
+                .into_iter()
+                .map(|line| Cow::Owned(line.into_owned()))
+                .collect(),
+            ..self
+        }
+    }
+
     /// The lock as edited, or `None` when nothing changed.
     pub(crate) fn render(&self) -> Option<String> {
         if !self.changed {
@@ -374,7 +392,7 @@ impl OverrideLock {
         } else {
             format!(" {rest}")
         };
-        self.lines[header] = format!("  {}:{rest}", yaml_key(new_key));
+        self.lines[header] = format!("  {}:{rest}", yaml_key(new_key)).into();
         self.moved[section].insert(new_key.to_string());
         self.changed = true;
     }
@@ -484,7 +502,7 @@ impl OverrideLock {
                 "resolves {release} with more than an integrity and a tarball"
             ));
         }
-        if from == to && original == &resolution {
+        if from == to && original.as_ref() == resolution {
             return Ok(Pinned::InPlace);
         }
         let key = key.to_string();
@@ -497,12 +515,11 @@ impl OverrideLock {
             .blocks("packages")
             .find(|(_, _, key)| *key == renamed)
             .expect("the entry was just renamed");
-        let field = |line: &String, name: &str| {
-            parse_key_line(line, 4).is_some_and(|(key, _, _)| key == name)
-        };
+        let field =
+            |line: &str, name: &str| parse_key_line(line, 4).is_some_and(|(key, _, _)| key == name);
         for i in header + 1..end {
             if field(&self.lines[i], "resolution") {
-                self.lines[i] = resolution.clone();
+                self.lines[i] = resolution.clone().into();
             }
         }
         // The upstream registry's remark on the release: the patch server's
@@ -700,7 +717,7 @@ impl OverrideLock {
                     new_value = Some(changed);
                 }
                 if let Some(new_value) = new_value {
-                    *line = format!("      {repr}: {}", yaml_value(&new_value));
+                    *line = format!("      {repr}: {}", yaml_value(&new_value)).into();
                     self.changed = true;
                 }
             }
@@ -725,7 +742,7 @@ impl OverrideLock {
         while let Some((header, end, importer)) = blocks.next(&self.lines) {
             let importer = importer.to_string();
             let mut dep = None;
-            let mut spec_line: Option<&mut String> = None;
+            let mut spec_line: Option<&mut Cow<'src, str>> = None;
             for line in &mut self.lines[header + 1..end] {
                 let Some((field, _, rest)) = parse_key_line(line, 8) else {
                     if let Some((key, _, "")) = parse_key_line(line, 6) {
@@ -806,7 +823,7 @@ impl OverrideLock {
                                 })?
                             }
                         };
-                        *spec_line = format!("        specifier: {}", yaml_value(&new_spec));
+                        *spec_line = format!("        specifier: {}", yaml_value(&new_spec)).into();
                         new_value = Some(format!("{to}{}", &value[from.len()..]));
                     }
                 }
@@ -815,7 +832,7 @@ impl OverrideLock {
                     new_value = Some(changed);
                 }
                 if let Some(new_value) = new_value {
-                    *line = format!("        version: {}", yaml_value(&new_value));
+                    *line = format!("        version: {}", yaml_value(&new_value)).into();
                     self.changed = true;
                 }
             }
@@ -832,7 +849,9 @@ impl OverrideLock {
     pub(crate) fn set_overrides(&mut self, wanted: &[HostedOverride]) {
         let wanted: BTreeMap<String, String> =
             wanted.iter().map(|o| (o.key(), o.value())).collect();
-        let entry = |key: &str, value: &str| format!("  {}: {}", yaml_key(key), yaml_value(value));
+        let entry = |key: &str, value: &str| -> Cow<'src, str> {
+            format!("  {}: {}", yaml_key(key), yaml_value(value)).into()
+        };
         let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
             if wanted.is_empty() {
                 return;
@@ -846,15 +865,15 @@ impl OverrideLock {
                         .any(|key| line.strip_prefix(key).is_some_and(|r| r.starts_with(':')))
                 })
                 .unwrap_or(self.lines.len());
-            let mut section = vec!["overrides:".to_string()];
+            let mut section = vec!["overrides:".into()];
             section.extend(wanted.iter().map(|(key, value)| entry(key, value)));
-            section.push(String::new());
+            section.push("".into());
             self.lines.splice(at..at, section);
             self.changed = true;
             return;
         };
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut kept: Vec<String> = Vec::new();
+        let mut kept = Vec::new();
         let mut last_entry = 0;
         for line in &self.lines[start + 1..end] {
             let parsed = parse_key_line(line, 2)
@@ -882,19 +901,16 @@ impl OverrideLock {
                 (None, _) => kept.push(line.clone()),
             }
         }
-        let missing: Vec<String> = wanted
+        let missing = wanted
             .iter()
             .filter(|(key, _)| !seen.contains(*key))
-            .map(|(key, value)| entry(key, value))
-            .collect();
+            .map(|(key, value)| entry(key, value));
         kept.splice(last_entry..last_entry, missing);
-        let rebuilt: Vec<String> = if kept.iter().all(|line| line.is_empty()) {
+        let rebuilt: Vec<_> = if kept.iter().all(|line| line.is_empty()) {
             // Nothing left in the section: it goes with its blank line.
             Vec::new()
         } else {
-            std::iter::once("overrides:".to_string())
-                .chain(kept)
-                .collect()
+            std::iter::once("overrides:".into()).chain(kept).collect()
         };
         if rebuilt != self.lines[start..end] {
             self.lines.splice(start..end, rebuilt);
@@ -919,7 +935,7 @@ impl OverrideLock {
             return;
         }
         let end = end - removed;
-        if self.lines[start + 1..end].iter().all(String::is_empty) {
+        if self.lines[start + 1..end].iter().all(|s| s.is_empty()) {
             self.lines.drain(start..end);
         }
         self.changed = true;
@@ -979,7 +995,7 @@ impl OverrideLock {
         let version = &package[at + 2..];
         let from_named_registry = token_alias(version, &self.owned).is_some();
         let wanted = !from_named_registry && keyed_with_colon;
-        let field = |lines: &[String], i: usize, name: &str| {
+        let field = |lines: &[Cow<'src, str>], i: usize, name: &str| {
             parse_key_line(&lines[i], 4).is_some_and(|(key, _, _)| key == name)
         };
         let existing = (header + 1..end).find(|&i| field(&self.lines, i, "version"));
@@ -993,7 +1009,7 @@ impl OverrideLock {
                 });
                 if let Some(after) = after {
                     self.lines
-                        .insert(after + 1, format!("    version: {version}"));
+                        .insert(after + 1, format!("    version: {version}").into());
                     self.changed = true;
                 }
             }
@@ -1281,6 +1297,27 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_edits_only_the_project_and_preserves_the_final_terminator() {
+        let env = "---\nlockfileVersion: '9.0'\n\noverrides:\n\nimporters:\n  .:\n    configDependencies: {}\n\n---\n";
+        for prefix in ["", "---\n", env] {
+            for ending in ["\n", "\r\n"] {
+                for trailer in ["", "\n", "\n\n"] {
+                    let document = |section| {
+                        format!("{prefix}lockfileVersion: '9.0'\n{section}settings: {{}}{trailer}")
+                            .replace('\n', ending)
+                    };
+                    let input = document("overrides:\n\n");
+                    let lock = OverrideLock::parse(&input, &Owned::default()).unwrap();
+                    let mut edited = lock.clone();
+                    edited.set_overrides(&[]);
+                    assert_eq!(edited.render(), Some(document("")));
+                    assert_eq!(lock.render(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cleanup_preserves_ambiguous_routes_and_unrelated_overrides() {
         let owned = Owned::default();
         let read = |text| OverrideLock::for_cleanup(text, &owned);
@@ -1301,9 +1338,8 @@ mod tests {
         );
 
         // Leaving a workspace route can remove even an empty section.
-        let mut empty = read(&format!("{version}overrides:\n\nsettings:\n"))
-            .unwrap()
-            .unwrap();
+        let input = format!("{version}overrides:\n\nsettings:\n");
+        let mut empty = read(&input).unwrap().unwrap();
         empty.set_overrides(&[]);
         assert_eq!(empty.render().unwrap(), format!("{version}settings:\n"));
     }
@@ -1340,7 +1376,8 @@ mod tests {
             assert!(key.ends_with("):"));
             format!("{key} {{}}\n")
         };
-        let (lock, _) = apply(case, &inline("project"), &fixtures::patches(case));
+        let project = inline("project");
+        let (lock, _) = apply(case, &project, &fixtures::patches(case));
         assert_eq!(lock.render(), Some(inline("expected")));
     }
 
@@ -1361,12 +1398,16 @@ mod tests {
         let b = "\n  'b@1':\n    dependencies:\n      a: 1\n";
         let trailer = "\n  # kept\nsettings:\n";
         let moved = BTreeSet::from(["b@1".to_string()]);
-        let parse = |text: &str| OverrideLock::parse(text, &Owned::default()).unwrap();
-        let mut lock = parse(&format!("{header}{b}{a}{trailer}"));
+        fn parse(text: &str) -> OverrideLock<'_> {
+            OverrideLock::parse(text, &Owned::default()).unwrap()
+        }
+        let text = format!("{header}{b}{a}{trailer}");
+        let mut lock = parse(&text);
         lock.resort("snapshots", &moved).unwrap();
         assert_eq!(lock.render().unwrap(), format!("{header}{a}{b}{trailer}"));
 
-        let mut tight = parse(&format!("{header}{b}  a@1: {{}}\n"));
+        let text = format!("{header}{b}  a@1: {{}}\n");
+        let mut tight = parse(&text);
         assert!(tight.resort("snapshots", &moved).is_err());
         assert_eq!(tight.render(), None);
     }
@@ -1402,17 +1443,17 @@ mod tests {
 
     /// The scan's edits to one lock of a case, in its order: every pin the
     /// lock holds, then the settling pass, then the project's overrides.
-    fn apply(case: &str, lock: &str, patches: &[Patch]) -> (OverrideLock, Vec<Pinned>) {
+    fn apply<'a>(case: &str, lock: &'a str, patches: &[Patch]) -> (OverrideLock<'a>, Vec<Pinned>) {
         apply_as(case, lock, patches, &|patch| fixtures::alias(case, patch))
     }
 
     /// [`apply`], each patch's registry named by `alias`.
-    fn apply_as(
+    fn apply_as<'a>(
         case: &str,
-        lock: &str,
+        lock: &'a str,
         patches: &[Patch],
         alias: &dyn Fn(&Patch) -> String,
-    ) -> (OverrideLock, Vec<Pinned>) {
+    ) -> (OverrideLock<'a>, Vec<Pinned>) {
         let mut lock = OverrideLock::parse(lock, &fixtures::owned(case)).expect("a v9 lock");
         let pinned: Vec<Pinned> = patches
             .iter()
@@ -1498,7 +1539,8 @@ mod tests {
                     "{case} {rel}: a second pass is a no-op"
                 );
 
-                let (crlf, _) = apply(&case, &before.replace('\n', "\r\n"), &patches);
+                let windows = before.replace('\n', "\r\n");
+                let (crlf, _) = apply(&case, &windows, &patches);
                 assert_eq!(
                     crlf.render(),
                     Some(expected.replace('\n', "\r\n")),
@@ -1770,7 +1812,8 @@ mod tests {
             "use something else",
             "|-\n      use something else\n      second line: with a colon\n        indented third",
         ] {
-            let mut routed = OverrideLock::parse(&lock(remark), &owned).expect("one run of lines");
+            let input = lock(remark);
+            let mut routed = OverrideLock::parse(&input, &owned).expect("one run of lines");
             assert!(matches!(routed.pin(&pin), Ok(Pinned::Rewritten { .. })));
             routed.finish().unwrap();
             let text = routed.render().unwrap();
