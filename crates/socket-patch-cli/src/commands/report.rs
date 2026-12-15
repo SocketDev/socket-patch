@@ -110,6 +110,9 @@ struct Held {
 
 impl Held {
     fn matches(&self, target: &Target) -> bool {
+        if self.mode == MODE_HOSTED {
+            return target.matches_hosted_pin(&self.purl, &self.uuid);
+        }
         target.matches_patch(&self.purl, &self.uuid)
             || self
                 .base

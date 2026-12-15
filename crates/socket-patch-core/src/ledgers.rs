@@ -133,7 +133,7 @@ impl Matches {
 }
 
 /// The lockfiles' hosted pins a remove/rollback `target` selects, sorted
-/// by purl: every pin the target names ([`Target::matches_patch`]), plus
+/// by purl: every pin the target names ([`Target::matches_hosted_pin`]), plus
 /// every pin wiring the same release as one of `manifest_keys` (the
 /// manifest entries the target matched). The second half is the hosted
 /// twin of [`Ledgers::matching`]'s claim groups: `remove <uuid>` of a
@@ -148,7 +148,7 @@ pub fn hosted_pins_matching(
     let mut matches: Vec<HostedPin> = pins
         .iter()
         .filter(|pin| {
-            target.matches_patch(&pin.purl, &pin.uuid)
+            target.matches_hosted_pin(&pin.purl, &pin.uuid)
                 || manifest_keys
                     .iter()
                     .any(|key| PurlKey::same(key, &pin.purl))
