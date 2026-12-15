@@ -3682,11 +3682,18 @@ pub(crate) async fn rollback_patches_inner(
         for path in unmatched {
             // A gem build matching no variant beside a sibling build that
             // does holds another distribution: nothing of this patch was
-            // ever written there.
+            // ever written there, unless an earlier version took a record
+            // of another platform's gem for its own and wrote a file of
+            // it there. That record is undone on this copy too, before the
+            // sibling's rollback drops it from the manifest.
             let sibling_matched = chosen
                 .iter()
                 .any(|(other, _)| *other != path && other.parent() == path.parent());
             if sibling_matched && purls.iter().all(|p| p.starts_with("pkg:gem/")) {
+                let written = other_platform_records_written(path, &candidates, &[]).await;
+                if !written.is_empty() {
+                    chosen.push((path, written.iter().map(|&i| candidates[i].0).collect()));
+                }
                 continue;
             }
             // No variant matches the installed distribution (e.g. a

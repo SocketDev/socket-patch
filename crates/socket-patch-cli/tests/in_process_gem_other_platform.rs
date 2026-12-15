@@ -19,7 +19,8 @@
 //!   * two builds of the version in one gem home each take their own
 //!     patch.
 //!   * `rollback` undoes another platform's record that an earlier
-//!     version wrote to the copy.
+//!     version wrote to the copy, beside a sibling build that is the
+//!     record's own too.
 
 use std::path::{Path, PathBuf};
 
@@ -467,3 +468,42 @@ async fn rollback_leaves_another_platforms_unwritten_record_alone() {
     assert!(!gem_dir.join(SO_PATH).exists());
 }
 
+/// Two builds in one gem home under the glibc record alone: the glibc
+/// copy is that record's, and an earlier version also took it for the
+/// musl copy's and wrote it there. `rollback` undoes it on both copies:
+/// the musl copy matches no record of its own, and its sibling's rollback
+/// drops the record from the manifest, so nothing would be left to
+/// restore it later.
+#[tokio::test]
+#[serial]
+async fn rollback_undoes_another_platforms_record_beside_its_own_build() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let linux_dir = install_gem(tmp.path(), Some(LINUX));
+    let musl_dir = install_gem(tmp.path(), Some("x86_64-linux-musl"));
+    let server = service(false, LINUX).await;
+
+    scan_run(scan_args(tmp.path(), server.uri(), false)).await;
+    assert_eq!(manifest_keys(tmp.path()), [linux_purl()]);
+    assert_eq!(std::fs::read(linux_dir.join(SO_PATH)).unwrap(), SO_AFTER);
+    assert_eq!(std::fs::read(musl_dir.join(SO_PATH)).unwrap(), SO_BEFORE);
+    // What the earlier version's forced apply of the glibc record left.
+    std::fs::write(musl_dir.join("lib/nokogiri.rb"), RUBY_AFTER).unwrap();
+    std::fs::write(musl_dir.join(SO_PATH), SO_AFTER).unwrap();
+
+    let code = rollback_run(rollback_args(tmp.path(), server.uri())).await;
+    assert_eq!(code, 0);
+    for dir in [&linux_dir, &musl_dir] {
+        assert_eq!(
+            std::fs::read(dir.join("lib/nokogiri.rb")).unwrap(),
+            RUBY_BEFORE,
+            "{}",
+            dir.display()
+        );
+        assert_eq!(
+            std::fs::read(dir.join(SO_PATH)).unwrap(),
+            SO_BEFORE,
+            "{}",
+            dir.display()
+        );
+    }
+}
