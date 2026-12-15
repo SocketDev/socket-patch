@@ -1411,8 +1411,8 @@ of a version pack the same Ruby sources, so a platform record that changes a Rub
 such a copy by content. It is not applied on top, and `apply --check`, `vex`, `rollback` and the
 lookup of `get` / `scan` do not count it there: with no other installed copy to match, it is
 `package_not_installed`, and `vex` attests the installed gem through the ruby-platform record's
-patch alone. With no ruby-platform record among the matches, or with both an unqualified record
-and a `?platform=ruby` one, the records are matched by content as before.
+patch alone. An unqualified record beside a `?platform=ruby` one is the `ruby` build's as well.
+With no ruby-platform record among the matches, the records are matched by content as before.
 
 **A record written for another build of the gem.** A copy's gemspec names its platform
 (`s.platform`; none for the source gem, which is `ruby`). A record whose `platform` qualifier

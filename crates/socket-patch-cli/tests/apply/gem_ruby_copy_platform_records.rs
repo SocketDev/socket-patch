@@ -18,6 +18,9 @@
 //!   * `apply --check`, `vex` and `rollback` read the same one record;
 //!   * a copy that already holds a platform record's patch is left as it
 //!     is and can still be rolled back;
+//!   * an unqualified record beside the `?platform=ruby` one is the
+//!     `ruby` build's too, and a stale one for other bytes changes
+//!     nothing: the platform records stay out either way;
 //!   * with no `ruby` record in the manifest, a platform record that
 //!     lists Ruby files alone is still applied by content;
 //!   * a copy with no gemspec says nothing of its build, and is matched
@@ -72,6 +75,26 @@ fn write_records(root: &Path, platforms: &[&str], per_build: bool) {
         patches.insert(purl(platform), record);
     }
     write_manifest(root, Value::Object(patches));
+}
+
+/// Add the unqualified record (`pkg:gem/ffi@1.17.2`) to the manifest: the
+/// shared Ruby file from `before` to the `ruby` record's same-in-every-
+/// build patched bytes.
+fn add_unqualified_record(root: &Path, before: &[u8]) {
+    let path = root.join(".socket/manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let after = patched("ruby", false);
+    stage_blob(root, &git_sha256(&after), &after);
+    stage_blob(root, &git_sha256(before), before);
+    manifest["patches"][BASE] = patch_record(
+        "25452549-2545-4545-8545-254525452545",
+        json!({ SHARED: {
+            "beforeHash": git_sha256(before),
+            "afterHash": git_sha256(&after),
+        }}),
+    );
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 }
 
 /// The `ruby` build of ffi 1.17.2, with its gemspec.
@@ -195,12 +218,8 @@ fn check_vex_and_rollback_read_the_ruby_record_alone() {
     let (code, stdout, _) = run_gem(root, &rollback, &[]);
     assert_eq!(code, 0, "stdout={stdout}");
     assert_eq!(std::fs::read(&file).unwrap(), PRISTINE);
-    for platform in PLATFORMS {
-        assert!(
-            !stdout.contains(&format!("platform={platform}\",\"action\":\"rolledBack")),
-            "{stdout}"
-        );
-    }
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(event_purls(&v, "rolledBack"), [purl("ruby")], "{v:#}");
 }
 
 /// A copy an earlier release patched with a platform record's bytes
@@ -237,6 +256,56 @@ fn copy_holding_a_platform_records_patch_is_left_alone() {
     let (code, stdout, _) = run_gem(root, &rollback, &[]);
     assert_eq!(code, 0, "stdout={stdout}");
     assert_eq!(std::fs::read(&file).unwrap(), PRISTINE);
+}
+
+/// A manifest that holds an unqualified record beside `?platform=ruby`
+/// (both are the `ruby` build's): the copy takes those, and still none of
+/// the platform records.
+#[test]
+fn unqualified_record_beside_the_ruby_one_keeps_platform_records_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = ruby_copy(root);
+    write_records(root, &every_record(), false);
+    add_unqualified_record(root, PRISTINE);
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(code, 0, "stdout={stdout}");
+    let v = parse_json_envelope(&stdout);
+    assert_envelope_invariants(&v, "apply");
+    assert_eq!(v["status"], "success", "{v:#}");
+    assert_eq!(std::fs::read(&file).unwrap(), patched("ruby", false));
+    for platform in PLATFORMS {
+        assert!(
+            has_event(&v, "skipped", "package_not_installed", &purl(platform)),
+            "{platform}: {v:#}"
+        );
+    }
+}
+
+/// The same manifest when the unqualified record is for other bytes (a
+/// stale record of another release of the fix): `apply` asks the records
+/// that match the copy, as `apply --check`, `vex` and `rollback` do, so
+/// the `?platform=ruby` record is still the copy's only one.
+#[test]
+fn unqualified_record_for_other_bytes_does_not_let_platform_records_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = ruby_copy(root);
+    write_records(root, &every_record(), true);
+    add_unqualified_record(root, b"module FFI; OTHER = 1; end\n");
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(std::fs::read(&file).unwrap(), patched("ruby", true));
+    assert_eq!(code, 0, "stdout={stdout}");
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(event_purls(&v, "applied"), [purl("ruby")], "{v:#}");
+    for platform in PLATFORMS {
+        assert!(
+            has_event(&v, "skipped", "package_not_installed", &purl(platform)),
+            "{platform}: {v:#}"
+        );
+    }
 }
 
 /// With no `ruby` record, a platform record that lists Ruby files alone

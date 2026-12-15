@@ -754,9 +754,9 @@ async fn matching_variants(
     matched
 }
 
-/// Of the variants `matched` to the gem copy at `pkg_path`, the one written
-/// for the copy's own build alone, when there is one
-/// ([`own_platform_record`](crate::patch::gem_ext::own_platform_record)).
+/// Of the variants `matched` to the gem copy at `pkg_path`, the ones
+/// written for the copy's own build alone, when there is one
+/// ([`own_platform_records`](crate::patch::gem_ext::own_platform_records)).
 /// The builds of a version pack the same sources, so a record of another
 /// build can match a copy by its files and is still not that copy's:
 ///
@@ -785,13 +785,14 @@ async fn own_platform_alone(
         return matched;
     }
     let keys = matched.iter().map(|&idx| variants[idx].0);
-    match crate::patch::gem_ext::own_platform_record(pkg_path, keys).await {
-        Some(own) => matched
-            .into_iter()
-            .filter(|&idx| variants[idx].0 == own)
-            .collect(),
-        None => matched,
+    let own = crate::patch::gem_ext::own_platform_records(pkg_path, keys).await;
+    if own.is_empty() {
+        return matched;
     }
+    matched
+        .into_iter()
+        .filter(|&idx| own.contains(&variants[idx].0))
+        .collect()
 }
 
 /// [`select_installed_variants`] over every copy in `pkg_paths`: a variant
