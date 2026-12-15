@@ -2708,7 +2708,26 @@ versions below the base, a user `exclusiveContent` rule claiming the group, a lo
 coordinates. Each refusal has its own `redirect_gradle_*` code and is followed by
 `redirect_gradle_manual_snippet`, a paste-able snippet in the build's DSL that applies
 the owned script's rules (it adds no dependency, and versions above the base still
-resolve).
+resolve). The snippet reads the granted Maven registry URL from the Gradle property
+`socketPatchRepo_<patch UUID>`, replacing hyphens in the UUID with underscores.
+Set this property in your user Gradle home's `gradle.properties`. In CI, supply it
+as a masked `ORG_GRADLE_PROJECT_socketPatchRepo_<patch UUID>` environment variable.
+Set the property before resolving the patch, including during IDE sync.
+Gradle can retain the old URL in its configuration cache after the property
+changes or disappears. Invalidate the cache when rotating or removing a grant.
+A same-version grant only routes the request to the patch repository. The
+resolved version cannot prove the build used the patched artifact.
+When settings enforce central repositories, put the snippet's `repositories` block
+inside `dependencyResolutionManagement` in `settings.gradle` or `settings.gradle.kts`.
+Keep the `configurations` block, if present, in each consuming project's build script.
+
+Use the same patch API as the scan. POST `{"uuids":["<patch UUID>"]}` to
+`/v0/orgs/<slug>/patches/package?capabilities=file-modes` with your organization's
+credentials. For public patches, POST to `/patch/package?capabilities=file-modes`
+on the public proxy without credentials. Use the full
+`results[<patch UUID>].registryOverride.indexUrl` from the granted Maven response.
+Keep the URL private. Gradle can include it in dependency resolution errors, so
+mask the grant in build logs before sharing them.
 
 `rollback` and `remove` restore without the network, using only the index. `list`,
 `vex` and the other readers re-run the planner's build-level checks, so a build changed

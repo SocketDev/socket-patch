@@ -4900,7 +4900,15 @@ Refusals write nothing for the dep and are followed by `redirect_gradle_manual_s
 for the suffixed version, every request whose selector admits the base rewritten to it
 — by dependency substitution on the strictly / require / prefer constraint, so a
 `prefer`-only rich version is covered, and by `eachDependency` — and every other
-candidate at or below the base rejected; it declares no dependency):
+candidate at or below the base rejected; it declares no dependency).
+
+The snippet reads the Maven grant URL from the Gradle property
+`socketPatchRepo_<patch UUID>` with hyphens replaced by underscores.
+Set it before resolving the patch. Invalidate the Gradle configuration cache
+when rotating or removing the grant because it can retain the old URL.
+The CLI omits the token from its warning.
+
+The following codes identify the reason for each refusal.
 
 | Code | Cause |
 |---|---|

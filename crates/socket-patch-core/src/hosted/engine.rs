@@ -13898,14 +13898,13 @@ snapshots:
     }
 
     /// A refused Gradle build is never confirmed by a snippet pasted into a
-    /// build script, though it names the suffixed version and the index url.
+    /// build script or by pasting the literal registry URL.
     #[tokio::test]
     async fn a_pasted_gradle_snippet_is_not_confirmed() {
         let c = gradle_candidate();
         let ov = c.dep.registry_override.as_ref().unwrap();
-        let snippet = crate::patch::redirect::gradle::fallback_snippet(
+        let snippet = crate::patch::redirect::gradle::property_snippet(
             &[crate::gradle::dsl::Dsl::Groovy],
-            &ov.index_url,
             "com.socketfixture",
             "victim",
             "1.10.0",
@@ -13913,15 +13912,27 @@ snapshots:
             GRADLE_UUID,
             false,
         );
-        let mut p = MemoryProject::new();
-        p.insert_text("settings.gradle", "");
-        p.insert_text(
-            "build.gradle",
-            format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+        let property = format!("socketPatchRepo_{}", GRADLE_UUID.replace('-', "_"));
+        let with_url = snippet.replace(
+            &crate::patch::redirect::gradle::grant_url(crate::gradle::dsl::Dsl::Groovy, &property),
+            &format!("url = '{}'", ov.index_url),
         );
-        let (_, done) = gradle_rewrite(&p).await;
-        assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
-        assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        assert!(with_url.contains(&ov.index_url) && !with_url.contains("gradleProperty("));
+        for snippet in [
+            snippet,
+            with_url,
+            format!("repositories {{ maven {{ url '{}' }} }}", ov.index_url),
+        ] {
+            let mut p = MemoryProject::new();
+            p.insert_text("settings.gradle", "");
+            p.insert_text(
+                "build.gradle",
+                format!("plugins {{ id 'com.android.application' }}\n{snippet}\n").as_str(),
+            );
+            let (_, done) = gradle_rewrite(&p).await;
+            assert!(done.rewrite.refused_gradle_uuids.contains(GRADLE_UUID));
+            assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        }
     }
 
     /// A pom.xml beside a Gradle build: both must pin the patch.
