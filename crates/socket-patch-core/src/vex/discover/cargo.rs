@@ -114,7 +114,7 @@
 //! `[patch.<source>]` table counts (inline, sub-table, or
 //! `[patch] crates-io = { … }` forms). The path must be root-anchored
 //! ([`vendor_ref`]: a `../` or absolute spelling consumes some OTHER
-//! checkout's copy), the leaf a single `<name>-<version>` directory for the
+//! checkout's copy), the leaf (optionally under `.pnpm/`) a single `<name>-<version>` directory for the
 //! entry's crate. The lock is the liveness truth source (the prune GC's
 //! in-use verdict, `Discovery::vendor_entry_in_use`, reads it from these
 //! refs): when a `Cargo.lock` parses, it
@@ -164,6 +164,7 @@ use crate::vendor::cargo_config::{
 use crate::vendor::cargo_manifest::{crates_io_url_alias_tables, is_crates_io_url_alias};
 use crate::vendor::cargo_tag;
 use crate::vendor::lock_inventory::LockIntegrity;
+use crate::vendor::path::cargo_copy_leaf;
 
 const CARGO_LOCK: &str = "Cargo.lock";
 const CARGO_TOML: &str = "Cargo.toml";
@@ -353,7 +354,10 @@ fn unattributed_tags(lock: &Lock, wired: &[VendorRef], out: &mut Discovery) {
             continue;
         };
         let leaf = format!("{}-{version}", pkg.name);
-        if wired.iter().any(|v| v.uuid == uuid && v.leaf == leaf) {
+        if wired
+            .iter()
+            .any(|v| v.uuid == uuid && cargo_copy_leaf(&v.leaf) == Some(&leaf))
+        {
             continue;
         }
         out.diag(
@@ -2032,11 +2036,8 @@ async fn vendored_from_patches(
             continue;
         };
         // One `<name>-<version>` directory, named for THIS entry's crate.
-        let version = if vref.leaf.contains('/') {
-            None
-        } else {
-            vref.leaf.strip_prefix(&format!("{name}-"))
-        };
+        let version =
+            cargo_copy_leaf(&vref.leaf).and_then(|leaf| leaf.strip_prefix(&format!("{name}-")));
         let Some((version, purl)) =
             version.and_then(|v| simple_purl("cargo", name, v).map(|purl| (v, purl)))
         else {

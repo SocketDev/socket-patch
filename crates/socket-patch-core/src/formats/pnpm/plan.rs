@@ -15,7 +15,7 @@
 //!   is left half-rewired.
 //!
 //! The edits themselves stay with the targets: hosted splices each
-//! instance's `resolution:`; vendored rekeys the entry to its `file:`
+//! instance's resolution and integrity. Vendoring rekeys it to a `file:`
 //! artifact and mirrors the override pnpm cross-checks.
 
 use super::grammar;
@@ -389,6 +389,10 @@ mod tests {
     #[test]
     fn lock_versions_each_target_rewrites() {
         for (head, vendored) in [
+            (
+                r#"{"lockfileVersion":"13.0","projects":{".":{}}}"#,
+                Some(PnpmLockGrammar::V13),
+            ),
             ("lockfileVersion: '9.0'\n", Some(PnpmLockGrammar::V9)),
             ("lockfileVersion: '6.0'\n", Some(PnpmLockGrammar::V60)),
             ("lockfileVersion: 5.4\n", Some(PnpmLockGrammar::V54)),

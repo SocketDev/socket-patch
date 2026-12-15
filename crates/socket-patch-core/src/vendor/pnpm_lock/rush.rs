@@ -73,7 +73,7 @@ use super::{
     check_hosted_dependents, check_rewritable_refs_with, dep_entries, drifted, edit_packages,
     edit_snapshot_refs, edit_snapshot_rekey, is_mixed_line_endings, lock_has_target_package,
     matching_blocks, override_key_name, overrides_record, read_pnpm_text, restore_dep_map_refs,
-    revert_lock_record, split_v9_lock, EditCtx, PnpmDialect, RefBlocks, KIND_LOCK_IMPORTER_DEP,
+    revert_lock_record, split_modern_lock, EditCtx, PnpmDialect, RefBlocks, KIND_LOCK_IMPORTER_DEP,
     KIND_LOCK_PACKAGE, KIND_LOCK_SNAPSHOT, VENDOR_CONFIG_DEPENDENCY_UNPATCHED,
     VENDOR_PNPM_LOCK_MULTI_DOCUMENT,
 };
@@ -350,6 +350,26 @@ fn no_lock_refusal() -> Refusal {
     )
 }
 
+/// Rush installs a rebased v9 lock from its temp directory. The line
+/// editor must never run on a JSON lock, even after a mid-patch upgrade.
+fn check_rush_lock(rel: &str, text: &str) -> Result<(), String> {
+    match sniff_lock_grammar(text) {
+        // Rush emits version-qualified child selectors in its generated
+        // workspace. pnpm cannot authorize a local tarball with those
+        // selectors when it verifies the uncompressed tar.
+        Ok(PnpmLockGrammar::V9) if crate::formats::pnpm::tar_project(text)?.is_some() => {
+            Err(format!("{rel} pins uncompressed tar hashes. Rush vendoring needs resource integrity. Set lockfile.integrityTarget to resource and run `rush update`"))
+        }
+        Ok(PnpmLockGrammar::V9) => Ok(()),
+        Ok(other) => Err(format!(
+            "{rel} is a {} lock. Rush vendoring requires lockfileVersion 9.0. \
+             Use a compatible pnpm version in {RUSH_JSON} and run `rush update`",
+            other.describe()
+        )),
+        Err(detail) => Err(detail.replace(PNPM_LOCK, rel)),
+    }
+}
+
 /// Read and gate the repository (refuse before any write).
 async fn read_project(project_root: &Path) -> Result<RushProject, Refusal> {
     let unsupported = |detail: String| (VENDOR_RUSH_UNSUPPORTED, detail);
@@ -394,28 +414,9 @@ async fn read_project(project_root: &Path) -> Result<RushProject, Refusal> {
             }
             Err(e) => return Err(("vendor_lockfile_missing", format!("cannot read {rel}: {e}"))),
         };
-        match sniff_lock_grammar(&text) {
-            Ok(PnpmLockGrammar::V9) => {}
-            Ok(other) => {
-                return Err((
-                    "vendor_lockfile_version_unsupported",
-                    format!(
-                        "{rel} is a {} lock: vendored mode wires a Rush repository on \
-                         lockfileVersion 9.0 only (pnpm 9 and newer) — upgrade `pnpmVersion` in \
-                         {RUSH_JSON} and run `rush update`, or use `socket-patch scan --mode \
-                         hosted`",
-                        other.describe()
-                    ),
-                ))
-            }
-            Err(detail) => {
-                return Err((
-                    "vendor_lockfile_version_unsupported",
-                    detail.replace(PNPM_LOCK, &rel),
-                ))
-            }
-        }
-        let (prefix, project) = split_v9_lock(&text).map_err(|why| {
+        check_rush_lock(&rel, &text)
+            .map_err(|detail| ("vendor_lockfile_version_unsupported", detail))?;
+        let (prefix, project) = split_modern_lock(&text).map_err(|why| {
             (
                 VENDOR_PNPM_LOCK_MULTI_DOCUMENT,
                 format!("{rel}: {why} — use `--mode hosted`; nothing was written"),
@@ -1898,7 +1899,7 @@ pub async fn revert_rush_pnpm_opts(
 
     // Every surface is computed before the first write.
     let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
-    let refs = PnpmDialect::V9.dep_refs();
+    let refs = PnpmDialect::Modern.dep_refs();
     for (lock_rel, records) in &lock_records {
         let layout = Layout::of(lock_rel).expect("grouped by layout");
         let (text, eol) = match read_pnpm_text(project_root, lock_rel).await {
@@ -1915,8 +1916,8 @@ pub async fn revert_rush_pnpm_opts(
             }
             Err(e) => return RevertOutcome::failed(format!("cannot read {lock_rel}: {e}")),
         };
-        let located = split_v9_lock(&text)
-            .map_err(|why| why.to_string())
+        let located = check_rush_lock(lock_rel, &text)
+            .and_then(|()| split_modern_lock(&text))
             .and_then(|(prefix, project)| {
                 let mut lines = split_lines(project);
                 layout.to_root_relative(&mut lines)?;
@@ -2039,7 +2040,7 @@ pub async fn revert_rush_pnpm_opts(
             let Ok((text, _)) = read_pnpm_text(project_root, &lock_rel).await else {
                 continue;
             };
-            let lines = split_lines(split_v9_lock(&text).map_or(text.as_str(), |(_, p)| p));
+            let lines = split_lines(split_modern_lock(&text).map_or(text.as_str(), |(_, p)| p));
             let declared = section_bounds(&lines, "overrides").unwrap_or((0, 0));
             let left = lines.iter().enumerate().find(|(i, line)| {
                 !(declared.0..declared.1).contains(i) && line.to_ascii_lowercase().contains(&uuid)
@@ -2663,6 +2664,40 @@ mod tests {
         let (code, detail) = refused(&repo, MINIMIST_008).await;
         assert_eq!(code, "vendor_lockfile_version_unsupported");
         assert!(detail.contains(RUSH_COMMON_LOCK_REL), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn rush_does_not_write_resource_digests_into_a_tar_lock() {
+        let repo = Repo::new("pnpm10");
+        let lock = repo
+            .read(RUSH_COMMON_LOCK_REL)
+            .replace("settings:\n", "settings:\n  integrityTarget: tar\n");
+        assert!(lock.contains("integrityTarget"));
+        repo.write(RUSH_COMMON_LOCK_REL, &lock);
+        let (code, detail) = refused(&repo, MINIMIST_008).await;
+        assert_eq!(code, "vendor_lockfile_version_unsupported");
+        assert!(detail.contains("integrityTarget"), "{detail}");
+        assert_eq!(repo.read(RUSH_COMMON_LOCK_REL), lock);
+    }
+
+    #[tokio::test]
+    async fn rush_does_not_run_the_v9_editor_on_a_v13_lock() {
+        let v13 = r#"{"lockfileVersion":"13.0","projects":{".":{}}}"#;
+        let fresh = Repo::new("pnpm10");
+        fresh.write(RUSH_COMMON_LOCK_REL, v13);
+        let (code, detail) = refused(&fresh, MINIMIST_008).await;
+        assert_eq!(code, "vendor_lockfile_version_unsupported");
+        assert!(detail.contains("13.0"), "{detail}");
+
+        let repo = Repo::new("pnpm10");
+        let (result, entry, _) = expect_done(repo.vendor(MINIMIST_008).await);
+        assert!(result.success, "{:?}", result.error);
+        repo.write(RUSH_COMMON_LOCK_REL, v13);
+        let wired = tree_snapshot(repo.root());
+        let outcome = revert_npm_any(&entry.unwrap(), repo.root(), false).await;
+        assert!(!outcome.success);
+        assert!(outcome.error.unwrap().contains("13.0"));
+        assert_eq!(tree_snapshot(repo.root()), wired);
     }
 
     #[tokio::test]

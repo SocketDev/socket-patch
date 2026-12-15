@@ -160,8 +160,10 @@ pub fn is_socket_copy_of(path: &str, name: &str, version: &str) -> bool {
     let Some(norm) = normalize_socket_path(path) else {
         return false;
     };
-    let segments: Vec<&str> = norm.split('/').collect();
-    segments.len() == 5 && segments[4] == format!("{name}-{version}")
+    norm.splitn(5, '/')
+        .nth(4)
+        .and_then(super::path::cargo_copy_leaf)
+        .is_some_and(|leaf| leaf == format!("{name}-{version}"))
 }
 
 /// Does `entry` wire `name@version` to one of this project's copies?
