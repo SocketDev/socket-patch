@@ -417,7 +417,8 @@ async fn evaluates(gemfile: &Path, real: &Path, wired: &Path) -> bool {
     };
     let text = String::from_utf8_lossy(&bytes);
     let base = gemfile.parent().map(Path::to_path_buf).unwrap_or_default();
-    for path in eval_gemfile_paths(&text) {
+    let (paths, _) = eval_gemfile_paths(&text);
+    for path in paths {
         let target: PathBuf = base.join(path);
         if tokio::fs::canonicalize(&target)
             .await
