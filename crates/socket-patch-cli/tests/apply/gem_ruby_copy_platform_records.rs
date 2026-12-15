@@ -16,6 +16,8 @@
 //!   * that holds when each record's patched file differs, so the bytes
 //!     written are the `ruby` record's, every run;
 //!   * `apply --check`, `vex` and `rollback` read the same one record;
+//!   * a copy that already holds a platform record's patch is left as it
+//!     is and can still be rolled back;
 //!   * with no `ruby` record in the manifest, a platform record that
 //!     lists Ruby files alone is still applied by content;
 //!   * a copy with no gemspec says nothing of its build, and is matched
@@ -199,6 +201,42 @@ fn check_vex_and_rollback_read_the_ruby_record_alone() {
             "{stdout}"
         );
     }
+}
+
+/// A copy an earlier release patched with a platform record's bytes
+/// (each build's patched file differs) is in a state the manifest
+/// describes. It is left as it is: the `ruby` record is not written over
+/// another record's patch, and `rollback` still restores the copy.
+#[test]
+fn copy_holding_a_platform_records_patch_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let held = patched("x86_64-linux-gnu", true);
+    let file = install_copy(root, "ffi", "ffi-1.17.2", &held, true);
+    write_records(root, &every_record(), true);
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(code, 0, "stdout={stdout}");
+    let v = parse_json_envelope(&stdout);
+    assert_envelope_invariants(&v, "apply");
+    assert!(event_purls(&v, "applied").is_empty(), "{v:#}");
+    assert!(
+        has_event(&v, "skipped", "already_patched", &purl("x86_64-linux-gnu")),
+        "{v:#}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), held);
+
+    let rollback = [
+        "rollback",
+        "--yes",
+        "--offline",
+        "--ecosystems",
+        "gem",
+        "--json",
+    ];
+    let (code, stdout, _) = run_gem(root, &rollback, &[]);
+    assert_eq!(code, 0, "stdout={stdout}");
+    assert_eq!(std::fs::read(&file).unwrap(), PRISTINE);
 }
 
 /// With no `ruby` record, a platform record that lists Ruby files alone
