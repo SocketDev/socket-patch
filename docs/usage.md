@@ -35,6 +35,16 @@ decide what is installed (one `vex` would not attest). When the manifest ends up
 `apply` has nothing to do and exits 0. `socket-patch repair` deletes the patch
 files under `.socket/blobs/` that no record uses any more.
 
+A Cargo crate and a Maven artifact are a special case. The pinned patch installs
+beside the copy agent mode patched (cargo's registry cache, the local Maven
+repository), so no install replaces that copy, and every project on the machine
+goes on building it. The run rolls the recorded patch back in that copy before it
+removes the record, and the warning says so. `--dry-run` names the copy a wet run
+would roll back and writes nothing. If the copy can't be put back (its original
+files are neither in `.socket/blobs/` nor downloadable), the record stays so that
+it still can be (`hosted_manifest_cleanup_failed`): fix the cause and run the
+scan again.
+
 Package filters accept names or PURLs, with or without an exact version, and can be
 repeated or comma-separated. Hosted and vendored PATH arguments name project
 directories; quote globs to let the CLI expand them. Use one directory per invocation
