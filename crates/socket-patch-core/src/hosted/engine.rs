@@ -3162,6 +3162,28 @@ pub fn npm_artifact_targets<'a>(
     wanted.into_values().collect()
 }
 
+/// A failed digest check applies to one grant. Other packages can share
+/// the same URL with a different expected digest.
+pub fn reject_npm_artifact(
+    candidates: &mut Vec<Candidate>,
+    url: &str,
+    sha512: &str,
+    detail: &str,
+    skipped: &mut Vec<SkippedPatch>,
+) {
+    candidates.retain(|candidate| {
+        let dep = &candidate.dep;
+        if dep.ecosystem == "npm"
+            && dep.artifact_url == url
+            && dep.integrity.sha512.as_deref() == Some(sha512)
+        {
+            skipped.push(npm_tarball_unavailable(dep, detail));
+            return false;
+        }
+        true
+    });
+}
+
 /// Attach the results only to grants that authenticated the same bytes.
 pub fn record_npm_artifact(
     candidates: &mut Vec<Candidate>,
@@ -5943,6 +5965,8 @@ fn pnpm_registry_route(
     // governs, a member's own lock that holds no patched package included.
     let all: Vec<HostedOverride> = all.into_values().collect();
     for (key, lock) in &mut locks {
+        lock.check_override_ranges(&all)
+            .map_err(|why| because(key, why))?;
         let before = lock.overrides();
         lock.set_overrides(&all);
         edits.extend(lock_override_edits(key, &before, &lock.overrides()));
@@ -10346,6 +10370,35 @@ snapshots:
                     && detail.contains(&why),
                 "{case}: {detail}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn pnpm_member_override_cannot_capture_a_sibling_locked_to_a_different_release() {
+        for case in ["v13-member-locks", "member-locks"] {
+            let project = golden_project(case);
+            let root = project.path();
+            let update = |from: &str, to: &str| {
+                for rel in ["packages/b/package.json", "packages/b/pnpm-lock.yaml"] {
+                    let text = std::fs::read_to_string(root.join(rel))
+                        .unwrap()
+                        .replace(from, to);
+                    write_rel(root, rel, &text);
+                }
+            };
+            update("host", "leaf");
+            let baseline = golden_rewrite(root, &golden_candidates(case, false)).await;
+            let done = golden_rewrite(root, &golden_candidates(case, true)).await;
+            assert!(!done.pnpm_named_registries, "{case}");
+            assert_eq!(done.rewrite.files, baseline.rewrite.files, "{case}");
+            assert!(!done.rewrite.files.contains_key("packages/b/pnpm-lock.yaml"));
+            assert!(
+                pnpm_trust_detail(&done).contains("locked to another version"),
+                "{case}"
+            );
+            update("^1.0.0", "1.1.0");
+            let disjoint = golden_rewrite(root, &golden_candidates(case, true)).await;
+            assert!(disjoint.pnpm_named_registries, "{case}");
         }
     }
 

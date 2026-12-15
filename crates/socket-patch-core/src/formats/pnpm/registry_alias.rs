@@ -862,6 +862,59 @@ impl OverrideLock {
         Ok(())
     }
 
+    /// After routing, a specifier still admitting the patched release would
+    /// make pnpm resolve another dependency through the workspace override.
+    /// This includes member locks that never held the patched version.
+    pub(crate) fn check_override_ranges(&self, wanted: &[HostedOverride]) -> Result<(), String> {
+        let mut versions = BTreeMap::<&str, Vec<&str>>::new();
+        for route in wanted {
+            versions
+                .entry(&route.name)
+                .or_default()
+                .push(&route.version);
+        }
+        let check = |project: &str, name: &str, spec: &str| -> Result<(), String> {
+            if let Some(version) = versions
+                .get(name)
+                .into_iter()
+                .flatten()
+                .find(|version| override_applies(spec, version) != Some(false))
+            {
+                return Err(format!(
+                    "would override {name}@{version} for project {project} with specifier {spec} locked to another version"
+                ));
+            }
+            Ok(())
+        };
+        if let Some(graph) = &self.graph {
+            for (project, importer) in graph.declarations() {
+                for group in ["dependencies", "devDependencies", "optionalDependencies"] {
+                    if let Some(deps) = importer[group].as_object() {
+                        for (name, dep) in deps {
+                            if let Some(spec) = dep.as_str().or_else(|| dep["specifier"].as_str()) {
+                                check(project, name, spec)?;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (header, end, project) in self.blocks("importers") {
+                let mut name = None;
+                for line in &self.lines[header + 1..end] {
+                    if let Some((key, _, "")) = parse_key_line(line, 6) {
+                        name = Some(key);
+                    } else if let (Some(name), Some(("specifier", _, spec))) =
+                        (name, parse_key_line(line, 8))
+                    {
+                        check(project, name, unquote_value(spec))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Make the `overrides:` section hold exactly `wanted` among the
     /// overrides of ours: entries of ours that are not wanted go, one
     /// spelled otherwise (another registry of ours) is rewritten in place,

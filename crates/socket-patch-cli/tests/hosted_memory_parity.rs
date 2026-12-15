@@ -196,7 +196,7 @@ async fn parity_pnpm_tar_locks_download_and_verify_the_granted_archive() {
         (
             "redirect/npm/pnpm/basic/input/pnpm-lock.yaml",
             "importers:",
-            "settings:\n  integrityTarget: tar\n\nimporters:",
+            "settings: # project settings\n    'integrityTarget': tar # raw archive\n\nimporters:",
         ),
         (
             "pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml",
@@ -217,8 +217,7 @@ async fn parity_pnpm_tar_locks_download_and_verify_the_granted_archive() {
     }
 }
 
-#[tokio::test]
-async fn pnpm_archive_grants_are_verified_separately_across_project_roots() {
+async fn conflicting_npm_grants() -> MockServer {
     let dir = fixtures_root().join("redirect/npm/pnpm/basic");
     let server = MockServer::start().await;
     let mut patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
@@ -234,6 +233,37 @@ async fn pnpm_archive_grants_are_verified_separately_across_project_roots() {
     .into();
     patches.push(other);
     mount_api(&server, &patches).await;
+    server
+}
+
+#[tokio::test]
+async fn a_bad_archive_grant_does_not_suppress_a_verified_grant_in_the_same_project() {
+    let server = conflicting_npm_grants().await;
+    let yaml = "lockfileVersion: '9.0'\nsettings:\n  integrityTarget: tar\n\nimporters:\n  .: {}\n\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-GOOD}\n  other@1.3.0:\n    resolution: {integrity: sha512-OTHER}\n\nsnapshots:\n  left-pad@1.3.0: {}\n  other@1.3.0: {}\n";
+    let files = BTreeMap::from([("pnpm-lock.yaml".to_string(), yaml.as_bytes().to_vec())]);
+    let disk = run_disk(&server, &files, false);
+    let memory = run_engine(&server, selected_input(&files)).await;
+    let project = &memory.projects[0];
+    assert_eq!(
+        sorted_redirect(&project.redirect),
+        disk.redirect,
+        "{}",
+        disk.stderr
+    );
+    assert_eq!(engine_changed(&memory), disk.changed);
+    assert_eq!(project.redirected.len(), 1, "{}", project.redirect);
+    let skipped = project.redirect["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["purl"], "pkg:npm/other@1.3.0");
+    assert_eq!(skipped[0]["reason"], "npm_tarball_unavailable");
+    let changed = String::from_utf8_lossy(&disk.changed["pnpm-lock.yaml"]);
+    assert!(changed.contains("sha512-OTHER") && !changed.contains("sha512-GOOD"));
+}
+
+#[tokio::test]
+async fn pnpm_archive_grants_are_verified_separately_across_project_roots() {
+    let dir = fixtures_root().join("redirect/npm/pnpm/basic");
+    let server = conflicting_npm_grants().await;
     let json = String::from_utf8(read_fixture("pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml"))
         .unwrap()
         .replace(

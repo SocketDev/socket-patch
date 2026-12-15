@@ -4,6 +4,65 @@
 use super::*;
 use std::collections::BTreeMap;
 
+fn valid_parent(parent: &str, release: &str) -> bool {
+    super::super::npm_common::is_safe_npm_name(parent)
+        && !parent.starts_with("@/")
+        && parent
+            .strip_prefix('@')
+            .unwrap_or(parent)
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        && semver::Version::parse(release).is_ok_and(|v| v.build.is_empty())
+}
+
+/// Only exact selectors we generate for this release are ours to retire.
+/// A range, another child's file, or a path outside this checkout stays
+/// subject to the normal user-override conflict checks.
+pub(super) fn obsolete_keys(
+    project: &PnpmProject,
+    name: &str,
+    version: &str,
+    parents: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut obsolete = BTreeSet::new();
+    let mut visit = |key: &str, value: &str| {
+        if !parents.contains(key)
+            && key.rsplit_once('>').is_some_and(|(selector, child)| {
+                child == name
+                    && selector
+                        .rsplit_once('@')
+                        .is_some_and(|(p, v)| valid_parent(p, v))
+            })
+            && vendor_value_is_for(value, name, version)
+        {
+            obsolete.insert(key.to_owned());
+        }
+    };
+    if let Some(text) = &project.ws_text {
+        for (key, value) in override_section_entries(text) {
+            visit(&key, &value);
+        }
+    }
+    match &project.lock {
+        ProjectLock::V13(graph) => {
+            for (key, value) in graph.overrides() {
+                visit(key, value);
+            }
+        }
+        ProjectLock::V9(lines) => {
+            if let Some((start, end)) = lines.bounds("overrides") {
+                for line in &lines[start + 1..end] {
+                    if let Some((key, _, value)) = parse_key_line(line, 2) {
+                        visit(key, unquote_value(value));
+                    }
+                }
+            }
+        }
+        ProjectLock::Legacy(_) => {}
+    }
+    obsolete
+}
+
 /// With uncompressed tar integrity, pnpm 12.25 and 13 cannot confirm
 /// the registry parent's declared range from its resource hash during
 /// a cold frozen install. They reject even their own lock for a ranged
@@ -15,7 +74,8 @@ pub(super) fn parent_keys(
     name: &str,
     version: &str,
 ) -> Result<BTreeSet<String>, String> {
-    let mut parents = BTreeMap::<String, (bool, bool)>::new();
+    let mut parents = BTreeMap::<(String, String), (bool, bool)>::new();
+    let mut unknown = BTreeSet::new();
     let mut record = |key: &str,
                       local_version: Option<&str>,
                       mut hit: bool,
@@ -33,6 +93,11 @@ pub(super) fn parent_keys(
             let Some(release) = local_version.or_else(|| {
                 super::super::npm_common::tgz_leaf_version(parent, &parsed.as_ref()?.leaf)
             }) else {
+                // A directory entry can omit its version. We cannot
+                // prove that a same-name selector would leave it alone.
+                if other {
+                    unknown.insert(parent.to_owned());
+                }
                 return Ok(());
             };
             // A user's local parent needs no additional override. If
@@ -45,22 +110,14 @@ pub(super) fn parent_keys(
         } else {
             return Err(format!("cannot identify the parent of {name} in {key}"));
         };
-        if !super::super::npm_common::is_safe_npm_name(parent)
-            || parent.starts_with("@/")
-            || !parent
-                .strip_prefix('@')
-                .unwrap_or(parent)
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
-            || !semver::Version::parse(release).is_ok_and(|v| v.build.is_empty())
-        {
+        if !valid_parent(parent, release) {
             if hit {
                 return Err(format!("cannot scope a local override of {name} to {key}"));
             }
             return Ok(());
         }
         let flags = parents
-            .entry(format!("{parent}@{release}>{name}"))
+            .entry((parent.to_owned(), release.to_owned()))
             .or_default();
         flags.0 |= hit;
         flags.1 |= other;
@@ -91,6 +148,16 @@ pub(super) fn parent_keys(
             }
         }
         ProjectLock::V9(lines) => {
+            let local_versions: BTreeMap<_, _> = package_blocks(lines)
+                .filter(|block| block.key.contains("@file:"))
+                .filter_map(|block| {
+                    let version = lines[block.header + 1..block.end].iter().find_map(|line| {
+                        let (key, _, value) = parse_key_line(line, 4)?;
+                        (key == "version").then(|| unquote_value(value))
+                    })?;
+                    Some((block.key, version))
+                })
+                .collect();
             if let Some((start, end)) = section_bounds(lines, "snapshots") {
                 let mut i = start + 1;
                 while let Some(block) = next_block(lines, i, end) {
@@ -107,15 +174,16 @@ pub(super) fn parent_keys(
                         }
                     }
                     let key = crate::formats::pnpm::strip_pnpm_peer_suffix(&block.key);
-                    record(key, None, hit, other)?;
+                    record(key, local_versions.get(key).copied(), hit, other)?;
                 }
             }
         }
         ProjectLock::Legacy(_) => unreachable!("tar integrity needs a modern lock"),
     }
     let mut keys = BTreeSet::new();
-    for (key, (hit, other)) in parents {
-        if hit && other {
+    for ((parent, release), (hit, other)) in parents {
+        let key = format!("{parent}@{release}>{name}");
+        if hit && (other || unknown.contains(&parent)) {
             return Err(format!(
                 "the parent override {key} would change a different release of {name}"
             ));

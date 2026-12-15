@@ -67,6 +67,10 @@ async fn v9_tar_parent_selectors_must_be_unambiguous_and_owned() {
     );
     for invalid in [
         mixed,
+        lock.replace(
+            "snapshots:\n",
+            "snapshots:\n\n  '@a/p@file:local':\n    dependencies:\n      left-pad: 1.2.0\n",
+        ),
         lock.replace("integrityTarget: tar", "integrityTarget: future"),
     ] {
         let fx = fixture_with(P1_BEFORE_PKG, &invalid).await;
@@ -80,4 +84,70 @@ async fn v9_tar_parent_selectors_must_be_unambiguous_and_owned() {
     expect_refused(fx.vendor(false).await, "vendor_override_conflict");
     assert_eq!(fx.read(PNPM_LOCK).await, lock);
     assert_eq!(fx.read(PNPM_WORKSPACE).await, workspace);
+}
+
+#[tokio::test]
+async fn parent_selectors_follow_parent_upgrades_without_taking_user_overrides() {
+    let v13 = include_str!("../../../../tests/fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml")
+        .replace("\"settings\": {", "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",")
+        .replace("\"packages\": {\n", "\"packages\": {\n\t\t\"@a/p@1.0.0\": {\n\t\t\t\"integrity\": \"sha512-P\",\n\t\t\t\"dependencies\": {\n\t\t\t\t\"left-pad\": \"1.3.0\",\n\t\t\t},\n\t\t},\n\n");
+    for original in [tar_lock(), v13] {
+        for rotate in [false, true] {
+            let mut fx = fixture_with(P1_BEFORE_PKG, &original).await;
+            let (result, entry, _) = expect_done(fx.vendor(false).await);
+            assert!(result.success, "{result:?}");
+            let entry = entry.unwrap();
+            let path = fx.root().join(PNPM_LOCK);
+            // pnpm keeps old override declarations as it resolves a new parent.
+            let changed = fx
+                .read(PNPM_LOCK)
+                .await
+                .replace("@a/p@1.0.0", "@a/p@1.1.0")
+                .replace("@a/p@1.1.0>left-pad", "@a/p@1.0.0>left-pad");
+            tokio::fs::write(&path, &changed).await.unwrap();
+            let ws = fx.read(PNPM_WORKSPACE).await;
+            for (key, val) in [
+                ("@a/p@1.0.0>left-pad", "1.2.0".to_owned()),
+                ("@a/p@^1>left-pad", format!("file:{}", fx.rel_tgz())),
+            ] {
+                let user = ws
+                    .lines()
+                    .map(|line| {
+                        if line.contains("@a/p@1.0.0>left-pad") {
+                            format!("  '{key}': {val}\n")
+                        } else {
+                            format!("{line}\n")
+                        }
+                    })
+                    .collect::<String>();
+                write_ws(&fx, &user).await;
+                expect_refused(fx.vendor(false).await, "vendor_override_conflict");
+                assert_eq!(fx.read(PNPM_LOCK).await, changed);
+                assert_eq!(fx.read(PNPM_WORKSPACE).await, user);
+            }
+            write_ws(&fx, &ws).await;
+            if rotate {
+                fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_owned();
+            }
+            let (result, current, _) = expect_done(fx.vendor(false).await);
+            assert!(result.success, "{result:?}");
+            let mut current = current.unwrap();
+            crate::vendor::state::carry_forward_wiring(&entry, &mut current);
+            for file in [PNPM_LOCK, PNPM_WORKSPACE] {
+                let text = fx.read(file).await;
+                assert!(!text.contains("@a/p@1.0.0>left-pad"), "{text}");
+                assert!(text.contains("@a/p@1.1.0>left-pad"), "{text}");
+                if rotate {
+                    assert!(!text.contains(UUID), "{text}");
+                }
+            }
+            let outcome = revert_pnpm(&current, fx.root(), false).await;
+            assert!(outcome.success, "{outcome:?}");
+            assert_eq!(
+                fx.read(PNPM_LOCK).await,
+                original.replace("@a/p@1.0.0", "@a/p@1.1.0")
+            );
+            assert!(!ws_exists(&fx).await);
+        }
+    }
 }

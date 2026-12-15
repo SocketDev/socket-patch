@@ -53,29 +53,68 @@ async fn v13_vendoring_rotates_the_file_id_and_preserves_the_boot_document_and_b
 async fn v13_reverts_a_lock_migrated_after_v9_vendoring() {
     let before = include_str!("../../../../tests/fixtures/pnpm-hosted/9.15.9/pnpm-lock.yaml");
     let pkg = r#"{"dependencies":{"left-pad":"1.3.0"}}"#;
-    let fx = fixture_with(pkg, before).await;
-    let (result, entry, _) = expect_done(fx.vendor(false).await);
-    assert!(result.success, "{result:?}");
-    let entry = entry.unwrap();
+    for tar in [false, true] {
+        let (yaml, json) = if tar {
+            (
+                before.replace("settings:\n", "settings:\n  integrityTarget: tar\n"),
+                CAPTURED.replace(
+                    "\"settings\": {",
+                    "\"settings\": {\n\t\t\"integrityTarget\": \"tar\",",
+                ),
+            )
+        } else {
+            (before.to_owned(), CAPTURED.to_owned())
+        };
+        let fx = fixture_with(pkg, &yaml).await;
+        let (result, entry, _) = expect_done(fx.vendor(false).await);
+        assert!(result.success, "{result:?}");
+        let entry = entry.unwrap();
 
-    // A later pnpm install rewrites the lock, but the ledger still
-    // holds the v9 YAML fragments and the original package.json edit.
-    let v13 = fixture_with(pkg, CAPTURED).await;
-    let (result, _, _) = expect_done(v13.vendor(false).await);
-    assert!(result.success, "{result:?}");
-    let migrated = v13
-        .read(PNPM_LOCK)
-        .await
-        .replace(&v13.actual_integrity().await, &fx.actual_integrity().await);
-    tokio::fs::write(fx.root().join(PNPM_LOCK), migrated)
-        .await
-        .unwrap();
-    assert_eq!(pnpm_entry_in_use(&entry, fx.root()).await, Some(true));
-    let outcome = revert_pnpm(&entry, fx.root(), false).await;
-    assert!(outcome.success, "{:?}", outcome.error);
-    assert_eq!(fx.read(PNPM_LOCK).await, CAPTURED);
-    assert_eq!(fx.read(PACKAGE_JSON).await, pkg);
-    assert!(!ws_exists(&fx).await);
+        // An install migrates the lock while the ledger keeps the original
+        // YAML fragments (wrapped with the target when hashing tar data).
+        let v13 = fixture_with(pkg, &json).await;
+        let (result, native, _) = expect_done(v13.vendor(false).await);
+        assert!(result.success, "{result:?}");
+        let native = native.unwrap();
+        let mut hashes = Vec::new();
+        for fixture in [&fx, &v13] {
+            hashes.push(if tar {
+                let tgz = tokio::fs::read(fixture.root().join(fixture.rel_tgz()))
+                    .await
+                    .unwrap();
+                crate::utils::digest::tar_sha512_sri(&tgz).unwrap()
+            } else {
+                fixture.actual_integrity().await
+            });
+        }
+        let migrated = v13.read(PNPM_LOCK).await.replace(&hashes[1], &hashes[0]);
+        let downgraded = fx.read(PNPM_LOCK).await.replace(&hashes[0], &hashes[1]);
+        tokio::fs::write(fx.root().join(PNPM_LOCK), migrated)
+            .await
+            .unwrap();
+        assert_eq!(pnpm_entry_in_use(&entry, fx.root()).await, Some(true));
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(fx.read(PNPM_LOCK).await, json);
+        assert_eq!(fx.read(PACKAGE_JSON).await, pkg);
+        assert!(!ws_exists(&fx).await);
+
+        // The opposite direction lacks the v9 snapshot record. Refuse
+        // before dropping the workspace override or deleting its artifact.
+        let workspace = v13.read(PNPM_WORKSPACE).await;
+        tokio::fs::write(v13.root().join(PNPM_LOCK), &downgraded)
+            .await
+            .unwrap();
+        for dry in [true, false] {
+            let outcome = revert_pnpm(&native, v13.root(), dry).await;
+            assert!(!outcome.success);
+            assert!(outcome.error.unwrap().contains("lockfile.format"));
+            assert_eq!(v13.read(PNPM_LOCK).await, downgraded);
+            assert_eq!(v13.read(PNPM_WORKSPACE).await, workspace);
+            assert_eq!(v13.read(PACKAGE_JSON).await, pkg);
+            assert!(v13.root().join(v13.rel_tgz()).is_file());
+        }
+    }
 }
 
 #[tokio::test]
@@ -188,6 +227,7 @@ async fn v13_tar_does_not_cover_a_sibling_or_replace_a_user_parent_override() {
     let lock = lock.replace("1.2.0", "1.3.0");
     for extra in [
         r#""parent@file:other":{"version":"1.0.0","dependencies":{"left-pad":"1.2.0"}},"#,
+        r#""parent@file:other":{"resolution":{"type":"directory","directory":"other"},"dependencies":{"left-pad":"1.2.0"}},"#,
         r#""bad@selector@1.0.0":{"dependencies":{"left-pad":"1.3.0"}},"#,
     ] {
         let ambiguous = lock.replace(r#""packages": {"#, &format!("\"packages\": {{{extra}"));

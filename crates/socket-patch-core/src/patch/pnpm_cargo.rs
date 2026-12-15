@@ -99,15 +99,7 @@ fn checked_slot(root: &Path, link: &Path, key: &str, slot: &Path, source: &Path)
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(bad_entry)?;
-    if !is_slot(slot)
-        || !super::path_safety::is_safe_name_version(&name, &version)
-        || !link.ends_with(format!("{name}-{version}"))
-        || !slot.ends_with(
-            Path::new(name.as_ref())
-                .join(version.as_ref())
-                .join(checksum),
-        )
-    {
+    if !is_slot(slot) || !super::path_safety::is_safe_name_version(&name, &version) {
         return Err(bad_entry());
     }
     let sidecar: serde_json::Value =
@@ -118,8 +110,13 @@ fn checked_slot(root: &Path, link: &Path, key: &str, slot: &Path, source: &Path)
     let lock = read_regular_to_string_sync(&root.join("Cargo.lock"))?;
     let lock = CargoLock::parse(&lock).map_err(Error::other)?;
     if !lock.packages().iter().any(|p| {
-        p.name == name
+        // PURLs can use the normalized spelling. Both paths must still
+        // match the exact crate name Cargo recorded for this checksum.
+        crate::utils::purl::cargo_names_match(&p.name, &name)
             && p.version == version
+            && super::path_safety::is_safe_name_version(&p.name, &version)
+            && link.ends_with(format!("{}-{version}", p.name))
+            && slot.ends_with(Path::new(&p.name).join(version.as_ref()).join(checksum))
             && p.source.as_deref().is_some_and(is_crates_io_source)
             && p.replace.is_none()
             && p.checksum.as_deref() == Some(checksum)

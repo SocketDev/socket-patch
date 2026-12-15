@@ -262,10 +262,29 @@ struct PnpmPlan {
     overrides: PnpmOverrides,
 }
 
+#[derive(Default)]
 struct PnpmOverrides {
     effective_key: String,
     tar_integrity: bool,
     parents: BTreeSet<String>,
+    obsolete: BTreeSet<String>,
+}
+
+impl PnpmOverrides {
+    fn single(key: &str) -> Self {
+        Self {
+            effective_key: key.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.effective_key.as_str()).chain(self.parents.iter().map(String::as_str))
+    }
+
+    fn wants(&self, key: &str) -> bool {
+        key == self.effective_key || self.parents.contains(key)
+    }
 }
 
 impl NpmLockBackend for PnpmBackend {
@@ -468,19 +487,12 @@ impl NpmLockBackend for PnpmBackend {
                     // scaffold would drop.
                     || (ws_text.is_some() && matches!(&lock, ProjectLock::V9(lines) if workspace::lock_has_member_importers(lines))))))
         {
-            apply_workspace_override(ws_text.as_deref(), effective_key, &spec, &mut wiring)
+            apply_workspace_override(ws_text.as_deref(), &overrides, &spec, &mut wiring)
                 .map_err(|e| format!("{PNPM_WORKSPACE} surgery failed: {e}"))?
         } else {
             WorkspaceEdit::default()
         };
 
-        for key in &overrides.parents {
-            let base = ws_edit.new_text.as_deref().or(ws_text.as_deref());
-            let added = apply_workspace_override(base, key, &spec, &mut wiring)?;
-            if added.new_text.is_some() {
-                ws_edit.new_text = added.new_text;
-            }
-        }
         // pnpm 10.34.2+ / 11.5.3+ match build decisions against the vendored
         // `name@file:` id, so carry the project's decision over to it
         // (#1597). Legacy locks are installed by pnpm <= 8, which matches
@@ -626,11 +638,8 @@ impl ProjectLock {
     ) -> Result<(bool, Option<VendorWarning>), String> {
         match self {
             Self::V9(lines) => {
-                let mut changed = edit_overrides(lines, ctx, wiring)?;
-                for key in &overrides.parents {
-                    changed |=
-                        edit_lock_overrides(lines, key, ctx.spec, wiring, PnpmDialect::Modern)?;
-                }
+                let mut changed =
+                    edit_lock_overrides(lines, overrides, ctx.spec, wiring, PnpmDialect::Modern)?;
                 for edit in [
                     edit_importers::<LockLines>,
                     edit_packages::<LockLines>,
@@ -651,7 +660,7 @@ impl ProjectLock {
                 }
                 Ok((changed, None))
             }
-            Self::V13(graph) => v13::edit(graph, ctx, wiring, directory_spec, &overrides.parents),
+            Self::V13(graph) => v13::edit(graph, ctx, wiring, directory_spec, overrides),
             Self::Legacy(lock) => lock.edit(ctx, wiring),
         }
     }
@@ -977,13 +986,21 @@ fn preflight_package(
     } else {
         BTreeSet::new()
     };
+    // Check both surfaces against the union. A stale vendor selector on
+    // one side cannot authorize dropping a user's value on the other.
+    let obsolete = if tar_integrity {
+        tar_overrides::obsolete_keys(project, name, version, &parents)
+    } else {
+        BTreeSet::new()
+    };
+    let known: BTreeSet<_> = parents.union(&obsolete).cloned().collect();
     let ws_d = match &project.lock {
         ProjectLock::V9(_) | ProjectLock::V13(_) => classify_ws_override(
             project.ws_text.as_deref(),
             name,
             version,
             override_key,
-            &parents,
+            &known,
         )
         .map_err(conflict)?,
         ProjectLock::Legacy(_) => OverrideDisposition::Insert,
@@ -1010,7 +1027,7 @@ fn preflight_package(
             name,
             version,
             &effective_key,
-            &parents,
+            &known,
         )
         .map_err(conflict)?;
     }
@@ -1018,7 +1035,7 @@ fn preflight_package(
         ProjectLock::V13(graph) => {
             check_override_pairs(
                 graph.overrides(),
-                &parents,
+                &known,
                 name,
                 version,
                 &effective_key,
@@ -1029,7 +1046,7 @@ fn preflight_package(
         }
         ProjectLock::V9(lines) => {
             lines.note_probe();
-            check_lock_override(lines, name, version, &effective_key, source, &parents)
+            check_lock_override(lines, name, version, &effective_key, source, &known)
                 .map_err(conflict)?;
             if !lock_has_target_package(lines, name, version) {
                 return Err(Box::new(refused(
@@ -1048,7 +1065,7 @@ fn preflight_package(
             }
         }
         ProjectLock::Legacy(lock) => {
-            check_lock_override(&lock.lines, name, version, &effective_key, source, &parents)
+            check_lock_override(&lock.lines, name, version, &effective_key, source, &known)
                 .map_err(conflict)?;
             super::pnpm_lock_legacy::preflight_package(lock, name, version)?;
         }
@@ -1057,6 +1074,7 @@ fn preflight_package(
         effective_key,
         tar_integrity,
         parents,
+        obsolete,
     })
 }
 
@@ -1309,17 +1327,30 @@ pub(super) async fn revert_pnpm_dialect(
                         ))
                     }
                 };
-                if entry
+                for record in entry
                     .wiring
                     .iter()
                     .filter(|r| r.file == PNPM_LOCK && r.kind == KIND_LOCK_PACKAGE)
-                    .filter_map(|r| r.original.as_ref())
-                    .any(|v| (v.get("integrityTarget").is_some_and(|s| s == "tar")) != tar)
                 {
-                    return RevertOutcome::failed(
-                        "the project changed its lockfile.integrityTarget since vendoring"
-                            .to_string(),
-                    );
+                    // A native v13 record has no v9 snapshot or YAML blocks.
+                    // Removing just the overrides would strand file: references.
+                    if [record.original.as_ref(), record.new.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(v13::is_metadata)
+                    {
+                        return RevertOutcome::failed(
+                            "cannot restore a pnpm v13 package in a v9 lockfile. Regenerate the vendored lock with lockfile.format set to v13 and retry the revert".to_string(),
+                        );
+                    }
+                    if let Some(original) = record.original.as_ref() {
+                        if (original["integrityTarget"] == "tar") != tar {
+                            return RevertOutcome::failed(
+                                "the project changed its lockfile.integrityTarget since vendoring"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
             lock_lines = Some(split_lines(project));
@@ -1556,13 +1587,16 @@ pub(super) async fn revert_pnpm_dialect(
 
     // pnpm-workspace.yaml override surface (pnpm >= 11): delete a file we
     // created, or splice our override back out of one we edited.
-    let ws_overrides: Vec<_> = entry
+    let mut ws_overrides: Vec<_> = entry
         .wiring
         .iter()
         .filter(|r| {
             dialect == PnpmDialect::Modern && r.file == PNPM_WORKSPACE && r.kind == KIND_WS_OVERRIDE
         })
         .collect();
+    // An in-place refresh may have added only parent records before the
+    // earlier wiring was carried forward. The scaffold uses the main key.
+    ws_overrides.sort_by_key(|r| r.key.as_deref().is_some_and(|k| k.contains('>')));
     let ws_approvals: Vec<&WiringRecord> = entry
         .wiring
         .iter()
@@ -2763,68 +2797,90 @@ fn check_workspace_override(
     Ok(())
 }
 
-/// Add/refresh the `effective_key` → `file:<rel-tgz>` override in
-/// pnpm-workspace.yaml (creating the file, or the section, when absent).
+/// Reconcile one YAML mapping in document order. A tar-integrity project
+/// can require hundreds of parent selectors for the same package. Parse
+/// its mapping and splice the edited block only once per surface.
+fn update_override_block(
+    lines: &mut impl EditLines,
+    (start, end, indent): (usize, usize, usize),
+    plan: &PnpmOverrides,
+    spec: &str,
+    wiring: &mut Vec<WiringRecord>,
+    record: fn(&str, &str, WiringAction, Option<String>) -> WiringRecord,
+) -> bool {
+    let pad = " ".repeat(indent);
+    let mut seen = HashSet::new();
+    let mut next = Vec::with_capacity(end - start);
+    let mut changed = false;
+    let mut anchor = 0;
+    for line in &lines.read()[start + 1..end] {
+        let Some((key, repr, rest)) = parse_key_line(line, indent) else {
+            next.push(line.clone());
+            continue;
+        };
+        if plan.obsolete.contains(key) {
+            changed = true;
+            continue;
+        }
+        if plan.wants(key) {
+            seen.insert(key);
+            if rest != spec {
+                // Preserve the raw pin, including quotes and trailing comments.
+                let original =
+                    (!is_vendor_value(ws_override_value(rest))).then(|| rest.to_string());
+                wiring.push(record(key, spec, WiringAction::Rewritten, original));
+                next.push(format!("{pad}{}: {spec}", yaml_key_like(key, repr)));
+                changed = true;
+                anchor = next.len();
+                continue;
+            }
+        }
+        next.push(line.clone());
+        anchor = next.len();
+    }
+    let additions = plan.keys().filter(|key| !seen.contains(key)).map(|key| {
+        changed = true;
+        wiring.push(record(key, spec, WiringAction::Added, None));
+        format!("{pad}{}: {spec}", yaml_key(key))
+    });
+    next.splice(anchor..anchor, additions);
+    if changed {
+        lines.write().splice(start + 1..end, next);
+    }
+    changed
+}
+
+/// Create or refresh all the project's pnpm-workspace.yaml overrides.
 fn apply_workspace_override(
     ws_text: Option<&str>,
-    our_key: &str,
+    plan: &PnpmOverrides,
     spec: &str,
     wiring: &mut Vec<WiringRecord>,
 ) -> Result<WorkspaceEdit, String> {
     let Some(text) = ws_text else {
-        // No workspace file: write the root-only scaffold + our override.
-        wiring.push(ws_record(our_key, spec, WiringAction::Added, None));
+        let mut text = ws_scaffold_text(&plan.effective_key, spec);
+        wiring.push(ws_record(
+            &plan.effective_key,
+            spec,
+            WiringAction::Added,
+            None,
+        ));
+        for key in &plan.parents {
+            text.push_str(&format!("  {}: {spec}\n", yaml_key(key)));
+            wiring.push(ws_record(key, spec, WiringAction::Added, None));
+        }
         return Ok(WorkspaceEdit {
-            new_text: Some(ws_scaffold_text(our_key, spec)),
+            new_text: Some(text),
             created_file: true,
-            created_overrides: false,
-            created_packages: false,
+            ..WorkspaceEdit::default()
         });
     };
     let mut lines = split_lines(text);
-
-    if let Some((start, end, indent)) = ws_overrides_section(&lines) {
-        let pad = " ".repeat(indent);
-        // Immutable scan: our line (if present) + the append anchor.
-        let mut ours = None;
-        let mut last_entry = start;
-        for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-            if let Some((key, repr, rest)) = parse_key_line(line, indent) {
-                last_entry = i;
-                if key == our_key {
-                    // Owned: the rewrite below splices `lines[i]`.
-                    ours = Some((i, repr.to_string(), rest.to_string()));
-                    break;
-                }
-            }
-        }
-        if let Some((i, repr, rest)) = ours {
-            if rest == spec {
-                return Ok(WorkspaceEdit {
-                    new_text: None,
-                    created_file: false,
-                    created_overrides: false,
-                    created_packages: false,
-                });
-            }
-            // Ours (stale uuid, no original) or the user's exact-version pin
-            // being TAKEN OVER (recorded raw — quotes, comment and all — so
-            // revert restores the line byte-for-byte).
-            let original = (!is_vendor_value(ws_override_value(&rest))).then(|| rest.clone());
-            lines[i] = format!("{pad}{}: {spec}", yaml_key_like(our_key, &repr));
-            wiring.push(ws_record(our_key, spec, WiringAction::Rewritten, original));
-        } else {
-            lines.insert(
-                last_entry + 1,
-                format!("{pad}{}: {spec}", yaml_key(our_key)),
-            );
-            wiring.push(ws_record(our_key, spec, WiringAction::Added, None));
-        }
+    if let Some(block) = ws_overrides_section(&lines) {
+        let changed = update_override_block(&mut lines, block, plan, spec, wiring, ws_record);
         return Ok(WorkspaceEdit {
-            new_text: Some(lines.join("\n")),
-            created_file: false,
-            created_overrides: false,
-            created_packages: false,
+            new_text: changed.then(|| lines.join("\n")),
+            ..WorkspaceEdit::default()
         });
     }
 
@@ -2842,14 +2898,14 @@ fn apply_workspace_override(
         .then_some(workspace::PACKAGES_SCAFFOLD.map(str::to_string))
         .into_iter()
         .flatten();
+    let entries = plan.keys().map(|key| {
+        wiring.push(ws_record(key, spec, WiringAction::Added, None));
+        format!("  {}: {spec}", yaml_key(key))
+    });
     lines.splice(
         anchor..anchor,
-        scaffold.chain([
-            "overrides:".to_string(),
-            format!("  {}: {spec}", yaml_key(our_key)),
-        ]),
+        scaffold.chain(["overrides:".to_string()]).chain(entries),
     );
-    wiring.push(ws_record(our_key, spec, WiringAction::Added, None));
     Ok(WorkspaceEdit {
         new_text: Some(lines.join("\n")),
         created_file: false,
@@ -2876,76 +2932,37 @@ fn ws_record(
 
 // ───────────────────────────── lock edits ─────────────────────────────────
 
-/// Edit 1: the `overrides:` section — insert it before `importers:` when
-/// absent (pnpm emits it between `settings:` and `importers:`), or splice
-/// our entry into the existing one.
-fn edit_overrides<L: EditLines>(
-    lines: &mut L,
-    ctx: &EditCtx<'_>,
-    wiring: &mut Vec<WiringRecord>,
-) -> Result<bool, String> {
-    edit_lock_overrides(
-        lines,
-        ctx.override_key,
-        ctx.spec,
-        wiring,
-        PnpmDialect::Modern,
-    )
-}
-
 pub(super) fn edit_legacy_overrides(
     lines: &mut Vec<String>,
     key: &str,
     spec: &str,
     wiring: &mut Vec<WiringRecord>,
 ) -> Result<bool, String> {
-    edit_lock_overrides(lines, key, spec, wiring, PnpmDialect::Legacy)
+    edit_lock_overrides(
+        lines,
+        &PnpmOverrides::single(key),
+        spec,
+        wiring,
+        PnpmDialect::Legacy,
+    )
 }
 
 fn edit_lock_overrides<L: EditLines>(
     lines: &mut L,
-    key: &str,
+    plan: &PnpmOverrides,
     spec: &str,
     wiring: &mut Vec<WiringRecord>,
     dialect: PnpmDialect,
 ) -> Result<bool, String> {
-    let our_key = key.to_string();
-    let entry_line = format!("  {}: {}", yaml_key(&our_key), spec);
     if let Some((start, end)) = lines.bounds("overrides") {
-        // Immutable scan first: our line's position (if present) + the last
-        // entry line (the append anchor).
-        let mut ours = None;
-        let mut last_entry = start;
-        for (i, line) in lines.read().iter().enumerate().take(end).skip(start + 1) {
-            if let Some((key, repr, rest)) = parse_key_line(line, 2) {
-                last_entry = i;
-                if key == our_key {
-                    // Owned: the rewrite below splices `lines[i]`.
-                    ours = Some((i, repr.to_string(), rest.to_string()));
-                    break;
-                }
-            }
-        }
-        if let Some((i, repr, rest)) = ours {
-            if rest == spec {
-                return Ok(false); // in sync
-            }
-            // Ours with a stale uuid (no original), or the user's pinned
-            // value being TAKEN OVER (recorded as original; the live key
-            // repr/quoting is preserved so revert is byte-faithful).
-            let original = (!is_vendor_value(&rest)).then(|| rest.clone());
-            lines.write()[i] = format!("  {}: {}", yaml_key_like(&our_key, &repr), spec);
-            wiring.push(overrides_record(
-                &our_key,
-                spec,
-                WiringAction::Rewritten,
-                original,
-            ));
-            return Ok(true);
-        }
-        lines.write().insert(last_entry + 1, entry_line);
-        wiring.push(overrides_record(&our_key, spec, WiringAction::Added, None));
-        return Ok(true);
+        return Ok(update_override_block(
+            lines,
+            (start, end, 2),
+            plan,
+            spec,
+            wiring,
+            overrides_record,
+        ));
     }
     // pnpm 9 inserts before importers; pnpm 7/8 uses ROOT_KEYS_ORDER,
     // before the flat root dependency sections. Keep the captured ordering.
@@ -2972,11 +2989,16 @@ fn edit_lock_overrides<L: EditLines>(
             })
             .unwrap_or(lines.read().len()),
     };
+    let entries = plan.keys().map(|key| {
+        wiring.push(overrides_record(key, spec, WiringAction::Added, None));
+        format!("  {}: {spec}", yaml_key(key))
+    });
     lines.write().splice(
         anchor..anchor,
-        ["overrides:".to_string(), entry_line, String::new()],
+        std::iter::once("overrides:".to_string())
+            .chain(entries)
+            .chain([String::new()]),
     );
-    wiring.push(overrides_record(&our_key, spec, WiringAction::Added, None));
     Ok(true)
 }
 
@@ -4910,6 +4932,20 @@ fn value_lines(v: &Value) -> Option<Vec<String>> {
 mod tests {
     mod tar_tests;
     mod v13_tests;
+
+    fn edit_overrides<L: EditLines>(
+        lines: &mut L,
+        ctx: &EditCtx<'_>,
+        wiring: &mut Vec<WiringRecord>,
+    ) -> Result<bool, String> {
+        edit_lock_overrides(
+            lines,
+            &PnpmOverrides::single(ctx.override_key),
+            ctx.spec,
+            wiring,
+            PnpmDialect::Modern,
+        )
+    }
 
     use super::*;
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
@@ -12249,7 +12285,12 @@ snapshots:
                 &BTreeSet::new(),
             )?;
             let mut wiring = Vec::new();
-            let edit = apply_workspace_override(Some(text), "left-pad@1.3.0", SPEC, &mut wiring)?;
+            let edit = apply_workspace_override(
+                Some(text),
+                &PnpmOverrides::single("left-pad@1.3.0"),
+                SPEC,
+                &mut wiring,
+            )?;
             Ok(edit.new_text.expect("an edit"))
         }
 
@@ -12294,8 +12335,13 @@ snapshots:
             );
             // Our entry below the comment is found: already in sync, no edit.
             let mut wiring = Vec::new();
-            let edit =
-                apply_workspace_override(Some(&text), "left-pad@1.3.0", SPEC, &mut wiring).unwrap();
+            let edit = apply_workspace_override(
+                Some(&text),
+                &PnpmOverrides::single("left-pad@1.3.0"),
+                SPEC,
+                &mut wiring,
+            )
+            .unwrap();
             assert!(edit.new_text.is_none(), "{:?}", edit.new_text);
             let rec = ws_record("left-pad@1.3.0", SPEC, WiringAction::Added, None);
             let mut lines = split_lines(&text);

@@ -295,7 +295,7 @@ pub(crate) struct RewriteRefused {
 }
 
 /// Wheel metadata, served npm manifests and the served npm tarballs a
-/// Yarn classic or pnpm pin reads (each keyed by artifact URL), and what the gem
+/// Yarn classic or pnpm pin reads (keyed by URL and SHA-512), and what the gem
 /// patch registries list (`gem_indexes`, by document URL) → the engine's
 /// rewrite → the guard.
 pub(crate) async fn rewrite(
@@ -376,30 +376,22 @@ pub(crate) async fn rewrite(
         }
     }
     for (key, _) in &npm_artifacts {
-        let (url, _) = key;
-        match npm_archives.get(key) {
-            Some(Ok(artifact)) => engine::record_npm_artifact(
-                &mut candidates,
-                &mut python_metadata,
-                url,
-                artifact,
-                &mut skipped,
-            ),
-            Some(Err(detail)) => {
-                if unavailable.insert(url.clone()) {
-                    for dep in candidates
-                        .iter()
-                        .map(|c| &c.dep)
-                        .filter(|d| &d.artifact_url == url)
-                    {
-                        skipped.push(engine::npm_tarball_unavailable(dep, detail));
-                    }
-                }
+        let (url, sha512) = key;
+        let detail = match npm_archives.get(key) {
+            Some(Ok(artifact)) => {
+                engine::record_npm_artifact(
+                    &mut candidates,
+                    &mut python_metadata,
+                    url,
+                    artifact,
+                    &mut skipped,
+                );
+                continue;
             }
-            None => {
-                unavailable.insert(url.clone());
-            }
-        }
+            Some(Err(detail)) => detail,
+            None => "the host did not provide the requested npm archive",
+        };
+        engine::reject_npm_artifact(&mut candidates, url, sha512, detail, &mut skipped);
     }
     candidates.retain(|c| !unavailable.contains(&c.dep.artifact_url));
 

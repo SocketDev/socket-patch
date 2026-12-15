@@ -2253,11 +2253,11 @@ async fn run_redirect_selected_untracked(
     .into_iter()
     .filter_map(|(dep, needs)| {
         let sha512 = dep.integrity.sha512.clone()?;
-        Some((dep.artifact_url.clone(), sha512, dep.clone(), needs))
+        Some((dep.artifact_url.clone(), sha512, dep.name.clone(), needs))
     })
     .collect();
-    for (url, sha512, dep, needs) in npm_targets {
-        status.set(format!("Fetching hosted tarball for {}", dep.name));
+    for (url, sha512, name, needs) in npm_targets {
+        status.set(format!("Fetching hosted tarball for {name}"));
         match socket_patch_core::hosted::npm_manifest::fetch_hosted_npm_artifact(
             api_client,
             mirror_sources.fetch_artifact_url(&url),
@@ -2274,8 +2274,7 @@ async fn run_redirect_selected_untracked(
                 &mut skipped,
             ),
             Err(detail) => {
-                unavailable_python_artifacts.insert(url.clone());
-                skipped.push(engine::npm_tarball_unavailable(&dep, &detail));
+                engine::reject_npm_artifact(&mut candidates, &url, &sha512, &detail, &mut skipped)
             }
         }
     }

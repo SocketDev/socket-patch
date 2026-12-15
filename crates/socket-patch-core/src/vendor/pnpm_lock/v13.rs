@@ -119,14 +119,19 @@ pub(super) fn edit(
     ctx: &EditCtx<'_>,
     wiring: &mut Vec<WiringRecord>,
     directory_spec: Option<&str>,
-    parents: &BTreeSet<String>,
+    plan: &PnpmOverrides,
 ) -> Result<(bool, Option<VendorWarning>), String> {
     let mut entries = overrides(graph);
     let mut changed = false;
-    for key in std::iter::once(ctx.override_key).chain(parents.iter().map(String::as_str)) {
-        match entries.iter_mut().find(|(k, _)| k == key) {
-            Some((_, value)) if value == ctx.spec => continue,
-            Some((_, value)) => {
+    let mut seen = HashSet::new();
+    entries.retain_mut(|(key, value)| {
+        if plan.obsolete.contains(key) {
+            changed = true;
+            return false;
+        }
+        if plan.wants(key) {
+            seen.insert(key.clone());
+            if value != ctx.spec {
                 let original = (!ctx.is_ours(value)).then(|| value.clone());
                 wiring.push(overrides_record(
                     key,
@@ -135,12 +140,14 @@ pub(super) fn edit(
                     original,
                 ));
                 *value = ctx.spec.to_string();
-            }
-            None => {
-                entries.push((key.to_string(), ctx.spec.to_string()));
-                wiring.push(overrides_record(key, ctx.spec, WiringAction::Added, None));
+                changed = true;
             }
         }
+        true
+    });
+    for key in plan.keys().filter(|k| !seen.contains(*k)) {
+        entries.push((key.to_string(), ctx.spec.to_string()));
+        wiring.push(overrides_record(key, ctx.spec, WiringAction::Added, None));
         changed = true;
     }
     if changed {
@@ -222,10 +229,15 @@ pub(super) fn edit(
     Ok((true, warning))
 }
 
+/// v9 tar-target records wrap their YAML in an object alongside the target.
+pub(super) fn is_metadata(value: &Value) -> bool {
+    value.is_object() && value.get("lines").is_none()
+}
+
 /// pnpm may have migrated a vendored v9 lock to v13 after the first run.
 fn recorded(value: Option<&Value>) -> Option<Value> {
     let value = value?;
-    if value.is_object() {
+    if is_metadata(value) {
         return Some(metadata(value));
     }
     let (integrity, tarball) = crate::formats::pnpm::fragment_resolution(&value_lines(value)?)?;

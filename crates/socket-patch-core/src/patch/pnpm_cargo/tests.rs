@@ -13,16 +13,24 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        Self::named("example")
+    }
+
+    fn named(name: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let app = root.join("project");
         let checksum = "a".repeat(64);
-        let slot = root.join("store/v11/crates/example/1.0.1").join(&checksum);
-        let link = app.join(".pnpm/crates/crates-io/example-1.0.1");
+        let slot = root
+            .join("store/v11/crates")
+            .join(name)
+            .join("1.0.1")
+            .join(&checksum);
+        let link = app.join(format!(".pnpm/crates/crates-io/{name}-1.0.1"));
         let lock = app.join("Cargo.lock");
         fs::create_dir_all(slot.join("src")).unwrap();
         fs::create_dir_all(link.parent().unwrap()).unwrap();
-        fs::write(&lock,format!("version=4\n[[package]]\nname='example'\nversion='1.0.1'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n")).unwrap();
+        fs::write(&lock,format!("version=4\n[[package]]\nname='{name}'\nversion='1.0.1'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n")).unwrap();
         fs::write(slot.join("src/lib.rs"), "original").unwrap();
         fs::write(
             slot.join(CHECKSUM),
@@ -37,6 +45,31 @@ impl Project {
             lock,
         }
     }
+}
+
+#[tokio::test]
+async fn normalized_purl_uses_the_published_spelling_for_both_crate_paths() {
+    let p = Project::named("lazy_static");
+    let key = "pkg:cargo/lazy-static@1.0.1";
+    let lock = fs::read_to_string(&p.lock).unwrap();
+    fs::write(&p.lock, lock.replace("lazy_static", "lazy-static")).unwrap();
+    assert!(Stage::prepare(key, &p.link, true).await.is_err());
+    fs::write(&p.lock, lock).unwrap();
+    assert!(Stage::prepare(key, &p.link, true).await.unwrap().is_none());
+    let stage = Stage::prepare(key, &p.link, false).await.unwrap().unwrap();
+    fs::write(stage.source.join("src/lib.rs"), "patched").unwrap();
+    stage.publish().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(p.link.join("src/lib.rs")).unwrap(),
+        "patched"
+    );
+    assert_eq!(
+        fs::read_to_string(p.slot.join("src/lib.rs")).unwrap(),
+        "original"
+    );
+    fs::write(p.link.join("src/lib.rs"), "original").unwrap();
+    relink_if_pristine(key, &p.link).await;
+    assert_eq!(fs::read_link(&p.link).unwrap(), p.slot);
 }
 
 #[tokio::test]

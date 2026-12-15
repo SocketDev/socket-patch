@@ -384,31 +384,33 @@ pub(crate) fn tar_project(text: &str) -> Result<Option<&str>, String> {
 
 /// Only direct children of the lock's settings map select a digest.
 pub(crate) fn yaml_tar_integrity<'a>(lines: impl Iterator<Item = &'a str>) -> Result<bool, String> {
-    let mut settings = false;
-    let mut target = None;
+    // Parse only the small settings mapping. Quoted keys, comments, flow
+    // maps and indentation are all legal, even for the same lock version.
+    let mut block = String::new();
+    let mut inside = false;
     for line in lines {
-        if !settings {
-            if line.starts_with("settings:") && line.contains("integrityTarget") {
-                return Err("has an unsupported inline integrityTarget setting".into());
+        if !line.starts_with([' ', '\t', '#']) && !line.is_empty() {
+            inside = workspace::top_level_key(line).is_some_and(|(key, _)| key == "settings");
+            if inside && !block.is_empty() {
+                return Err("has duplicate settings mappings".into());
             }
-            settings = line.trim_end() == "settings:";
-            continue;
         }
-        if !line.is_empty() && !line.starts_with([' ', '#']) {
-            break;
-        }
-        if let Some(("integrityTarget", _, value)) = lines::parse_key_line(line, 2) {
-            if target.is_some() {
-                return Err("has duplicate integrityTarget settings".into());
-            }
-            target = Some(match lines::unquote_value(value.trim()) {
-                "tar" => true,
-                "resource" => false,
-                _ => return Err("has an unknown lockfile.integrityTarget".into()),
-            });
+        if inside {
+            block.push_str(line);
+            block.push('\n');
         }
     }
-    Ok(target.unwrap_or(false))
+    if block.is_empty() {
+        return Ok(false);
+    }
+    let settings = serde_saphyr::from_str::<serde_json::Value>(&block)
+        .map_err(|_| "has invalid or duplicate lockfile settings")?;
+    match settings["settings"].get("integrityTarget") {
+        None => Ok(false),
+        Some(t) if t == "tar" => Ok(true),
+        Some(t) if t == "resource" => Ok(false),
+        _ => Err("has an unknown lockfile.integrityTarget".into()),
+    }
 }
 
 /// The full vendor allowlist sniff (5.4 / 6.0 / 9.0 / 13.0) the flavor router
@@ -847,7 +849,20 @@ mod tests {
             LockIntegrity::TarSri("sha512-PROJECT".into())
         );
         assert!(lock.tar_integrity());
-        for target in ["future", "resource\n  integrityTarget: tar"] {
+        for settings in [
+            "settings: # targets\n    integrityTarget: tar # uncompressed",
+            "'settings':\n   \"integrityTarget\": 'tar'",
+            "settings: {integrityTarget: tar}",
+        ] {
+            let yaml = project.replace("settings:\n  integrityTarget: 'tar'", settings);
+            assert!(PnpmLock::parse(&yaml).tar_integrity(), "{yaml}");
+        }
+        for target in [
+            "future",
+            "null",
+            "resource\n  integrityTarget: tar",
+            "tar\nsettings:\n  integrityTarget: resource",
+        ] {
             let invalid = project.replace("'tar'", target);
             assert!(tar_project(&invalid).is_err());
             assert!(PnpmLock::parse(&invalid).entries().is_none());

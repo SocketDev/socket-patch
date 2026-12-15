@@ -212,11 +212,16 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   `settings.overrides`, leaving `package.json` untouched.
   When a project uses a catalog, vendoring saves the catalog range and
   removes only the consumed lock entry. Rollback restores the range.
+  If pnpm migrates a vendored v9 lock to v13, rollback can read the
+  original YAML records. Before downgrading a v13 lock to v9, revert
+  vendored patches first. If you already downgraded, set `lockfile.format`
+  to `v13`, regenerate the lock with pnpm and retry the revert.
   Both modes honor `lockfile.integrityTarget: tar` in v9 YAML and v13 JSON.
   This setting pins the uncompressed tar. When vendoring a transitive
   dependency, pnpm also needs an override for each registry parent
   of the vendored dependency. The CLI scopes these to exact parent versions
-  and refuses a selector that would also move another child version.
+  and refuses a selector that could also move another child version.
+  Reapplying the patch removes obsolete parent selectors for that release.
   A registry revision binds a release to its own URL and checksum.
   Hosted and vendored mode report the pin and keep that release unchanged.
   Project dependencies use relative paths. When a local `file:` directory
