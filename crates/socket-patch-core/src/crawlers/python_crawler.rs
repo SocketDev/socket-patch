@@ -8016,7 +8016,11 @@ G=
         for (ident, age) in [("3.11", 3600), ("3.13", 60), ("3.12", 1800)] {
             let site = fake_venv(&location, &format!("{prefix}{ident}"));
             let cfg = location.join(format!("{prefix}{ident}")).join("pyvenv.cfg");
-            std::fs::write(&cfg, "home = /usr/bin\n").unwrap();
+            std::fs::write(
+                &cfg,
+                "home = /usr/bin\ninclude-system-site-packages = false\n",
+            )
+            .unwrap();
             std::fs::File::options()
                 .write(true)
                 .open(&cfg)
