@@ -77,8 +77,8 @@ use super::state::{PnpmMeta, VendorEntry, WiringAction, WiringRecord};
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 use crate::constants::npm_family::{PNPM_LOCK, PNPM_SHRINKWRAP_LEGACY};
 use crate::formats::pnpm::lines::{
-    indent_of, next_block, parse_key_line, section_bounds, split_lines, split_project_document,
-    unquote_value, yaml_key, yaml_key_like, yaml_value, YamlBlock,
+    block_headers, indent_of, next_block, parse_key_line, section_bounds, split_lines,
+    split_project_document, unquote_value, yaml_key, yaml_key_like, yaml_value, YamlBlock,
 };
 use crate::formats::pnpm::plan::{governing_pnpm_lock, match_key, KeyMatch, Target};
 use crate::formats::pnpm::sniff_lock_grammar;
@@ -1894,13 +1894,19 @@ pub(super) fn target_key(key: &str, name: &str, version: &str) -> Option<bool> {
     }
 }
 
-/// Pre-flight: does the lock have a packages entry vendoring can target
-/// ([`target_key`])? From the section index while the lines are the
-/// memoized split, else by the scan ([`matching_blocks`]).
+/// Pre-flight needs only one [`target_key`]. The edit still checks all
+/// matches for conflicting registry and vendored keys.
 pub(super) fn lock_has_target_package<L: EditLines>(lines: &L, name: &str, version: &str) -> bool {
-    lines.bounds("packages").is_some_and(|(start, end)| {
-        !matching_blocks(lines, "packages", start, end, name, version).is_empty()
-    })
+    let target = |key: &str| target_key(key, name, version).is_some();
+    if let Some(index) = lines.index() {
+        return index
+            .packages
+            .candidates(name, version)
+            .any(|block| target(&block.key));
+    }
+    let lines = lines.read();
+    section_bounds(lines, "packages")
+        .is_some_and(|bounds| block_headers(lines, bounds).any(|block| target(block.key)))
 }
 
 /// Pre-flight fail-closed guard against reference forms the surgery does
@@ -1962,9 +1968,8 @@ fn check_rewritable_refs_with(
              this lock shape is not supported yet"
         ))
     };
-    if let Some((start, end)) = section_bounds(lines, "catalogs") {
-        let mut i = start + 1;
-        while let Some(catalog) = next_block(lines, i, end) {
+    if let Some(bounds) = section_bounds(lines, "catalogs") {
+        for catalog in block_headers(lines, bounds) {
             let mut k = catalog.header + 1;
             while k < catalog.end {
                 let Some((dep, _repr, rest)) = parse_key_line(&lines[k], 4) else {
@@ -1991,7 +1996,6 @@ fn check_rewritable_refs_with(
                 }
                 k = f;
             }
-            i = catalog.end;
         }
     }
     // The positions the checks below read: from the index, the earliest
@@ -2997,8 +3001,7 @@ fn edit_snapshot_refs<L: EditLines>(
         None => {
             let lines = lines.read();
             let mut found = Vec::new();
-            let mut i = start + 1;
-            while let Some(block) = next_block(lines, i, end) {
+            for block in block_headers(lines, (start, end)) {
                 for (k, line) in lines
                     .iter()
                     .enumerate()
@@ -3006,10 +3009,9 @@ fn edit_snapshot_refs<L: EditLines>(
                     .skip(block.header + 1)
                 {
                     if parse_key_line(line, 6).is_some_and(|(dep, _, _)| dep == ctx.name) {
-                        found.push((k, block.key.clone()));
+                        found.push((k, block.key.to_owned()));
                     }
                 }
-                i = block.end;
             }
             found
         }
@@ -3066,8 +3068,8 @@ fn matching_blocks<L: EditLines>(
     if let Some(section) = lines.index().and_then(|index| index.section(section)) {
         return section
             .candidates(name, version)
-            .into_iter()
-            .filter_map(|block| classify(block.to_block()))
+            .filter_map(|block| next_block(lines.read(), block.header, block.end))
+            .filter_map(classify)
             .map(|(rekeyed, block)| (block, rekeyed))
             .collect();
     }
@@ -3245,25 +3247,12 @@ impl EditLines for LockLines {
     }
 }
 
-/// A block as [`next_block`] yields it, kept by the index.
+/// Keep only the lookup key and line range. Edits read the full block
+/// from the same immutable split that supplied the index.
 struct IndexedBlock {
     header: usize,
     end: usize,
     key: String,
-    repr: String,
-    rest: String,
-}
-
-impl IndexedBlock {
-    fn to_block(&self) -> YamlBlock {
-        YamlBlock {
-            header: self.header,
-            end: self.end,
-            key: self.key.clone(),
-            repr: self.repr.clone(),
-            rest: self.rest.clone(),
-        }
-    }
 }
 
 /// The blocks of one top-level section, in lock order, as the scans walk
@@ -3285,14 +3274,12 @@ impl SectionIndex {
             bounds: section_bounds(lines, name),
             ..Default::default()
         };
-        let Some((start, end)) = index.bounds else {
+        let Some(bounds) = index.bounds else {
             return index;
         };
-        let mut i = start + 1;
-        while let Some(block) = next_block(lines, i, end) {
-            i = block.end;
+        for block in block_headers(lines, bounds) {
             let at = index.blocks.len();
-            let key = block.key.strip_prefix('/').unwrap_or(&block.key);
+            let key = block.key.strip_prefix('/').unwrap_or(block.key);
             index.by_key.entry(key.to_string()).or_default().push(at);
             // A bare `file:` key files under `""`, a `name@file:` one under `name`.
             let bare = block.key.starts_with("file:").then_some(0);
@@ -3304,9 +3291,7 @@ impl SectionIndex {
             index.blocks.push(IndexedBlock {
                 header: block.header,
                 end: block.end,
-                key: block.key,
-                repr: block.repr,
-                rest: block.rest,
+                key: block.key.to_owned(),
             });
         }
         index
@@ -3315,21 +3300,22 @@ impl SectionIndex {
     /// Every block whose key may name `name@version` without a suffix
     /// ([`match_key`]): its registry key in either separator, or a
     /// `name@file:` / bare `file:` key, in lock order.
-    fn candidates(&self, name: &str, version: &str) -> Vec<&IndexedBlock> {
-        let mut at: Vec<usize> = [format!("{name}@{version}"), format!("{name}/{version}")]
-            .iter()
-            .filter_map(|key| self.by_key.get(key))
-            .chain(
-                [name, ""]
-                    .iter()
-                    .filter_map(|n| self.by_file_prefix.get(*n)),
-            )
-            .flatten()
-            .copied()
-            .collect();
+    fn candidates(&self, name: &str, version: &str) -> impl Iterator<Item = &IndexedBlock> {
+        let mut at = Vec::new();
+        for rows in [
+            self.by_key.get(&[name, "@", version].concat()),
+            self.by_key.get(&[name, "/", version].concat()),
+            self.by_file_prefix.get(name),
+            self.by_file_prefix.get(""),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            at.extend_from_slice(rows);
+        }
         at.sort_unstable();
         at.dedup();
-        at.into_iter().map(|i| &self.blocks[i]).collect()
+        at.into_iter().map(|i| &self.blocks[i])
     }
 }
 
@@ -3908,16 +3894,12 @@ pub(super) fn revert_block(
         )));
         return;
     };
-    let mut i = start + 1;
-    while let Some(block) = next_block(lines, i, end) {
-        if block.key != new_key {
-            i = block.end;
-            continue;
-        }
+    let block = block_headers(lines, (start, end)).find(|b| b.key == new_key);
+    if let Some(block) = block {
         // Ours iff the live block is exactly what we wrote, or its key still
         // points into OUR uuid dir (a re-serialized but unmoved entry): v9's
         // `name@file:<path>` or legacy's bare `file:<path>`.
-        let live: Vec<String> = lines[block.header..block.end].to_vec();
+        let live = &lines[block.header..block.end];
         let path = new_key.rsplit_once("@file:").map_or(new_key, |(_, p)| p);
         let key_is_ours = parse(path).is_some_and(|v| v.eco == "npm" && v.uuid == entry_uuid);
         if live != new_lines && !key_is_ours {
@@ -3933,15 +3915,14 @@ pub(super) fn revert_block(
             )));
             return;
         };
-        let restored = merge_live_dep_refs(&original, &new_lines, &live);
+        let restored = merge_live_dep_refs(&original, &new_lines, live);
         // Legacy's bare `file:` rekey moved the block across the `/` vs
         // `file:` sort boundary, so it goes back to its byte-sorted place
         // (byte-identity with the pre-vendor lock); v9 rekeys in place.
         if !new_key.starts_with("file:") {
             lines.splice(block.header..block.end, restored);
         } else if let Some(orig_key) = original.first().and_then(|l| parse_key_line(l, 2)) {
-            let orig_key = orig_key.0.to_string();
-            if swap_block_sorted(lines, section, new_key, &orig_key, &restored).is_err() {
+            if swap_block_sorted(lines, section, new_key, orig_key.0, &restored).is_err() {
                 warnings.push(drifted(format!(
                     "{section} entry `{new_key}` vanished mid-restore; left alone"
                 )));
@@ -3963,12 +3944,10 @@ pub(super) fn revert_block(
     // silent so the drift-skip keep gate can converge instead of keeping
     // the artifacts forever.
     if let Some(orig) = rec.original.as_ref().and_then(value_lines) {
-        let mut j = start + 1;
-        while let Some(block) = next_block(lines, j, end) {
-            if same_modulo_dep_refs(&lines[block.header..block.end], &orig) {
-                return;
-            }
-            j = block.end;
+        if block_headers(lines, (start, end))
+            .any(|b| same_modulo_dep_refs(&lines[b.header..b.end], &orig))
+        {
+            return;
         }
     }
     warnings.push(removed(format!(
@@ -4002,12 +3981,12 @@ impl RefBlocks {
     fn of(lines: &[String], section: &str) -> Self {
         let bounds = section_bounds(lines, section);
         let mut by_key = HashMap::new();
-        if let Some((start, end)) = bounds {
-            let mut i = start + 1;
-            while let Some(block) = next_block(lines, i, end) {
-                i = block.end;
+        if let Some(bounds) = bounds {
+            for block in block_headers(lines, bounds) {
                 // A repeated key reads as its first block, as a scan does.
-                by_key.entry(block.key).or_insert((block.header, block.end));
+                by_key
+                    .entry(block.key.to_owned())
+                    .or_insert((block.header, block.end));
             }
         }
         Self { bounds, by_key }
@@ -4084,26 +4063,15 @@ fn ref_record_blocks(
     end: usize,
     block_key: &str,
 ) -> Vec<(usize, usize)> {
-    let mut i = start + 1;
-    while let Some(block) = next_block(lines, i, end) {
-        if block.key == block_key {
-            return vec![(block.header, block.end)];
-        }
-        i = block.end;
+    let blocks = || block_headers(lines, (start, end));
+    if let Some(block) = blocks().find(|b| b.key == block_key) {
+        return vec![(block.header, block.end)];
     }
     let leaves = key_package_leaves(block_key);
-    let mut same_package = Vec::new();
-    let mut i = start + 1;
-    while let Some(block) = next_block(lines, i, end) {
-        if key_package_leaves(&block.key)
-            .iter()
-            .any(|l| leaves.contains(l))
-        {
-            same_package.push((block.header, block.end));
-        }
-        i = block.end;
-    }
-    same_package
+    blocks()
+        .filter(|b| key_package_leaves(b.key).iter().any(|l| leaves.contains(l)))
+        .map(|b| (b.header, b.end))
+        .collect()
 }
 
 /// The package a packages/snapshots key names, as its vendored tarball
@@ -11679,6 +11647,32 @@ snapshots:
         }
         assert!(doc.index().is_some());
         LockLines::Shared(Arc::new(doc))
+    }
+
+    #[test]
+    fn indexed_vendor_matches_preserve_quotes_and_later_conflicts() {
+        let mut lines = split_lines("packages:\n  'left-pad@1.3.0': {}\n  other@1.0.0: {}\n");
+        let bounds = section_bounds(&lines, "packages").unwrap();
+        let (block, rekeyed) =
+            target_block(&shared(&lines), "packages", bounds, "left-pad", "1.3.0")
+                .unwrap()
+                .unwrap();
+        assert!(!rekeyed);
+        assert_eq!(block.key, "left-pad@1.3.0");
+        assert_eq!(block.repr, "'left-pad@1.3.0'");
+        assert_eq!(block.rest, "{}");
+
+        lines.push(format!(
+            "  left-pad@file:.socket/vendor/npm/{UUID}/left-pad-1.3.0.tgz: {{}}"
+        ));
+        let bounds = section_bounds(&lines, "packages").unwrap();
+        let indexed = shared(&lines);
+        assert!(lock_has_target_package(&lines, "left-pad", "1.3.0"));
+        assert!(lock_has_target_package(&indexed, "left-pad", "1.3.0"));
+        let plain = target_block(&lines, "packages", bounds, "left-pad", "1.3.0");
+        let cached = target_block(&indexed, "packages", bounds, "left-pad", "1.3.0");
+        assert!(plain.is_err());
+        assert_eq!(cached.err(), plain.err());
     }
 
     /// V-2: every indexed answer equals the scan it replaces — section
