@@ -8874,6 +8874,24 @@ fn plan_gem_redirect(
         original: Some(Value::String(old.to_string())),
         new: Some(Value::String(index_url.to_string())),
     };
+    // The one declaration here is the line an earlier scan added for a
+    // transitive gem, in a manifest that loads another project's, whose
+    // lock locks the gem too (#2715): that project's scan declares the gem
+    // in the loaded manifest, so this line is a second declaration. It is
+    // not refreshed (a rotated grant would give the two different
+    // sources); the detail names the rollback that takes it out.
+    if let [decl] = mine.as_slice() {
+        use crate::formats::gem::loaded_project;
+        if declarations::is_added_line(&gf, decl) == Ok(true) {
+            if let Some(project) = loaded_project::locking(files, name, &dep.version) {
+                let gem = (name, dep.version.as_str());
+                return Err(refuse(
+                    loaded_project::HOSTED_CODE,
+                    project.hosted_added_line_detail(gem, gemfile_name, lock_name),
+                ));
+            }
+        }
+    }
     let wiring = if let Some(m) = block_re.captures(&gf) {
         let url = m
             .get(1)
@@ -9021,11 +9039,12 @@ fn plan_gem_redirect(
             });
         }
         GemWiring::Option
-    } else if let Some(project) = crate::formats::gem::loaded_project::locking(files, name)
-        // A gem this lock lists as a direct dependency is the loaded
-        // project's when that project's manifest declares it. Declared
-        // out of sight anywhere else, it keeps the refusal below.
-        .filter(|project| entry.is_none() || project.declares.contains(name))
+    } else if let Some(project) =
+        crate::formats::gem::loaded_project::locking(files, name, &dep.version)
+            // A gem this lock lists as a direct dependency is the loaded
+            // project's when that project's manifest declares it. Declared
+            // out of sight anywhere else, it keeps the refusal below.
+            .filter(|project| entry.is_none() || project.declares.contains(name))
     {
         // No declaration in this manifest, and the manifest loads another
         // project's, whose lock locks the gem too (#2715). The scan of that
@@ -29175,6 +29194,38 @@ source = { registry = "https://pypi.org/simple" }
             .get("Gemfile")
             .expect("a gem the root lock does not lock");
         assert!(out.contains("gem \"tilt\", \"2.10.0\", source:"), "{out}");
+
+        // The line an earlier scan added here for the transitive gem is a
+        // second declaration beside the root's: it is neither refreshed
+        // nor counted, and the detail names the rollback that removes it.
+        let added = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\n\ngem \"tilt\", \"2.10.0\", \
+                     source: \"https://patch.test/gem/old-tok/uuid/\", require: false \
+                     # added by socket-patch (transitive dependency)\n";
+        let pinned = nested_lock.replace("  sinatra\n\n", "  sinatra\n  tilt (= 2.10.0)!\n\n");
+        let files = nested(added, &pinned, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        assert!(
+            r.files.is_empty() && r.edits.is_empty(),
+            "{:?} {:?}",
+            r.files,
+            r.edits
+        );
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_gem_loaded_project_owns_gem"]
+        );
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("Run `socket-patch rollback pkg:gem/tilt@2.10.0` here"),
+            "{}",
+            r.warnings[0].detail
+        );
+        // With no loaded project the same line is refreshed as ever.
+        let files = nested(added, &pinned, &[]);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("the added line's URL");
+        assert!(out.contains("https://patch.test/gem/tok/uuid/"), "{out}");
 
         // A declaration this Gemfile holds is edited where it stands, also
         // for a gem the root lock locks.

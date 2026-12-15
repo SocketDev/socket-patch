@@ -47,6 +47,10 @@ pub(crate) struct LoadedProject {
     /// The gems the loaded manifest declares with a literal `gem` call.
     /// Empty when the manifest could not be read.
     pub declares: BTreeSet<String>,
+    /// The lock is there and is not text this run can read, so which gems
+    /// it locks is unknown: it is taken to lock every gem.
+    #[serde(default)]
+    pub undecodable: bool,
 }
 
 impl LoadedProject {
@@ -80,7 +84,43 @@ impl LoadedProject {
             lock,
             gems,
             declares,
+            undecodable: false,
         }
+    }
+
+    /// The project of `manifest` whose lock is there but is not UTF-8
+    /// text. What it locks is unknown, and never taken for nothing.
+    pub(crate) fn undecodable(manifest: &str, lock: String, manifest_text: Option<&str>) -> Self {
+        Self {
+            undecodable: true,
+            ..Self::new(manifest, lock, "", manifest_text)
+        }
+    }
+
+    /// Whether the project's lock locks `name`, or may.
+    fn locks(&self, name: &str) -> bool {
+        self.undecodable || self.gems.contains_key(name)
+    }
+
+    /// Why hosted mode leaves the line an earlier scan added to
+    /// `gemfile_name` for `name` as it is, and how to take it out.
+    pub(crate) fn hosted_added_line_detail(
+        &self,
+        (name, version): (&str, &str),
+        gemfile_name: &str,
+        lock_name: &str,
+    ) -> String {
+        let (manifest, lock) = (&self.manifest, &self.lock);
+        format!(
+            "{gemfile_name} holds the line an earlier hosted scan added for {name}, and it \
+             loads {manifest} with `eval_gemfile`, whose lock {lock} locks {name} too: \
+             {manifest} is the manifest of another project, and the hosted scan of that \
+             project declares {name} there. The line here is then a second declaration, \
+             which Bundler refuses when the two name different sources, so it was left as \
+             it is and not refreshed. Run `socket-patch rollback pkg:gem/{name}@{version}` \
+             here to take the line out, then the hosted scan in the project of {manifest}, \
+             then `bundle install` here, and commit {gemfile_name} and {lock_name}"
+        )
     }
 
     /// Why hosted mode adds no declaration of `name`, locked here at
@@ -92,6 +132,17 @@ impl LoadedProject {
         lock_name: &str,
     ) -> String {
         let (manifest, lock) = (&self.manifest, &self.lock);
+        if self.undecodable {
+            return format!(
+                "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} is not text \
+                 this run can read, so whether that project locks {name} too is not known: \
+                 {manifest} is the manifest of another project, and a declaration added to \
+                 {gemfile_name} could be a second one beside the one the hosted scan of \
+                 that project adds. Nothing was changed for {name}. Write {lock} again \
+                 (`bundle lock` in that project) and scan again, or patch {name} with \
+                 `--mode agent`"
+            );
+        }
         let theirs = self.gems.get(name).cloned().unwrap_or_default();
         let opening = format!(
             "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} locks {name} too"
@@ -103,7 +154,8 @@ impl LoadedProject {
                  added to {gemfile_name} would then be a second one, which Bundler refuses \
                  when the two name different sources, so nothing was changed for {name}. \
                  Run the hosted scan in the project of {manifest}, then run `bundle install` \
-                 here and commit {lock_name}"
+                 here and commit {lock_name}. If that scan cannot wire {name}, patch it \
+                 with `--mode agent`"
             );
         }
         let theirs: Vec<&str> = theirs.iter().map(String::as_str).collect();
@@ -141,15 +193,29 @@ pub(crate) fn record(files: &mut BTreeMap<String, String>, projects: &[LoadedPro
     }
 }
 
-/// The first loaded project among the candidate `files` whose lock locks
-/// the gem `name`. `None` where no loaded project was read (the rewriter
-/// on its own) or none locks it.
-pub(crate) fn locking(files: &BTreeMap<String, String>, name: &str) -> Option<LoadedProject> {
+/// The loaded project among the candidate `files` whose lock locks the
+/// gem `name`: one that locks it at `version` before one that locks
+/// another version, in the order they were read. `None` where no loaded
+/// project was read (the rewriter on its own) or none locks it.
+pub(crate) fn locking(
+    files: &BTreeMap<String, String>,
+    name: &str,
+    version: &str,
+) -> Option<LoadedProject> {
     let projects: Vec<LoadedProject> =
         serde_json::from_str(files.get(LOADED_PROJECTS_KEY)?).ok()?;
-    projects
+    let mut locking: Vec<LoadedProject> = projects
         .into_iter()
-        .find(|project| project.gems.contains_key(name))
+        .filter(|project| project.locks(name))
+        .collect();
+    let same = |project: &LoadedProject| {
+        project
+            .gems
+            .get(name)
+            .is_some_and(|versions| versions.contains(version))
+    };
+    let at = locking.iter().position(same).unwrap_or(0);
+    (!locking.is_empty()).then(|| locking.swap_remove(at))
 }
 
 #[cfg(test)]
@@ -217,13 +283,40 @@ mod tests {
     #[test]
     fn the_rewriter_finds_the_project_that_locks_a_gem() {
         let mut files = BTreeMap::new();
-        assert_eq!(locking(&files, "tilt"), None, "nothing was read");
+        assert_eq!(locking(&files, "tilt", "2.10.0"), None, "nothing was read");
         let other = LoadedProject::new("lib/Gemfile", "lib/Gemfile.lock".into(), "", None);
-        record(&mut files, &[other, root()]);
-        assert_eq!(locking(&files, "tilt"), Some(root()));
-        assert_eq!(locking(&files, "rake"), None, "no loaded project locks it");
+        // A project that locks another version, read before the root.
+        let older = LoadedProject::new(
+            "../Gemfile",
+            "../Gemfile.lock".into(),
+            &LOCK.replace("tilt (2.10.0)", "tilt (2.9.0)"),
+            None,
+        );
+        record(&mut files, &[other, older.clone(), root()]);
+        assert_eq!(
+            locking(&files, "tilt", "2.10.0"),
+            Some(root()),
+            "the project that locks this version, whichever was read first"
+        );
+        assert_eq!(locking(&files, "tilt", "2.9.0"), Some(older.clone()));
+        assert_eq!(locking(&files, "tilt", "2.8.0"), Some(older), "the first");
+        assert_eq!(
+            locking(&files, "rake", "13.0.0"),
+            None,
+            "no loaded project locks it"
+        );
+        // A lock that is there and cannot be decoded may lock any gem.
+        let unknown = LoadedProject::undecodable("../Gemfile", "../Gemfile.lock".into(), None);
+        record(&mut files, std::slice::from_ref(&unknown));
+        assert_eq!(locking(&files, "rake", "13.0.0"), Some(unknown.clone()));
+        let detail = unknown.hosted_detail(("rake", "13.0.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            detail.contains("../Gemfile.lock is not text this run can read")
+                && detail.ends_with("or patch rake with `--mode agent`"),
+            "{detail}"
+        );
         files.insert(LOADED_PROJECTS_KEY.to_string(), "not json".into());
-        assert_eq!(locking(&files, "tilt"), None);
+        assert_eq!(locking(&files, "tilt", "2.10.0"), None);
     }
 
     #[test]
@@ -236,9 +329,17 @@ mod tests {
         assert!(
             detail.ends_with(
                 "Run the hosted scan in the project of ../../Gemfile, then run `bundle \
-                 install` here and commit Gemfile.lock"
+                 install` here and commit Gemfile.lock. If that scan cannot wire tilt, \
+                 patch it with `--mode agent`"
             ),
             "{detail}"
+        );
+        // The line an earlier scan added here: the rollback takes it out.
+        let added = root().hosted_added_line_detail(("tilt", "2.10.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            added.starts_with("Gemfile holds the line an earlier hosted scan added for tilt")
+                && added.contains("Run `socket-patch rollback pkg:gem/tilt@2.10.0` here"),
+            "{added}"
         );
         // Another version: that scan has nothing for this one.
         let detail = root().hosted_detail(("tilt", "2.9.0"), "Gemfile", "Gemfile.lock");

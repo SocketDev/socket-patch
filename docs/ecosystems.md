@@ -5900,6 +5900,16 @@ manifest above the nested project is read only inside a git checkout, and
 never outside the repository: without one the nested scan can't tell and adds
 its line as before.
 
+A nested `Gemfile` that already holds a line an earlier hosted scan added for
+such a gem (an earlier release, or a scan made outside a git checkout) keeps
+it: the scan doesn't refresh or remove it, and the warning names the command
+that does, `socket-patch rollback pkg:gem/<name>@<version>` in the nested
+project, followed by the scan of the root and `bundle install`.
+
+A file the nested `Gemfile` loads is followed to the files it loads in turn,
+so a root `Gemfile` reached through a shared `Gemfile.common` counts. A lock
+of a loaded project that isn't readable text is taken to lock every gem.
+
 The warning stays after the nested lock is updated: the nested scan still
 writes nothing for the gem, and the lock already holds its patch source. The
 nested scan doesn't count such a gem as redirected, so it doesn't replace a

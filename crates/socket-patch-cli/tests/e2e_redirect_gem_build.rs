@@ -8771,18 +8771,11 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         )
     };
 
-    // The monorepo before any scan: a git checkout (a project file above
-    // the scanned project is read only inside one) with the root pair and
-    // a nested project whose Gemfile is the root one. Both are installed.
+    // The monorepo before any scan: the root pair, and a nested project
+    // whose Gemfile is the root one. Both are installed.
     let mono = fx.tmp.path().join("mono");
     let nested = mono.join(NESTED);
     std::fs::create_dir_all(&nested).unwrap();
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&mono)
-        .output()
-        .expect("failed to run git init");
-    assert!(init.status.success(), "git init: {}", text(&init));
     std::fs::write(mono.join("Gemfile"), &fx.pristine_gemfile).unwrap();
     std::fs::write(mono.join("Gemfile.lock"), &fx.pristine_lock).unwrap();
     std::fs::write(nested.join("Gemfile"), LOADS_ROOT).unwrap();
@@ -8812,26 +8805,74 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         assert_eq!(code, 0, "{what}: {env}\n{stderr}");
         env
     };
-    // Whichever project is scanned first: the nested one leaves both
-    // gems to the root before the root Gemfile names a patch source.
-    let nested_env = scan(&nested, "nested scan before the root's");
-    assert_eq!(
-        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
-        LOADS_ROOT,
-        "a nested scan before the root's adds no line: {nested_env}"
-    );
-    assert_eq!(
-        warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem").len(),
-        2,
-        "{nested_env}"
-    );
-    let env = scan(&mono, "root scan");
-    let root_gemfile = std::fs::read_to_string(mono.join("Gemfile")).unwrap();
     let vuln_url = format!("{api}/patch-registry/gem/{TOKEN}/{VULN_GEN2}/");
     let tiny_url = format!("{api}/patch-registry/gem/{TOKEN}/{TINY_GEN2}/");
+
+    // What an earlier release left: the nested scan adds a line for the
+    // transitive gem. Outside a git checkout it still does, since a
+    // project file above the scanned project is read only inside one.
+    let nested_env = scan(&nested, "nested scan outside a checkout");
+    let duplicated = std::fs::read_to_string(nested.join("Gemfile")).unwrap();
+    assert!(
+        duplicated.starts_with(LOADS_ROOT) && duplicated.contains(&tiny_url),
+        "the line of an earlier scan (test premise):\n{duplicated}\n{nested_env}"
+    );
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&mono)
+        .output()
+        .expect("failed to run git init");
+    assert!(init.status.success(), "git init: {}", text(&init));
+
+    let env = scan(&mono, "root scan");
+    let root_gemfile = std::fs::read_to_string(mono.join("Gemfile")).unwrap();
     assert!(
         root_gemfile.contains(&vuln_url) && root_gemfile.contains(&tiny_url),
         "the root Gemfile names both patch sources:\n{root_gemfile}\n{env}"
+    );
+
+    // The line of the earlier scan is now a second declaration. The scan
+    // leaves it as it is and names the rollback that takes it out.
+    let nested_env = scan(&nested, "nested scan over the earlier line");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        duplicated,
+        "the earlier line is not rewritten: {nested_env}"
+    );
+    let left = warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem");
+    let tiny_purl = format!("pkg:gem/{TRANSITIVE}@1.0.0");
+    assert!(
+        left.iter().any(|detail| detail.starts_with(&format!(
+            "Gemfile holds the line an earlier hosted scan added for {TRANSITIVE}"
+        )) && detail
+            .contains(&format!("Run `socket-patch rollback {tiny_purl}` here"))),
+        "{nested_env}"
+    );
+    let upstream = format!("{api}/upstream");
+    let (code, stdout, stderr) = run_socket_env(
+        &nested,
+        &[
+            "rollback",
+            &tiny_purl,
+            "--json",
+            "--cwd",
+            nested.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ],
+        &[("SOCKET_RUBYGEMS_URL", &upstream)],
+    );
+    assert_eq!(code, 0, "rollback of the earlier line: {stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        LOADS_ROOT,
+        "the rollback takes the earlier line out: {stdout}"
     );
 
     // The nested Gemfile is the root one, edits and all: nothing is
