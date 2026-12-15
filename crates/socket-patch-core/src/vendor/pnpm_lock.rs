@@ -78,7 +78,7 @@ use super::state::{self, PnpmMeta, VendorEntry, VendorState, WiringAction, Wirin
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 use crate::constants::npm_family::{PNPM_LOCK, PNPM_SHRINKWRAP_LEGACY};
 use crate::formats::pnpm::lines::{
-    block_headers, indent_of, next_block, parse_key_line, section_bounds, split_lines,
+    block_headers, indent_of, next_block, parse_key_line, section_bounds, section_end, split_lines,
     split_project_document, unquote_value, yaml_key, yaml_key_like, yaml_value, YamlBlock,
 };
 use crate::formats::pnpm::plan::{governing_pnpm_lock, match_key, KeyMatch, Target};
@@ -3256,10 +3256,14 @@ pub(super) fn dep_entries(
                 spec: None,
                 ver: None,
             };
-            while let Some((field, _repr, value)) = lines[..end]
-                .get(k)
-                .and_then(|l| parse_key_line(l, indent + 2))
-            {
+            while k < end {
+                if lines[k].trim_start().starts_with('#') {
+                    k += 1;
+                    continue;
+                }
+                let Some((field, _repr, value)) = parse_key_line(&lines[k], indent + 2) else {
+                    break;
+                };
                 match field {
                     "specifier" => entry.spec = Some((k, value)),
                     "version" => entry.ver = Some((k, value)),
@@ -3842,11 +3846,8 @@ enum SnapshotCandidate {
 /// before each `(` (so `x` finds everything starting `x(`).
 #[derive(Default)]
 pub(super) struct LockIndex {
-    /// First line index of every column-0 line, and all column-0 lines in
-    /// order: [`section_bounds`] for any section.
-    headers: HashMap<String, usize>,
-    col0: Vec<usize>,
-    len: usize,
+    /// Bounds of the first occurrence of each other section.
+    headers: HashMap<String, (usize, usize)>,
     packages: SectionIndex,
     snapshots: SectionIndex,
     /// Snapshot body lines by their 6-space dep key: `(line, block)`.
@@ -3869,14 +3870,15 @@ fn paren_prefixes(s: &str) -> impl Iterator<Item = &str> {
 
 impl LockIndex {
     fn build(lines: &[String]) -> Self {
-        let mut index = LockIndex {
-            len: lines.len(),
-            ..Default::default()
-        };
+        let mut index = LockIndex::default();
         for (i, line) in lines.iter().enumerate() {
-            if !line.is_empty() && !line.starts_with(' ') {
-                index.col0.push(i);
-                index.headers.entry(line.clone()).or_insert(i);
+            if let Some(name) = line.strip_suffix(':') {
+                if !name.starts_with([' ', '#']) && !matches!(name, "packages" | "snapshots") {
+                    index
+                        .headers
+                        .entry(name.to_string())
+                        .or_insert_with(|| (i, section_end(lines, i)));
+                }
             }
         }
         index.packages = SectionIndex::build(lines, "packages");
@@ -3969,9 +3971,7 @@ impl LockIndex {
         if let Some(section) = self.section(name) {
             return section.bounds;
         }
-        let start = *self.headers.get(&format!("{name}:"))?;
-        let next = self.col0.partition_point(|&i| i <= start);
-        Some((start, self.col0.get(next).copied().unwrap_or(self.len)))
+        self.headers.get(name).copied()
     }
 
     fn section(&self, name: &str) -> Option<&SectionIndex> {
@@ -7041,6 +7041,36 @@ snapshots:
             ORIG_INDEX,
             "vendor never patches in place"
         );
+    }
+
+    #[tokio::test]
+    async fn v9_comments_must_not_split_the_lock_edit() {
+        for section in ["snapshots", "importers"] {
+            let commented = |lock: &str| {
+                lock.replacen("packages:\n", "packages:\n# package note\n", 1)
+                    .replacen(
+                        &format!("{section}:\n"),
+                        &format!("{section}:\n# section note\n"),
+                        1,
+                    )
+                    .replacen("      left-pad:\n", "      left-pad:\n# direct\n", 1)
+                    .replacen(
+                        "    dependencies:\n      left-pad: ",
+                        "    dependencies:\n# transitive\n      left-pad: ",
+                        1,
+                    )
+            };
+            let before = commented(P1_BEFORE_LOCK);
+            let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let expected = P1_AFTER_LOCK.replace(SPIKE_INTEGRITY, &fx.actual_integrity().await);
+            assert_eq!(fx.read(PNPM_LOCK).await, commented(&expected), "{section}");
+            let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        }
     }
 
     #[tokio::test]
@@ -12342,6 +12372,8 @@ snapshots:
             let text = random_lock(seed);
             let text = if seed % 4 == 0 {
                 text.replacen("packages:\n", "packages:\n# comment between entries\n", 1)
+                    .replacen("snapshots:\n", "snapshots:\n# snapshot comment\n", 1)
+                    .replacen("importers:\n", "importers:\n# importer comment\n", 1)
             } else {
                 text
             };
