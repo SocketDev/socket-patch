@@ -61,6 +61,13 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
                     ctx.view,
                     crate::vendor::lock_inventory::ProjectView::Memory(_)
                 ) && ctx.view.is_symlink(&rel) => {}
+            // A dangling leaf has no declarations to apply. A missing
+            // file below a linked directory is still a refused read.
+            Err(e)
+                if crate::utils::repo_root::is_refused_read(&e)
+                    && ctx.view.disk_root_reading([&rel]).is_some_and(|root| {
+                        crate::utils::repo_root::dangling_project_link(root, &root.join(&rel))
+                    }) => {}
             Err(e) => unreadable.push((rel, e)),
         }
     }
@@ -156,6 +163,27 @@ mod tests {
     fn none_marked(out: &Discovery, what: &str) {
         assert!(!out.refs.is_empty(), "{what}: no refs");
         assert_eq!(marked(out), [], "{what}: {:#?}", out.unattested);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_lock_does_not_hide_an_unrelated_npm_pin() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        for lock in ["yarn.lock", "pnpm-lock.yaml"] {
+            let p = Project::new();
+            p.copy_fixture("redirect/npm/package-lock-v3/basic/expected");
+            std::fs::create_dir_all(p.root().join(".git")).unwrap();
+            let target = outside.path().join(lock);
+            let path = p.root().join(lock);
+            symlink(&target, &path).unwrap();
+            none_marked(&p.discover().await, lock);
+            assert!(path.is_symlink());
+            // The link is no longer dangling. Discovery may not ignore
+            // patch declarations in an unreadable lock.
+            std::fs::create_dir(&target).unwrap();
+            all_marked(&p.discover().await, lock);
+        }
     }
 
     /// REGRESSION: a pnpm pin of a package the project patches itself with

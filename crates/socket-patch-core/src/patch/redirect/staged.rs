@@ -140,8 +140,13 @@ pub(super) async fn preflight<'a>(
 async fn check<'a>(project_root: &Path, file: Pending<'a>) -> Result<Checked<'a>, String> {
     let rel = file.rel;
     let unwritten = |why: String| format!("{why}; nothing was written");
-    let path = bounded_path(project_root, rel)
-        .map_err(|refused| unwritten(format!("write {rel}: {refused}")))?;
+    let path = bounded_path(project_root, rel).map_err(|refused| {
+        if crate::utils::repo_root::dangling_project_link(project_root, &project_root.join(rel)) {
+            crate::hosted::engine::symlink_refusal(rel).message
+        } else {
+            unwritten(format!("write {rel}: {refused}"))
+        }
+    })?;
     let permissions = match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(crate::hosted::engine::symlink_refusal(rel).message)
@@ -786,9 +791,16 @@ mod tests {
         std::os::unix::fs::symlink("..", root.join("parent")).unwrap();
         assert_eq!(read_rel(&root, ".npmrc").await, Ok(None));
         assert!(read_rel(&root, "parent/missing").await.is_err());
-        for rel in [".npmrc", "parent/missing"] {
-            assert!(preflight(&root, vec![pending(rel, None)]).await.is_err());
+        for content in [None, Some("registry=x")] {
+            let result = preflight(&root, vec![pending(".npmrc", content)]).await;
+            assert_eq!(
+                result.err().unwrap(),
+                crate::hosted::engine::symlink_refusal(".npmrc").message
+            );
         }
+        assert!(preflight(&root, vec![pending("parent/missing", None)])
+            .await
+            .is_err());
         assert!(!tmp.path().join("missing").exists());
     }
 
