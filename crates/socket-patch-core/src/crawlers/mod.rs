@@ -3,6 +3,7 @@ pub mod composer_crawler;
 pub mod coursier_cache;
 pub mod deno_crawler;
 pub mod fuzzy_match;
+pub mod gem_other_locks;
 pub mod go_crawler;
 pub mod gradle_cache;
 pub mod hatch_env;
@@ -28,7 +29,7 @@ pub mod scala_evidence;
 pub mod types;
 pub mod walk_pool;
 
-pub use cargo_crawler::CargoCrawler;
+pub use cargo_crawler::{CargoCrawler, LocklessCargo};
 pub use composer_crawler::ComposerCrawler;
 pub use deno_crawler::DenoCrawler;
 pub use go_crawler::GoCrawler;

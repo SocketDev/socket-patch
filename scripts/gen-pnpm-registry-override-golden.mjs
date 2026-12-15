@@ -13,6 +13,12 @@
 //
 //   node scripts/gen-pnpm-registry-override-golden.mjs <pnpm> [<pnpm>...]
 //
+//   node scripts/gen-pnpm-registry-override-golden.mjs --v13 <pnpm-13>
+//
+// The v13 cases exercise JSON project documents and URL-keyed prefix
+// declarations. Their directory names carry a v13- prefix to keep the
+// original YAML cases intact.
+//
 // Every argument is a pnpm executable (>= 11.20). The first one writes the
 // fixtures; each of the others must produce byte-identical lockfiles, or the
 // script fails. No network is used: a registry stub on a loopback port serves
@@ -48,6 +54,8 @@ const FIXTURES =
     path.dirname(fileURLToPath(import.meta.url)),
     '../crates/socket-patch-core/tests/fixtures/pnpm-registry-overrides',
   )
+const v13 = process.argv[2] === '--v13'
+const registryMap = v13 ? 'registries:' : 'namedRegistries:'
 const ORIGIN = 'https://patch.test'
 const TOKEN = '22222222-2222-4222-8222-222222222222'
 const uuid = n => `${n.repeat(8)}-${n.repeat(4)}-4${n.repeat(3)}-8${n.repeat(3)}-${n.repeat(12)}`
@@ -146,6 +154,13 @@ const CASES = {
     manifests: { '.': { dependencies: { mid: '1.0.0', 'uses-two': '1.0.0' } } },
     patches: [patch('leaf', '1.0.0', '1'), patch('leaf', '2.0.0', '2')],
   },
+  'directory-dependency': {
+    manifests: {
+      '.': { dependencies: { local: 'file:local' } },
+      local: { dependencies: { leaf: '^1.0.0', mid: '1.0.0' } },
+    },
+    patches: [patch('leaf', '1.0.0', '1')],
+  },
   'workspace-importers': {
     workspace: "packages:\n  - 'packages/*'\n",
     manifests: {
@@ -174,7 +189,9 @@ const CASES = {
   // The project has registries of its own, one of them under the very name
   // the patch's registry would take: ours takes four more digits.
   'user-registry': {
-    workspace: 'namedRegistries:\n  socket: https://npm.corp.example/\n  socket-11111111: https://npm.work.example/\n',
+    workspace: v13
+      ? "registries:\n  'https://npm.corp.example/': {prefix: socket}\n  'https://npm.work.example/':\n    prefix: socket-11111111\n"
+      : 'namedRegistries:\n  socket: https://npm.corp.example/\n  socket-11111111: https://npm.work.example/\n',
     manifests: { '.': { dependencies: { mid: '1.0.0' } } },
     patches: [patch('leaf', '1.0.0', '1')],
   },
@@ -254,6 +271,7 @@ const registryAddress = (origin, p) => `${origin}${patchPath(p)}`
 const digitsOf = p => p.uuid.replaceAll('-', '')
 /** The names the workspace file `text` declares registries under. */
 const declaredNames = text =>
+  v13 ? [...(text ?? '').matchAll(/prefix: ([-a-z0-9]+)/g)].map(match => match[1]) :
   [...(text ?? '').matchAll(/^ {2}([^\s:#'"]+):/gm)].map(match => match[1])
 /**
  * A patch's registry name, as the scan picks it: `socket-` and the first
@@ -383,16 +401,18 @@ function scanWorkspace(existing, origin, patches) {
   const alias = p => aliasOf(p, patches, existing)
   const registries = [...patches]
     .sort((a, b) => (alias(a) < alias(b) ? -1 : 1))
-    .map(p => `  ${alias(p)}: ${registryAddress(origin, p)}`)
+    .map(p => v13
+      ? `  '${registryAddress(origin, p)}': {prefix: ${alias(p)}}`
+      : `  ${alias(p)}: ${registryAddress(origin, p)}`)
   const overrides = [...patches]
     .sort((a, b) => (overrideKey(a) < overrideKey(b) ? -1 : 1))
     .map(p => `  '${overrideKey(p)}': '${alias(p)}:${p.version}'`)
   if (existing == null) {
-    return ['packages:', "  - '.'", 'namedRegistries:', ...registries, 'overrides:', ...overrides, ''].join('\n')
+    return ['packages:', "  - '.'", registryMap, ...registries, 'overrides:', ...overrides, ''].join('\n')
   }
   const lines = existing.replace(/\n$/, '').split('\n')
   // An existing map takes its entries after its own; a missing one is appended.
-  for (const [map, entries] of [['namedRegistries:', registries], ['overrides:', overrides]]) {
+  for (const [map, entries] of [[registryMap, registries], ['overrides:', overrides]]) {
     const at = lines.indexOf(map)
     if (at === -1) {
       lines.push(map, ...entries)
@@ -451,7 +471,7 @@ async function generate(bin, name, c) {
       'patches.json': `${JSON.stringify(patches, null, 2)}\n`,
       ...under('expected', after),
       'expected/pnpm-workspace.yaml': normal(workspace),
-      ...(c.refuses ? { 'refuses.txt': `${c.refuses}\n` } : {}),
+      ...(!v13 && c.refuses ? { 'refuses.txt': `${c.refuses}\n` } : {}),
     }
   } finally {
     server.close()
@@ -460,7 +480,7 @@ async function generate(bin, name, c) {
   }
 }
 
-const bins = process.argv.slice(2)
+const bins = process.argv.slice(v13 ? 3 : 2)
 if (bins.length === 0) {
   console.error('usage: gen-pnpm-registry-override-golden.mjs <pnpm> [<pnpm>...]')
   process.exit(2)
@@ -470,8 +490,17 @@ for (const bin of bins) {
   const { text } = await run(bin, os.tmpdir(), fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-version-')), ['--version'])
   versions.push(text.trim().split('\n').pop())
 }
+if (versions.some(version => version.startsWith('13.') !== v13)) {
+  throw new Error('Use --v13 with pnpm 13 and only with pnpm 13')
+}
+const jsonCases = new Set([
+  'workspace-importers', 'member-locks', 'user-registry', 'peers-both',
+  'optional-peer', 'peer-variants', 'several', 'directory-dependency',
+])
 let failed = false
 for (const [name, c] of Object.entries(CASES)) {
+  if (v13 && !jsonCases.has(name)) continue
+  if (!v13 && name === 'directory-dependency') continue
   const use = bins.filter((_, i) => !c.pnpm || versions[i].startsWith(c.pnpm))
   // A lock that holds the pnpm that wrote it has no second pnpm to agree with.
   if (c.pnpm) use.splice(1)
@@ -490,7 +519,7 @@ for (const [name, c] of Object.entries(CASES)) {
       }
     }
   }
-  const dir = path.join(FIXTURES, name)
+  const dir = path.join(FIXTURES, v13 ? `v13-${name}` : name)
   fs.rmSync(dir, { recursive: true, force: true })
   for (const [rel, text] of Object.entries(first)) {
     fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true })

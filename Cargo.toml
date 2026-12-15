@@ -59,6 +59,7 @@ fs2 = "=0.4.3"
 same-file = "=1.0.6"
 libc = "=0.2.191"
 windows-sys = "=0.101.0"
+junction = { version = "=2.1.0", default-features = false }
 semver = "=1.0.28"
 self-replace = "=1.5.1"
 wiremock = "=0.6.5"

@@ -124,6 +124,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::crawlers::gem_other_locks::Step;
 use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
@@ -1308,13 +1309,65 @@ pub async fn vendor_gem_builds<'a>(
     project_root: &Path,
     record: &PatchRecord,
     builds: &[GemBuildPatch<'_>],
+    sources: &PatchSources<'_>,
+    vendored_at: &str,
+    dry_run: bool,
+    force: bool,
+    service: Option<&VendorServiceConfig>,
+) -> VendorOutcome {
+    let mut outcome = wire_gem_builds(
+        purl,
+        installed_dir.into(),
+        project_root,
+        record,
+        builds,
+        sources,
+        vendored_at,
+        dry_run,
+        force,
+        service,
+    )
+    .await;
+    // Another lock resolved from the same Gemfile is not written: say
+    // which one does not name the vendored copy yet (#2715).
+    if let VendorOutcome::Done {
+        result, warnings, ..
+    } = &mut outcome
+    {
+        if result.success {
+            let step = Step::Wired { written: !dry_run };
+            warnings.extend(other_lock_warnings(project_root, &record.uuid, step).await);
+        }
+    }
+    outcome
+}
+
+/// The [`VENDORED_CODE`](crate::crawlers::gem_other_locks::VENDORED_CODE)
+/// warnings for the patch `uuid`: one per other lock resolved from the
+/// project's manifest that is out of step with it.
+async fn other_lock_warnings(project_root: &Path, uuid: &str, step: Step) -> Vec<VendorWarning> {
+    use crate::crawlers::gem_other_locks::{details, VENDORED_CODE};
+    details(project_root, &[uuid], step)
+        .await
+        .into_iter()
+        .map(|detail| VendorWarning::new(VENDORED_CODE, detail))
+        .collect()
+}
+
+/// [`vendor_gem_builds`] without its look at the project's other locks.
+#[allow(clippy::too_many_arguments)]
+async fn wire_gem_builds(
+    purl: &str,
+    installed_dir: PackageSource<'_>,
+    project_root: &Path,
+    record: &PatchRecord,
+    builds: &[GemBuildPatch<'_>],
     _sources: &PatchSources<'_>,
     vendored_at: &str,
     dry_run: bool,
     _force: bool,
     service: Option<&VendorServiceConfig>,
 ) -> VendorOutcome {
-    let installed_dir = installed_dir.into();
     let prelude = match gem_prelude(purl, installed_dir.path(), project_root, record, builds).await
     {
         Ok(prelude) => prelude,
@@ -3076,6 +3129,21 @@ pub async fn revert_gem_opts(
     project_root: &Path,
     opts: RevertOpts,
 ) -> RevertOutcome {
+    let mut outcome = unwire_gem(entry, project_root, opts).await;
+    // Another lock resolved from the same Gemfile is not written: say
+    // which one still names the copy this revert unwired (#2715). Drift
+    // leaves the pair as it was, on a dry run too; a copy kept for a
+    // residual reference is unwired all the same.
+    if outcome.success && !outcome.drift_skipped() {
+        outcome
+            .warnings
+            .extend(other_lock_warnings(project_root, &entry.uuid, Step::Unwired).await);
+    }
+    outcome
+}
+
+/// [`revert_gem_opts`] without its look at the project's other locks.
+async fn unwire_gem(entry: &VendorEntry, project_root: &Path, opts: RevertOpts) -> RevertOutcome {
     // SECURITY: state.json is committed and tamper-able; the uuid keys the
     // directory we are about to delete. Anything but the canonical uuid
     // grammar is rejected fail-closed before any disk access.

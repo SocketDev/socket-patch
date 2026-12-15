@@ -18,10 +18,10 @@ below is about what a package manager installs and builds.
 
 | Ecosystem | agent (`--mode agent`) | vendored (`--mode vendored`) | hosted (`--mode hosted`) |
 |-----------|------------------------|------------------------------|--------------------------|
-| npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ any `node_modules` install layout, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write); Yarn Plug'n'Play is not supported in any mode (`yarn_pnp_unsupported`, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos on pnpm 9 and newer are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm majors 1–12; block and flow resolutions), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
-| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place + `.dist-info/RECORD` rows rewritten (see [PyPI: `RECORD` after an agent-mode patch](#pypi-record-after-an-agent-mode-patch)) | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm (the `lock_version`s hosted mode accepts; the `4.6.0` lock of PDM 2.29.8 and later is refused), pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. An environment that already holds the upstream release is left as it is and reported as `redirect_pypi_stale_install` (the same run's `--vex` leaves the package out): install into a fresh virtualenv, or uninstall the package before installing again. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1–2.29.7 write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused, and so is the `4.6.0` format PDM 2.29.8 and later write (`redirect_pdm_refused`; vendored mode refuses it with `pypi_pdm_lock_version_unsupported`), which is why both modes are Experimental for PDM, see [v5 support tiers](#v5-support-tiers). PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
+| npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ project-local `node_modules` installs, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write); Yarn Plug'n'Play is not supported in any mode (`yarn_pnp_unsupported`, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9/v13, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos using lockfileVersion 9.0 are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm 1–12 and 13.0.0-alpha.0, including JSON projects), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
+| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip / [pnpm](#cargo-and-python-in-a-pnpm-workspace) | ✅ in place + `.dist-info/RECORD` rows rewritten (see [PyPI: `RECORD` after an agent-mode patch](#pypi-record-after-an-agent-mode-patch)) | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml` (except pnpm), poetry, pdm (the `lock_version`s hosted mode accepts; the `4.6.0` lock of PDM 2.29.8 and later is refused), pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. An environment that already holds the upstream release is left as it is and reported as `redirect_pypi_stale_install` (the same run's `--vex` leaves the package out): install into a fresh virtualenv, or uninstall the package before installing again. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1–2.29.7 write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused, and so is the `4.6.0` format PDM 2.29.8 and later write (`redirect_pdm_refused`; vendored mode refuses it with `pypi_pdm_lock_version_unsupported`), which is why both modes are Experimental for PDM, see [v5 support tiers](#v5-support-tiers). PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
 | pixi (`pypi`) — the Python packages of a pixi project, from conda channels or PyPI | ✅ in place, in every environment under `.pixi/envs`: PyPI wheels and pure-Python conda packages (compiled conda packages are not supported yet and are skipped) — see [PyPI: pixi projects](#pypi-pixi-projects) | ❌ refused (`pypi_no_requirements` / `pypi_pyproject_only`, which name agent mode) | ❌ nothing rewritten (`redirect_pypi_pixi_project` names agent mode) |
-| Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected; in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo); a package other projects consume is pinned like any other, and the pin breaks them: `cargo publish` rejects a dependency sourced from another registry, and a project that takes the package as a git dependency (or a path dependency from outside this project's cargo config) cannot load the package's manifest, because the registry is defined only in this project's `.cargo/config.toml`. Use `--mode vendored` for such a package: it patches this project's own builds only, since cargo ignores the `[patch]` table of a published or depended-on package, so its users resolve the upstream crate and patch it in their own project |
+| Cargo (`cargo`) | ✅ [project-local copies for pnpm](#cargo-and-python-in-a-pnpm-workspace), otherwise in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run); a crate not vendored yet needs a `Cargo.lock` (`cargo_no_lockfile`) | ✅ except pnpm, per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` nothing is redirected (`redirect_cargo_no_lockfile`, `cargo_no_lockfile`): run `cargo generate-lockfile` first, see [Cargo: shared registry cache](#cargo-shared-registry-cache); in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo); a package other projects consume is pinned like any other, and the pin breaks them: `cargo publish` rejects a dependency sourced from another registry, and a project that takes the package as a git dependency (or a path dependency from outside this project's cargo config) cannot load the package's manifest, because the registry is defined only in this project's `.cargo/config.toml`. Use `--mode vendored` for such a package: it patches this project's own builds only, since cargo ignores the `[patch]` table of a published or depended-on package, so its users resolve the upstream crate and patch it in their own project |
 | RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from the patched platform gems of its fix, one patch per platform, when that fix has a patch for every platform the lock names, and is skipped with `vendor_prebuilt_platform_pending` otherwise, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
@@ -59,7 +59,7 @@ new in v5.x, or was moved down to it (see the PDM note under the table), and can
 
 | Ecosystem / format | agent | vendored | hosted |
 |---|---|---|---|
-| npm: package-lock / npm-shrinkwrap, yarn classic, yarn berry (Plug'n'Play is the next row), pnpm lock v9, text `bun.lock`, vlt lock eras C–F | Supported | Supported | Supported |
+| npm: package-lock / npm-shrinkwrap, yarn classic, yarn berry (Plug'n'Play is the next row), pnpm locks v9 and v13, text `bun.lock`, vlt lock eras C–F | Supported | Supported | Supported |
 | npm: Yarn Plug'n'Play (use `nodeLinker: node-modules`, or `yarn patch <pkg>`) | Not supported | Not supported | Not supported (a checkout with no PnP loader on disk is not refused: its lock is rewritten, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) |
 | npm: binary `bun.lockb` | Supported (agent mode patches `node_modules`, not the lock) | Legacy | Legacy |
 | npm: pnpm 7/8 locks (lockfileVersion 5.4 / 6.0) | Supported | Legacy | Supported |
@@ -100,7 +100,7 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
 | Format | Leave the legacy format | Undo socket-patch's changes |
 |---|---|---|
 | Binary `bun.lockb` | Bun 1.2+ writes text `bun.lock` by default. Undo socket-patch's changes (next column), convert with `bun install --save-text-lockfile --frozen-lockfile --lockfile-only`, delete `bun.lockb`, then rerun `socket-patch scan --mode <mode>` with the mode you used before | Vendored: `socket-patch rollback`. Hosted: `rollback` refuses a hosted `bun.lockb` pin, because the binary lock cannot be re-derived. Restore the lock from version control (`git checkout -- bun.lockb`), as the refusal says |
-| pnpm 7/8 lock, vendored | Run `socket-patch rollback`, re-lock with pnpm 9 or later, then rerun `socket-patch scan --mode vendored`. A pnpm 9+ lock is not path-bound (see `vendor_pnpm_legacy_absolute_specifier` in the matrix) | `socket-patch rollback` |
+| pnpm 7/8 lock, vendored | Run `socket-patch rollback`, re-lock with pnpm 9 or later, then rerun `socket-patch scan --mode vendored`. The lockfileVersion 9.0 format uses relative paths (see `vendor_pnpm_legacy_absolute_specifier` in the matrix) | `socket-patch rollback` |
 | vlt eras A0–B | Run `socket-patch rollback`, re-lock with vlt 1.0 or later, then rerun `socket-patch scan --mode <mode>` with the mode you used before | `socket-patch rollback` |
 
 ### Support policy
@@ -203,7 +203,44 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
 - **pnpm** — hosted rewriting supports legacy `shrinkwrap.yaml` (pnpm 1/2; never
   rewritten beside a `pnpm-lock.yaml`, which pnpm >= 3 reads instead; a
   project pinning pnpm 1/2 keeps `shrinkwrap.yaml` and leaves the stray lock),
-  lockfileVersion 5.x (pnpm 3–7), 6.0 (pnpm 8), and 9.0 (pnpm 9–12).
+  lockfileVersion 5.x (pnpm 3–7), 6.0 (pnpm 8), 9.0 (pnpm 9–12), and 13.0
+  (pnpm 13.0.0-alpha.0 and pnpm 12 with `lockfile.format: v13`).
+  **pnpm 13** keeps the name `pnpm-lock.yaml` for its JSON project lock.
+  When the project pins pnpm 13, hosted registry routes use URL-keyed
+  `registries` prefixes even before the first install migrates a v9 lock.
+  Run pnpm once to update the lock when changing package-manager versions
+  before requiring frozen installs.
+  Hosted and vendored mode read the project and keep any preceding YAML
+  bootstrap document intact. A patched release keeps its peer variants.
+  Vendoring writes the override to `pnpm-workspace.yaml` and the lock's
+  `settings.overrides`. Vendoring adds no overrides to `package.json` in
+  this format. When a replacement patch retires a tarball from a v9 lock,
+  the CLI also undoes that patch's recorded manifest edits.
+  When a project uses a catalog, vendoring saves the catalog range and
+  removes only the consumed lock entry. Rollback restores the range.
+  If pnpm migrates a vendored v9 lock to v13, rollback can read the
+  original YAML records. Before downgrading a v13 lock to v9, revert
+  vendored patches first. If you already downgraded, set `lockfile.format`
+  to `v13`, regenerate the lock with pnpm and retry the revert.
+  Both modes honor `lockfile.integrityTarget: tar` in v9 YAML and v13 JSON.
+  This setting pins the uncompressed tar. When vendoring a transitive
+  dependency, pnpm also needs an override for each registry parent
+  of the vendored dependency. The CLI scopes these to exact parent versions
+  and refuses a selector that could also move another child version.
+  Reapplying the patch removes obsolete parent selectors for that release.
+  Revert vendored patches before switching between `tar` and `resource`.
+  If you already switched, put the previous `lockfile.integrityTarget`
+  back in `pnpm-workspace.yaml`, run `pnpm install --no-frozen-lockfile`,
+  then `socket-patch vendor --revert`. You can now change the target,
+  regenerate the lock, and reapply the patches.
+  A registry revision binds a release to its own URL and checksum.
+  Hosted and vendored mode report the pin and keep that release unchanged.
+  Project dependencies use relative paths. When a local `file:` directory
+  depends on a vendored release, pnpm records an absolute specifier in the
+  directory's entry. The CLI reports `vendor_pnpm_directory_absolute_specifier`.
+  After moving that checkout, run `pnpm install --offline --no-frozen-lockfile`
+  once to refresh the path before the next frozen install.
+  See the [pnpm compatibility tests](testing/pnpm-compatibility.md).
   Early pnpm 1 locks with shrinkwrapVersion 3 and no positive minor version
   are refused because those installers discard hosted URLs; the tested
   pnpm 1 floor is 1.43.1. Upgrade and regenerate that lock, or use agent mode.
@@ -227,12 +264,17 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   same `name@version` (one per peer set) left on the registry.
   A workspace with `sharedWorkspaceLockfile: false` (`shared-workspace-lockfile=false`
   in `.npmrc` on pnpm 10 and older) installs each member from its own lock:
-  run from the workspace root, every `packages:` member's `pnpm-lock.yaml` is
+  in hosted mode from the workspace root, every `packages:` member's `pnpm-lock.yaml` is
   pinned beside the root's (pnpm 7 writes no root lock at all), and `list`,
   `vex` and `rollback` read the member locks too. Member locks beside a root
   lock that lists member importers are stale and ignored. A member list the
   CLI cannot read (including a `pnpm-workspace.yaml` with no `packages:` key)
   is refused with `redirect_pnpm_member_locks_unresolved`.
+  For v9 and v13 root locks, vendored mode refuses separate member locks or
+  an unreadable member list before writing (`vendor_pnpm_member_locks`).
+  Frozen installs require the same override in every member lock, even
+  when a member does not use the dependency. Use hosted mode or enable
+  shared locking and run `pnpm install` first.
   With `gitBranchLockfile` on (`git-branch-lockfile=true` in `.npmrc` on
   pnpm 10 and older), pnpm installs a branch from its own
   `pnpm-lock.<branch>.yaml` (in each member's directory too, when members
@@ -313,7 +355,7 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   as before.
   pnpm >=11 checks every lock entry that records a tarball URL against a
   registry, so a hosted pin needs a setting in the root `pnpm-workspace.yaml`.
-  For 9.0 root or member locks the CLI writes one of two, unless opted out
+  For 9.0 and 13.0 root or member locks the CLI writes one of two, unless opted out
   with `--no-trust-lockfile-config`.
   **The registry route.** The patch service answers an npm registry document
   for each patch, in the directory the patch's tarball is served from. That
@@ -322,8 +364,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   those locks has such an address (the patch service granted it one in this
   run, or an earlier run routed the pin and the files still route it), and
   every pnpm pin of the project (the same sources as the pnpm 9.0–10.4 rule
-  below, at least one present) proves pnpm 11.20 or newer, the CLI declares
-  one named registry per patch and routes each patched release to its own:
+  below) proves pnpm 11.20 or newer, the CLI declares one registry per patch.
+  A version 9 lock requires at least one pnpm pin. If every project lock
+  uses version 13, the lock format itself proves support even without a
+  pin. A version 9 lock with pins below pnpm 13 uses `namedRegistries`
+  and `overrides` together.
 
   ```yaml
   namedRegistries:
@@ -331,6 +376,19 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
     socket-58f14d5a: https://patch.socket.dev/patch/npm/picomatch/2.3.1/<token>/58f14d5a-…/
   overrides:
     '@a2ui/web_core@0.9.2': 'socket-1417d719:0.9.2'
+    'picomatch@2.3.1': 'socket-58f14d5a:2.3.1'
+  ```
+
+  A version 13 lock or a pnpm range that includes 13 uses the same
+  overrides and names the registry with a `prefix` under its URL in
+  `pnpm-workspace.yaml`. Prefixes require pnpm 11.23 or newer. If the
+  project allows both pnpm 11.20–11.22 and pnpm 13, for example with
+  `>=11.20`, the CLI uses the `trustLockfile` path below.
+
+  ```yaml
+  registries:
+    'https://patch.socket.dev/patch/npm/picomatch/2.3.1/<token>/58f14d5a-…/': {prefix: socket-58f14d5a}
+  overrides:
     'picomatch@2.3.1': 'socket-58f14d5a:2.3.1'
   ```
 
@@ -388,13 +446,13 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
 
   When a patch is replaced by a newer one for the same release, the new patch
   has a new UUID, so its registry has a new name and a new address. The next
-  scan then changes the `namedRegistries` line, the override's value and, in
+  scan then changes the registry declaration, the override's value and, in
   the lock, the `overrides:` record and every key and reference of that
   release (`picomatch@socket-58f14d5a:2.3.1` becomes
   `picomatch@socket-<new id>:2.3.1`), along with the tarball and its
   integrity. Expect that diff, and commit it like any other scan result.
 
-  What is yours stays yours. Your own `namedRegistries` and `overrides`
+  What is yours stays yours. Your own registry declarations and `overrides`
   entries are kept byte for byte, including a registry of yours named
   `socket` or one that happens to have a name of the CLI's shape: a registry
   is the CLI's only when its name is `socket-` plus the leading digits of a
@@ -1045,14 +1103,17 @@ that resolves back to it links it as it is.
 A recorded virtual store outside the project is not
 listed: other projects on the machine load the same files, so patching it
 in place would patch them as well. For pnpm's global virtual store
-(`enableGlobalVirtualStore`, `<store>/v<N>/links` under the pnpm store
-directory), only the entries this project reaches are walked: its
-`node_modules/<dep>` links into the store, and each entry's dependency
-links on to other entries. A workspace member's `node_modules` has no
+(`virtualStoreType: global` by default on pnpm 13, previously
+`enableGlobalVirtualStore`), only the entries this project reaches under
+`<store>/v<N>/links` are walked. The walk follows the project's
+`node_modules/<dep>` links into the store and each entry's dependency
+links to other entries. A workspace member's `node_modules` has no
 `.modules.yaml` of its own (pnpm writes it only at the workspace root), so
-the root's record is used, and the member's own links seed the walk. Agent-mode `apply` and `rollback` then fail on
-those copies, direct and transitive alike, instead of writing through
-them, and never report a transitive one as "not installed". Bun's global
+the root's record is used, and the member's own links seed the walk.
+Agent-mode `apply` and `rollback` refuse to write through these shared
+links. For a project-local install with pnpm 13, set `virtualStoreType: project`
+in `pnpm-workspace.yaml` and reinstall. Hosted and vendored lockfile edits
+work with either layout. Bun's global
 store (`[install] globalStore = true` in `bunfig.toml`, or
 `BUN_INSTALL_GLOBAL_STORE=1`, Bun 1.3.14 and later) is handled the same
 way: each `node_modules/.bun/<entry>` is then a link into
@@ -1122,9 +1183,14 @@ live at `common/config/rush/pnpm-lock.yaml` (plus one per subspace under
 - **Hosted** ✅ — `scan --mode hosted` discovers and repoints those locks in place
   (subspaces included). On pnpm >=11 the install needs extra Rush settings (below).
 - **Agent** ✅ — works through the generated project symlink farm.
-- **Vendored** ✅ — on lockfileVersion 9.0 (pnpm 9 and newer) with pnpm workspaces
+- **Vendored** ✅ — on lockfileVersion 9.0 with pnpm workspaces
   (`useWorkspaces: true`), subspaces included. Run it from the folder that holds
   `rush.json`. It edits project `package.json` files for direct dependencies (below).
+
+Rush 5.182.1 fails to read project dependencies after generating a v13 lock
+with pnpm 13.0.0-alpha.0. Keep Rush repositories on lockfileVersion 9.0.
+For vendoring, keep the default resource integrity. Rush's generated
+overrides cannot authorize a local dependency when pnpm checks tar hashes.
 
 ### Vendored mode in a Rush repo
 
@@ -1414,6 +1480,77 @@ so they do not depend on the order.
 **Compatibility of ledgers.** vlt vendor ledgers (`flavor: "vlt"` entries) require the
 socket-patch release that adds vlt support: an older release does not understand them.
 Hosted vlt pins need no ledger (v5.0): `rollback` restores them from the npm registry.
+
+## Cargo and Python in a pnpm workspace
+
+pnpm 12.4 and later can install [Cargo](https://pnpm.io/cargo) and
+[Python](https://pnpm.io/python) dependencies alongside JavaScript packages.
+Enable each installer in `pnpm-workspace.yaml` and keep the native locks
+(`Cargo.lock` and `pylock.toml`) with their projects. The npm lock format is
+independent of both. For separate projects, run the commands in the directory
+that holds the corresponding lock.
+
+```yaml
+cargo:
+  enabled: true
+python:
+  enabled: true
+```
+
+**Patch both installed environments** from a project containing the two
+locks. Use a Cargo version that reads pnpm's generated source config
+(Cargo 1.95 or newer for the optional include).
+
+```sh
+pnpm install --frozen-lockfile
+socket-patch scan --mode agent --ecosystems cargo,pypi
+```
+
+Run `socket-patch apply` after subsequent installs. pnpm can put its
+original Cargo links back and recreate the Python environment. Agent mode
+uses the `.venv` beside pnpm's `pylock.toml` even when a different
+environment is active, and updates the installed files and `RECORD`. For crates.io
+dependencies it checks the pin in `Cargo.lock`, copies the source into
+the project's `.pnpm/crates` directory, updates `.cargo-checksum.json` and
+switches only that project's link. Other projects keep using the shared
+store. A scan from a Cargo member uses the lock beside pnpm's generated
+source. On Windows the project-local link uses an NTFS junction.
+Rollback restores the original link when the copy matches the
+store again. Local edits keep the copy in place.
+
+**Recover an older shared Cargo patch.** With early pnpm 12 directory
+sources, older socket-patch releases could edit a crate in the shared store.
+If rollback reports that path, stop builds that use the store and move
+only the reported crate directory aside as a backup. Run
+`pnpm install --frozen-lockfile` in a workspace whose `Cargo.lock` still
+selects that crates.io release, using the same store. pnpm fetches the
+original crate again. Retry `socket-patch rollback` in the patched project.
+
+**Keep patches across installs** by scanning each ecosystem in its own
+mode, then verifying a frozen install.
+
+```sh
+socket-patch scan --mode vendored --ecosystems cargo
+socket-patch scan --mode hosted --ecosystems pypi
+pnpm install --frozen-lockfile
+```
+
+- Cargo uses a local `[patch.crates-io]` dependency. Commit the vendored
+  tree, including its `.gitignore` and `.gitattributes`. The `.pnpm`
+  directory below the patch UUID keeps pnpm from installing the crate as
+  a separate project, even when the workspace includes every Cargo project.
+  pnpm cannot resolve a separate hosted registry for each patched crate.
+  Hosted mode also skips Cargo if it finds a `pnpm-workspace.yaml` but
+  cannot read it to check whether the Cargo installer is enabled.
+- Python uses the selected public PyPI wheel in pnpm's `pylock.toml`.
+  Hosted mode replaces the URL and SHA-256 while retaining the filename,
+  environments and tags. For a project installed from `requirements.txt`,
+  it keeps the direct requirement and pnpm's recorded input in sync.
+  pnpm requires a downloadable wheel. Use agent mode when the lock needs
+  multiple wheels, has a user-defined source or cannot use the hosted wheel.
+
+See the [pnpm compatibility tests](testing/pnpm-compatibility.md#cargo-and-python)
+for the versions and install steps covered.
 
 ## PyPI: projects without a virtualenv
 
@@ -4202,6 +4339,34 @@ patch that copy, and `vex` doesn't attest it (#506). A user-authored `[patch]` o
 lets apply try it. That case, a git dependency and a `path` dependency are reported as
 `package_not_installed`. A run where no targeted patch matched exits 1.
 
+Hosted and vendored mode need a readable `Cargo.lock` to choose a new crate version.
+The registry cache can contain releases that other projects built. Picking one
+could change this project's build or add a crate it never uses. Without a usable
+lock, a hosted or vendored `scan` skips cached crates and warns once
+(`cargo_no_lockfile`), including when it selects the mode automatically. Run
+`cargo generate-lockfile` if the lock is missing. Restore or repair a broken lock
+before retrying. If the warning names an unreadable `Cargo.toml`, repair the
+manifest first. Agent mode is unchanged.
+
+A library that omits `Cargo.lock` from version control can still check, update
+and revert a crate it already vendors through a Socket `[patch]` entry in
+`Cargo.toml` or the project's legacy Cargo config. A copy or vendor ledger record
+without that entry does not qualify. A lockless scan warns and leaves such records
+alone. Vendoring a new crate without a lock, or any crate with
+a broken lock, fails with `cargo_no_lockfile`.
+
+Without a lock, hosted mode leaves a pin in place but cannot check whether
+another dependency also builds an unpatched copy. An explicit `get` reports
+`redirect_cargo_no_lockfile` and neither confirms nor updates the pin. If
+the registry definition is missing, Cargo cannot load the manifest to generate
+the lock. Run `get <uuid> --mode hosted` for that same patch to restore its
+`[registries.socket-patch-<uuid>]` block or a missing `index` in that block.
+In a workspace, all existing Socket pins for this crate must name that
+patch. Any unpinned declarations stay unpinned. Without a lock, `get`
+leaves an existing index, dotted keys and inline tables unchanged. If Cargo still
+cannot use the registry, restore the matching Cargo config entry from the
+project before running `cargo generate-lockfile`.
+
 ## Cargo: vendored wiring in Cargo.toml
 
 Vendored mode (v5+) wires a patched crate with a `[patch.crates-io]` path
@@ -5466,6 +5631,9 @@ gem "nokogiri", "1.13.6", source: "https://patch.socket.dev/patch-registry/gem/<
 before the line was there; the gems that depend on it load it as they always did. The line is in
 the default group, so `bundle install` installs the gem in every environment, including one that
 leaves out the group of the only gem that depends on it.
+If the new line would fall after `__END__` or inside an unfinished comment or literal, the
+scan skips that gem and leaves both files alone. Move the data to a separate file or close
+the comment or literal before trying again.
 
 **The lock.** The lock is edited to what Bundler itself writes for that Gemfile, so the pair
 installs under frozen and deployment mode (`BUNDLE_FROZEN=true`, `bundle install --deployment`,
@@ -5606,6 +5774,15 @@ names.
 
 **Undoing it.** `rollback` and `remove` take the option (or the added line) off again and
 restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF line endings.
+An added line is recognized by its `# added by socket-patch (transitive dependency)` comment, so
+it is still removed whole after a formatter has wrapped the call over several lines or a linter
+directive follows the comment (`… (transitive dependency) # rubocop:disable Layout/LineLength`).
+Keep the marker at the start of a comment on one of the call's lines. If the marker is
+damaged, moves later in a comment or sits on a line of its own immediately above or below
+the call, the undo refuses that gem. It also refuses a marked call that shares a line with
+other code or whose end it cannot find. Restore the original call and marker, then retry.
+Without a marker, the undo removes only the `source:` option. Separate linter comments above
+and below the call stay in the file along with any blank line before them.
 
 **Projects pinned by socket-patch 5.0 or 5.1.** Those releases replaced the declaration with a
 `source "<url>" do … end` block that declares the exact version. Such a pin keeps working: a
@@ -5631,6 +5808,53 @@ That scan reports the gem as skipped (`redirect_unconfirmed`), not as patched, a
 writes no statement for the gem. Where the lock keeps the gem in a `GEM` section of the patch
 registry alone (Bundler 2.2 and later), its warning names this state and the same way back.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
+
+## Ruby gems: a second lock for the same Gemfile
+
+Hosted and vendored mode edit one pair: the `Gemfile` (or `gems.rb`) Bundler
+loads by default, and its lock. Some projects keep another lock that Bundler
+resolves from the same `Gemfile`:
+
+- a dual boot, where `Gemfile.next` is a link to the `Gemfile` or loads it
+  with `eval_gemfile`, and has `Gemfile.next.lock`;
+- bootboot's `Gemfile_next.lock` (`<manifest>_next.lock`), selected with
+  `DEPENDENCIES_NEXT=1`;
+- a nested project, or a gemfile under `gemfiles/`, whose manifest loads the
+  root `Gemfile` with `eval_gemfile` and has a lock of its own (looked for up
+  to three directories below the project).
+
+socket-patch doesn't write that lock. The line a scan adds for a transitive
+gem pins one version, and the other lock may resolve another, so only Bundler
+can bring it in line. Until it does, a frozen or deployment install under the
+other lock fails ("The list of sources changed").
+
+The run names each such lock that is out of step, with the command that
+updates it:
+
+```text
+Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it),
+and socket-patch edits only Gemfile and its own lock: [...] Run
+`BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock
+```
+
+- A hosted scan (`redirect_gem_other_lock_out_of_date`) and a vendored run
+  (`vendor_gem_other_lock_out_of_date`) warn while the other lock doesn't name
+  the patch source the `Gemfile` now has. Once the lock is updated, the next
+  run is quiet.
+- `rollback`, `remove` and `vendor --revert` warn, under the same codes, when
+  the other lock still names the source they took out of the `Gemfile`. A lock
+  that was never updated needs nothing and isn't named.
+
+When the project's `.bundle/config` sets `BUNDLE_GEMFILE`, that setting
+outranks the environment variable, so the command is
+`bundle install --gemfile=Gemfile.next` instead. Only the project is searched:
+a link that leads out of it isn't followed.
+
+The warning doesn't change the exit code. A `Gemfile.next` that is a separate
+file with its own declarations is another manifest: its lock isn't affected
+and isn't named. A path that `eval_gemfile` computes isn't followed. The
+warning prints a command, so a lock whose path holds anything but letters,
+digits and `. _ - + @ /` isn't named either.
 
 ## Ruby gems: gems already installed
 
@@ -5734,12 +5958,43 @@ copy. The lock never names it, so for a gem locked that way socket-patch also lo
 platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
 gem for that platform, checked against the sha256 the patch registry lists for it, and
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
-warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
-config or `BUNDLE_FORCE_RUBY_PLATFORM`, or as `force_ruby_platform: true` on the gem's own
-unconditional `Gemfile` declaration) loads the ruby gem, and its platform copies are then left
-alone. Where the option is conditional or cannot be read, both copies are checked. A `vendor/cache` archive of a platform gem the
-lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
+rubygems.org lists. If the scan has grants for that platform, the index must match at
+least one grant's gem checksum. A grant without a gem checksum uses the artifact digest.
+For a Linux prebuild the exact registry spelling wins. When the registry lists only the
+other spelling (`-linux` or `-linux-gnu`), a refresh also checks that the gemspec in the
+installed archive matches the replacement. A missing or conflicting checksum leaves the scan to check the
+installed files against a patch record. If neither check is conclusive, the scan leaves the copy in
+place, reports `redirect_gem_install_unverified` and withholds the gem from `--vex`.
+Check that the registry lists the patched build for this platform. If a checksum is
+available, restore the archive in the gem home and scan online. If no patched prebuild
+exists and the gem supports a source build, consider `force_ruby_platform: true` and
+reinstall in a clean project-local gem home.
+
+If `PLATFORMS` also lists a specific platform, Bundler takes the exact build in the lock.
+For a plain `nokogiri (1.18.10)` entry the scan then leaves other projects' prebuilds alone.
+Bundler's global `force_ruby_platform` setting has the same effect. An explicitly empty
+app setting disables it even if the environment or global config enables it.
+A single unconditional `force_ruby_platform: true` in the active manifest or a literal
+`eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
+do not force the ruby platform. Conflicting declarations leave the choice uncertain.
+
+The scan may be unable to determine which gem Bundler loads if an argument is
+incomplete, options are computed or the manifest evaluates additional Ruby code.
+A conditional declaration or an include the scan cannot follow can also hide the
+choice. In these cases the scan leaves the prebuild alone, warns and withholds
+the gem from `--vex`. With a dynamic gem name, options such as `**opts` may apply
+to any gem. On unwind, if Bundler's active manifest or the
+setting is uncertain, `upstream_gem_stale_install` warns that a prebuild may still be
+patched. Check which copy Bundler loads before changing a shared installation.
+
+A `vendor/cache` archive of a platform gem the lock does not name stays untouched
+during scan and unwind. For an installed prebuild, scan checks both the installed
+and registry names if their Linux platform spellings differ. The warning
+`redirect_gem_unlisted_cache` says whether the archive differs from the patched checksum
+or the checksum is unavailable and the archive could not be verified. On unwind, a
+mismatch with the verified upstream checksum triggers `upstream_gem_stale_cache`.
+Bundler can reuse a file already in the cache. Delete a stale archive and run
+`bundle cache` before reinstalling.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

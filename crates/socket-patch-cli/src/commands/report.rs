@@ -547,6 +547,26 @@ mod tests {
         );
     }
 
+    /// A report names a patch by its UUID, and a hosted pin carries the
+    /// UUID of the registry the lock names, which for a gem locked as
+    /// platform builds is not the UUID of each build's patch. So a
+    /// qualified purl does not select a hosted pin here, as it does for
+    /// `rollback` and `remove` (#2792): the report would name another patch.
+    #[test]
+    fn a_qualified_purl_does_not_name_a_hosted_pin() {
+        let project = vec![held("pkg:gem/rack@3.2.9", UUID_A, MODE_HOSTED)];
+        let (code, _) = select(
+            &targets(&["pkg:gem/rack@3.2.9?platform=arm64-darwin"]),
+            &project,
+        )
+        .unwrap_err();
+        assert_eq!(code, "patch_not_found");
+        assert_eq!(
+            select(&targets(&["pkg:gem/rack@3.2.9"]), &project).unwrap(),
+            [named(UUID_A, Some("pkg:gem/rack@3.2.9"), MODE_HOSTED)]
+        );
+    }
+
     /// A UUID the project does not hold is still a patch to report: it
     /// may have been rolled back already. Its mode is not known.
     #[test]

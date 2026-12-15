@@ -76,7 +76,7 @@
 mod fs_tree;
 
 #[path = "../prebuilt_common/mod.rs"]
-mod prebuilt_common;
+pub(super) mod prebuilt_common;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -536,7 +536,7 @@ fn installed_six_version(site: &Path) -> Option<String> {
 /// `module` — the patched wheel the hosted mock serves. Members are the
 /// installed RECORD's files minus installer bookkeeping; RECORD is
 /// regenerated. Returns (filename, bytes).
-fn wheel_from_installed(site: &Path, version: &str, module: &[u8]) -> (String, Vec<u8>) {
+pub(super) fn wheel_from_installed(site: &Path, version: &str, module: &[u8]) -> (String, Vec<u8>) {
     use base64::Engine as _;
     use std::io::Write as _;
     let dist = format!("six-{version}.dist-info");
@@ -599,7 +599,7 @@ pub struct ScanApi {
 }
 
 impl ScanApi {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -613,7 +613,14 @@ impl ScanApi {
         self.server.uri()
     }
 
-    fn mount(&self, purl: &str, uuid: &str, artifact_url: &str, wheel: Vec<u8>, view: Value) {
+    pub(super) fn mount(
+        &self,
+        purl: &str,
+        uuid: &str,
+        artifact_url: &str,
+        wheel: Vec<u8>,
+        view: Value,
+    ) {
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, ResponseTemplate};
         let sha = hex::encode(Sha256::digest(&wheel));

@@ -238,6 +238,20 @@ pub struct ApplyResult {
 }
 
 impl ApplyResult {
+    fn new(package_key: &str, pkg_path: &Path) -> Self {
+        Self {
+            package_key: package_key.to_string(),
+            package_path: pkg_path.display().to_string(),
+            success: false,
+            files_verified: Vec::new(),
+            files_patched: Vec::new(),
+            applied_via: HashMap::new(),
+            error: None,
+            sidecar: None,
+            cause: None,
+        }
+    }
+
     /// Why this package failed; `None` when it did not. A failure that set
     /// no cause is [`ApplyFailureCause::Unclassified`]: it is never guessed
     /// from `files_verified`, which a later step (a rebuild, a `--force`
@@ -674,8 +688,9 @@ async fn verify_content(
 /// helper so release selection stays consistent with apply.
 ///
 /// One more rule for gems, which every reader shares through this
-/// function: a platform gem's copy takes the record written for its own
-/// platform alone, when that record matches it
+/// function: a copy takes the record written for its own build alone,
+/// when that record matches it: its platform's record for a platform
+/// gem's copy, the ruby-platform record for a `ruby`-platform copy
 /// ([`own_platform_alone`]).
 ///
 /// And one for PyPI: a record made from another artifact of the release
@@ -753,15 +768,23 @@ async fn matching_variants(
     matched
 }
 
-/// Of the variants `matched` to the gem copy at `pkg_path`, the one written
-/// for the copy's own platform alone, when there is one
-/// ([`own_platform_record`](crate::patch::gem_ext::own_platform_record)).
-/// The ruby-platform record of the same version can match a platform
-/// gem's copy too (its sources are what the copy's binary was built from;
-/// on a JRuby copy it may take no file at all), and it is not that copy's
-/// record: `apply` does not apply it there, so `apply --check`, `vex` and
-/// `rollback` do not judge it there either. Any other selection is
-/// returned as it is.
+/// Of the variants `matched` to the gem copy at `pkg_path`, the ones
+/// written for the copy's own build alone, when there is one
+/// ([`own_platform_records`](crate::patch::gem_ext::own_platform_records)).
+/// The builds of a version pack the same sources, so a record of another
+/// build can match a copy by its files and is still not that copy's:
+///
+/// * the ruby-platform record matches a platform gem's copy (its sources
+///   are what the copy's binary was built from; on a JRuby copy it may
+///   take no file at all);
+/// * every platform record that changes a Ruby file matches a
+///   `ruby`-platform copy, though none of those builds is installed
+///   (#2545).
+///
+/// `apply` does not apply such a record there, so `apply --check`, `vex`
+/// and `rollback` do not judge it there either. Any other selection is
+/// returned as it is: a copy whose gemspec does not say which build it
+/// is, or one with no record for its build among the matches.
 async fn own_platform_alone(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
@@ -776,13 +799,14 @@ async fn own_platform_alone(
         return matched;
     }
     let keys = matched.iter().map(|&idx| variants[idx].0);
-    match crate::patch::gem_ext::own_platform_record(pkg_path, keys).await {
-        Some(own) => matched
-            .into_iter()
-            .filter(|&idx| variants[idx].0 == own)
-            .collect(),
-        None => matched,
+    let own = crate::patch::gem_ext::own_platform_records(pkg_path, keys).await;
+    if own.is_empty() {
+        return matched;
     }
+    matched
+        .into_iter()
+        .filter(|&idx| own.contains(&variants[idx].0))
+        .collect()
 }
 
 /// [`select_installed_variants`] over every copy in `pkg_paths`: a variant
@@ -806,7 +830,7 @@ impl VariantSelector {
     ) -> Vec<usize> {
         use crate::crawlers::types::Ecosystem;
         // Gem and PyPI copies are selected one by one: a gem's takes its own
-        // platform's record alone, and a PyPI copy is asked which artifact of
+        // build's record alone, and a PyPI copy is asked which artifact of
         // the release it came from.
         if variants.iter().any(|(key, _)| {
             matches!(
@@ -2122,8 +2146,41 @@ pub async fn apply_package_patch(
     // of the chain, and every caller up to the command would otherwise
     // hold room for it in its own poll frame (see `boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        boxed(|| apply_package_patch_at(scope, package_key, &path, files, sources, dry_run, policy))
-            .await
+        let stage = if super::pnpm_cargo::is_entry(package_key, &path) {
+            match super::pnpm_cargo::Stage::prepare(package_key, &path, dry_run).await {
+                Ok(stage) => stage,
+                Err(e) => {
+                    let mut refused = ApplyResult::new(package_key, &path);
+                    refused.fail(
+                        ApplyFailureCause::SharedStore,
+                        format!("Cannot prepare a private copy of pnpm's Cargo source: {e}"),
+                    );
+                    return refused;
+                }
+            }
+        } else {
+            None
+        };
+        let target = stage.as_ref().map_or(&path, |s| &s.source);
+        let mut result = boxed(|| {
+            apply_package_patch_at(scope, package_key, target, files, sources, dry_run, policy)
+        })
+        .await;
+        if let Some(stage) = stage {
+            result.package_path = path.display().to_string();
+            if result.success {
+                if let Err(e) = stage.publish().await {
+                    result.files_patched.clear();
+                    result.applied_via.clear();
+                    result.sidecar = None;
+                    result.fail(
+                        ApplyFailureCause::WriteFailed,
+                        format!("Cannot link the private copy of pnpm's Cargo source: {e}"),
+                    );
+                }
+            }
+        }
+        result
     })
     .await
 }
@@ -2383,17 +2440,7 @@ async fn apply_package_patch_at(
     dry_run: bool,
     policy: MismatchPolicy,
 ) -> ApplyResult {
-    let mut result = ApplyResult {
-        package_key: package_key.to_string(),
-        package_path: pkg_path.display().to_string(),
-        success: false,
-        files_verified: Vec::new(),
-        files_patched: Vec::new(),
-        applied_via: HashMap::new(),
-        error: None,
-        sidecar: None,
-        cause: None,
-    };
+    let mut result = ApplyResult::new(package_key, pkg_path);
 
     // A package dir that resolves into a store other projects link to
     // (PDM's symlink cache, pnpm's global virtual store) is not ours to
@@ -2407,8 +2454,16 @@ async fn apply_package_patch_at(
     )
     .await
     {
-        result.fail(ApplyFailureCause::SharedStore, store.refusal("patch"));
-        return result;
+        // A pnpm crate dry run validated the link and Cargo.lock in
+        // Stage::prepare. It verifies the shared bytes without copying
+        // or writing them. A wet run reaches here only on the copy.
+        let preview = dry_run
+            && store.kind == super::shared_store::SharedStoreKind::PnpmCrate
+            && super::pnpm_cargo::is_entry(package_key, pkg_path);
+        if !preview {
+            result.fail(ApplyFailureCause::SharedStore, store.refusal("patch"));
+            return result;
+        }
     }
 
     // A record with a file mode this release cannot read is not one it can

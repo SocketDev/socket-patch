@@ -1110,6 +1110,16 @@ pub fn artifact_matches_integrity(
 fn verify_integrity(bytes: &[u8], integrity: &LockIntegrity) -> Result<(), FetchError> {
     match integrity {
         LockIntegrity::Sri(sri) => verify_sri(bytes, sri).map_err(FetchError::Failed),
+        LockIntegrity::TarSri(expected) => {
+            let actual = crate::utils::digest::tar_sha512_sri(bytes).map_err(FetchError::Failed)?;
+            if &actual == expected {
+                Ok(())
+            } else {
+                Err(FetchError::Failed(
+                    "uncompressed tar integrity mismatch".into(),
+                ))
+            }
+        }
         LockIntegrity::Sha1Hex(expect) => {
             let actual = crate::utils::digest::sha1_hex_of(bytes);
             if &actual == expect {
