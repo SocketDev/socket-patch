@@ -5,7 +5,9 @@
 //! `[tool.uv.workspace] members` globs (minus its `exclude` globs). A run
 //! from a member reads only the member, so rewriting it would leave the
 //! root `uv.lock` stale; both modes refuse the layout instead, as they
-//! refuse a run from the workspace root itself.
+//! refuse a run from the workspace root itself. Agent mode reads the
+//! environment uv syncs the member into, the workspace root's
+//! ([`uv_membership`]).
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +50,26 @@ pub(crate) async fn governing_uv_refusal(dir: &Path) -> Option<String> {
             dir.display(),
             bound.marker_refusal(&marker)
         )),
+    }
+}
+
+/// How a uv workspace above `dir` bears on the environment a run from `dir`
+/// reads (the agent-mode crawler's question, where the other modes refuse).
+pub(crate) enum UvMembership {
+    /// `dir` is a member of the workspace rooted here: uv syncs it into
+    /// that root's environment, never one beside the member.
+    Member(PathBuf),
+    /// The walk ran off the repository root with a `pyproject.toml` above
+    /// it, so whether `dir` is a member of a workspace there is unknown.
+    Undetermined,
+}
+
+/// [`UvMembership`] of `dir`, or `None` when no uv workspace governs it.
+pub(crate) async fn uv_membership(dir: &Path) -> Option<UvMembership> {
+    match walk(dir).await {
+        Walk::Governed(root) => Some(UvMembership::Member(root)),
+        Walk::Beyond(..) => Some(UvMembership::Undetermined),
+        Walk::Ungoverned => None,
     }
 }
 
