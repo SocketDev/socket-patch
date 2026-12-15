@@ -5079,4 +5079,36 @@ packages:
             pc_round_trip(lock, [PC_MS, PC_DEBUG], [PC_DEBUG, PC_MS]).await;
         }
     }
+
+    /// pnpm 8 saves the override's target, absolute, as the dependency's
+    /// specifier on `pnpm update` (#2756). The revert puts back the
+    /// specifier each legacy grammar recorded: the 5.4 `specifiers:` line,
+    /// the 6.0 root dep pair.
+    #[tokio::test]
+    async fn revert_restores_the_absolute_dependency_line_pnpm_update_saved() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let fx = fixture_with(T_BEFORE_PKG, before).await;
+            let (result, entry, _) = expect_done(fx.vendor(false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let saved = fx.read(PACKAGE_JSON).await.replace(
+                "\"left-pad\": \"1.3.0\"",
+                &format!(
+                    "\"left-pad\": \"file:{}/{}\"",
+                    fx.canon_root_str(),
+                    fx.rel_tgz()
+                ),
+            );
+            assert!(saved.contains(&fx.canon_root_str()));
+            tokio::fs::write(fx.root().join(PACKAGE_JSON), &saved)
+                .await
+                .unwrap();
+
+            let outcome = revert_pnpm_legacy(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert_eq!(fx.read(PACKAGE_JSON).await, T_BEFORE_PKG);
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert!(!fx.root().join(".socket/vendor").exists());
+        }
+    }
 }

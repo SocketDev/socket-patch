@@ -3346,6 +3346,8 @@ fn run_undo_after_pnpm_update(pm: &str, member: Option<&str>) {
         let (code, stdout, stderr) = project.socket(undo);
         assert_eq!(code, 0, "{undo:?}:\n{stdout}\n{stderr}");
         assert_eq!(parse_envelope(&stdout)["status"], "success", "{undo:?}");
+        let patched = project.assert_installs(&format!("`{}`", undo.join(" ")));
+        assert!(!patched, "{undo:?}: the upstream release is installed");
         assert_eq!(
             project.declared(),
             "^1.3.0",
@@ -3355,8 +3357,6 @@ fn run_undo_after_pnpm_update(pm: &str, member: Option<&str>) {
             !project.proj.join(".socket/vendor").exists(),
             "{undo:?}: the artifact is gone"
         );
-        let patched = project.assert_installs(&format!("`{}`", undo.join(" ")));
-        assert!(!patched, "{undo:?}: the upstream release is installed");
     }
 }
 
@@ -3378,6 +3378,8 @@ fn run_newer_patch_after_pnpm_update(pm: &str, member: Option<&str>) {
     let env = parse_envelope(&stdout);
     assert_eq!(env["status"], "success");
     assert_eq!(env["summary"]["applied"], 1, "{env}");
+    let patched = project.assert_installs("`vendor` with a newer patch");
+    assert!(patched, "the newer patch is installed");
     assert!(
         !project.proj.join(".socket/vendor/npm").join(UUID).exists(),
         "the replaced patch's directory is swept"
@@ -3392,8 +3394,6 @@ fn run_newer_patch_after_pnpm_update(pm: &str, member: Option<&str>) {
         saved,
         "a saved path moves to the newer tarball; a declared range stays: {declared}"
     );
-    let patched = project.assert_installs("`vendor` with a newer patch");
-    assert!(patched, "the newer patch is installed");
 
     // The undo of the newer patch still has the range to put back.
     let (code, stdout, stderr) = project.socket(&["vendor", "--revert", "--json"]);

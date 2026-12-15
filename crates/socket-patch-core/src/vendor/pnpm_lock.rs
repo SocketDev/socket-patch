@@ -13190,4 +13190,242 @@ snapshots:
             .await
             .contains("onlyBuiltDependencies: [left-pad]\n"));
     }
+
+    // ── dependency lines pnpm saved (#2756) ──────────────────────────────
+
+    const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+    const P7_MEMBER: &str = "packages/app/package.json";
+    const P7_MEMBER_PKG: &str = r#"{
+  "name": "app",
+  "version": "1.0.0",
+  "dependencies": {
+    "left-pad": "^1.3.0"
+  }
+}
+"#;
+
+    /// What `pnpm update` (pnpm 8 to 10) does to a vendored project: the
+    /// dependency line of `manifest` that reads `from` now names `spec`,
+    /// the override's target.
+    async fn save_tarball_path(fx: &Fixture, manifest: &str, from: &str, spec: &str) {
+        let before = fx.read(manifest).await;
+        let after = before.replace(
+            &format!("\"left-pad\": \"{from}\""),
+            &format!("\"left-pad\": \"{spec}\""),
+        );
+        assert_ne!(before, after, "{manifest} declares left-pad as {from}");
+        tokio::fs::write(fx.root().join(manifest), after)
+            .await
+            .unwrap();
+    }
+
+    /// The P7 workspace with its member's manifest on disk.
+    async fn p7_fixture() -> Fixture {
+        let fx = fixture_with(P7_BEFORE_PKG, P7_BEFORE_LOCK).await;
+        tokio::fs::create_dir_all(fx.root().join("packages/app"))
+            .await
+            .unwrap();
+        tokio::fs::write(fx.root().join(P7_MEMBER), P7_MEMBER_PKG)
+            .await
+            .unwrap();
+        fx
+    }
+
+    async fn vendored(fx: &Fixture) -> VendorEntry {
+        let (result, entry, _) = expect_done(fx.vendor(false).await);
+        assert!(result.success, "{:?}", result.error);
+        entry.unwrap()
+    }
+
+    /// The root's dependency line names the tarball after `pnpm update`.
+    /// The revert puts back the specifier the lock held before vendoring,
+    /// in the dry run's promise and in the wet run, and the project is
+    /// byte for byte the one before vendoring.
+    #[tokio::test]
+    async fn revert_restores_the_dependency_line_pnpm_update_saved() {
+        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        let entry = vendored(&fx).await;
+        save_tarball_path(
+            &fx,
+            PACKAGE_JSON,
+            "1.3.0",
+            &format!("file:{}", fx.rel_tgz()),
+        )
+        .await;
+        let saved = fx.read(PACKAGE_JSON).await;
+
+        let dry = revert_pnpm(&entry, fx.root(), true).await;
+        assert!(dry.success, "{:?}", dry.error);
+        assert_eq!(
+            fx.read(PACKAGE_JSON).await,
+            saved,
+            "a dry run writes nothing"
+        );
+
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        assert_eq!(fx.read(PNPM_LOCK).await, P1_BEFORE_LOCK);
+        assert!(!fx.root().join(".socket/vendor").exists());
+    }
+
+    /// A workspace member's line is spelled relative to the member. It goes
+    /// back to the member's own recorded range.
+    #[tokio::test]
+    async fn revert_restores_a_workspace_members_saved_dependency_line() {
+        let fx = p7_fixture().await;
+        let entry = vendored(&fx).await;
+        let spec = format!("file:../../{}", fx.rel_tgz());
+        save_tarball_path(&fx, P7_MEMBER, "^1.3.0", &spec).await;
+
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(fx.read(P7_MEMBER).await, P7_MEMBER_PKG);
+        assert_eq!(fx.read(PACKAGE_JSON).await, P7_BEFORE_PKG);
+        assert_eq!(fx.read(PNPM_LOCK).await, P7_BEFORE_LOCK);
+        assert!(!fx.root().join(".socket/vendor").exists());
+    }
+
+    /// A line the ledger holds no specifier for (here the root's, which
+    /// the lock never listed as depending on the package) would be left
+    /// naming a deleted tarball. The revert refuses, dry and wet, with
+    /// every file as it was and the artifact in place. `--preserve-state`
+    /// deletes nothing, so it restores what it can and leaves that line.
+    #[tokio::test]
+    async fn revert_refuses_a_saved_dependency_line_with_no_recorded_specifier() {
+        let fx = p7_fixture().await;
+        let entry = vendored(&fx).await;
+        save_tarball_path(
+            &fx,
+            P7_MEMBER,
+            "^1.3.0",
+            &format!("file:../../{}", fx.rel_tgz()),
+        )
+        .await;
+        let root_pkg = fx.read(PACKAGE_JSON).await.replacen(
+            "\"private\": true,",
+            &format!(
+                "\"private\": true,\n  \"devDependencies\": {{\n    \"left-pad\": \"file:{}\"\n  }},",
+                fx.rel_tgz()
+            ),
+            1,
+        );
+        tokio::fs::write(fx.root().join(PACKAGE_JSON), &root_pkg)
+            .await
+            .unwrap();
+        let (member, lock) = (fx.read(P7_MEMBER).await, fx.read(PNPM_LOCK).await);
+
+        for dry_run in [true, false] {
+            let outcome = revert_pnpm(&entry, fx.root(), dry_run).await;
+            assert!(!outcome.success, "dry_run={dry_run}");
+            let refusal = outcome
+                .warnings
+                .iter()
+                .find(|w| w.code == revert::STILL_WIRED_CODE)
+                .unwrap_or_else(|| panic!("{:?}", outcome.warnings));
+            assert!(
+                refusal.detail.contains("package.json installs left-pad")
+                    && refusal.detail.contains("devDependencies")
+                    && refusal.detail.contains("nothing was reverted"),
+                "{}",
+                refusal.detail
+            );
+            assert_eq!(fx.read(PACKAGE_JSON).await, root_pkg);
+            assert_eq!(fx.read(P7_MEMBER).await, member);
+            assert_eq!(fx.read(PNPM_LOCK).await, lock);
+            assert!(fx.root().join(fx.rel_tgz()).is_file());
+        }
+
+        let opts = RevertOpts {
+            dry_run: false,
+            keep_artifact: true,
+        };
+        let outcome = revert_pnpm_opts(&entry, fx.root(), opts).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(fx.read(P7_MEMBER).await, P7_MEMBER_PKG);
+        assert_eq!(fx.read(PNPM_LOCK).await, P7_BEFORE_LOCK);
+        assert!(
+            fx.read(PACKAGE_JSON).await.contains(&fx.rel_tgz()),
+            "the line with nothing to put back still names the kept artifact"
+        );
+        assert!(fx.root().join(fx.rel_tgz()).is_file());
+    }
+
+    /// A newer patch of the release replaces the tarball the saved lines
+    /// name. They move to the new one with the lock, in the root and in a
+    /// member, and the undo of the newer patch still has the ranges.
+    #[tokio::test]
+    async fn a_newer_patch_moves_the_saved_dependency_lines_to_its_tarball() {
+        for workspace in [false, true] {
+            let mut fx = match workspace {
+                false => fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await,
+                true => p7_fixture().await,
+            };
+            let (manifest, declared, up) = match workspace {
+                false => (PACKAGE_JSON, "1.3.0", ""),
+                true => (P7_MEMBER, "^1.3.0", "../../"),
+            };
+            let prev = vendored(&fx).await;
+            let old = format!("file:{up}{}", fx.rel_tgz());
+            save_tarball_path(&fx, manifest, declared, &old).await;
+
+            fx.record.uuid = NEWER_UUID.to_string();
+            let mut entry = vendored(&fx).await;
+            let new = old.replace(UUID, NEWER_UUID);
+            let text = fx.read(manifest).await;
+            assert!(
+                text.contains(&format!("\"left-pad\": \"{new}\"")) && !text.contains(UUID),
+                "workspace={workspace}: the line names the newer tarball:\n{text}"
+            );
+            assert!(
+                !fx.read(PNPM_LOCK).await.contains(UUID),
+                "workspace={workspace}: the lock moved with it"
+            );
+
+            // A re-run finds the project in sync.
+            let (rerun, none, _) = expect_done(fx.vendor(false).await);
+            assert!(rerun.success && none.is_none(), "workspace={workspace}");
+            assert_eq!(fx.read(manifest).await, text);
+
+            crate::vendor::state::carry_forward_wiring(&prev, &mut entry);
+            let outcome = revert_pnpm(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            let (pkg, lock) = match workspace {
+                false => (P1_BEFORE_PKG, P1_BEFORE_LOCK),
+                true => (P7_BEFORE_PKG, P7_BEFORE_LOCK),
+            };
+            assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "workspace={workspace}");
+            assert_eq!(fx.read(PNPM_LOCK).await, lock, "workspace={workspace}");
+            if workspace {
+                assert_eq!(fx.read(P7_MEMBER).await, P7_MEMBER_PKG);
+            }
+        }
+    }
+
+    /// A line that names a tarball of another release of the package, or
+    /// another project's vendor store, is not this entry's: neither the
+    /// vendor run nor the revert touches it.
+    #[tokio::test]
+    async fn a_dependency_line_of_another_tarball_is_left_alone() {
+        let fx = p7_fixture().await;
+        let other_release =
+            format!("file:../../.socket/vendor/npm/{NEWER_UUID}/left-pad-1.2.0.tgz");
+        let other_store = format!("file:../../../{}", fx.rel_tgz());
+        let member = P7_MEMBER_PKG.replace(
+            "\"left-pad\": \"^1.3.0\"",
+            &format!(
+                "\"left-pad\": \"^1.3.0\",\n    \"left-pad-old\": \"{other_release}\",\n    \
+                 \"left-pad-elsewhere\": \"{other_store}\""
+            ),
+        );
+        tokio::fs::write(fx.root().join(P7_MEMBER), &member)
+            .await
+            .unwrap();
+        let entry = vendored(&fx).await;
+        assert_eq!(fx.read(P7_MEMBER).await, member, "vendoring leaves them");
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(fx.read(P7_MEMBER).await, member, "the revert leaves them");
+    }
 }
