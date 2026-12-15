@@ -124,7 +124,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::gem::other_locks::Step;
+use crate::crawlers::gem_other_locks::Step;
 use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
@@ -1341,11 +1341,11 @@ pub async fn vendor_gem_builds<'a>(
     outcome
 }
 
-/// The [`VENDORED_CODE`](crate::formats::gem::other_locks::VENDORED_CODE)
+/// The [`VENDORED_CODE`](crate::crawlers::gem_other_locks::VENDORED_CODE)
 /// warnings for the patch `uuid`: one per other lock resolved from the
 /// project's manifest that is out of step with it.
 async fn other_lock_warnings(project_root: &Path, uuid: &str, step: Step) -> Vec<VendorWarning> {
-    use crate::formats::gem::other_locks::{details, VENDORED_CODE};
+    use crate::crawlers::gem_other_locks::{details, VENDORED_CODE};
     details(project_root, &[uuid], step)
         .await
         .into_iter()

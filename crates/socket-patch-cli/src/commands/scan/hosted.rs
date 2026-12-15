@@ -2945,7 +2945,7 @@ async fn run_redirect_selected_untracked(
     // not hold the patch sources yet, with the command that updates it
     // (#2715).
     {
-        use socket_patch_core::formats::gem::other_locks::{details, Step, HOSTED_CODE};
+        use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
         let gem_uuids: Vec<&str> = confirmed
             .iter()
             .filter(|(purl, _)| purl.starts_with("pkg:gem/"))

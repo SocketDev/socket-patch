@@ -27,7 +27,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::manifest::eval_gemfile_paths;
+use crate::formats::gem::manifest::eval_gemfile_paths;
 
 /// How far below the manifest's directory a lock is looked for:
 /// `gemfiles/rails_7.gemfile.lock`, `services/api/Gemfile.lock`.

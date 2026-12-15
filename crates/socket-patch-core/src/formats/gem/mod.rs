@@ -24,7 +24,6 @@ pub(crate) mod gemspec;
 pub(crate) mod hosted;
 pub(crate) mod manifest;
 pub(crate) mod mirror;
-pub mod other_locks;
 pub(crate) mod platform;
 pub(crate) mod ruby;
 

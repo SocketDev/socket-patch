@@ -22,6 +22,7 @@ pub mod pixi_env;
 pub mod pkg_managers;
 pub(crate) mod pnpm_layout;
 pub mod python_crawler;
+pub mod gem_other_locks;
 pub mod ruby_crawler;
 pub mod sbt_evidence;
 pub mod scala_evidence;

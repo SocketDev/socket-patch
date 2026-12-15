@@ -398,7 +398,7 @@ pub(crate) async fn run_hosted_leg(
         // `Gemfile.next.lock`) is not written: name each one that still
         // holds a patch source this restore took out (#2715).
         {
-            use socket_patch_core::formats::gem::other_locks::{details, Step, HOSTED_CODE};
+            use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
             let gem_uuids: Vec<&str> = pins
                 .iter()
                 .filter(|pin| pin.purl.starts_with("pkg:gem/"))
