@@ -782,7 +782,7 @@ async fn inventory_requirements_txt(view: &ProjectView<'_>) -> Option<Vec<Lockfi
 /// ([`crate::utils::requirements::decode`]: a UTF-16 / UTF-32 BOM selects
 /// that encoding, #721). `None` when the root file itself cannot be read.
 async fn requirements_tree(view: &ProjectView<'_>) -> Option<Vec<String>> {
-    use crate::vendor::pypi_requirements::{is_in_root_rel, requirements_includes};
+    use crate::vendor::pypi_requirements::{is_in_root_rel, requirements_includes_in};
     const ROOT: &str = "requirements.txt";
     let read = |rel: String| async move {
         let bytes = view.read_bytes(&rel).await.ok()?;
@@ -790,7 +790,7 @@ async fn requirements_tree(view: &ProjectView<'_>) -> Option<Vec<String>> {
     };
     let root = read(ROOT.to_string()).await?;
     let mut visited = std::collections::HashSet::from([ROOT.to_string()]);
-    let mut stack: Vec<String> = requirements_includes(ROOT, &root);
+    let mut stack: Vec<String> = requirements_includes_in(*view, ROOT, &root);
     stack.reverse();
     let mut files = vec![root];
     while let Some(rel) = stack.pop() {
@@ -800,7 +800,7 @@ async fn requirements_tree(view: &ProjectView<'_>) -> Option<Vec<String>> {
         let Some(text) = read(rel.clone()).await else {
             continue;
         };
-        let mut includes = requirements_includes(&rel, &text);
+        let mut includes = requirements_includes_in(*view, &rel, &text);
         includes.reverse();
         stack.extend(includes);
         files.push(text);

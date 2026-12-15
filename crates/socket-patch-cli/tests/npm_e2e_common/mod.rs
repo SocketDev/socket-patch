@@ -168,6 +168,7 @@ pub fn npm_version_and_major() -> Option<(String, u32)> {
     Some((version, major))
 }
 
+/// Major version of the npm executable used by the fixture.
 pub fn npm_major() -> Option<u32> {
     npm_version_and_major().map(|(_, major)| major)
 }

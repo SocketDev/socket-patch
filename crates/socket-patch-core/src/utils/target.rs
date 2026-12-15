@@ -257,7 +257,8 @@ impl Target {
     }
 
     /// Does this target select the recorded patch `(purl, uuid)` — a
-    /// manifest record, a vendor-ledger entry or a hosted pin?
+    /// manifest record or a vendor-ledger entry? A hosted pin, which
+    /// carries no qualifier, is selected by [`Self::matches_hosted_pin`].
     ///
     /// * UUID: the patch uuid (case-insensitive).
     /// * Versioned or qualified purl: the record's purl, with release-variant
@@ -278,6 +279,31 @@ impl Target {
             TargetKind::Purl => self.same_package(purl),
             TargetKind::Name => uuid == self.text || self.name_matches(purl),
             TargetKind::Cve | TargetKind::Ghsa => false,
+        }
+    }
+
+    /// Does this target select the hosted pin `(purl, uuid)` that lockfile
+    /// discovery found?
+    ///
+    /// [`Self::matches_patch`], except for a qualified purl. Hosted mode
+    /// keeps no ledger, so a pin is read back from the lockfile as its
+    /// release's base purl and says nothing about which release variant
+    /// its patch was written for, while a hosted scan reports the patch
+    /// under its record's qualified purl
+    /// (`pkg:gem/rack@3.2.9?platform=ruby`). The lock wires one release to
+    /// one patch registry, whichever builds it holds, so a purl selects
+    /// the pin of its release (with a version) or of its package (without
+    /// one) and the qualifier is not compared.
+    ///
+    /// For acting on the pin itself (`rollback`, `remove`). The pin's uuid
+    /// is the registry's, not that of each build's patch, so a caller that
+    /// needs the uuid of the variant a qualified purl names cannot take it
+    /// from the pin.
+    pub fn matches_hosted_pin(&self, purl: &str, uuid: &str) -> bool {
+        match self.kind {
+            TargetKind::Purl if purl_has_version(&self.text) => PurlKey::same(purl, &self.text),
+            TargetKind::Purl => self.same_package(purl),
+            _ => self.matches_patch(purl, uuid),
         }
     }
 }
@@ -509,6 +535,30 @@ mod tests {
         // Advisory ids match no record.
         assert!(!Target::parse("CVE-2021-44906").matches_patch(key, "CVE-2021-44906"));
         assert!(!Target::parse("CVE-2021-44906").matches_package(key));
+    }
+
+    /// A hosted pin has no qualifier to compare: a versioned purl selects
+    /// the pin of its release, qualified or not, and every other kind of
+    /// target keeps [`Target::matches_patch`]'s rule.
+    #[test]
+    fn matches_hosted_pin_ignores_the_qualifier_of_a_versioned_purl() {
+        let pin = "pkg:gem/rack@3.2.9";
+        let m = |id: &str| Target::parse(id).matches_hosted_pin(pin, UUID);
+        assert!(m("pkg:gem/rack@3.2.9?platform=ruby"));
+        assert!(m("pkg:gem/rack@3.2.9?platform=java"));
+        assert!(m("pkg:gem/rack@3.2.9"));
+        assert!(m("pkg:gem/rack"));
+        assert!(m("pkg:gem/rack?platform=ruby"));
+        assert!(!m("pkg:gem/rackup?platform=ruby"));
+        assert!(m("rack"));
+        assert!(m(UUID));
+        assert!(!m("pkg:gem/rack@3.2.8?platform=ruby"));
+        assert!(!m("pkg:gem/Rack@3.2.9?platform=ruby"));
+        assert!(!m("pkg:gem/rackup@3.2.9?platform=ruby"));
+        assert!(!m("pkg:npm/rack@3.2.9?platform=ruby"));
+        assert!(!m("CVE-2021-44906"));
+        // The manifest rule is unchanged: a qualified purl is one variant.
+        assert!(!Target::parse("pkg:gem/rack@3.2.9?platform=ruby").matches_patch(pin, UUID));
     }
 
     /// The former `patch_matches` contract, carried over verbatim.

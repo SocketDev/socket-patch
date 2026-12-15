@@ -142,11 +142,14 @@ struct RedirectFixture {
     proj: PathBuf,
     patched: Vec<u8>,
     server: MockServer,
+    /// Exact npm version used to create this fixture.
     npm_version: String,
+    /// Major version from the same probe, for feature checks.
     major: u32,
-    /// Committed lock files and their pre-redirect bytes for manifest-less revert.
     flavor: LockFlavor,
+    /// Lock files committed by the project.
     locks: Vec<&'static str>,
+    /// Their pre-redirect bytes for manifest-less revert.
     pristine_locks: Vec<(&'static str, Vec<u8>)>,
     /// Project files beyond package.json / the locks / `.socket/` that a
     /// checkout carries (the #490 fixture's local `pkga` tarball).
@@ -1485,28 +1488,34 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
         )
         .unwrap();
     };
-    // npm 9.0.0 parses the URL as a semver comparator and fails during
-    // install. Let it resolve the exact registry release, then switch to
-    // the URL before scanning the real lock it wrote.
-    let pin_for_install = version == "9.0.0";
-    let spec = if pin_for_install {
-        DEP_VERSION
-    } else {
-        &tarball
-    };
-    write_manifest(spec);
-    // npm >= 12 refuses a url override unless remote installs are allowed.
+    // npm >= 12 refuses a URL override unless remote installs are allowed.
     std::fs::write(proj.join(".npmrc"), "allow-remote=all\n").unwrap();
-    let out = npm_e2e_common::npm(
-        &proj,
-        &[
-            "install",
-            "--no-audit",
-            "--no-fund",
-            "--cache",
-            cache.to_str().unwrap(),
-        ],
-    );
+    let install = |spec: &str| {
+        write_manifest(spec);
+        npm_e2e_common::npm(
+            &proj,
+            &[
+                "install",
+                "--no-audit",
+                "--no-fund",
+                "--cache",
+                cache.to_str().unwrap(),
+            ],
+        )
+    };
+    let mut out = install(&tarball);
+    // npm 9.0.0 parses the URL as a semver comparator. Only for that
+    // release and error, build the lock using the equivalent
+    // registry pin. This pairing exercises the CLI's scan of a URL override
+    // against a real lock, but does not test npm installing the URL itself.
+    if version == "9.0.0"
+        && !out.status.success()
+        && npm_e2e_common::output_text(&out).contains(&format!("Invalid comparator: {tarball}"))
+    {
+        println!("NOTE {suite}: npm {version} rejected the URL. Testing the scanner with a registry lock and a URL override in package.json.");
+        out = install(DEP_VERSION);
+        write_manifest(&tarball);
+    }
     if !out.status.success() {
         npm_e2e_common::skip(
             suite,
@@ -1517,11 +1526,9 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
         );
         return;
     }
-    if pin_for_install {
-        write_manifest(&tarball);
-    }
-    // The #1965 premise: the copy's `resolved` looks like a registry entry,
-    // and `foo`'s entry keeps its registry range.
+    // The scanner needs both properties of the #1965 fixture even when
+    // npm 9.0.0 supplied the lock from a registry pin. Check them before
+    // testing that the manifest override prevents any rewrite.
     let lock_before = std::fs::read(proj.join("package-lock.json")).unwrap();
     let lock: serde_json::Value = serde_json::from_slice(&lock_before).unwrap();
     assert_eq!(

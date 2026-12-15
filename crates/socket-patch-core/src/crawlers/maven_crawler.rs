@@ -1637,10 +1637,7 @@ impl MavenCrawler {
     /// plugins) is as installed as a locked one.
     fn scan_files21(root: &Path, seen: &mut HashSet<String>) -> Vec<CrawledPackage> {
         let mut results = Vec::new();
-        for ((group_id, artifact_id, version), entries) in gradle_cache::walk_versions(root) {
-            if !gradle_cache::has_module_file(&entries) {
-                continue;
-            }
+        for (group_id, artifact_id, version) in gradle_cache::installed_versions(root) {
             let purl = crate::utils::purl::build_maven_purl(&group_id, &artifact_id, &version);
             if seen.insert(purl.clone()) {
                 results.push(CrawledPackage {

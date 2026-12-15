@@ -784,11 +784,21 @@ fn nuget_hosted_dotnet_restore_then_manifestless_vex() {
     );
     assert_eq!(env["summary"]["applied"], 1, "{env:#}");
     let stale_dir = pkg_dir(&store_fx);
-    let warned = env.to_string();
+    // JSON escapes Windows separators. Compare the decoded path on the
+    // stale-package warning, not another field of the envelope.
+    let expected = stale_dir.display().to_string();
     assert!(
-        warned.contains("redirect_nuget_stale_global_package")
-            && warned.contains(&stale_dir.display().to_string()),
-        "SDK {sdk}: the warm global packages folder is reported: {env:#}"
+        env["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|warning| {
+                warning["code"] == "redirect_nuget_stale_global_package"
+                    && warning["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains(&expected))
+            }),
+        "SDK {sdk}: expected the stale package warning to name {expected}\n{env:#}\n{stderr}"
     );
     // The prescribed remedy, then the idempotent re-run with the in-run VEX.
     std::fs::remove_dir_all(&stale_dir).unwrap();

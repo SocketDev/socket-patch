@@ -1,4 +1,6 @@
+use std::cell::LazyCell;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::api::blob_fetcher::{blob_file_is_intact, ArtifactNoun};
@@ -201,6 +203,14 @@ async fn cleanup_dir<F: Fn(&str) -> bool>(
     // removed below (Windows refuses to delete a directory with one open).
     drop(read_dir);
 
+    // Only a differently spelled reference needs this index. Distinct
+    // directory entries stay distinct even when they are hard links.
+    let listed = LazyCell::new(|| {
+        entries
+            .iter()
+            .map(|entry| entry.file_name())
+            .collect::<HashSet<_>>()
+    });
     let mut result = CleanupResult::default();
 
     for entry in &entries {
@@ -224,7 +234,22 @@ async fn cleanup_dir<F: Fn(&str) -> bool>(
         if !metadata.is_file() {
             continue;
         }
-        let used = is_used(&file_name_str);
+        let mut used = is_used(&file_name_str);
+        // Manifests use lowercase hashes. On a case-folding disk a lookup
+        // under that name can read this entry, the only local original.
+        if !used
+            && is_valid_blob_hash(&file_name_str)
+            && file_name_str.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            let hash = file_name_str.to_ascii_lowercase();
+            if is_used(&hash) && !listed.contains(OsStr::new(&hash)) {
+                used = match tokio::fs::symlink_metadata(dir.join(hash)).await {
+                    Ok(m) => m.is_file(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => continue,
+                };
+            }
+        }
         if scope == Scope::Shared
             && !used
             && !(is_valid_blob_hash(&file_name_str)
@@ -812,6 +837,44 @@ mod tests {
             assert!(blobs_dir.join(hash).exists(), "{hash} must be kept");
         }
         assert!(!blobs_dir.join(ORPHAN_HASH).exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_a_case_variant_only_when_the_reference_resolves_to_it() {
+        use crate::hash::git_sha256::compute_git_sha256_from_bytes;
+        let before = compute_git_sha256_from_bytes(b"before");
+        let after = compute_git_sha256_from_bytes(b"after");
+        let orphan = compute_git_sha256_from_bytes(b"unused").to_ascii_uppercase();
+        let references = ArtifactReferences {
+            blobs: HashSet::from([before.clone(), after.clone()]),
+        };
+        let upper = before.to_ascii_uppercase();
+        let mut mixed = after.clone();
+        mixed[..32].make_ascii_uppercase();
+
+        let tmp = tempfile::tempdir().unwrap();
+        for name in [".socket", "state"] {
+            let state = tmp.path().join(name);
+            let dir = state.join("blobs");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&upper), b"before").unwrap();
+            std::fs::write(dir.join(&mixed), b"after").unwrap();
+            std::fs::write(dir.join(&orphan), b"unused").unwrap();
+            let folds = dir.join(&before).try_exists().unwrap();
+            if !folds {
+                // The canonical spelling is absent for one hash. For the
+                // other, only the separately listed lowercase name is used.
+                std::fs::hard_link(dir.join(&mixed), dir.join(&after)).unwrap();
+            }
+            for dry_run in [true, false] {
+                let result = references.sweep(&state, dry_run).await.blobs.unwrap();
+                assert_eq!(result.blobs_removed, if folds { 1 } else { 3 });
+                assert_eq!(dir.join(&upper).exists(), dry_run || folds);
+                assert_eq!(dir.join(&mixed).exists(), dry_run || folds);
+                assert_eq!(dir.join(&orphan).exists(), dry_run);
+                assert_eq!(std::fs::read(dir.join(&after)).unwrap(), b"after");
+            }
+        }
     }
 
     #[tokio::test]

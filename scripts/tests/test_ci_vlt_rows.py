@@ -137,11 +137,19 @@ def job_rows(jobs_by_id, job, extended=True):
 
     `extended=False` leaves out the `-extended` sibling, whose rows run only
     with CI_SCOPE=full or nightly, not on every pull request."""
-    rows = matrix_include(jobs_by_id[job])
+    def active_rows(name):
+        rows = matrix_include(jobs_by_id[name])
+        # Shared steps read missing properties as ''. Drop only columns that
+        # declare an unused option for this entire platform, never a real pin.
+        unused = {key for row in rows for key in row if key not in ("os", "suite", "vlt")
+                  and all(other.get(key, "") == "" for other in rows)}
+        return [{k: v for k, v in row.items() if k not in unused} for row in rows]
+
+    rows = active_rows(job)
     for os_name in ("windows", "macos") + (("extended",) if extended else ()):
         sibling = f"{job}-{os_name}"
         if sibling in jobs_by_id:
-            rows += matrix_include(jobs_by_id[sibling])
+            rows += active_rows(sibling)
     return rows
 
 
@@ -277,7 +285,8 @@ class CompatibilityWorkflow(unittest.TestCase):
         for row in self.rows:
             if not ({"node", "linker", "cache_root", "suites"} & set(row)):
                 plain.setdefault(row["os"], []).append(row["vlt"])
-        self.assertEqual(len(plain["ubuntu-latest"]), 31)
+        self.assertEqual(len(plain["ubuntu-latest"]), 33)
+        self.assertTrue({"1.3.8", "1.4.0"} <= set(plain["ubuntu-latest"]))
         self.assertLessEqual(
             {"0.0.0-30", "1.0.0-rc.8", "1.0.0-rc.13", "1.0.0-rc.14", "1.0.0-rc.15", "1.0.0-rc.22",
              "1.0.0-rc.33", "1.0.8", "1.1.1", "1.2.0"}, set(plain["macos-latest"]))

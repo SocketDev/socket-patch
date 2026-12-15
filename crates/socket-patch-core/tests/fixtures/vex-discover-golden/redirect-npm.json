@@ -4232,6 +4232,82 @@
     ],
     "live_claims": []
   },
+  "redirect/npm/vlt/competing-pins/expected": {
+    "refs": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "mode": "hosted",
+        "source_file": "vlt-lock.json",
+        "artifact_rel": null,
+        "locked_integrity": "Sri(\"sha512-QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\")",
+        "integrity_required": true,
+        "url": "https://patch.socket.dev/patch/npm/22222222-2222-2222-2222-222222222222/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/left-pad-1.3.0.tgz",
+        "lockfile_basis_ok": true
+      }
+    ],
+    "diagnostics": [],
+    "recognized": [
+      {
+        "uuid": "22222222-2222-2222-2222-222222222222",
+        "mode": "hosted",
+        "file": "vlt-lock.json"
+      },
+      {
+        "uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "mode": "hosted",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/ms@2.1.3",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "live_claims": [
+      {
+        "mode": "hosted",
+        "uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "purl": "pkg:npm/left-pad@1.3.0"
+      }
+    ]
+  },
+  "redirect/npm/vlt/competing-pins/input": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "file": "vlt-lock.json"
+      },
+      {
+        "purl": "pkg:npm/ms@2.1.3",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "live_claims": []
+  },
+  "redirect/npm/vlt/conflicting-grants/input": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "file": "vlt-lock.json"
+      },
+      {
+        "purl": "pkg:npm/ms@2.1.3",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "live_claims": []
+  },
   "redirect/npm/vlt/crlf/expected": {
     "refs": [
       {
@@ -5721,6 +5797,65 @@
     "elsewhere": [
       {
         "purl": "pkg:npm/left-pad@1.3.0",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "live_claims": []
+  },
+  "redirect/npm/vlt/rotated-grant/expected": {
+    "refs": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "mode": "hosted",
+        "source_file": "vlt-lock.json",
+        "artifact_rel": null,
+        "locked_integrity": "Sri(\"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\")",
+        "integrity_required": true,
+        "url": "https://patch.socket.dev/patch/npm/22222222-2222-2222-2222-222222222222/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/left-pad-1.3.0.tgz",
+        "lockfile_basis_ok": true
+      }
+    ],
+    "diagnostics": [],
+    "recognized": [
+      {
+        "uuid": "22222222-2222-2222-2222-222222222222",
+        "mode": "hosted",
+        "file": "vlt-lock.json"
+      },
+      {
+        "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "mode": "hosted",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/ms@2.1.3",
+        "file": "vlt-lock.json"
+      }
+    ],
+    "live_claims": [
+      {
+        "mode": "hosted",
+        "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "purl": "pkg:npm/left-pad@1.3.0"
+      }
+    ]
+  },
+  "redirect/npm/vlt/rotated-grant/input": {
+    "refs": [],
+    "diagnostics": [],
+    "recognized": [],
+    "unlocked_pins": [],
+    "elsewhere": [
+      {
+        "purl": "pkg:npm/left-pad@1.3.0",
+        "file": "vlt-lock.json"
+      },
+      {
+        "purl": "pkg:npm/ms@2.1.3",
         "file": "vlt-lock.json"
       }
     ],
