@@ -812,6 +812,16 @@ async fn managed_or_local_site_packages(
         }
     }
 
+    // With `python.use_venv` off, PDM installs a project its own files
+    // mark into `__pypackages__` and never into a local venv, so a stale
+    // `./.venv` or `./venv` must not stand in for it.
+    if pdm_drives_project(cwd).await
+        && pdm_owns_project_env(cwd).await
+        && !pdm_uses_venv(cwd, var).await
+    {
+        return pdm_pep582_dirs(cwd).await;
+    }
+
     // 4. Check .venv and venv in cwd
     for venv_dir in &[".venv", "venv"] {
         let venv_path = cwd.join(venv_dir);
@@ -5488,18 +5498,30 @@ mod tests {
                 "PDM_IGNORE_ACTIVE_VENV={falsy:?}"
             );
         }
+        // With `use_venv` on, `./.venv` comes before PEP 582. (With it off,
+        // PDM never reads a local venv: see
+        // `pdm_without_use_venv_reads_pypackages_over_its_venvs`.)
+        std::fs::remove_file(project.join("pdm.toml")).unwrap();
         let dot_venv = fake_venv(&project, ".venv");
         assert_eq!(
             find_local_venv_site_packages_with(&project, &no_env).await,
-            vec![dot_venv]
+            vec![dot_venv.clone()]
         );
+        std::fs::write(project.join("pdm.toml"), "[python]\nuse_venv = false\n").unwrap();
+        assert_eq!(
+            find_local_venv_site_packages_with(&project, &no_env).await,
+            vec![lib.clone()]
+        );
+        std::fs::remove_file(project.join("pdm.toml")).unwrap();
         std::fs::write(project.join(".pdm-python"), base.display().to_string()).unwrap();
         let ignored = env_of(&[("PDM_IGNORE_SAVED_PYTHON", "1".to_string())]);
         assert_eq!(
             find_local_venv_site_packages_with(&project, &ignored).await,
             vec![fake_venv(&project, ".venv")]
         );
-        // ...while a saved base interpreter still means PEP 582.
+        // ...while a saved base interpreter with `use_venv` off still means
+        // PEP 582.
+        std::fs::write(project.join("pdm.toml"), "[python]\nuse_venv = false\n").unwrap();
         assert_eq!(
             find_local_venv_site_packages_with(&project, &no_env).await,
             vec![lib.clone()]
@@ -8124,7 +8146,8 @@ G=
     }
 
     /// With `python.use_venv` off PDM installs into `__pypackages__`, so a
-    /// leftover venv under `venv.location` (or `./env`) is not read.
+    /// leftover venv under `venv.location` (or `./.venv`, `./venv`,
+    /// `./env`) is not read.
     #[tokio::test]
     async fn pdm_without_use_venv_reads_pypackages_over_its_venvs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8132,7 +8155,9 @@ G=
         let (location, var) = pdm_location_env(tmp.path(), &[("PDM_USE_VENV", "0".to_string())]);
         let prefix = pdm_venv_prefix(&project).unwrap();
         fake_venv(&location, &format!("{prefix}3.11"));
-        fake_venv(&project, "env");
+        for stale in [".venv", "venv", "env"] {
+            fake_venv(&project, stale);
+        }
         let lib = project.join("__pypackages__").join("3.11").join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         assert_eq!(local_sites_with(&project, &var).await, (vec![lib], false));
