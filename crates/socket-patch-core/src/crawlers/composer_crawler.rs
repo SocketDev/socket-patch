@@ -886,24 +886,41 @@ fn normalize_config_vendor_dir(raw: &str) -> Option<String> {
 /// agree on the boundary; disagreeing would surface packages in scan that
 /// apply then refuses to resolve.
 async fn resolve_project_root(vendor_path: &Path) -> PathBuf {
+    // Folded first, with its leading `..` kept (`--cwd ..`, `--cwd
+    // ../app`): the boundary is one spelling of the directory, in
+    // `--cwd`'s terms, and each directory searched is above the vendor
+    // tree.
+    let vendor = normalize_lexically_keeping_escapes(vendor_path);
     let mut fallback = None;
-    for ancestor in vendor_path
-        .ancestors()
-        .skip(1)
-        .take(PROJECT_ROOT_SEARCH_DEPTH)
-    {
-        if fallback.is_none() {
-            fallback = Some(ancestor);
-        }
-        if is_file(&ancestor.join("composer.json")).await
-            || is_file(&ancestor.join("composer.lock")).await
-        {
-            return normalize_lexically_keeping_escapes(ancestor);
+    for dir in project_root_candidates(&vendor) {
+        fallback.get_or_insert(dir);
+        if is_file(&dir.join("composer.json")).await || is_file(&dir.join("composer.lock")).await {
+            return dir.to_path_buf();
         }
     }
-    // Folded with its leading `..` kept (`--cwd ..`, `--cwd ../app`), so
-    // the boundary is one spelling of the directory, in `--cwd`'s terms.
-    normalize_lexically_keeping_escapes(fallback.unwrap_or(vendor_path))
+    fallback.unwrap_or(&vendor).to_path_buf()
+}
+
+/// The directories above `vendor`, a folded path, that may hold the
+/// project's manifest: its nearest [`PROJECT_ROOT_SEARCH_DEPTH`] parents.
+///
+/// Only a path that ends in a name has its parent as a prefix. The
+/// prefixes of `../app/vendor` below its `..` (`..`, then the empty
+/// path) and those of an unfolded `a/../b/vendor` (`a/..`, `a`) are
+/// other directories: a manifest there belongs to another project, and
+/// taking it for the boundary would refuse this project's packages and
+/// admit an `install-path` into that one.
+fn project_root_candidates(vendor: &Path) -> impl Iterator<Item = &Path> {
+    std::iter::successors(Some(vendor), |dir| {
+        matches!(
+            dir.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        )
+        .then(|| dir.parent())
+        .flatten()
+    })
+    .skip(1)
+    .take(PROJECT_ROOT_SEARCH_DEPTH)
 }
 
 /// Resolve an installed.json `install-path` against the vendor tree.
@@ -2213,7 +2230,10 @@ mod tests {
         ));
     }
 
+    // Resolved against the working directory: not beside a test that
+    // changes it.
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_resolve_install_path_rejects_absolute_escape_from_relative_root() {
         // The CLI defaults to `--cwd .`, so local discovery hands the
         // crawler a RELATIVE vendor path (`./vendor`) and
@@ -2332,6 +2352,66 @@ mod tests {
             resolve_project_root(&orphan).await,
             dir.path().join("orphan")
         );
+    }
+
+    #[test]
+    fn project_root_candidates_are_above_the_vendor_directory() {
+        let candidates = |vendor: &str| -> Vec<PathBuf> {
+            let vendor = normalize_lexically_keeping_escapes(Path::new(vendor));
+            project_root_candidates(&vendor)
+                .map(Path::to_path_buf)
+                .collect()
+        };
+        let paths = |list: &[&str]| -> Vec<PathBuf> { list.iter().map(PathBuf::from).collect() };
+        // The default `--cwd .`, a nested `vendor-dir`, an absolute path.
+        assert_eq!(candidates("./vendor"), paths(&[""]));
+        assert_eq!(candidates("lib/deps"), paths(&["lib", ""]));
+        assert_eq!(
+            candidates("/a/b/c/d/vendor"),
+            paths(&["/a/b/c/d", "/a/b/c", "/a/b"])
+        );
+        assert_eq!(candidates("/vendor"), paths(&["/"]));
+        // `--cwd ..` and `--cwd ../../app`: the working directory (the
+        // empty path) and the directories between it and the leading
+        // `..` are below the project, not above it.
+        assert_eq!(candidates("../vendor"), paths(&[".."]));
+        assert_eq!(
+            candidates("../../app/vendor"),
+            paths(&["../../app", "../.."])
+        );
+        // A `..` in the middle (`--cwd /x/a/../b`): `/x/a` is beside it.
+        assert_eq!(candidates("/x/a/../b/vendor"), paths(&["/x/b", "/x", "/"]));
+        assert_eq!(candidates("./a/../b/vendor"), paths(&["b", ""]));
+        // A vendor path with no name left has no parent to search.
+        assert_eq!(candidates(".."), paths(&[]));
+        assert_eq!(candidates("."), paths(&[]));
+    }
+
+    /// A manifest beside the project is not its boundary. `--cwd
+    /// <a>/../<b>` names `<b>`; the lexical parents of its vendor path
+    /// pass through `<a>`, whose composer.json used to become the
+    /// project root: `<b>`'s own packages read as not installed, and an
+    /// `install-path` into `<a>` was a patch write target.
+    #[tokio::test]
+    async fn test_resolve_project_root_ignores_a_manifest_beside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three levels down, so every directory searched is in the fixture.
+        let base = dir.path().join("x").join("y");
+        let (a, b) = (base.join("a"), base.join("b"));
+        tokio::fs::create_dir_all(a.join("src")).await.unwrap();
+        tokio::fs::create_dir_all(b.join("vendor")).await.unwrap();
+        tokio::fs::write(a.join("composer.json"), "{}")
+            .await
+            .unwrap();
+
+        let vendor = a.join("..").join("b").join("vendor");
+        let root = resolve_project_root(&vendor).await;
+        assert_eq!(root, b);
+        assert_eq!(
+            resolve_install_path(&vendor, &root, "../psr/log"),
+            Some(b.join("vendor/psr/log"))
+        );
+        assert_eq!(resolve_install_path(&vendor, &root, "../../../a/src"), None);
     }
 
     #[tokio::test]

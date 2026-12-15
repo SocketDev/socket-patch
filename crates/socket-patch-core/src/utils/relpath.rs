@@ -189,10 +189,10 @@ pub(crate) fn relative_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// [`relative_inside`] by the two spellings alone, for a relative `dir`:
-/// `None` when either climbs with a leading `..` (a climb out of `..`
-/// starts with `..` too) or `path` is anchored (the empty path, which
-/// `.` folds to, is a prefix of every path).
+/// [`relative_inside`] by the two spellings alone, for a relative `dir`.
+/// An anchored `path` is not decided (the empty path, which `.` folds
+/// to, is a prefix of every path), and a `path` that climbs higher than
+/// `dir` is outside it though it starts with it (`../../a` under `..`).
 fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
     let anchored = matches!(
         path.components().next(),
@@ -201,10 +201,11 @@ fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
     if anchored {
         return None;
     }
-    normalize_lexically(path)?
-        .strip_prefix(normalize_lexically(dir)?)
-        .ok()
-        .map(Path::to_path_buf)
+    let path = normalize_lexically_keeping_escapes(path);
+    let rest = path
+        .strip_prefix(normalize_lexically_keeping_escapes(dir))
+        .ok()?;
+    (rest.components().next() != Some(Component::ParentDir)).then(|| rest.to_path_buf())
 }
 
 /// The directories at and above `dir`, nearest first, each as its
@@ -323,10 +324,10 @@ mod tests {
     }
 
     /// What [`relative_inside`] answers when the working directory
-    /// cannot be read: the default `--cwd .` keeps working, and a
-    /// spelling that would need it is refused.
+    /// cannot be read: every spelling that shares the base's leading
+    /// `..` is decided, the default `--cwd .` among them.
     #[test]
-    fn spelled_inside_decides_only_what_the_spellings_can() {
+    fn spelled_inside_decides_what_the_spellings_can() {
         let inside = |dir: &str, path: &str| spelled_inside(Path::new(dir), Path::new(path));
         let p = |s: &str| Some(PathBuf::from(s));
         assert_eq!(
@@ -335,11 +336,19 @@ mod tests {
         );
         assert_eq!(inside("", "a/b"), p("a/b"));
         assert_eq!(inside("app", "app/x/../a"), p("a"));
+        assert_eq!(
+            inside("..", "../vendor/composer/../psr/log"),
+            p("vendor/psr/log")
+        );
+        assert_eq!(inside("../app", "../app/a"), p("a"));
+        assert_eq!(inside("..", ".."), p(""));
         assert_eq!(inside("app", "lib/a"), None);
+        assert_eq!(inside("../app", "../lib/a"), None);
+        // A climb out starts with the directory it leaves.
         assert_eq!(inside(".", "../a"), None);
-        // A climb out of `..` starts with `..` too.
-        assert_eq!(inside("..", "../a"), None);
         assert_eq!(inside("..", "../../a"), None);
+        assert_eq!(inside("..", "../x/../../a"), None);
+        assert_eq!(inside("../..", "../a"), None);
         // Every path starts with the empty path.
         let anchored = if cfg!(windows) { "C:\\a" } else { "/a" };
         assert_eq!(inside(".", anchored), None);
