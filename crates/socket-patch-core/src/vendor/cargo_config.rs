@@ -108,15 +108,19 @@ pub async fn drop_legacy_patch_entries(
     .await
 }
 
+/// The project config cargo actually reads (the extensionless spelling
+/// takes precedence). Used to recover pre-v5 wiring without a lock.
+pub(super) async fn project_config(project_root: &Path) -> Option<Arc<DocumentMut>> {
+    let path = config_path(project_root).await;
+    let content = read_regular_to_string(&path).await.ok()?;
+    config_doc(&content).ok()
+}
+
 /// The legacy config's socket-owned `[patch.crates-io]` entries for crate
 /// `name` (any version), as `(key, path)`, from the config cargo reads.
 /// Read-only; a missing or malformed config yields none.
 pub async fn legacy_socket_entries(project_root: &Path, name: &str) -> Vec<(String, String)> {
-    let path = config_path(project_root).await;
-    let Ok(content) = read_regular_to_string(&path).await else {
-        return Vec::new();
-    };
-    let Ok(doc) = content.parse::<DocumentMut>() else {
+    let Some(doc) = project_config(project_root).await else {
         return Vec::new();
     };
     patch_entries(&doc)
