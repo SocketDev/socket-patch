@@ -10,22 +10,25 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
 
 /// `(header_idx, end_idx)` of a top-level `name:` section; `end` is the
 /// first following column-0 line (exclusive), ignoring blank lines.
-/// Package comments can separate entries. In other sections a column-0
-/// comment still marks the end, e.g. when removing the last override.
+/// A column-0 comment can separate package entries. A trailing comment
+/// stays outside the section so hosted edits leave the trailer intact.
 pub(crate) fn section_bounds(lines: &[impl AsRef<str>], name: &str) -> Option<(usize, usize)> {
     let header = format!("{name}:");
     let start = lines.iter().position(|l| l.as_ref() == header)?;
-    let end = lines
-        .iter()
-        .map(AsRef::as_ref)
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| {
-            !(l.is_empty() || l.starts_with(' ') || (name == "packages" && l.starts_with('#')))
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(lines.len());
-    Some((start, end))
+    let mut trailer = None;
+    for (i, line) in lines.iter().map(AsRef::as_ref).enumerate().skip(start + 1) {
+        if line.is_empty() {
+            continue;
+        }
+        if name == "packages" && line.starts_with('#') {
+            trailer.get_or_insert(i);
+        } else if line.starts_with(' ') {
+            trailer = None;
+        } else {
+            return Some((start, trailer.unwrap_or(i)));
+        }
+    }
+    Some((start, trailer.unwrap_or(lines.len())))
 }
 
 /// The importer dependency fields pnpm writes into the env document of a

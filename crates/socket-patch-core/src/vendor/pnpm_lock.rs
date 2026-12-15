@@ -3964,6 +3964,11 @@ impl LockIndex {
 
     /// [`section_bounds`] of `name` over the indexed lines.
     fn bounds(&self, name: &str) -> Option<(usize, usize)> {
+        // Use the same boundaries the package and snapshot scans used
+        // to index their entries, including comments between packages.
+        if let Some(section) = self.section(name) {
+            return section.bounds;
+        }
         let start = *self.headers.get(&format!("{name}:"))?;
         let next = self.col0.partition_point(|&i| i <= start);
         Some((start, self.col0.get(next).copied().unwrap_or(self.len)))
@@ -12335,6 +12340,11 @@ snapshots:
         let mut indexed_rewrites = 0usize;
         for seed in 0..600u64 {
             let text = random_lock(seed);
+            let text = if seed % 4 == 0 {
+                text.replacen("packages:\n", "packages:\n# comment between entries\n", 1)
+            } else {
+                text
+            };
             let lines = split_lines(&text);
             let index = LockIndex::build(&lines);
             for name in [

@@ -1543,6 +1543,14 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_package_comment_does_not_start_a_second_paragraph() {
+        let text = "lockfileVersion: '9.0'\npackages:\n\n  leaf@1.0.0: {}\n# trailing note\n\n\nsnapshots:\n\n  leaf@1.0.0: {}\n";
+        let lock = OverrideLock::parse(text, &Owned::default()).expect("a trailing comment");
+        assert!(lock.render().is_none());
+        assert_eq!(lock.lines.join("\n"), text);
+    }
+
+    #[test]
     fn a_top_level_comment_does_not_keep_an_empty_override_section() {
         let version = "lockfileVersion: '9.0'\n";
         let suffix = "# retained\n\nsettings:\n";

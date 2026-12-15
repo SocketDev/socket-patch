@@ -417,7 +417,10 @@ fn check_rekey(
         if lines[block.header].starts_with("  #") {
             continue;
         }
-        safe = safe.and_then(|_| check_gap(&lines[last..block.header]));
+        // Nothing is moved out of the prefix before the first package.
+        if last != bounds.0 + 1 {
+            safe = safe.and_then(|_| check_gap(&lines[last..block.header]));
+        }
         last = block.end;
         moves |= inspect(block)?;
     }
@@ -705,7 +708,8 @@ fn edit_packages(
         {
             return Ok(false); // in sync
         }
-        if is_ours_key {
+        let moves = block.key != new_key;
+        if is_ours_key && moves {
             // A stale rekey still needs a complete final block. The
             // sorted splice checks every gap between blocks itself.
             let last = block_headers(lines, bounds)
@@ -748,8 +752,13 @@ fn edit_packages(
             &[("name", ctx.name), ("version", ctx.version)],
         )
         .map_err(|why| format!("{why} (`{}`)", block.key))?;
-        let old_key = block.key.clone();
-        swap_block_sorted(lines, "packages", &old_key, &new_key, &new_lines)?;
+        if moves {
+            swap_block_sorted(lines, "packages", &block.key, &new_key, &new_lines)?;
+        } else {
+            // Healing the same key does not reorder any entries. In
+            // particular, leave other packages' multiline fields intact.
+            lines.splice(block.header..block.end, new_lines.iter().cloned());
+        }
         wiring.push(WiringRecord {
             file: PNPM_LOCK.to_string(),
             kind: KIND_LOCK_PACKAGE.to_string(),
@@ -1133,6 +1142,62 @@ mod tests {
                 assert!(outcome.success, "{:?}", outcome.error);
                 assert_eq!(fx.read(PNPM_LOCK).await, lock);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_same_key_heal_leaves_another_packages_paragraphs_in_place() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let (fx, _) = vendored(before).await;
+            let lock = fx.read(PNPM_LOCK).await.replacen(
+                "    dev: false",
+                "    note: |-\n      first\n\n      last\n    dev: false",
+                1,
+            );
+            let stale = lock.replace("    name: left-pad", "    name: 'left-pad'");
+            assert_ne!(stale, lock);
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &stale)
+                .await
+                .unwrap();
+            let (plan, actual) = preflight_then_vendor(&fx).await;
+            assert_eq!(plan, Ok(()));
+            assert_eq!(actual, Ok(()));
+            assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn comments_before_the_first_package_are_outside_the_edit() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let prefix = "packages:\n    # a note before the first package\n";
+            let lock = before.replacen("packages:\n", prefix, 1);
+            let (fx, entry) = vendored(&lock).await;
+            assert!(fx.read(PNPM_LOCK).await.contains(prefix));
+            let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+            assert!(result.success, "{result:?}");
+            assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_after_a_comment_still_guards_an_unwired_revert() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let (fx, mut entry) = vendored(before).await;
+            let current = fx.read(PNPM_LOCK).await;
+            let lock = current.replacen("packages:\n", "packages:\n# packages follow\n", 1);
+            assert_ne!(current, lock);
+            for text in [&lock, &lock.replace('\n', "\r\n")] {
+                tokio::fs::write(fx.root().join(PNPM_LOCK), text)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    pnpm_legacy_entry_in_use(&entry, fx.root()).await,
+                    Some(true)
+                );
+            }
+            entry.wiring.clear();
+            entry.pnpm = None;
+            assert!(!revert_pnpm_legacy(&entry, fx.root(), false).await.success);
         }
     }
 
