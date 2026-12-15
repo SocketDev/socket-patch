@@ -939,28 +939,31 @@ fn revert_value_line(
     )));
 }
 
-/// The specifier the lock held for the root's `dep` under `section`
-/// before `entry` was vendored: a v6.0 root dep pair's, or the v5.4
-/// `specifiers:` line's. `None` when no record holds one.
+/// The ledger's record of the root's `dep` under `section` as wired by
+/// `entry` (a v6.0 root dep pair, or the v5.4 `specifiers:` line): `None`
+/// when it holds none, else the specifier the lock held before vendoring,
+/// if the record kept one.
 pub(super) fn recorded_root_specifier(
     entry: &VendorEntry,
     section: &str,
     dep: &str,
-) -> Option<String> {
+) -> Option<Option<String>> {
     let pair_key = format!("{section}|{dep}");
     entry
         .wiring
         .iter()
         .filter(|rec| rec.file == PNPM_LOCK)
         .find_map(|rec| {
-            let original = rec.original.as_ref()?;
             let key = rec.key.as_deref()?;
+            let original = rec.original.as_ref();
             match rec.kind.as_str() {
-                KIND_LOCK_ROOT_DEP_PAIR if key == pair_key => original.get("specifier")?.as_str(),
-                KIND_LOCK_SPECIFIER if key == dep => original.as_str(),
+                KIND_LOCK_ROOT_DEP_PAIR if key == pair_key => {
+                    Some(original.and_then(|o| o.get("specifier")?.as_str()))
+                }
+                KIND_LOCK_SPECIFIER if key == dep => Some(original.and_then(Value::as_str)),
                 _ => None,
             }
-            .map(str::to_string)
+            .map(|specifier| specifier.map(str::to_string))
         })
 }
 

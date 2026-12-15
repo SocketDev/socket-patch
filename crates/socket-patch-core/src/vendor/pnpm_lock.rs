@@ -4781,17 +4781,18 @@ impl SavedLineRestores {
             let linked = manifest.linked(project_root);
             let mut restores = Vec::new();
             for line in lines {
-                let recorded = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
+                let record = dialect.recorded_specifier(entry, importer, line.map, &line.dep);
                 // An absolute path is the entry's only where the ledger
-                // recorded this very dependency as wired, or where it
-                // resolves to this project's own root on this machine.
+                // recorded this very dependency as wired (whether or not
+                // its specifier can be put back), or where it resolves to
+                // this project's own root on this machine.
                 if line.absolute
-                    && recorded.is_none()
+                    && record.is_none()
                     && !resolves_to_project(project_root, &line.value)
                 {
                     continue;
                 }
-                match recorded.filter(|_| !linked) {
+                match record.flatten().filter(|_| !linked) {
                     Some(specifier) => restores.push(LineRestore {
                         map: line.map,
                         dep: line.dep,
@@ -4819,18 +4820,20 @@ impl SavedLineRestores {
 }
 
 impl PnpmDialect {
-    /// The specifier the lock held for `dep` of `importer` (under `map`)
-    /// before `entry` was vendored: the range the importer's `package.json`
-    /// declared then, or the target of an override of the user's that
-    /// applied to it, which is what `pnpm update` saves there with no
-    /// vendoring at all. `None` when no record holds one.
+    /// The ledger's record of `dep` of `importer` (under `map`) as wired
+    /// by `entry`: `None` when it holds none, else the specifier the lock
+    /// held for the dependency before vendoring, when that can go back
+    /// into a manifest. The specifier is the range the importer's
+    /// `package.json` declared then, or the target of an override of the
+    /// user's that applied to it, which is what `pnpm update` saves there
+    /// with no vendoring at all.
     fn recorded_specifier(
         self,
         entry: &VendorEntry,
         importer: &str,
         map: &str,
         dep: &str,
-    ) -> Option<String> {
+    ) -> Option<Option<String>> {
         let recorded = match self {
             Self::V9 => {
                 let key = format!("{importer}|{dep}");
@@ -4839,8 +4842,10 @@ impl PnpmDialect {
                     .iter()
                     .filter(|rec| rec.file == PNPM_LOCK && rec.kind == KIND_LOCK_IMPORTER_DEP)
                     .find(|rec| rec.key.as_deref() == Some(key.as_str()))
-                    .and_then(|rec| rec.original.as_ref()?.get("specifier")?.as_str())
-                    .map(str::to_string)
+                    .map(|rec| {
+                        let original = rec.original.as_ref()?.get("specifier")?.as_str()?;
+                        Some(original.to_string())
+                    })
             }
             Self::Legacy => super::pnpm_lock_legacy::recorded_root_specifier(entry, map, dep),
         }?;
@@ -4848,12 +4853,16 @@ impl PnpmDialect {
         // ledger is a committed file: only what locks to a registry
         // release goes back into a manifest (a range or tag, an `npm:`
         // or `catalog:` specifier), never a URL, a path or a git spec.
-        let specifier = unquote_value(recorded.trim());
-        let registry = specifier.starts_with("npm:")
-            || specifier.starts_with("catalog:")
-            || !specifier.contains([':', '/']);
-        (!specifier.is_empty() && registry && recognize_vendor_path_anywhere(specifier).is_none())
+        Some(recorded.and_then(|recorded| {
+            let specifier = unquote_value(recorded.trim());
+            let registry = specifier.starts_with("npm:")
+                || specifier.starts_with("catalog:")
+                || !specifier.contains([':', '/']);
+            (!specifier.is_empty()
+                && registry
+                && recognize_vendor_path_anywhere(specifier).is_none())
             .then(|| specifier.to_string())
+        }))
     }
 }
 
@@ -13504,35 +13513,34 @@ snapshots:
 
     /// The ledger is a committed file. A recorded specifier that is not a
     /// registry one (a URL here) is never written into a manifest: the
-    /// line counts as having nothing to put back, and the undo refuses.
+    /// line counts as having nothing to put back, and the undo refuses. The
+    /// record still says the dependency is the entry's, so an absolute
+    /// line saved on another machine is refused as well, not passed over.
     #[tokio::test]
     async fn revert_never_writes_a_recorded_url_into_a_manifest() {
-        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
-        let mut entry = vendored(&fx).await;
-        save_tarball_path(
-            &fx,
-            PACKAGE_JSON,
-            "1.3.0",
-            &format!("file:{}", fx.rel_tgz()),
-        )
-        .await;
-        let saved = fx.read(PACKAGE_JSON).await;
-        let record = entry
-            .wiring
-            .iter_mut()
-            .find(|r| r.kind == KIND_LOCK_IMPORTER_DEP)
-            .unwrap();
-        record.original.as_mut().unwrap()["specifier"] =
-            Value::String("https://registry.example/left-pad.tgz".to_string());
+        for root in ["", "/home/ci/checkout/"] {
+            let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+            let mut entry = vendored(&fx).await;
+            let spec = format!("file:{root}{}", fx.rel_tgz());
+            save_tarball_path(&fx, PACKAGE_JSON, "1.3.0", &spec).await;
+            let saved = fx.read(PACKAGE_JSON).await;
+            let record = entry
+                .wiring
+                .iter_mut()
+                .find(|r| r.kind == KIND_LOCK_IMPORTER_DEP)
+                .unwrap();
+            record.original.as_mut().unwrap()["specifier"] =
+                Value::String("https://registry.example/left-pad.tgz".to_string());
 
-        let outcome = revert_pnpm(&entry, fx.root(), false).await;
-        assert!(!outcome.success);
-        assert!(outcome
-            .warnings
-            .iter()
-            .any(|w| w.code == revert::STILL_WIRED_CODE));
-        assert_eq!(fx.read(PACKAGE_JSON).await, saved);
-        assert!(fx.root().join(fx.rel_tgz()).is_file());
+            let outcome = revert_pnpm(&entry, fx.root(), false).await;
+            assert!(!outcome.success, "{spec}");
+            assert!(outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == revert::STILL_WIRED_CODE));
+            assert_eq!(fx.read(PACKAGE_JSON).await, saved, "{spec}");
+            assert!(fx.root().join(fx.rel_tgz()).is_file(), "{spec}");
+        }
     }
 
     /// An absolute line with no recorded specifier is refused when its path
