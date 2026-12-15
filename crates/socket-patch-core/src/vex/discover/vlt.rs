@@ -83,7 +83,9 @@ use super::{
 };
 use crate::constants::npm_family::{VLT_CONFIG, VLT_LOCK};
 use crate::patch::redirect::hosted_url_names;
-use crate::patch::redirect::vlt::{discarding_lock_codes, discarding_lock_detail};
+use crate::patch::redirect::vlt::{
+    discarding_lock_codes, discarding_lock_detail, is_legacy_default,
+};
 use crate::utils::digest::is_sri_pin;
 use crate::vendor::lock_inventory::vlt::{vlt_lock_model, VltLockNode};
 use crate::vendor::lock_inventory::LockIntegrity;
@@ -107,12 +109,14 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
     };
     // `vlt.json` is never wiring; read only for its `modifiers`.
     let vlt_config = ctx.read_text(VLT_CONFIG, out).await;
-    let discards = discarding_lock_codes(
-        lock.version,
-        lock.options.as_ref(),
-        lock.nodes.iter().map(|n| &n.dep_id),
-        vlt_config.as_deref(),
-    );
+    let options = lock.options.as_ref();
+    let legacy_default = lock.version != Some(1)
+        && lock
+            .nodes
+            .iter()
+            .any(|n| is_legacy_default(&n.dep_id, options));
+    let discards =
+        discarding_lock_codes(lock.version, options, legacy_default, vlt_config.as_deref());
     let mut discarded_pins: BTreeSet<&str> = BTreeSet::new();
     let classified: Vec<Classified> = lock.nodes.iter().map(|n| classify(ctx, n)).collect();
     let unattested: BTreeSet<&str> = classified
