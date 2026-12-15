@@ -1793,6 +1793,15 @@ pub async fn read_candidate_files_in(
     // pinned alongside the root's, or the redirected lock entry is
     // unsatisfiable. Keyed `<dir>/Cargo.toml` for the cargo rewriter.
     if out.files.contains_key("Cargo.toml") && cargo {
+        // Preserve the distinction between a missing lock and one that needs repair.
+        if !out.files.contains_key("Cargo.lock")
+            && (unreadable.contains("Cargo.lock") || view.exists_no_follow("Cargo.lock").await)
+        {
+            out.files.insert(
+                crate::patch::redirect::CARGO_LOCK_UNREADABLE_KEY.to_string(),
+                String::new(),
+            );
+        }
         for rel in crate::utils::cargo_workspace::member_manifests_in(view).await {
             out.read(view, unreadable, &rel).await;
         }
@@ -3707,10 +3716,12 @@ async fn constraints_link_warnings(
 /// the confirmed candidates whose pin would be contested wiring, a
 /// [`REDIRECT_PIN_LOCKLESS`] warning per lockless pin, and a
 /// [`REDIRECT_COPY_UNPATCHED`] warning per pnpm or yarn copy a pin's own
-/// lock installs beside it. A lockless NuGet /
-/// Cargo pin ([`UnlockedPin`]) is written as before — whether such a pin
-/// may be written at all is the open hosted-rollback decision (E45) — but
-/// the run says that nothing can manage it until a lockfile exists.
+/// lock installs beside it. A lockless NuGet pin ([`UnlockedPin`]) is
+/// written as before — whether such a pin may be written at all is the
+/// open hosted-rollback decision (E45) — but the run says that nothing can
+/// manage it until a lockfile exists. A Cargo pin is not written or
+/// confirmed without a `Cargo.lock` (the rewriter's
+/// `redirect_cargo_no_lockfile`, #2577), so none reaches this warning.
 ///
 /// A deliberate partial redirect keeps its behavior too: a dep whose
 /// bundled or user-patched copy the rewriters knowingly left on the
@@ -3821,8 +3832,9 @@ async fn unattributed_pins(
         })
         .map(|pin| {
             let create = match pin.ecosystem.as_str() {
+                // A Cargo pin is never confirmed without a `Cargo.lock`
+                // (`redirect_cargo_no_lockfile`), so none reaches here.
                 "nuget" => "create packages.lock.json (`dotnet restore --use-lock-file`)",
-                "cargo" => "create Cargo.lock (`cargo generate-lockfile`)",
                 _ => "create the lockfile",
             };
             warning(

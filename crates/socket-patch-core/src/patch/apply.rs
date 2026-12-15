@@ -688,8 +688,9 @@ async fn verify_content(
 /// helper so release selection stays consistent with apply.
 ///
 /// One more rule for gems, which every reader shares through this
-/// function: a platform gem's copy takes the record written for its own
-/// platform alone, when that record matches it
+/// function: a copy takes the record written for its own build alone,
+/// when that record matches it: its platform's record for a platform
+/// gem's copy, the ruby-platform record for a `ruby`-platform copy
 /// ([`own_platform_alone`]).
 ///
 /// And one for PyPI: a record made from another artifact of the release
@@ -767,15 +768,23 @@ async fn matching_variants(
     matched
 }
 
-/// Of the variants `matched` to the gem copy at `pkg_path`, the one written
-/// for the copy's own platform alone, when there is one
-/// ([`own_platform_record`](crate::patch::gem_ext::own_platform_record)).
-/// The ruby-platform record of the same version can match a platform
-/// gem's copy too (its sources are what the copy's binary was built from;
-/// on a JRuby copy it may take no file at all), and it is not that copy's
-/// record: `apply` does not apply it there, so `apply --check`, `vex` and
-/// `rollback` do not judge it there either. Any other selection is
-/// returned as it is.
+/// Of the variants `matched` to the gem copy at `pkg_path`, the ones
+/// written for the copy's own build alone, when there is one
+/// ([`own_platform_records`](crate::patch::gem_ext::own_platform_records)).
+/// The builds of a version pack the same sources, so a record of another
+/// build can match a copy by its files and is still not that copy's:
+///
+/// * the ruby-platform record matches a platform gem's copy (its sources
+///   are what the copy's binary was built from; on a JRuby copy it may
+///   take no file at all);
+/// * every platform record that changes a Ruby file matches a
+///   `ruby`-platform copy, though none of those builds is installed
+///   (#2545).
+///
+/// `apply` does not apply such a record there, so `apply --check`, `vex`
+/// and `rollback` do not judge it there either. Any other selection is
+/// returned as it is: a copy whose gemspec does not say which build it
+/// is, or one with no record for its build among the matches.
 async fn own_platform_alone(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
@@ -790,13 +799,14 @@ async fn own_platform_alone(
         return matched;
     }
     let keys = matched.iter().map(|&idx| variants[idx].0);
-    match crate::patch::gem_ext::own_platform_record(pkg_path, keys).await {
-        Some(own) => matched
-            .into_iter()
-            .filter(|&idx| variants[idx].0 == own)
-            .collect(),
-        None => matched,
+    let own = crate::patch::gem_ext::own_platform_records(pkg_path, keys).await;
+    if own.is_empty() {
+        return matched;
     }
+    matched
+        .into_iter()
+        .filter(|&idx| own.contains(&variants[idx].0))
+        .collect()
 }
 
 /// [`select_installed_variants`] over every copy in `pkg_paths`: a variant
@@ -820,7 +830,7 @@ impl VariantSelector {
     ) -> Vec<usize> {
         use crate::crawlers::types::Ecosystem;
         // Gem and PyPI copies are selected one by one: a gem's takes its own
-        // platform's record alone, and a PyPI copy is asked which artifact of
+        // build's record alone, and a PyPI copy is asked which artifact of
         // the release it came from.
         if variants.iter().any(|(key, _)| {
             matches!(
