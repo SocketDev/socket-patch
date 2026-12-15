@@ -38,6 +38,23 @@ use crate::vendor::lock_inventory::view::ProjectView;
 /// pnpm's workspace and settings file.
 pub const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 
+/// An unreadable settings file can still enable pnpm's Cargo installer.
+/// Keep its source isolated until the nearest workspace rules it out.
+pub(crate) fn cargo_may_be_enabled_at(root: &Path) -> bool {
+    use crate::utils::repo_root::{search_dirs, upward_readable, ReadScope};
+    for dir in search_dirs(root) {
+        let path = dir.join(PNPM_WORKSPACE);
+        if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        return !upward_readable(ReadScope::Workspace, root, &path)
+            || read_regular_to_string_sync(&path)
+                .map_or(true, |s| crate::formats::pnpm::cargo::enabled(&s));
+    }
+    false
+}
+
 /// pnpm's lock basename.
 const PNPM_LOCK: &str = "pnpm-lock.yaml";
 
@@ -1228,6 +1245,21 @@ pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_ancestor_cannot_disable_pnpm_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let member = root.join("rust");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(&member).unwrap();
+        assert!(!cargo_may_be_enabled_at(&member));
+        std::fs::write(root.join(PNPM_WORKSPACE), [0xff]).unwrap();
+        assert!(cargo_may_be_enabled_at(root));
+        assert!(cargo_may_be_enabled_at(&member));
+        std::fs::write(member.join(PNPM_WORKSPACE), "cargo: {enabled: false}\n").unwrap();
+        assert!(!cargo_may_be_enabled_at(&member));
+    }
 
     /// Review finding 6: a `pnpm-workspace.yaml` above the repository
     /// root fails closed as governing (unread), except in the home

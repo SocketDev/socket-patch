@@ -24,6 +24,17 @@ socket-patch scan --ecosystems npm,pypi
 socket-patch scan apps/web apps/api
 ```
 
+Switching a project from agent mode to hosted mode (`scan --mode hosted`) leaves
+`.socket/manifest.json` in place. Where the hosted patch pinned for a package is
+not the one the manifest records, the run removes that record and says so
+(`hosted_manifest_record_dropped`): otherwise the `socket-patch apply` in your
+install hook would warn about it on every install (5.2.0 and older fail on it). Commit
+`.socket/manifest.json` with the lockfiles. A record of the same patch stays, and
+`apply` reports it as already patched. A record also stays when the pin may not
+decide what is installed (one `vex` would not attest). When the manifest ends up with no patches,
+`apply` has nothing to do and exits 0. `socket-patch repair` deletes the patch
+files under `.socket/blobs/` that no record uses any more.
+
 Package filters accept names or PURLs, with or without an exact version, and can be
 repeated or comma-separated. Hosted and vendored PATH arguments name project
 directories; quote globs to let the CLI expand them. Use one directory per invocation

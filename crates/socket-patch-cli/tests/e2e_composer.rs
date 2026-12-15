@@ -35,9 +35,23 @@ use common::scan_proxy::{assert_proxy_served_scans, start_proxy};
 /// `COMPOSER_VENDOR_DIR` or user-level Composer config from moving the
 /// vendor directory the crawler reads off the fixture's.
 async fn run(args: &[&str], cwd: &std::path::Path, proxy_url: &str) -> Output {
+    run_with_env(args, cwd, proxy_url, &[]).await
+}
+
+/// [`run`] with `env` set on the child after the scrub.
+async fn run_with_env(
+    args: &[&str],
+    cwd: &std::path::Path,
+    proxy_url: &str,
+    env: &[(&str, &str)],
+) -> Output {
     let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     args.extend(["--proxy-url".to_string(), proxy_url.to_string()]);
     let cwd = cwd.to_path_buf();
+    let env: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     tokio::task::spawn_blocking(move || {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = hermetic::command(&binary());
@@ -47,6 +61,7 @@ async fn run(args: &[&str], cwd: &std::path::Path, proxy_url: &str) -> Output {
         );
         common::jvm_env::isolate_cli(&mut cmd);
         cmd.args(&arg_refs)
+            .envs(env)
             .current_dir(&cwd)
             .output()
             .expect("Failed to run socket-patch binary")
@@ -278,4 +293,136 @@ async fn scan_discovers_composer1_installer_paths_package() {
             .any(|r| String::from_utf8_lossy(&r.body).contains("pkg:composer/acme/tool@1.0.0")),
         "the relocated plugin must be sent to the patch lookup"
     );
+}
+
+/// #2796: a `--cwd` that starts with `..` (a CI step in a subdirectory
+/// running `socket-patch apply --cwd ..`, `--cwd ../app` from a sibling
+/// checkout, `SOCKET_CWD=..`) names the same project as any other
+/// spelling. Every package with an `install-path` (Composer 2 writes one
+/// for each) used to read as not installed there: `apply --check` said
+/// "in sync" and exited 0 over an unpatched file, `apply` exited 0 with
+/// nothing patched, and `rollback` removed the record of a file it left
+/// patched.
+#[tokio::test]
+async fn a_cwd_that_starts_with_dotdot_reads_the_same_install() {
+    const PURL: &str = "pkg:composer/psr/log@3.0.2";
+    const FILE: &str = "src/LoggerInterface.php";
+    const ORIGINAL: &[u8] = b"<?php\nnamespace Psr\\Log;\ninterface LoggerInterface {}\n";
+    const PATCHED: &[u8] =
+        b"<?php\nnamespace Psr\\Log;\ninterface LoggerInterface {}\n// patched\n";
+
+    let proxy = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let (scripts, sibling) = (app.join("scripts"), dir.path().join("sibling"));
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(
+        app.join("composer.json"),
+        r#"{"require": {"psr/log": "^3.0"}}"#,
+    )
+    .unwrap();
+    // What Composer 2 writes: `install-path`, relative to vendor/composer.
+    let vendor = app.join("vendor");
+    std::fs::create_dir_all(vendor.join("composer")).unwrap();
+    std::fs::write(
+        vendor.join("composer/installed.json"),
+        r#"{"packages": [{"name": "psr/log", "version": "3.0.2",
+            "version_normalized": "3.0.2.0", "type": "library",
+            "install-path": "../psr/log"}], "dev": true, "dev-package-names": []}"#,
+    )
+    .unwrap();
+    let installed = vendor.join("psr/log").join(FILE);
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, ORIGINAL).unwrap();
+    common::write_in_place_patch_record(
+        &app.join(".socket"),
+        PURL,
+        "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c96",
+        FILE,
+        ORIGINAL,
+        PATCHED,
+    );
+
+    // The three spellings: where the command runs, its `--cwd`, its env.
+    type Spelling<'a> = (
+        &'a std::path::Path,
+        &'a [&'static str],
+        &'a [(&'a str, &'a str)],
+    );
+    let spellings: [Spelling; 3] = [
+        (&scripts, &["--cwd", ".."], &[]),
+        (&sibling, &["--cwd", "../app"], &[]),
+        (&scripts, &[], &[("SOCKET_CWD", "..")]),
+    ];
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let with = |head: &[&'static str], cwd_args: &[&'static str]| -> Vec<&'static str> {
+        head.iter().chain(cwd_args).copied().collect()
+    };
+
+    // The audit sees the unpatched copy under each spelling.
+    for (from, cwd_args, env) in spellings {
+        let args = with(&["apply", "--check", "--offline"], cwd_args);
+        let out = run_with_env(&args, from, &proxy.uri(), env).await;
+        let said = text(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "`{}` over an unpatched install must fail the audit:\n{said}",
+            args.join(" ")
+        );
+        assert!(said.contains("patch not applied"), "{said}");
+    }
+
+    // The scan finds the installed package.
+    let out = run(&["scan", "--json", "--cwd", ".."], &scripts, &proxy.uri()).await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("scan --json must emit JSON ({e}):\n{}", text(&out)));
+    assert_eq!(json["scannedPackages"], 1, "{json:#}");
+
+    // `apply` patches it, and the audit then passes from the sibling.
+    let out = run(
+        &["apply", "--offline", "--cwd", ".."],
+        &scripts,
+        &proxy.uri(),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        std::fs::read(&installed).unwrap(),
+        PATCHED,
+        "{}",
+        text(&out)
+    );
+    let out = run(
+        &["apply", "--check", "--offline", "--cwd", "../app"],
+        &sibling,
+        &proxy.uri(),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+
+    // `rollback` restores the file it drops the record of.
+    let out = run(
+        &["rollback", "--yes", "--offline", "--cwd", ".."],
+        &scripts,
+        &proxy.uri(),
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(
+        std::fs::read(&installed).unwrap(),
+        ORIGINAL,
+        "{}",
+        text(&out)
+    );
+    // The one scan above; `--offline` keeps the others off the network.
+    assert_proxy_served_scans(&proxy, 1).await;
 }

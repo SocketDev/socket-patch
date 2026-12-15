@@ -384,6 +384,37 @@ impl LegacyLock {
 
 // ─────────────────────────── pre-flight checks ───────────────────────────
 
+/// A blank line can end a legacy package or split a multiline field.
+/// Moving just the first paragraph could discard a dependency or attach
+/// it to a different package. Only separators are safe outside a block.
+fn check_gap(gap: &[String]) -> Result<(), String> {
+    if gap.iter().any(|line| {
+        !line.trim().is_empty() && (line.starts_with("    ") || !line.trim_start().starts_with('#'))
+    }) {
+        return Err(format!(
+            "{PNPM_LOCK} contains unexpected content between package entries. \
+             Check for a multiline field split by a blank line before rewriting the lock"
+        ));
+    }
+    Ok(())
+}
+
+/// Check before the first write, including on a dry run. An older
+/// ledger can end before a continuation at the very end of the section.
+/// Leave that trailer exactly where it is when restoring the old order.
+pub(super) fn check_revert_gaps(lines: &[String]) -> Result<(), String> {
+    if let Some(bounds) = section_bounds(lines, "packages") {
+        let mut last = bounds.0 + 1;
+        for block in block_headers(lines, bounds) {
+            if !lines[block.header].starts_with("  #") {
+                check_gap(&lines[last..block.header])?;
+                last = block.end;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed guard against legacy reference forms the surgery does not
 /// rewrite: PEER-SUFFIXED dep paths (`/name/version_peer…` in v5.4,
 /// `/name@version(peer…)` in v6.0) and ALIASED references (a dep whose
@@ -426,7 +457,13 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
     }
     // packages blocks: peer-suffixed keys + aliased/peer-suffixed dep refs.
     if let Some(bounds) = section_bounds(lines, "packages") {
+        let mut last = bounds.0 + 1;
         for block in block_headers(lines, bounds) {
+            if lines[block.header].starts_with("  #") {
+                continue;
+            }
+            check_gap(&lines[last..block.header])?;
+            last = block.end;
             if block.key.starts_with(&key_peer_prefix) {
                 return refuse("a peer-suffixed packages key", block.key);
             }
@@ -442,6 +479,8 @@ fn check_rewritable_refs(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> 
                 }
             }
         }
+        // A fresh edit also needs the complete final package.
+        check_gap(&lines[last..bounds.1])?;
     }
     Ok(())
 }
@@ -776,8 +815,25 @@ pub(super) fn swap_block_sorted(
     let mut blocks = Vec::new();
     let mut removed = false;
     let mut insert_at = None;
-    let mut last = start + 1;
-    for block in block_headers(lines, (start, end)) {
+    let mut first = start + 1;
+    let mut last = first;
+    // Only hand-edited locks need extra ranges. Keep comments in their
+    // separator slots so moving a package back also restores the comments.
+    let mut separators = Vec::new();
+    let headers =
+        block_headers(lines, (start, end)).filter(|block| !lines[block.header].starts_with("  #"));
+    for (slot, block) in headers.enumerate() {
+        if slot == 0 {
+            // The separator before the first package is a prefix of the
+            // section. Leave it in place even if it is empty or a comment.
+            first = block.header;
+        } else {
+            let gap = &lines[last..block.header];
+            if gap.iter().any(|line| !line.is_empty()) {
+                check_gap(gap)?;
+                separators.push((slot, last..block.header));
+            }
+        }
         last = block.end;
         if !removed && block.key == old_key {
             removed = true;
@@ -786,7 +842,7 @@ pub(super) fn swap_block_sorted(
         if block.key > new_key {
             insert_at.get_or_insert(blocks.len());
         }
-        blocks.push(Some(block.header..block.end));
+        blocks.push(Some(block.header..last));
     }
     if !removed {
         return Err(format!("{section} entry `{old_key}` vanished mid-rewrite"));
@@ -795,14 +851,19 @@ pub(super) fn swap_block_sorted(
 
     // Only the replacement needs copies. Leave the section trailer in place.
     let mut rebuilt = Vec::with_capacity(last - start);
-    for block in blocks {
-        rebuilt.push(String::new());
+    let mut separators = separators.into_iter().peekable();
+    for (slot, block) in blocks.into_iter().enumerate() {
+        if let Some((_, gap)) = separators.next_if(|(at, _)| *at == slot) {
+            rebuilt.extend(lines[gap].iter_mut().map(std::mem::take));
+        } else if slot != 0 {
+            rebuilt.push(String::new());
+        }
         match block {
             Some(range) => rebuilt.extend(lines[range].iter_mut().map(std::mem::take)),
             None => rebuilt.extend_from_slice(new_block),
         }
     }
-    lines.splice(start + 1..last, rebuilt);
+    lines.splice(first..last, rebuilt);
     Ok(())
 }
 
@@ -983,6 +1044,108 @@ mod tests {
     use std::path::PathBuf;
 
     const PACKAGE_JSON: &str = "package.json";
+
+    #[test]
+    fn sorted_rekey_preserves_the_prefix_before_the_first_package() {
+        for prefix in ["packages:\n", "packages:\n\n  # first\n", "packages:\n\n\n"] {
+            let mut lines = split_lines(&format!("{prefix}  /a/1: {{}}\n\n  /b/1: {{}}\n"));
+            let original = lines.clone();
+            swap_block_sorted(
+                &mut lines,
+                "packages",
+                "/a/1",
+                "file:a",
+                &["  file:a: {}".into()],
+            )
+            .unwrap();
+            assert_eq!(
+                lines,
+                split_lines(&format!("{prefix}  /b/1: {{}}\n\n  file:a: {{}}\n"))
+            );
+            swap_block_sorted(
+                &mut lines,
+                "packages",
+                "file:a",
+                "/a/1",
+                &["  /a/1: {}".into()],
+            )
+            .unwrap();
+            assert_eq!(lines, original);
+        }
+    }
+
+    #[tokio::test]
+    async fn revert_keeps_the_wiring_intact_if_the_package_cannot_be_moved() {
+        let (fx, entry) = vendored(T7_BEFORE_LOCK).await;
+        let manifest = fx.read(PACKAGE_JSON).await;
+        let lock = fx.read(PNPM_LOCK).await;
+        let changed = lock.replace(
+            "\n  file:consumer:",
+            "\n  ? key\n  : value\n\n  file:consumer:",
+        );
+        assert_ne!(lock, changed);
+        tokio::fs::write(fx.root().join(PNPM_LOCK), &changed)
+            .await
+            .unwrap();
+        for dry_run in [true, false] {
+            let outcome = revert_pnpm_legacy(&entry, fx.root(), dry_run).await;
+            assert!(!outcome.success, "{:?}", outcome.warnings);
+            let error = outcome.error.unwrap();
+            assert!(error.contains("unexpected content"), "{error}");
+            assert_eq!(fx.read(PNPM_LOCK).await, changed);
+            assert_eq!(fx.read(PACKAGE_JSON).await, manifest);
+            assert!(fx.root().join(fx.rel_tgz()).exists());
+        }
+    }
+
+    #[test]
+    fn sorted_rekey_keeps_comments_and_an_older_ledgers_trailer() {
+        // Older releases stored the package up to the first blank line,
+        // leaving the rest of the last entry at the end of the section.
+        let tail = "\n\n      more text\n    dev: false\n";
+        let mut lines = split_lines(&format!(
+            "packages:\n\n  /z/1:\n    deprecated: |-\n      one\n  # keep: comment\n\n  file:a: {{}}{tail}"
+        ));
+        swap_block_sorted(
+            &mut lines,
+            "packages",
+            "file:a",
+            "/a/1",
+            &["  /a/1: {}".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            split_lines(&format!(
+            "packages:\n\n  /a/1: {{}}\n  # keep: comment\n\n  /z/1:\n    deprecated: |-\n      one{tail}"
+        ))
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_packages_with_paragraph_breaks_are_refused_before_wiring() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            for marker in [
+                "    name: consumer\n",
+                "    deprecated: use String.prototype.padStart()\n",
+            ] {
+                let lock = before.replace(
+                    marker,
+                    &format!("{marker}    note: |-\n      first\n\n      last\n"),
+                );
+                assert_ne!(lock, before);
+                let fx = fixture_with(T_BEFORE_PKG, &lock).await;
+                for dry in [true, false] {
+                    let detail =
+                        expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+                    assert!(detail.contains("unexpected content"), "{detail}");
+                    assert_eq!(fx.read(PNPM_LOCK).await, lock);
+                    assert_eq!(fx.read(PACKAGE_JSON).await, T_BEFORE_PKG);
+                    assert!(!fx.root().join(fx.rel_tgz()).exists());
+                }
+            }
+        }
+    }
 
     #[test]
     fn sorted_rekey_moves_the_first_match_and_preserves_the_trailer() {
