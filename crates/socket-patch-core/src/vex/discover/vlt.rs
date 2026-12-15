@@ -75,7 +75,7 @@
 //! hidden `node_modules/.vlt-lock.json` (install state, not wiring) and
 //! `vlt.json` as wiring (it is read only for its `modifiers`, above).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{
     npm_purl, vendor_ref, DiscoverCtx, Discovery, PatchedRef, DIAG_LOCKFILE_UNPARSEABLE,
@@ -90,7 +90,9 @@ use crate::utils::digest::is_sri_pin;
 use crate::vendor::lock_inventory::vlt::{vlt_lock_model, VltLockNode};
 use crate::vendor::lock_inventory::LockIntegrity;
 use crate::vendor::vlt_bundled::store_bundled_copies;
-use crate::vendor::vlt_lock_text::{installs_outside_registry, parse_vendored_path, DepIdKind};
+use crate::vendor::vlt_lock_text::{
+    outside_registry_version, parse_vendored_path, DepIdKind, OutsideVersion,
+};
 
 pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
     let Some(text) = ctx.read_text(VLT_LOCK, out).await else {
@@ -129,13 +131,25 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
             _ => None,
         })
         .collect();
-    // A git, remote or user `file:` node of the same package installs bytes
-    // no Socket writer rewires, and its id records no version.
+    // Only locks with a patch need this index. Keep the first position
+    // for each key so diagnostics still name the earliest conflicting node.
+    let mut first = HashMap::new();
+    if classified
+        .iter()
+        .any(|c| matches!(c, Classified::Hosted { .. } | Classified::Vendored { .. }))
+    {
+        for (i, node) in lock.nodes.iter().enumerate() {
+            if let Some(version) = outside_registry_version(&node.dep_id, &node.name) {
+                first.entry((node.name.as_str(), version)).or_insert(i);
+            }
+        }
+    }
     let outside = |name: &str, version: &str| {
-        lock.nodes
-            .iter()
-            .find(|n| installs_outside_registry(&n.dep_id, &n.name, name, version))
-            .map(|n| n.key.as_str())
+        [OutsideVersion::Any, OutsideVersion::Exact(version)]
+            .into_iter()
+            .filter_map(|v| first.get(&(name, v)))
+            .min()
+            .map(|&i| lock.nodes[i].key.as_str())
     };
     for (node, found) in lock.nodes.iter().zip(&classified) {
         let outside_source = match found {
@@ -1174,6 +1188,32 @@ mod tests {
         ))
         .await;
         assert_refs(&out, &[(PURL, UUID_B, WiringMode::Vendored)]);
+    }
+
+    #[tokio::test]
+    async fn vendored_conflict_names_the_first_matching_source_in_lock_order() {
+        let path = dir_path(UUID_B);
+        let older = "remote~https_c++registry.npmjs.org+left-pad+-+left-pad-1.2.0.tgz";
+        let exact = "remote~https_c++registry.npmjs.org+left-pad+-+left-pad-1.3.0.tgz";
+        let git = "git~github_cfoo+left-pad~v1.3.0";
+        for (first, second) in [(exact, git), (git, exact)] {
+            let out = discover(&lock(
+                Some(1),
+                &[
+                    node(older, "left-pad", Some(UPSTREAM), None),
+                    node("file~other", "right-pad", None, None),
+                    node(first, "left-pad", None, None),
+                    node(&file_id(&path), "left-pad", None, Some(&path)),
+                    node(second, "left-pad", None, None),
+                    node("file~later", "left-pad", None, None),
+                ],
+            ))
+            .await;
+            assert!(out.refs.is_empty());
+            assert_eq!(diag_codes(&out), vec![DIAG_REF_UNATTRIBUTABLE]);
+            let detail = &out.diagnostics[0].detail;
+            assert!(detail.contains(first), "{detail}");
+        }
     }
 
     #[tokio::test]

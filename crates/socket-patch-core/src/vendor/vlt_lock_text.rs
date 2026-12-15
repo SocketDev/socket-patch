@@ -349,11 +349,41 @@ pub(crate) fn registry_name_version(second: &str) -> Option<(&str, &str)> {
     (is_registry_package_name(name) && is_npm_semver(version)).then_some((name, version))
 }
 
-/// Whether a node with id `dep_id` and slot [1] `slot1` may install
-/// `name@version` from outside every registry and socket-patch's vendored
-/// dirs: a git, remote or user `file:` node of that name. Those ids carry
-/// no version, so any of them counts unless a remote tarball's
-/// `<name>-<version>.tgz` leaf names another version.
+/// A git, remote or user file installation can conflict with any version
+/// of its package unless the remote tarball names a specific release.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum OutsideVersion<'a> {
+    Any,
+    Exact(&'a str),
+}
+
+/// Which versions this node may install outside the registry and
+/// socket-patch's vendored directories. The package name comes from slot [1].
+pub(crate) fn outside_registry_version<'a>(
+    dep_id: &'a DepId,
+    name: &str,
+) -> Option<OutsideVersion<'a>> {
+    match dep_id.kind {
+        DepIdKind::Git => Some(OutsideVersion::Any),
+        DepIdKind::File => {
+            (!dep_id.first.starts_with(".socket/vendor/")).then_some(OutsideVersion::Any)
+        }
+        DepIdKind::Remote => {
+            let path = dep_id.first.split(['?', '#']).next().unwrap_or_default();
+            let leaf = path.rsplit('/').next().unwrap_or_default();
+            let bare = name.rsplit('/').next().unwrap_or(name);
+            let version = leaf
+                .strip_prefix(bare)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.strip_suffix(".tgz"))
+                .filter(|v| is_npm_semver(v));
+            Some(version.map_or(OutsideVersion::Any, OutsideVersion::Exact))
+        }
+        DepIdKind::Registry | DepIdKind::Workspace => None,
+    }
+}
+
+/// Whether the node can install `name@version` from an outside source.
 pub(crate) fn installs_outside_registry(
     dep_id: &DepId,
     slot1: &str,
@@ -363,20 +393,10 @@ pub(crate) fn installs_outside_registry(
     if slot1 != name {
         return false;
     }
-    match dep_id.kind {
-        DepIdKind::Git => true,
-        DepIdKind::File => !dep_id.first.starts_with(".socket/vendor/"),
-        DepIdKind::Remote => {
-            let path = dep_id.first.split(['?', '#']).next().unwrap_or_default();
-            let leaf = path.rsplit('/').next().unwrap_or_default();
-            let bare = name.rsplit('/').next().unwrap_or(name);
-            leaf.strip_prefix(bare)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .and_then(|rest| rest.strip_suffix(".tgz"))
-                .filter(|v| is_npm_semver(v))
-                .is_none_or(|v| v == version)
-        }
-        DepIdKind::Registry | DepIdKind::Workspace => false,
+    match outside_registry_version(dep_id, slot1) {
+        Some(OutsideVersion::Any) => true,
+        Some(OutsideVersion::Exact(v)) => v == version,
+        None => false,
     }
 }
 
