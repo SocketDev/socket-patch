@@ -109,8 +109,13 @@ pub enum Step {
 
 /// The locks of `root` that are resolved from `manifest` (`Gemfile` or
 /// `gems.rb`, in `root`) and are out of step with the patches `uuids`:
-/// after wiring, the ones that name not every patch; after unwiring, the
-/// ones that still name one. Sorted by path.
+/// after wiring, the ones that name not every patch the manifest's own
+/// lock names; after unwiring, the ones that still name one. Sorted by
+/// path.
+///
+/// The manifest's own lock says which of `uuids` a lock can name at all:
+/// a gem locked as platform builds has a patch per build and one source.
+/// Before that lock is written (a dry run) every patch counts.
 pub async fn out_of_step(
     root: &Path,
     manifest: &str,
@@ -121,11 +126,47 @@ pub async fn out_of_step(
         return Vec::new();
     }
     let mut locks = other_locks(root, manifest).await;
+    if locks.is_empty() {
+        return locks;
+    }
+    let wired: Vec<&str> = match step {
+        Step::Wired => {
+            let named = own_lock_names(root, manifest, uuids).await;
+            if named.is_empty() {
+                uuids.to_vec()
+            } else {
+                named
+            }
+        }
+        Step::Unwired => uuids.to_vec(),
+    };
     locks.retain(|lock| match step {
-        Step::Wired => !uuids.iter().all(|uuid| lock.names_patch(uuid)),
-        Step::Unwired => uuids.iter().any(|uuid| lock.names_patch(uuid)),
+        Step::Wired => !wired.iter().all(|uuid| lock.names_patch(uuid)),
+        Step::Unwired => wired.iter().any(|uuid| lock.names_patch(uuid)),
     });
     locks
+}
+
+/// The patches of `uuids` the own lock of `manifest` names.
+async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> Vec<&'a str> {
+    let name = match manifest {
+        "gems.rb" => "gems.locked",
+        _ => "Gemfile.lock",
+    };
+    let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&root.join(name)).await else {
+        return Vec::new();
+    };
+    let own = OtherLock {
+        lock: name.to_string(),
+        why: String::new(),
+        command: String::new(),
+        remotes: lock_remotes(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
+    };
+    uuids
+        .iter()
+        .copied()
+        .filter(|uuid| own.names_patch(uuid))
+        .collect()
 }
 
 /// One warning detail per lock of `root` that is out of step with the
@@ -183,13 +224,20 @@ pub async fn other_locks(root: &Path, manifest: &str) -> Vec<OtherLock> {
             };
             // Through a symlink: `gemfiles` may be one. The depth and the
             // directory count bound a link that loops.
-            let Ok(kind) = tokio::fs::metadata(&path).await else {
-                continue;
+            let is_dir = match entry.file_type().await {
+                Ok(kind) if kind.is_symlink() => tokio::fs::metadata(&path)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir()),
+                Ok(kind) => kind.is_dir(),
+                Err(_) => continue,
             };
-            if kind.is_dir() {
+            if is_dir {
                 if depth < SEARCH_DEPTH && !name.starts_with('.') && name != "node_modules" {
                     pending.push((path, child, depth + 1));
                 }
+                continue;
+            }
+            if !(name.ends_with(".lock") || name.ends_with(".locked")) {
                 continue;
             }
             let Some(source) = lock_source(&dir, &rel, &name, manifest, &wired).await else {
@@ -519,15 +567,17 @@ mod tests {
             names(dir.path(), Step::Unwired).await,
             ["Gemfile.next.lock"]
         );
-        // Two patches wired, one named: still behind, and still ahead of
-        // an undo of the one it names.
+        // Two patches wired, one named: still behind.
         let both = [HOSTED, VENDORED];
-        let behind = out_of_step(dir.path(), "Gemfile", &both, Step::Wired).await;
-        assert_eq!(behind.len(), 1);
         let vendored = lock(&[
             "https://rubygems.org/",
             &format!("../../.socket/vendor/gem/{VENDORED}/rack-3.1.24"),
         ]);
+        let own = format!("{}{vendored}", hosted_lock());
+        write(dir.path(), "Gemfile.lock", &own);
+        let behind = out_of_step(dir.path(), "Gemfile", &both, Step::Wired).await;
+        assert_eq!(behind.len(), 1);
+        write(dir.path(), "Gemfile.lock", &hosted_lock());
         write(dir.path(), "Gemfile.next.lock", &vendored);
         assert_eq!(
             out_of_step(dir.path(), "Gemfile", &[VENDORED], Step::Wired).await,
@@ -535,6 +585,23 @@ mod tests {
         );
         assert_eq!(
             out_of_step(dir.path(), "Gemfile", &[VENDORED], Step::Unwired)
+                .await
+                .len(),
+            1
+        );
+        // A patch the project's own lock does not name either (a gem
+        // locked as platform builds has a patch per build and one
+        // source) keeps no lock behind.
+        write(dir.path(), "Gemfile.next.lock", &hosted_lock());
+        assert_eq!(
+            out_of_step(dir.path(), "Gemfile", &both, Step::Wired).await,
+            []
+        );
+        // Before the own lock names any (a dry run), every patch counts.
+        write(dir.path(), "Gemfile.lock", &upstream_lock());
+        write(dir.path(), "Gemfile.next.lock", &upstream_lock());
+        assert_eq!(
+            out_of_step(dir.path(), "Gemfile", &both, Step::Wired)
                 .await
                 .len(),
             1
