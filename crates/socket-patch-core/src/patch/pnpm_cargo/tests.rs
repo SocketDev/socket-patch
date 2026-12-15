@@ -108,6 +108,63 @@ async fn pnpm_cargo_preview_drop_and_concurrent_install_leave_the_original_alone
 }
 
 #[tokio::test]
+async fn pnpm_cargo_rollback_can_precede_the_vendored_lock_revert() {
+    let p = Project::new();
+    let stage = Stage::prepare(KEY, &p.link, false).await.unwrap().unwrap();
+    let private = stage.source.clone();
+    stage.publish().await.unwrap();
+    let registry = fs::read_to_string(&p.lock).unwrap();
+    fs::write(
+        &p.lock,
+        "version=4\n[[package]]\nname='example'\nversion='1.0.1'\n",
+    )
+    .unwrap();
+    assert!(Stage::prepare(KEY, &p.link, false).await.is_err());
+    assert!(Stage::for_rollback("pkg:cargo/other@1.0.1", &p.link)
+        .await
+        .is_err());
+    let pinned = Stage::for_rollback(KEY, &p.link).await.unwrap();
+    assert_eq!(pinned.source, private);
+    pinned.publish().await.unwrap();
+    relink_if_pristine(KEY, &p.link).await;
+    assert!(is_private(&p.link));
+    fs::write(&p.lock, registry).unwrap();
+    relink_if_pristine(KEY, &p.link).await;
+    assert_eq!(p.link.canonicalize().unwrap(), p.slot);
+}
+
+#[tokio::test]
+async fn pnpm_cargo_reapply_and_rollback_stay_on_the_private_copy_during_install() {
+    for rollback in [false, true] {
+        let p = Project::new();
+        let pristine = Stage::for_rollback(KEY, &p.link).await.unwrap();
+        assert_eq!(pristine.source, p.slot);
+        let stage = Stage::prepare(KEY, &p.link, false).await.unwrap().unwrap();
+        let private = stage.source.clone();
+        fs::write(private.join("src/lib.rs"), "first patch").unwrap();
+        stage.publish().await.unwrap();
+        let pinned = if rollback {
+            Stage::for_rollback(KEY, &p.link).await.unwrap()
+        } else {
+            Stage::prepare(KEY, &p.link, false).await.unwrap().unwrap()
+        };
+        assert_eq!(pinned.source, private);
+        // pnpm relinks after verification and before the patch engine writes.
+        crate::utils::fs::remove_link(&p.link).await.unwrap();
+        symlink_dir(&p.slot, &p.link).unwrap();
+        fs::write(pinned.source.join("src/lib.rs"), "changed").unwrap();
+        fs::write(pinned.source.join(CHECKSUM), "{}").unwrap();
+        assert!(pinned.publish().await.is_err());
+        assert_eq!(p.link.canonicalize().unwrap(), p.slot);
+        assert_eq!(
+            fs::read_to_string(p.slot.join("src/lib.rs")).unwrap(),
+            "original"
+        );
+        assert_ne!(fs::read_to_string(p.slot.join(CHECKSUM)).unwrap(), "{}");
+    }
+}
+
+#[tokio::test]
 async fn pnpm_cargo_will_not_patch_a_foreign_link_checksum_or_source() {
     let p = Project::new();
     let lock = fs::read_to_string(&p.lock).unwrap();

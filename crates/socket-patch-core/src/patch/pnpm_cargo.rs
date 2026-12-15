@@ -110,7 +110,13 @@ fn copy_prefix(slot: &Path) -> io::Result<String> {
     Ok(format!("{PREFIX}{}-", &checksum[..16]))
 }
 
-fn checked_slot(root: &Path, link: &Path, key: &str, slot: &Path, source: &Path) -> io::Result<()> {
+fn checked_slot(
+    lock_root: Option<&Path>,
+    link: &Path,
+    key: &str,
+    slot: &Path,
+    source: &Path,
+) -> io::Result<()> {
     let (name, version) = crate::utils::purl::parse_cargo_purl(key).ok_or_else(bad_entry)?;
     let checksum = slot
         .file_name()
@@ -124,16 +130,27 @@ fn checked_slot(root: &Path, link: &Path, key: &str, slot: &Path, source: &Path)
     if sidecar["package"].as_str() != Some(checksum) || !sidecar["files"].is_object() {
         return Err(bad_entry());
     }
+    // The PURL can use the canonical name. Both paths must use the same
+    // published spelling, even while undoing a vendored takeover.
+    let published = link
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix(&format!("-{version}")))
+        .filter(|s| super::path_safety::is_safe_name_version(s, &version))
+        .filter(|s| crate::utils::purl::cargo_names_match(s, &name))
+        .ok_or_else(bad_entry)?;
+    if !slot.ends_with(Path::new(published).join(version.as_ref()).join(checksum)) {
+        return Err(bad_entry());
+    }
+    // During rollback Cargo.lock can still select a vendored path. The
+    // rollback engine verifies the recorded file hashes on the private
+    // copy, and only relinks after Cargo.lock contains the registry slot.
+    let Some(root) = lock_root else { return Ok(()) };
     let lock = read_regular_to_string_sync(&root.join("Cargo.lock"))?;
     let lock = CargoLock::parse(&lock).map_err(Error::other)?;
     if !lock.packages().iter().any(|p| {
-        // PURLs can use the normalized spelling. Both paths must still
-        // match the exact crate name Cargo recorded for this checksum.
-        crate::utils::purl::cargo_names_match(&p.name, &name)
+        p.name == published
             && p.version == version
-            && super::path_safety::is_safe_name_version(&p.name, &version)
-            && link.ends_with(format!("{}-{version}", p.name))
-            && slot.ends_with(Path::new(&p.name).join(version.as_ref()).join(checksum))
             && p.source.as_deref().is_some_and(is_crates_io_source)
             && p.replace.is_none()
             && p.checksum.as_deref() == Some(checksum)
@@ -144,29 +161,59 @@ fn checked_slot(root: &Path, link: &Path, key: &str, slot: &Path, source: &Path)
 }
 
 pub(super) struct Stage {
-    directory: TempDir,
+    // Only the first apply owns a temporary directory to publish.
+    directory: Option<TempDir>,
     pub(super) source: PathBuf,
     link: PathBuf,
     original: PathBuf,
 }
 
 impl Stage {
+    // Always write through the verified private path. Even an existing
+    // private copy can be detached by a concurrent pnpm install between
+    // the shared-store check and the first file rename.
+    fn current(key: &str, link: PathBuf, require_lock: bool) -> io::Result<Self> {
+        let root = require_lock.then_some(check_parent(&link)?);
+        let original = fs::read_link(&link)?;
+        let source = if let Some(dir) = private_dir(&link, &original)? {
+            let slot = fs::read_link(dir.join("original"))?;
+            let source = dir.join("source");
+            checked_slot(root, &link, key, &slot, &source)?;
+            source
+        } else {
+            let slot = link.canonicalize()?;
+            checked_slot(root, &link, key, &slot, &slot)?;
+            slot
+        };
+        Ok(Self {
+            directory: None,
+            source,
+            link,
+            original,
+        })
+    }
+
+    // A pristine store slot must remain visible to rollback's shared-store
+    // check. It may verify the original bytes but must never refresh a
+    // checksum there or allocate a new copy.
+    pub(super) async fn for_rollback(key: &str, link: &Path) -> io::Result<Self> {
+        let key = key.to_owned();
+        let link = link.to_path_buf();
+        run_blocking(move || Self::current(&key, link, false)).await
+    }
+
     pub(super) async fn prepare(key: &str, link: &Path, dry_run: bool) -> io::Result<Option<Self>> {
         let key = key.to_owned();
         let link = link.to_path_buf();
         run_blocking(move || {
-            let root = check_parent(&link)?;
-            let original = fs::read_link(&link)?;
-            if let Some(dir) = private_dir(&link, &original)? {
-                let slot = fs::read_link(dir.join("original"))?;
-                checked_slot(root, &link, &key, &slot, &dir.join("source"))?;
-                return Ok(None);
+            let mut stage = Self::current(&key, link, true)?;
+            let slot = &stage.source;
+            if !is_slot(slot) {
+                return Ok((!dry_run).then_some(stage));
             }
-            let slot = link.canonicalize()?;
-            checked_slot(root, &link, &key, &slot, &slot)?;
             // The copy helper skips links and special files. Refuse a
             // crate it could not reproduce, including linked subtrees.
-            for entry in walkdir::WalkDir::new(&slot) {
+            for entry in walkdir::WalkDir::new(slot) {
                 let kind = entry.map_err(Error::other)?.file_type();
                 if !kind.is_dir() && !kind.is_file() {
                     return Err(bad_entry());
@@ -175,24 +222,24 @@ impl Stage {
             if dry_run {
                 return Ok(None);
             }
-            let crates = link.parent().and_then(Path::parent).ok_or_else(bad_entry)?;
+            let crates = stage
+                .link
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(bad_entry)?;
             let directory = tempfile::Builder::new()
-                .prefix(&copy_prefix(&slot)?)
+                .prefix(&copy_prefix(slot)?)
                 .tempdir_in(crates)?;
             let source = directory.path().join("source");
-            super::copy_tree::copy_tree_blocking(&slot, &source, None)?;
-            Ok(Some(Self {
-                directory,
-                source,
-                link,
-                original,
-            }))
+            super::copy_tree::copy_tree_blocking(slot, &source, None)?;
+            stage.directory = Some(directory);
+            stage.source = source;
+            Ok(Some(stage))
         })
         .await
     }
 
-    fn identical_copy(&self) -> Option<PathBuf> {
-        let dir = self.directory.path();
+    fn identical_copy(&self, dir: &Path) -> Option<PathBuf> {
         let prefix = copy_prefix(&self.original).ok()?;
         let parent = dir.parent()?;
         fs::read_dir(parent).ok()?.flatten().find_map(|entry| {
@@ -208,12 +255,24 @@ impl Stage {
         })
     }
 
-    pub(super) async fn publish(self) -> io::Result<()> {
+    pub(super) async fn publish(mut self) -> io::Result<()> {
         run_blocking(move || {
-            let dir = self.directory.path();
+            let check_live = || {
+                check_parent(&self.link)?;
+                if fs::read_link(&self.link)? != self.original {
+                    return Err(Error::other(
+                        "pnpm replaced the Cargo source during patching",
+                    ));
+                }
+                Ok(())
+            };
+            let Some(directory) = self.directory.take() else {
+                return check_live();
+            };
+            let dir = directory.path();
             // Reinstalling relinks crates to the store. Reuse an identical
             // inactive copy on reapply, leaving any edited ones alone.
-            let reusable = self.identical_copy();
+            let reusable = self.identical_copy(dir);
             let target = Path::new("..")
                 .join(
                     reusable
@@ -227,15 +286,10 @@ impl Stage {
             // so its target stays correct even when it was relative.
             symlink_dir(&self.original, dir.join("original"))?;
             symlink_dir(&target, dir.join("next"))?;
-            check_parent(&self.link)?;
-            if fs::read_link(&self.link)? != self.original {
-                return Err(Error::other(
-                    "pnpm replaced the Cargo source during patching",
-                ));
-            }
+            check_live()?;
             replace_link(&dir.join("next"), &self.link, &self.original)?;
             if reusable.is_none() {
-                let _ = self.directory.keep();
+                let _ = directory.keep();
             }
             Ok(())
         })
@@ -319,7 +373,7 @@ pub(crate) async fn relink_if_pristine(key: &str, link: &Path) {
         };
         let original = dir.join("original");
         let slot = original.canonicalize()?;
-        checked_slot(root, &link, &key, &slot, &slot)?;
+        checked_slot(Some(root), &link, &key, &slot, &slot)?;
         let source = dir.join("source");
         if !fs::symlink_metadata(&original)?.file_type().is_symlink()
             || fs::read_dir(&dir)?.count() != 2

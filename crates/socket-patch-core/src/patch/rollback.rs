@@ -80,6 +80,20 @@ pub struct RollbackResult {
     pub sidecar: Option<crate::patch::sidecars::SidecarRecord>,
 }
 
+impl RollbackResult {
+    fn new(package_key: &str, pkg_path: &Path) -> Self {
+        Self {
+            package_key: package_key.to_string(),
+            package_path: pkg_path.display().to_string(),
+            success: false,
+            files_verified: Vec::new(),
+            files_rolled_back: Vec::new(),
+            error: None,
+            sidecar: None,
+        }
+    }
+}
+
 /// Verify a single file can be rolled back.
 ///
 /// A file is ready for rollback if:
@@ -397,12 +411,35 @@ pub async fn rollback_package_patch(
     // One copy's engine runs behind a pointer, as apply's does (see
     // `apply::boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        let result = crate::patch::apply::boxed(|| {
-            rollback_package_patch_at(scope, package_key, &path, files, blobs_path, dry_run)
+        let stage = if super::pnpm_cargo::is_entry(package_key, &path) {
+            match super::pnpm_cargo::Stage::for_rollback(package_key, &path).await {
+                Ok(stage) => Some(stage),
+                Err(e) => {
+                    let mut refused = RollbackResult::new(package_key, &path);
+                    refused.error = Some(format!("Cannot verify pnpm's Cargo source: {e}"));
+                    return refused;
+                }
+            }
+        } else {
+            None
+        };
+        let target = stage.as_ref().map_or(&path, |s| &s.source);
+        let mut result = crate::patch::apply::boxed(|| {
+            rollback_package_patch_at(scope, package_key, target, files, blobs_path, dry_run)
         })
         .await;
-        if result.success && !dry_run && super::pnpm_cargo::is_entry(package_key, &path) {
-            super::pnpm_cargo::relink_if_pristine(package_key, &path).await;
+        if let Some(stage) = stage {
+            result.package_path = path.display().to_string();
+            if result.success && !dry_run {
+                if let Err(e) = stage.publish().await {
+                    result.files_rolled_back.clear();
+                    result.sidecar = None;
+                    result.success = false;
+                    result.error = Some(format!("Cannot verify pnpm's Cargo source: {e}"));
+                } else {
+                    super::pnpm_cargo::relink_if_pristine(package_key, &path).await;
+                }
+            }
         }
         result
     })
@@ -446,13 +483,8 @@ pub async fn rollback_store_copies_holding_patch(
         })
         .await;
         let result = folded.get_or_insert_with(|| RollbackResult {
-            package_key: package_key.to_string(),
-            package_path: pkg_path.display().to_string(),
             success: true,
-            files_verified: Vec::new(),
-            files_rolled_back: Vec::new(),
-            error: None,
-            sidecar: None,
+            ..RollbackResult::new(package_key, pkg_path)
         });
         crate::patch::store_copies::fold(result, &copy, copy_result);
     }
@@ -634,15 +666,7 @@ async fn rollback_package_patch_at(
     blobs_path: &Path,
     dry_run: bool,
 ) -> RollbackResult {
-    let mut result = RollbackResult {
-        package_key: package_key.to_string(),
-        package_path: pkg_path.display().to_string(),
-        success: false,
-        files_verified: Vec::new(),
-        files_rolled_back: Vec::new(),
-        error: None,
-        sidecar: None,
-    };
+    let mut result = RollbackResult::new(package_key, pkg_path);
 
     // First, verify all files
     for (file_name, file_info) in files_in_order(files) {
