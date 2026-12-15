@@ -1169,12 +1169,7 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 
 /// The precompiled platform builds Bundler loads of each gem of `purls`
 /// from the gem homes `homes` (the ones Bundler installs the project's
-/// gems into): `<home>/gems/<name>-<version>-<platform>`. With them, the
-/// platform builds archived in Bundler's cache dir `app_cache`
-/// (`<name>-<version>-<platform>.gem`; #2879): `bundle cache` archives the
-/// build Bundler installed, and every later install, a fresh checkout's
-/// included, takes that archive in preference to fetching, so the build is
-/// the project's whether or not this machine has it installed. Element `i`
+/// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
 /// answers `purls[i]`, in name order.
 ///
 /// These are the project's builds of a gem its lock names as the
@@ -1205,7 +1200,6 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 pub(crate) async fn held_platform_builds(
     cwd: &Path,
     homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
-    app_cache: &Path,
     purls: &[String],
 ) -> Vec<Vec<GemBuild>> {
     use socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform;
@@ -1251,20 +1245,56 @@ pub(crate) async fn held_platform_builds(
             );
         }
     }
-    let archived = crawler.find_platform_archives(app_cache, purls).await;
-    for ((held, archived), _) in held
-        .iter_mut()
-        .zip(archived)
-        .zip(&forced)
-        .filter(|(_, forced)| !**forced)
-    {
-        held.extend(archived);
-    }
     for builds in &mut held {
         builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
         builds.dedup();
     }
     held
+}
+
+/// The precompiled platform builds of each gem of `purls` archived in
+/// Bundler's cache dir `app_cache` (`<name>-<version>-<platform>.gem`).
+/// Element `i` answers `purls[i]`, in name order.
+///
+/// For the gems [`held_platform_builds`] is asked about, the ones a lock
+/// names as the ruby-platform gem alone (#2879): `bundle cache` archives
+/// the platform build Bundler installed for such an entry, and every later
+/// install, a fresh checkout's included, takes that archive in preference
+/// to fetching. So the archive is the project's whether or not this
+/// machine has the build installed. It says nothing about an installed
+/// dir: which of those Bundler loads is [`held_platform_builds`]' to say.
+///
+/// Empty, like that one, for a gem Bundler certainly installs as its
+/// ruby-platform gem: it never takes a platform archive for it.
+pub(crate) async fn cached_platform_builds(
+    cwd: &Path,
+    app_cache: &Path,
+    purls: &[String],
+) -> Vec<Vec<GemBuild>> {
+    use socket_patch_core::crawlers::ruby_crawler::gems_forced_to_ruby_platform;
+    use socket_patch_core::crawlers::RubyCrawler;
+    use socket_patch_core::utils::purl::purl_parts;
+
+    if purls.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = purls
+        .iter()
+        .map(|purl| {
+            purl_parts(purl)
+                .map(|(_, name, _)| name)
+                .unwrap_or_default()
+        })
+        .collect();
+    let forced = gems_forced_to_ruby_platform(cwd, &names).await;
+    let archived = RubyCrawler::new()
+        .find_platform_archives(app_cache, purls)
+        .await;
+    archived
+        .into_iter()
+        .zip(forced)
+        .map(|(builds, forced)| if forced { Vec::new() } else { builds })
+        .collect()
 }
 
 /// `copies` (the installed dirs of ONE gem version in ONE gem home)
@@ -1318,7 +1348,10 @@ enum Scope {
 /// are this project's (the ones its lock names): no other installed copy
 /// is looked at. `upstream` is the upstream sha256 of each build
 /// ([`Build`]: a gem's ruby-platform gem, or one of its platform builds),
-/// by leaf; a build without an entry is not judged. A build whose sha256
+/// by leaf; a build without an entry is not judged. A leaf of `upstream`
+/// that `named` does not hold (a platform build that is only archived in
+/// Bundler's cache dir, #2879) has its archive there judged and no
+/// installed copy looked at. A build whose sha256
 /// is `None` (the registry that would give it was refused) cannot be
 /// judged either, and every installed copy of it is listed.
 ///
@@ -1726,7 +1759,9 @@ pub(crate) async fn after_vendored_unwind(
     // loads again is `<name>-<version>-<platform>` (#2174). Reading the
     // lock asks no registry.
     let lock = gem_upstream(&common.cwd, &BTreeMap::new(), true).await;
-    let named = project_builds(common, &lock, unwound).await;
+    let named = project_builds(common, &lock, unwound, Scope::Installed)
+        .await
+        .named;
     let builds = build_leaves(&named, |_| true);
     let copies = installed_builds(common, &builds).await;
     for copy in &copies {
@@ -1833,19 +1868,31 @@ fn named_builds(
     named
 }
 
-/// [`named_builds`], and for a gem the restored lock names as the
-/// ruby-platform gem alone, the precompiled platform builds Bundler loads
-/// of it as well ([`held_platform_builds`]): the copy Bundler installed
-/// for that entry is one of those.
+/// The builds of the restored gems an unwind looks at.
+struct ProjectBuilds {
+    /// [`named_builds`], and for a gem the restored lock names as the
+    /// ruby-platform gem alone, the precompiled platform builds Bundler
+    /// loads of it as well ([`held_platform_builds`]): the copy Bundler
+    /// installed for that entry is one of those. By purl.
+    named: BTreeMap<String, Vec<GemBuild>>,
+    /// For such a gem, the platform builds archived in Bundler's cache dir
+    /// that are not in `named` ([`cached_platform_builds`], #2879), each
+    /// with its purl. Only the archive is theirs to judge: an installed
+    /// dir of one is not a copy Bundler loads.
+    cached: Vec<(String, GemBuild)>,
+}
+
 async fn project_builds(
     common: &GlobalArgs,
     upstream: &socket_patch_core::patch::redirect::upstream::GemUpstream,
     gems: &[String],
-) -> BTreeMap<String, Vec<GemBuild>> {
+    scope: Scope,
+) -> ProjectBuilds {
     use socket_patch_core::crawlers::types::CrawlerOptions;
     use socket_patch_core::crawlers::RubyCrawler;
 
     let mut named = named_builds(upstream, gems);
+    let mut cached = Vec::new();
     let alone: Vec<String> = gems
         .iter()
         .zip(upstream.builds(gems))
@@ -1853,7 +1900,7 @@ async fn project_builds(
         .map(|(purl, _)| purl.clone())
         .collect();
     if alone.is_empty() {
-        return named;
+        return ProjectBuilds { named, cached };
     }
     let options = CrawlerOptions {
         cwd: common.cwd.clone(),
@@ -1861,15 +1908,27 @@ async fn project_builds(
         global_prefix: common.global_prefix.clone(),
     };
     let homes = RubyCrawler::new().bundler_install_homes(&options).await;
-    let app_cache =
-        socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
-    let held = held_platform_builds(&common.cwd, &homes, &app_cache, &alone).await;
+    let held = held_platform_builds(&common.cwd, &homes, &alone).await;
     for (purl, held) in alone.iter().zip(held) {
         if let Some(builds) = named.get_mut(purl) {
             builds.extend(held);
         }
     }
-    named
+    if scope == Scope::All {
+        let app_cache =
+            socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
+        let archived = cached_platform_builds(&common.cwd, &app_cache, &alone).await;
+        for (purl, archived) in alone.iter().zip(archived) {
+            let known = named.get(purl);
+            cached.extend(
+                archived
+                    .into_iter()
+                    .filter(|build| !known.is_some_and(|builds| builds.contains(build)))
+                    .map(|build| (purl.clone(), build)),
+            );
+        }
+    }
+    ProjectBuilds { named, cached }
 }
 
 async fn refresh_restored(
@@ -1912,7 +1971,7 @@ async fn refresh_restored(
     // The restored lock, read once, and one registry client for every
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
-    let named = project_builds(common, &upstream, &gems).await;
+    let ProjectBuilds { named, cached } = project_builds(common, &upstream, &gems, scope).await;
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])
@@ -1989,6 +2048,20 @@ async fn refresh_restored(
                     }
                 }
             }
+        }
+    }
+    // An archived platform build with no copy Bundler loads: its archive
+    // in Bundler's cache dir is judged, against the same upstream sha256.
+    // One nothing proves that for is the restore's own
+    // `upstream_gem_stale_cache` to name.
+    for (purl, build) in &cached {
+        if let Some(UpstreamArchive::Known { sha256, url }) = upstream.archive(purl, build).await {
+            let known = Build {
+                purl: purl.clone(),
+                sha256: Some(sha256),
+            };
+            shas.insert(build.leaf.clone(), known);
+            urls.insert(build.leaf.clone(), url);
         }
     }
     if shas.is_empty() && unverified.is_empty() && judged.is_empty() && pinned.is_empty() {

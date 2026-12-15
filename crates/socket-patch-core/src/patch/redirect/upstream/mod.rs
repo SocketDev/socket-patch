@@ -983,7 +983,9 @@ pub use gem::UpstreamArchive;
 /// Empty when Bundler's cache dir holds no archive for it, or holds the
 /// upstream ones. `offline` skips the
 /// rubygems.org lookup a lock without `CHECKSUMS` needs, so the archive is
-/// then named as unchecked.
+/// then named as unchecked. For a gem the lock names as its ruby-platform
+/// gem alone, also one per platform archive of it that is known not to be
+/// the upstream gem (#2879).
 pub async fn gem_stale_cache_after_unwind(
     root: &Path,
     purl: &str,

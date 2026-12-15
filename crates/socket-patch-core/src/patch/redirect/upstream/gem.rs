@@ -1095,6 +1095,10 @@ async fn cached_platform_tokens(
         .collect()
 }
 
+/// What [`stale_cache_warning`] says of an archive nothing proves either
+/// way.
+const UNCHECKED: &str = "could not be checked";
+
 /// A restored gem whose `<name>-<token>.gem` (`token`: `<version>`, or
 /// `<version>-<platform>` for a platform build) still sits in Bundler's
 /// cache dir (`cache_path`, default `vendor/cache`) and is not proven to
@@ -1151,7 +1155,7 @@ async fn stale_cache_warning(
         ),
         (_, why) => format!(
             "{purl} is back on its upstream registry entry, but Bundler's cache dir holds \
-             {path}, which could not be checked against the upstream sha256{why}; if it \
+             {path}, which {UNCHECKED} against the upstream sha256{why}; if it \
              was cached while the hosted patch was live, bundler keeps installing it: \
              {fix}",
             path = archive.display(),
@@ -1174,7 +1178,10 @@ async fn stale_cache_warning(
 /// archive, and that of each platform build the lock names (a gem vendored
 /// from prebuilt platform gems is back on its platform entries, #2174),
 /// against the lock's `CHECKSUMS` entry, else the rubygems.org compact
-/// index (unless `offline`). A gem locked from another remote with no
+/// index (unless `offline`). So is each platform archive of a gem the lock
+/// names as its ruby-platform gem alone ([`cached_platform_tokens`],
+/// #2879), which is named only when it is known not to be the upstream
+/// gem. A gem locked from another remote with no
 /// `CHECKSUMS` sha can't be judged, and is most likely a private gem cached
 /// on purpose: no warning.
 pub(super) async fn unwound_stale_cache(
@@ -1189,6 +1196,9 @@ pub(super) async fn unwound_stale_cache(
         .await
         .map(|text| to_lf(&text).into_owned());
     let mut tokens = vec![version.clone()];
+    // The platform archives of a gem the lock names as its ruby-platform
+    // gem alone (#2879).
+    let mut cached = Vec::new();
     if let Some(text) = &lock {
         let named = crate::formats::gem::parse(text)
             .locked_builds(&name, &version)
@@ -1199,7 +1209,7 @@ pub(super) async fn unwound_stale_cache(
                 .filter(|id| id.platform.is_some())
                 .map(GemId::token),
         );
-        tokens.extend(cached_platform_tokens(root, purl, &name, &named).await);
+        cached = cached_platform_tokens(root, purl, &name, &named).await;
     }
     // A gem none of whose builds the lock pins a sha256 for or resolves
     // from rubygems.org is not judged. One that is has its ruby-platform
@@ -1219,6 +1229,17 @@ pub(super) async fn unwound_stale_cache(
     for token in tokens {
         warnings
             .extend(stale_cache_warning(root, purl, &name, &token, lock.as_deref(), &client).await);
+    }
+    // An archive of a platform build the lock does not name is named only
+    // when it is known not to be the upstream gem. The gem was vendored,
+    // not necessarily ever hosted, so the archive is most likely what
+    // `bundle cache` took from the registry: one that could not be checked
+    // (`--offline`, a registry error) is not worth a warning on every
+    // unwind.
+    for token in cached {
+        let warning =
+            stale_cache_warning(root, purl, &name, &token, lock.as_deref(), &client).await;
+        warnings.extend(warning.filter(|(_, detail)| !detail.contains(UNCHECKED)));
     }
     warnings
 }
@@ -3600,9 +3621,10 @@ mod tests {
     /// Bundler installs the machine's platform gem for that entry and
     /// `bundle cache` archives it, so its archive is judged too, against
     /// what the ruby entry's registry lists for the build (here offline:
-    /// named as unchecked, and not as a gem of another gem server). Not
-    /// under the gem's own `force_ruby_platform: true`: Bundler then never
-    /// takes a platform archive for it.
+    /// the hosted restore names it as unchecked, and not as a gem of
+    /// another gem server). Not under the gem's own
+    /// `force_ruby_platform: true`: Bundler then never takes a platform
+    /// archive for it.
     #[tokio::test]
     async fn unwind_names_a_cached_platform_archive_of_a_ruby_only_entry() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3629,19 +3651,50 @@ mod tests {
             b"patched gem",
         )
         .unwrap();
-        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].0, STALE_CACHE);
+        let named = [GemId {
+            name: "nokogiri".to_string(),
+            version: "1.18.10".to_string(),
+            platform: None,
+        }];
+        let purl = "pkg:gem/nokogiri@1.18.10";
+        let tokens = cached_platform_tokens(tmp.path(), purl, "nokogiri", &named).await;
+        assert_eq!(tokens, ["1.18.10-x86_64-linux-gnu"]);
+        let lock = std::fs::read_to_string(tmp.path().join("Gemfile.lock")).unwrap();
+        let client = UpstreamClient::new(true);
+        let hit = stale_cache_warning(
+            tmp.path(),
+            purl,
+            "nokogiri",
+            &tokens[0],
+            Some(&lock),
+            &client,
+        )
+        .await;
+        let (code, detail) = hit.expect("the hosted restore names it");
+        assert_eq!(code, STALE_CACHE);
         assert!(
-            hits[0].1.contains(&format!("{},", archive.display()))
-                && hits[0].1.contains("could not be checked")
-                && !hits[0].1.contains("other than the gem registry"),
-            "{hits:?}"
+            detail.contains(&format!("{},", archive.display()))
+                && detail.contains(UNCHECKED)
+                && !detail.contains("other than the gem registry"),
+            "{detail}"
         );
+        // A vendored unwind does not name an archive it could not check:
+        // the gem need never have been hosted.
+        let hits = unwound_stale_cache(tmp.path(), purl, true).await;
+        assert!(hits.is_empty(), "{hits:?}");
+
+        // A lock that names a platform build says which archives count.
+        let mut both = named.to_vec();
+        both.push(GemId {
+            platform: Some("arm64-darwin".to_string()),
+            ..named[0].clone()
+        });
+        let tokens = cached_platform_tokens(tmp.path(), purl, "nokogiri", &both).await;
+        assert!(tokens.is_empty(), "{tokens:?}");
 
         gemfile(", force_ruby_platform: true");
-        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
-        assert!(hits.is_empty(), "{hits:?}");
+        let tokens = cached_platform_tokens(tmp.path(), purl, "nokogiri", &named).await;
+        assert!(tokens.is_empty(), "{tokens:?}");
     }
 
     /// #1594: an upstream archive, or none at all, is healthy.

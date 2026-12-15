@@ -3918,6 +3918,60 @@ async fn a_cached_platform_archive_of_a_ruby_only_lock_entry_is_named_when_left(
     assert_eq!(std::fs::read(&committed).unwrap(), prebuilt);
 }
 
+/// A leftover platform dir nothing loads (#2087: no gemspec, beside the
+/// installed ruby-platform gem) stays out of an unwind when the archive of
+/// that build sits in Bundler's cache dir: the archive is the project's,
+/// the dir is not. `rollback` puts the upstream archive back and neither
+/// reports nor replaces the leftover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cached_platform_archive_does_not_bring_a_leftover_dir_into_an_unwind() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&patched),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let committed = commit_platform_archive(&proj, &upstream);
+    let home = project_home(&proj);
+    let ruby_dir = install_real_gem(&home, PATCHED_LIB);
+    // The leftover holds the patched build, so an unwind that judged it
+    // would replace it.
+    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+    let leftover = install_real_gem_for(&home, PATCHED_LIB, PLATFORM);
+    std::fs::remove_file(home.join("specifications").join(format!("{leaf}.gemspec"))).unwrap();
+    std::fs::remove_file(home.join("cache").join(format!("{leaf}.gem"))).unwrap();
+
+    let uri = server.uri();
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(std::fs::read(&committed).unwrap(), prebuilt, "{env}");
+    assert_eq!(installed_lib(&ruby_dir), PATCHED_LIB);
+
+    let (code, env) = rollback_ruby_only(&proj, &uri, &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(std::fs::read(&committed).unwrap(), upstream);
+    assert_eq!(
+        installed_lib(&leftover),
+        PATCHED_LIB,
+        "the leftover is not replaced: {env}"
+    );
+    let text = env.to_string();
+    assert!(
+        !text.contains(&leftover.display().to_string()),
+        "the leftover is not reported: {env}"
+    );
+}
+
 /// A cached platform archive that is not the project's to judge is left as
 /// it is, with nothing said: under a certain `force_ruby_platform` Bundler
 /// installs the ruby-platform gem and never takes the archive, and where

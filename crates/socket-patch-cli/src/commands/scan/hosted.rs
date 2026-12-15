@@ -528,7 +528,8 @@ struct StaleInstallOutcome {
     gems: Vec<StaleGem>,
     /// The platform builds the gem probe judged that no lock entry names
     /// (the copy Bundler installs for a gem locked as its ruby-platform
-    /// gem alone), by leaf: the sha256 of the patched gem the patch
+    /// gem alone, or the archive of one in Bundler's cache dir), by leaf:
+    /// the sha256 of the patched gem the patch
     /// registry lists for each, `None` where nothing says.
     gem_listed_shas: std::collections::BTreeMap<String, Option<String>>,
 }
@@ -861,9 +862,18 @@ async fn gem_stale_install_warnings(
     let bases: Vec<String> = alone.iter().map(|&index| stripped[index].clone()).collect();
     // Bundler's configured cache dir (`cache_path`, default vendor/cache).
     let app_cache = socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(cwd).await;
-    let held = gem_refresh::held_platform_builds(cwd, &homes, &app_cache, &bases).await;
+    let held = gem_refresh::held_platform_builds(cwd, &homes, &bases).await;
+    // With the ones archived in the cache dir (#2879), installed or not.
+    let archived = gem_refresh::cached_platform_builds(cwd, &app_cache, &bases).await;
     let mut named = named;
-    for ((&index, base), held) in alone.iter().zip(&bases).zip(held) {
+    for ((&index, base), (mut held, archived)) in
+        alone.iter().zip(&bases).zip(held.into_iter().zip(archived))
+    {
+        for build in archived {
+            if !held.contains(&build) {
+                held.push(build);
+            }
+        }
         for build in held {
             if !out.gem_listed_shas.contains_key(&build.leaf) {
                 let listed = views.listed_gem_sha(base, &build.leaf).await;
