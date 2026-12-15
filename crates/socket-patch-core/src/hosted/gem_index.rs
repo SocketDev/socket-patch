@@ -39,6 +39,15 @@ pub async fn fetch_gem_index(client: &ApiClient, url: &str) -> Result<String, St
     decode_gem_index(bytes)
 }
 
+/// The sha256 (lowercase hex) the document `index` lists for the build
+/// `token` of its gem: `<version>` for the ruby-platform gem,
+/// `<version>-<platform>` for a platform gem. `None` when it lists no such
+/// build, or none with a checksum.
+pub fn listed_sha256(index: &str, token: &str) -> Option<String> {
+    crate::patch::redirect::upstream::compact_index_checksum(index, token)
+        .map(|sha| sha.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,5 +60,14 @@ mod tests {
         );
         assert!(decode_gem_index(vec![0xff, 0xfe]).is_err());
         assert!(decode_gem_index(vec![b'a'; MAX_GEM_INDEX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn a_build_is_looked_up_under_its_own_token() {
+        let (ruby, linux) = ("A".repeat(64), "b".repeat(64));
+        let index = format!("---\n1.0.0 |checksum:{ruby}\n1.0.0-x86_64-linux |checksum:{linux}\n");
+        assert_eq!(listed_sha256(&index, "1.0.0"), Some("a".repeat(64)));
+        assert_eq!(listed_sha256(&index, "1.0.0-x86_64-linux"), Some(linux));
+        assert_eq!(listed_sha256(&index, "1.0.0-arm64-darwin"), None);
     }
 }

@@ -264,7 +264,7 @@ fn project_for(
         .collect();
     project.set_ancestor_yarnrcs(ancestor_yarnrcs);
     // uv applies the settings file above a project that has none of its
-    // own (`select_paths` fetches them for a root holding a uv lock).
+    // own. Selection includes them for Python locks and requirements.
     let mut up = String::new();
     let mut ancestor_uv_files = Vec::new();
     for dir in roots::strict_ancestors(root) {

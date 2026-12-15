@@ -168,6 +168,7 @@ pub fn npm_version_and_major() -> Option<(String, u32)> {
     Some((version, major))
 }
 
+/// Major version of the npm executable used by the fixture.
 pub fn npm_major() -> Option<u32> {
     npm_version_and_major().map(|(_, major)| major)
 }
@@ -320,6 +321,7 @@ pub fn npm_ci(dir: &Path, cache: &Path) -> Output {
     npm_ci_with_args(dir, cache, &[])
 }
 
+/// Run the same isolated `npm ci` with additional arguments for this call.
 pub fn npm_ci_with_args(dir: &Path, cache: &Path, extra: &[&str]) -> Output {
     npm_command(dir)
         .args(["ci", "--cache"])

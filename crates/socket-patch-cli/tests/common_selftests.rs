@@ -644,6 +644,14 @@ mod jvm_env_selftests {
         let settings = hermetic::neutral_maven_settings();
         assert!(settings.is_absolute(), "{}", settings.display());
         assert!(settings.is_file(), "{}", settings.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let owner = std::fs::metadata(&settings).unwrap().uid();
+            assert!(settings.ends_with(format!(
+                "socket-patch-cli-maven-settings-uid-{owner}/settings.xml"
+            )));
+        }
         let text = std::fs::read_to_string(&settings).unwrap();
         assert!(
             text.contains("<settings") && !text.contains("<mirror"),

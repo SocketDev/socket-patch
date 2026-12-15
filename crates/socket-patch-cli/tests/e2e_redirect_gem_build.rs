@@ -3262,6 +3262,255 @@ async fn unwind_after_superseding_rescan(command: &str) {
     );
 }
 
+/// #2781: the line a hosted scan adds for a transitive gem is longer than
+/// RuboCop's default `Layout/LineLength` allows, and the two usual ways
+/// past the cop edit it: a `# rubocop:disable` directive after the marker
+/// comment, and the call wrapped over several lines (what `rubocop -a`
+/// writes). Bundler accepts both under frozen mode. `rollback` and `remove`
+/// used to take only the `source:` option off such a line and report the
+/// gem restored, leaving it behind as an exact pin with its `DEPENDENCIES`
+/// entry. They remove the whole line: the pair is the pre-scan pair again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler; \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_unwind_removes_an_added_line_a_linter_fix_edited() {
+    for command in ["rollback", "remove"] {
+        for edit in [
+            AddedLineEdit::DisableDirective,
+            AddedLineEdit::Wrapped,
+            AddedLineEdit::EarlyMarker,
+        ] {
+            unwind_edited_added_line(command, edit).await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AddedLineEdit {
+    /// `… # added by socket-patch (transitive dependency) # rubocop:disable Layout/LineLength`
+    DisableDirective,
+    /// The call requoted and wrapped after an argument, as `rubocop -a`
+    /// leaves it.
+    Wrapped,
+    /// Wrapped by hand, with the marker on the first line.
+    EarlyMarker,
+}
+
+async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
+    let what = format!("{command} {edit:?}");
+    let Some(fx) = redirect_scanned_project(
+        &format!("edited-added-line-{command}-{edit:?}").to_lowercase(),
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const VULN_GEN2: &str = "10000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    const TINY_GEN2: &str = "80000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    let stage = fx.tmp.path().join("generation-stage");
+    let vuln_gem = build_gem(
+        &stage.join(VULN_GEN2),
+        DEP,
+        DEP_VERSION,
+        "vuln_gem.rb",
+        &patched_lib(),
+        &[TRANSITIVE],
+    );
+    let tiny_patched = TINY_LIB.replace("tiny-ok", "tiny-patched");
+    let tiny_gem = build_gem(
+        &stage.join(TINY_GEN2),
+        TRANSITIVE,
+        "1.0.0",
+        "tiny_dep.rb",
+        &tiny_patched,
+        &[],
+    );
+    let api = fx._server.uri();
+    mount_patch_generation(
+        &fx._server,
+        2,
+        &[
+            GenerationGem {
+                name: DEP,
+                uuid: VULN_GEN2,
+                deps: vec![format!("{TRANSITIVE}:>= 0")],
+                lib_file: "vuln_gem.rb",
+                orig: orig_lib(),
+                gem: vuln_gem,
+                patched: patched_lib(),
+            },
+            GenerationGem {
+                name: TRANSITIVE,
+                uuid: TINY_GEN2,
+                deps: vec![],
+                lib_file: "tiny_dep.rb",
+                orig: TINY_LIB.to_string(),
+                patched: tiny_patched,
+                gem: tiny_gem,
+            },
+        ],
+    )
+    .await;
+    let (code, out, err) = run_hosted_scan(&fx.proj, &api);
+    assert_eq!(code, 0, "{what}: scan: {out}\n{err}");
+
+    // The linter fix, on the line the scan added.
+    let gemfile_path = fx.proj.join(fx.gemfile_name);
+    let lock_path = fx.proj.join(fx.lock_name);
+    let scanned = std::fs::read_to_string(&gemfile_path).unwrap();
+    let url = format!("{api}/patch-registry/gem/{TOKEN}/{TINY_GEN2}/");
+    let marker = "# added by socket-patch (transitive dependency)";
+    let added =
+        format!("gem \"{TRANSITIVE}\", \"1.0.0\", source: \"{url}\", require: false {marker}\n");
+    assert!(
+        scanned.ends_with(&format!("\n\n{added}")),
+        "{what}: the transitive gem gets one marked line:\n{scanned}"
+    );
+    let edited_line = match edit {
+        AddedLineEdit::DisableDirective => {
+            format!("{} # rubocop:disable Layout/LineLength\n", added.trim_end())
+        }
+        AddedLineEdit::Wrapped => format!(
+            "gem '{TRANSITIVE}', '1.0.0',\n    source: '{url}',\n    require: false {marker}\n"
+        ),
+        AddedLineEdit::EarlyMarker => {
+            format!("gem '{TRANSITIVE}', '1.0.0', {marker}\n    source: '{url}', require: false\n")
+        }
+    };
+    let edited = scanned.replace(&added, &edited_line);
+    std::fs::write(&gemfile_path, &edited).unwrap();
+
+    // Bundler takes the edited pair as it is committed.
+    let hosted_lock = std::fs::read_to_string(&lock_path).unwrap();
+    let frozen = bundle_env(&fx.proj, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(
+        frozen.status.success(),
+        "{what}: frozen install of the edited pair:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        hosted_lock,
+        "{what}: the frozen install leaves the hosted lock as is"
+    );
+
+    let upstream = format!("{api}/upstream");
+    let cwd = fx.proj.to_str().expect("utf8 tmp path");
+    let request = |purl: &str| {
+        let mut argv = vec![command, purl, "--json", "--cwd", cwd];
+        if command == "remove" {
+            argv.push("--yes");
+        }
+        argv.extend([
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ]);
+        run_socket_env(&fx.proj, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)])
+    };
+
+    // A displaced marker could belong to a direct declaration. A label
+    // with the value on the next line would leave that value behind.
+    // A second statement after the call belongs to the user. In every
+    // case, the manifest and lock must both stay put.
+    let ambiguous = match edit {
+        AddedLineEdit::DisableDirective => added.replace(
+            marker,
+            &format!("# rubocop:disable Layout/LineLength {marker}"),
+        ),
+        AddedLineEdit::Wrapped => format!(
+            "gem '{TRANSITIVE}', '1.0.0',\n    source: '{url}', require: {marker}\n    false\n"
+        ),
+        AddedLineEdit::EarlyMarker => {
+            edited_line.replace("require: false", "require: false; puts 'keep'")
+        }
+    };
+    let ambiguous = scanned.replace(&added, &ambiguous);
+    std::fs::write(&gemfile_path, &ambiguous).unwrap();
+    let tiny = format!("pkg:gem/{TRANSITIVE}@1.0.0");
+    let (code, stdout, stderr) = request(&tiny);
+    let refusal = if command == "remove" {
+        "hosted_revert_failed"
+    } else {
+        "hosted_restore_refused"
+    };
+    assert_eq!(code, 1, "{what}: {stdout}\n{stderr}");
+    assert!(stdout.contains(refusal), "{what}: {stdout}\n{stderr}");
+    assert_eq!(std::fs::read_to_string(&gemfile_path).unwrap(), ambiguous);
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), hosted_lock);
+
+    std::fs::write(&gemfile_path, &edited).unwrap();
+    let unwind = |purl: &str| {
+        let (code, stdout, stderr) = request(purl);
+        assert_eq!(code, 0, "{what}: {purl}: {stdout}\nstderr:\n{stderr}");
+    };
+
+    // The transitive gem alone: its line and its DEPENDENCIES entry go, and
+    // the direct gem's pin stays.
+    unwind(&tiny);
+    let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        !gemfile.contains(TRANSITIVE) && !gemfile.contains(marker),
+        "{what}: the added line must go whole:\n{gemfile}"
+    );
+    assert!(
+        gemfile.contains(VULN_GEN2),
+        "{what}: the direct gem keeps its pin:\n{gemfile}"
+    );
+    let dependencies = lock
+        .split("\nDEPENDENCIES\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .unwrap_or_else(|| panic!("{what}: no DEPENDENCIES section:\n{lock}"));
+    assert!(
+        !dependencies.contains(TRANSITIVE),
+        "{what}: the gem must not stay a direct dependency:\n{lock}"
+    );
+    assert!(
+        !lock.contains(TINY_GEN2),
+        "{what}: the lock still names the transitive gem's patch:\n{lock}"
+    );
+
+    // Then the direct gem: the pre-scan pair, byte for byte.
+    unwind(PURL);
+    let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert_eq!(
+        gemfile.as_bytes(),
+        fx.pristine_gemfile,
+        "{what}: the Gemfile must come back byte for byte:\n{gemfile}"
+    );
+    assert_eq!(
+        lock.as_bytes(),
+        fx.pristine_lock,
+        "{what}: the lock must come back byte for byte:\n{lock}"
+    );
+    let frozen = bundle_env(&fx.proj, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(
+        frozen.status.success(),
+        "{what}: frozen install after the unwind:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        lock,
+        "{what}: the frozen install leaves the restored lock as is"
+    );
+}
+
 /// #2090: one gem vendored, then another hosted. The vendored gem's lock
 /// record names no `GEM` section (its spec came out of the only one), and
 /// the hosted gem's patch-registry section sorts ahead of the upstream one.
@@ -8251,4 +8500,178 @@ async fn gem_vendored_unwind_restores_a_platform_install_without_checksums() {
         ReferencePurls::Qualified,
     )
     .await;
+}
+
+/// The `redirect_gem_other_lock_out_of_date` warnings of a JSON envelope.
+fn other_lock_warnings(env: &serde_json::Value) -> Vec<String> {
+    env["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter(|w| w["code"] == "redirect_gem_other_lock_out_of_date")
+                .map(|w| w["detail"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2715: a dual boot keeps a second lock for the one Gemfile
+/// (`Gemfile.next` is a link to it, the layout `next --init` sets up). The
+/// hosted scan edits `Gemfile` and `Gemfile.lock`, so `Gemfile.next.lock`
+/// is out of date and its frozen install fails; the scan said nothing.
+/// It now names that lock and the command that updates it, the command
+/// works, and a scan of the updated project is quiet. `rollback` then
+/// leaves the updated second lock on the patch registry: it names the
+/// lock too, and the same command brings it back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_date() {
+    let Some(fx) = redirect_scanned_project(
+        "dual-boot-second-lock",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const NEXT: [(&str, &str); 1] = [("BUNDLE_GEMFILE", "Gemfile.next")];
+    const FROZEN_NEXT: [(&str, &str); 2] = [
+        ("BUNDLE_GEMFILE", "Gemfile.next"),
+        ("BUNDLE_FROZEN", "true"),
+    ];
+    let api = fx._server.uri();
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // The scanned pair, and the second lock as Bundler resolved it from
+    // the same Gemfile before the scan.
+    let dir = stage_fresh_checkout(&fx, "dual-boot-second-lock");
+    std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
+    std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
+    let install = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(install.status.success(), "{}", text(&install));
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the scan (test premise):\n{}",
+        text(&broken)
+    );
+
+    // The scan names the lock it did not write, and does not write it.
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("scan: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "scan: {env}\n{stderr}");
+    let warned = other_lock_warnings(&env);
+    assert_eq!(warned.len(), 1, "scan names the second lock once: {env}");
+    assert!(
+        warned[0].starts_with(
+            "Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it)"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert!(
+        warned[0].ends_with(
+            "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert_eq!(
+        std::fs::read(dir.join("Gemfile.next.lock")).unwrap(),
+        fx.pristine_lock,
+        "the scan leaves the second lock to Bundler"
+    );
+
+    // The command it names updates the lock, and the scan is quiet again.
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("re-scan: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "re-scan: {env}\n{stderr}");
+    assert_eq!(
+        other_lock_warnings(&env),
+        [] as [&str; 0],
+        "an updated second lock is not warned about: {env}"
+    );
+
+    // The way back: the second lock still names the patch registry.
+    let upstream = format!("{api}/upstream");
+    let cwd = dir.to_str().expect("utf8 tmp path");
+    let (code, stdout, stderr) = run_socket_env(
+        &dir,
+        &[
+            "rollback",
+            PURL,
+            "--json",
+            "--cwd",
+            cwd,
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ],
+        &[("SOCKET_RUBYGEMS_URL", &upstream)],
+    );
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("rollback: not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "rollback: {env}\n{stderr}");
+    assert_eq!(
+        std::fs::read(dir.join(fx.lock_name)).unwrap(),
+        fx.pristine_lock,
+        "rollback restores the project's own lock"
+    );
+    let warned = other_lock_warnings(&env);
+    assert_eq!(
+        warned.len(),
+        1,
+        "rollback names the second lock once: {env}"
+    );
+    assert!(
+        warned[0].contains("still names the patch source"),
+        "{}",
+        warned[0]
+    );
+    assert!(
+        warned[0].ends_with(
+            "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock"
+        ),
+        "{}",
+        warned[0]
+    );
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the rollback (test premise):\n{}",
+        text(&broken)
+    );
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("Gemfile.next.lock")).unwrap()),
+        String::from_utf8_lossy(&fx.pristine_lock),
+        "the second lock is the pre-scan one again"
+    );
 }

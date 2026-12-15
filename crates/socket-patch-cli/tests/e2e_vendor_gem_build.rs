@@ -3718,7 +3718,12 @@ require "fileutils"
 out = Dir.pwd
 local = Gem::Platform.local
 own = Gem::Platform.new([local.cpu, local.os, nil]).to_s
-platforms = ([own] + %w[x86_64-linux arm64-darwin x64-mingw-ucrt]).uniq.first(3)
+# A universal-darwin Ruby also accepts arm64-darwin.
+foreign = %w[x86_64-linux arm64-darwin x64-mingw-ucrt aarch64-linux x64-mingw32].select do |token|
+  platform = Gem::Platform.new(token)
+  platform.to_s == token && !(platform === local)
+end
+platforms = [own] + foreign.first(2)
 bodies = { "upstream" => File.read("pristine.rb"), "patched" => File.read("patched.rb") }
 
 build = lambda do |dir, name, platform, body, deps|
@@ -5528,4 +5533,128 @@ async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leav
         );
         assert!(!proj.join(".socket/vendor").exists(), "{what}");
     }
+}
+
+/// The `vendor_gem_other_lock_out_of_date` advisories of a JSON envelope.
+fn other_lock_advisories(env: &serde_json::Value) -> Vec<String> {
+    env["events"]
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|e| e["errorCode"] == "vendor_gem_other_lock_out_of_date")
+                .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2715: a dual boot whose `Gemfile.next` loads the `Gemfile` with
+/// `eval_gemfile` keeps a second lock, `Gemfile.next.lock`. Vendoring
+/// rack edits `Gemfile` and `Gemfile.lock`, so the second lock is out of
+/// date and its frozen install fails; the run said nothing. It now names
+/// that lock and the command that updates it, the command works, and
+/// `vendor --revert`, which leaves the updated second lock on the
+/// vendored copy, names it again.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_and_revert_name_a_dual_boot_lock_they_leave_out_of_date() {
+    let Some((_tmp, proj, _bundler, _purl)) = staged_rack_project("second lock") else {
+        return;
+    };
+    let cwd = proj.to_str().unwrap();
+    let bundle_next = |frozen: bool| {
+        let mut cmd = Command::new("bundle");
+        cmd.arg("install").current_dir(&proj);
+        hermetic::scrub_socket_vars(&mut cmd);
+        hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Bundle]);
+        cache_env::isolate(&mut cmd);
+        cmd.env("BUNDLE_APP_CONFIG", proj.join(".bundle"));
+        cmd.env("BUNDLE_GEMFILE", "Gemfile.next");
+        if frozen {
+            cmd.env("BUNDLE_FROZEN", "true");
+        }
+        cmd.output().expect("failed to run bundle")
+    };
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    const REMEDY: &str =
+        "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock";
+
+    std::fs::write(proj.join("Gemfile.next"), "eval_gemfile \"Gemfile\"\n").unwrap();
+    let lock = bundle_next(false);
+    assert!(lock.status.success(), "{}", text(&lock));
+    let original_next_lock = std::fs::read(proj.join("Gemfile.next.lock")).unwrap();
+    let frozen = bundle_next(true);
+    assert!(frozen.status.success(), "{}", text(&frozen));
+
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor failed.\n{stdout}\n{stderr}");
+    let env = parse_json_envelope(&stdout);
+    let warned = other_lock_advisories(&env);
+    assert_eq!(warned.len(), 1, "vendor names the second lock once: {env}");
+    assert!(
+        warned[0].starts_with(
+            "Gemfile.next.lock is also resolved from Gemfile (Gemfile.next loads it with \
+             `eval_gemfile`)"
+        ),
+        "{}",
+        warned[0]
+    );
+    assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+    assert_eq!(
+        std::fs::read(proj.join("Gemfile.next.lock")).unwrap(),
+        original_next_lock,
+        "vendor leaves the second lock to Bundler"
+    );
+    let broken = bundle_next(true);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after vendor (test premise):\n{}",
+        text(&broken)
+    );
+
+    // The command it names updates the lock, and a re-run is quiet.
+    let update = bundle_next(false);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_next(true);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor re-run failed.\n{stdout}\n{stderr}");
+    assert_eq!(
+        other_lock_advisories(&parse_json_envelope(&stdout)),
+        [] as [&str; 0],
+        "an updated second lock is not warned about"
+    );
+
+    // The way back: the second lock still names the vendored copy.
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert", "--json", "--cwd", cwd]);
+    assert_eq!(code, 0, "revert failed.\n{stdout}\n{stderr}");
+    let env = parse_json_envelope(&stdout);
+    let warned = other_lock_advisories(&env);
+    assert_eq!(warned.len(), 1, "revert names the second lock once: {env}");
+    assert!(
+        warned[0].contains("still names the patch source"),
+        "{}",
+        warned[0]
+    );
+    assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+    let broken = bundle_next(true);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the revert (test premise):\n{}",
+        text(&broken)
+    );
+    let update = bundle_next(false);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_next(true);
+    assert!(fixed.status.success(), "{}", text(&fixed));
 }

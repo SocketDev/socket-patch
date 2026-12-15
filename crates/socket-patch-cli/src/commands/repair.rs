@@ -1,7 +1,7 @@
 use clap::Args;
 use socket_patch_core::api::blob_fetcher::{
     fetch_blobs_replacing, format_fetch_failures, format_fetch_successes, get_corrupt_blobs,
-    get_missing_blobs, legacy_blobs_available, legacy_dir_exists, restore_from_legacy_dir,
+    get_missing_blobs, legacy_dir_exists, preview_legacy_restore, restore_from_legacy_dir,
     ArtifactNoun, BLOB, DIFF_ARCHIVE, LEGACY_BLOBS_DIR, PACKAGE_ARCHIVE,
 };
 use socket_patch_core::api::client::{get_api_client_with_overrides, ApiClient};
@@ -801,7 +801,7 @@ async fn repair_inner(
             };
             wanted.sort_unstable();
             if args.common.dry_run {
-                legacy_blobs_available(&wanted, &legacy_dir).await
+                preview_legacy_restore(wanted, &legacy_dir, &blobs_path).await
             } else {
                 restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
             }
