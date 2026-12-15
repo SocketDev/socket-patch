@@ -2750,8 +2750,8 @@ async fn agent_then_vendored_takeover(
 // Agent mode patches the crate in cargo's shared registry cache. A hosted pin
 // of another patch of the release unpacks under its own registry directory,
 // so no install replaces that copy and the manifest record is the only way
-// to restore it. The hosted run rolls the record's patch back there before
-// the record goes, and keeps a record whose copy it could not put back.
+// to restore it. The hosted run keeps the record while a cache copy still
+// holds its patch, and only reads the cache: `rollback` restores the copy.
 
 /// The fixture of the tests below: patch A (`UUID_V`) recorded in agent
 /// mode, and `server` offering patch B (`UUID_H`) of the same release to a
@@ -2838,27 +2838,17 @@ impl SupersededAgentPatch {
         cargo_home: &Path,
         args: &[&str],
     ) -> (i32, serde_json::Value, String) {
-        self.run_env(proj, cargo_home, args, &[])
-    }
-
-    /// [`Self::run`] with `env` on top.
-    fn run_env(
-        &self,
-        proj: &Path,
-        cargo_home: &Path,
-        args: &[&str],
-        env: &[(&str, &str)],
-    ) -> (i32, serde_json::Value, String) {
         let args: Vec<&str> = args
             .iter()
             .copied()
             .chain(self.online.iter().map(String::as_str))
             .collect();
-        let env: Vec<(&str, &str)> = [("SOCKET_CRATES_INDEX", self.index.as_str())]
-            .into_iter()
-            .chain(env.iter().copied())
-            .collect();
-        let (code, stdout, stderr) = run_socket_env(proj, &args, cargo_home, &env);
+        let (code, stdout, stderr) = run_socket_env(
+            proj,
+            &args,
+            cargo_home,
+            &[("SOCKET_CRATES_INDEX", self.index.as_str())],
+        );
         let envelope: serde_json::Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|e| panic!("{args:?}: no json envelope ({e}): {stdout}\n{stderr}"));
         (code, envelope, stdout)
@@ -2896,12 +2886,20 @@ fn warning_details<'a>(envelope: &'a serde_json::Value, code: &str) -> Vec<&'a s
         .collect()
 }
 
-/// `scan` and `get --mode hosted` roll patch A back in the registry cache
-/// copy before they drop its record, and say so; the dry run previews it
-/// and writes nothing. The undo of the pin then leaves the copy original.
+/// `scan` and `get --mode hosted` keep the record of patch A while the
+/// registry cache copy still holds it, say so, and leave that copy as it
+/// is; the dry run says the same and writes nothing. A build then unpacks
+/// the pinned crate beside that copy. The undo the warning names restores
+/// the copy and removes the record, and the next run pins again with
+/// nothing left to keep.
+///
+/// The third round pins a patch that changes the file to the bytes patch
+/// A does: the pinned crate's copy then holds the record's bytes, and is
+/// still not the copy the undo writes.
 #[tokio::test(flavor = "multi_thread")]
-async fn hosted_pin_of_a_newer_patch_restores_the_agent_cache_copy() {
-    for entry in ["scan", "get"] {
+async fn hosted_pin_of_a_newer_patch_keeps_the_record_of_a_patched_cache_copy() {
+    for (entry, same_bytes) in [("scan", false), ("get", false), ("scan", true)] {
+        let tag = format!("{entry}, same_bytes={same_bytes}");
         let tmp = tempfile::tempdir().unwrap();
         let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
             return;
@@ -2914,233 +2912,128 @@ async fn hosted_pin_of_a_newer_patch_restores_the_agent_cache_copy() {
             &version,
             &crate_dir,
             &server,
-            APPLIED,
+            Staged {
+                same_bytes,
+                ..APPLIED
+            },
         )
         .await;
         let pin: Vec<&str> = match entry {
             "scan" => vec!["scan", "--mode", "hosted", "--json", "--yes"],
             _ => vec!["get", &fx.purl, "--mode", "hosted", "--json", "--yes"],
         };
+        let undo = format!("`socket-patch rollback {}`", fx.purl);
 
-        // The preview: the record would go, its patch rolled back first.
-        let before = project_snapshot(&proj);
-        let dry: Vec<&str> = pin.iter().copied().chain(["--dry-run"]).collect();
-        let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &dry);
-        assert_eq!(code, 0, "{entry}: dry run: {stdout}");
-        let dropped = warning_details(&envelope, "hosted_manifest_record_dropped");
-        assert_eq!(dropped.len(), 1, "{entry}: dry run: {stdout}");
-        assert!(
-            dropped[0].contains("would be removed")
-                && dropped[0].contains(&format!(
-                    "A wet run first rolls the recorded patch of {} back",
-                    fx.purl
-                )),
-            "{entry}: the dry run names the rollback: {stdout}"
+        // The run and a preview over the pin it left: the record stays,
+        // the copy is not written.
+        for dry_run in [false, true] {
+            let before = project_snapshot(&proj);
+            let args: Vec<&str> = pin
+                .iter()
+                .copied()
+                .chain(dry_run.then_some("--dry-run"))
+                .collect();
+            let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &args);
+            assert_eq!(code, 0, "{tag}, dry_run={dry_run}: {stdout}");
+            assert_eq!(
+                hosted_pinned(&envelope),
+                1,
+                "{tag}, dry_run={dry_run}: {stdout}"
+            );
+            assert!(
+                fx.recorded(&proj),
+                "{tag}, dry_run={dry_run}: the record stays: {stdout}"
+            );
+            assert_eq!(
+                std::fs::read(&fx.lib).unwrap(),
+                fx.patched_a,
+                "{tag}, dry_run={dry_run}: the cache copy is not written"
+            );
+            let kept = warning_details(&envelope, "cargo_cache_patch_kept");
+            assert_eq!(kept.len(), 1, "{tag}, dry_run={dry_run}: {stdout}");
+            assert!(
+                kept[0].starts_with(&format!("{}: its record ", fx.purl))
+                    && kept[0].contains(if dry_run { "would be left" } else { "was left" })
+                    && kept[0].contains("cargo's registry cache")
+                    && kept[0].contains("still holds the recorded patch")
+                    && kept[0].contains(&undo),
+                "{tag}, dry_run={dry_run}: the warning names the copy and the undo: {stdout}"
+            );
+            assert!(
+                warning_details(&envelope, "hosted_manifest_record_dropped").is_empty(),
+                "{tag}, dry_run={dry_run}: nothing is reported as removed: {stdout}"
+            );
+            if dry_run {
+                assert_eq!(
+                    project_snapshot(&proj),
+                    before,
+                    "{tag}: a dry run writes nothing in the project"
+                );
+            }
+        }
+
+        // The pinned crate installs beside the copy agent mode patched: no
+        // install replaces that copy.
+        assert_build_ok(
+            &format!("{tag}: build on the pin"),
+            &cargo(&proj, &["build", "--locked"], &cargo_home),
         );
-        let would = warning_details(&envelope, "cargo_cache_copy_would_restore");
-        assert!(
-            would.len() == 1 && would[0].starts_with(&fx.purl),
-            "{entry}: the dry run names the copy: {stdout}"
-        );
+        let leaf = format!("{DEP}-{version}");
+        let pinned_lib = std::fs::read_dir(cargo_home.join("registry/src"))
+            .unwrap()
+            .flatten()
+            .map(|index| index.path().join(&leaf).join("src/lib.rs"))
+            .find(|lib| lib.is_file() && *lib != fx.lib)
+            .expect("the pinned crate unpacks under its own registry directory");
         assert_eq!(
-            project_snapshot(&proj),
-            before,
-            "{entry}: a dry run writes nothing in the project"
+            std::fs::read(&pinned_lib).unwrap(),
+            fx.patched_b,
+            "{tag}: the pinned crate's copy"
         );
         assert_eq!(
             std::fs::read(&fx.lib).unwrap(),
             fx.patched_a,
-            "{entry}: a dry run leaves the cache copy as it is"
+            "{tag}: the build leaves the copy agent mode patched as it was"
         );
 
-        // The run: the copy is original before the record is gone.
+        // The undo the warning names: the copy is original, the record
+        // gone, and the pinned crate's copy is not the one written.
+        let (code, _, stdout) = fx.run(
+            &proj,
+            &cargo_home,
+            &["rollback", &fx.purl, "--yes", "--json"],
+        );
+        assert_eq!(code, 0, "{tag}: rollback: {stdout}");
+        assert_eq!(
+            std::fs::read(&fx.lib).unwrap(),
+            fx.orig,
+            "{tag}: the cache copy is original after the undo: {stdout}"
+        );
+        assert_eq!(
+            std::fs::read(&pinned_lib).unwrap(),
+            fx.patched_b,
+            "{tag}: the undo leaves the pinned crate's copy: {stdout}"
+        );
+        assert!(!fx.recorded(&proj), "{tag}: the record is gone: {stdout}");
+
+        // The run again: the pin is back and nothing is kept.
         let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &pin);
-        assert_eq!(code, 0, "{entry}: {stdout}");
-        assert_eq!(hosted_pinned(&envelope), 1, "{entry}: {stdout}");
+        assert_eq!(code, 0, "{tag}: again: {stdout}");
+        assert_eq!(hosted_pinned(&envelope), 1, "{tag}: again: {stdout}");
+        assert!(
+            warning_details(&envelope, "cargo_cache_patch_kept").is_empty(),
+            "{tag}: again: {stdout}"
+        );
         assert_eq!(
             std::fs::read(&fx.lib).unwrap(),
             fx.orig,
-            "{entry}: the cache copy is rolled back: {stdout}"
-        );
-        assert!(!fx.recorded(&proj), "{entry}: the record is gone: {stdout}");
-        let dropped = warning_details(&envelope, "hosted_manifest_record_dropped");
-        assert_eq!(dropped.len(), 1, "{entry}: {stdout}");
-        assert!(
-            dropped[0].contains(&fx.purl) && dropped[0].contains("was rolled back there first"),
-            "{entry}: the warning names the rollback: {stdout}"
-        );
-        let restored = warning_details(&envelope, "cargo_cache_copy_restored");
-        assert!(
-            restored.len() == 1
-                && restored[0].starts_with(&fx.purl)
-                && restored[0].contains("cargo's registry cache"),
-            "{entry}: the copy is named: {stdout}"
-        );
-        assert!(
-            warning_details(&envelope, "hosted_manifest_cleanup_failed").is_empty(),
-            "{entry}: {stdout}"
-        );
-
-        // The undo of the pin has no copy left to strand.
-        let (code, _, stdout) = fx.run(&proj, &cargo_home, &["rollback", "--yes", "--json"]);
-        assert_eq!(code, 0, "{entry}: rollback: {stdout}");
-        assert_eq!(
-            std::fs::read(&fx.lib).unwrap(),
-            fx.orig,
-            "{entry}: the cache copy is original after the undo: {stdout}"
+            "{tag}: again: the cache copy stays original"
         );
     }
-}
-
-/// A copy that cannot be put back (its original is neither in
-/// `.socket/blobs` nor served) keeps its record: the pin lands, the run
-/// exits 0 and says why the record stayed. A build then unpacks the pinned
-/// crate beside the copy agent mode patched and leaves that copy as it is.
-/// With the original back, the next run over the pin already in place
-/// restores that copy alone and drops the record.
-#[tokio::test(flavor = "multi_thread")]
-async fn hosted_pin_keeps_the_record_of_a_cache_copy_it_cannot_restore() {
-    for same_bytes in [false, true] {
-        kept_then_restored(same_bytes).await;
-    }
-}
-
-/// [`hosted_pin_keeps_the_record_of_a_cache_copy_it_cannot_restore`] for
-/// one patch B. With `same_bytes` the pinned crate's copy holds the very
-/// bytes record A names: it is still not the record's to roll back.
-async fn kept_then_restored(same_bytes: bool) {
-    let tmp = tempfile::tempdir().unwrap();
-    let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
-        return;
-    };
-    let server = MockServer::start().await;
-    let fx = SupersededAgentPatch::stage(
-        &tmp,
-        &proj,
-        &cargo_home,
-        &version,
-        &crate_dir,
-        &server,
-        Staged {
-            same_bytes,
-            ..APPLIED
-        },
-    )
-    .await;
-    let before_blob = proj.join(".socket/blobs").join(git_sha256(&fx.orig));
-    std::fs::remove_file(&before_blob).unwrap();
-    let scan = ["scan", "--mode", "hosted", "--json", "--yes"];
-
-    // A dry run downloads nothing, so it cannot tell that the original is
-    // not served: it previews the removal and writes nothing.
-    let before = project_snapshot(&proj);
-    let dry: Vec<&str> = scan.iter().copied().chain(["--dry-run"]).collect();
-    let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &dry);
-    assert_eq!(code, 0, "same_bytes={same_bytes}, dry run: {stdout}");
-    assert_eq!(
-        warning_details(&envelope, "hosted_manifest_record_dropped").len(),
-        1,
-        "same_bytes={same_bytes}, dry run: {stdout}"
-    );
-    assert_eq!(
-        project_snapshot(&proj),
-        before,
-        "same_bytes={same_bytes}: a dry run writes nothing in the project"
-    );
-
-    let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &scan);
-    assert_eq!(code, 0, "same_bytes={same_bytes}: {stdout}");
-    assert_eq!(
-        hosted_pinned(&envelope),
-        1,
-        "same_bytes={same_bytes}: {stdout}"
-    );
-    assert!(
-        fx.recorded(&proj),
-        "same_bytes={same_bytes}: the record stays: {stdout}"
-    );
-    assert_eq!(
-        std::fs::read(&fx.lib).unwrap(),
-        fx.patched_a,
-        "same_bytes={same_bytes}: the copy is untouched"
-    );
-    let kept = warning_details(&envelope, "hosted_manifest_cleanup_failed");
-    assert_eq!(kept.len(), 1, "same_bytes={same_bytes}: {stdout}");
-    assert!(
-        kept[0].starts_with(&format!("{}: its record was left", fx.purl))
-            && kept[0].contains("could not be rolled back there")
-            && kept[0].contains("could not be downloaded"),
-        "same_bytes={same_bytes}: the warning names the record and why: {stdout}"
-    );
-    assert!(
-        warning_details(&envelope, "hosted_manifest_record_dropped").is_empty(),
-        "same_bytes={same_bytes}: nothing is reported as removed: {stdout}"
-    );
-    assert!(
-        !before_blob.exists(),
-        "same_bytes={same_bytes}: no blob is left behind by the failed download"
-    );
-
-    // The pinned crate installs beside the copy agent mode patched: no
-    // install replaces that copy.
-    assert_build_ok(
-        &format!("same_bytes={same_bytes}: build on the pin"),
-        &cargo(&proj, &["build", "--locked"], &cargo_home),
-    );
-    let leaf = format!("{DEP}-{version}");
-    let pinned_lib = std::fs::read_dir(cargo_home.join("registry/src"))
-        .unwrap()
-        .flatten()
-        .map(|index| index.path().join(&leaf).join("src/lib.rs"))
-        .find(|lib| lib.is_file() && *lib != fx.lib)
-        .expect("the pinned crate unpacks under its own registry directory");
-    assert_eq!(
-        std::fs::read(&pinned_lib).unwrap(),
-        fx.patched_b,
-        "same_bytes={same_bytes}: the pinned crate's copy"
-    );
-    assert_eq!(
-        std::fs::read(&fx.lib).unwrap(),
-        fx.patched_a,
-        "same_bytes={same_bytes}: the build leaves the copy agent mode patched as it was"
-    );
-
-    // The original is back: the retry finds the pin in place and finishes.
-    std::fs::write(&before_blob, &fx.orig).unwrap();
-    let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &scan);
-    assert_eq!(code, 0, "same_bytes={same_bytes}, retry: {stdout}");
-    assert_eq!(
-        std::fs::read(&fx.lib).unwrap(),
-        fx.orig,
-        "same_bytes={same_bytes}, retry: the cache copy is rolled back: {stdout}"
-    );
-    assert_eq!(
-        std::fs::read(&pinned_lib).unwrap(),
-        fx.patched_b,
-        "same_bytes={same_bytes}, retry: the pinned crate's copy is not the record's to roll back: {stdout}"
-    );
-    assert!(
-        !fx.recorded(&proj),
-        "same_bytes={same_bytes}, retry: the record is gone: {stdout}"
-    );
-    assert_eq!(
-        warning_details(&envelope, "hosted_manifest_record_dropped").len(),
-        1,
-        "same_bytes={same_bytes}, retry: {stdout}"
-    );
-    assert_eq!(
-        warning_details(&envelope, "cargo_cache_copy_restored").len(),
-        1,
-        "same_bytes={same_bytes}, retry: {stdout}"
-    );
-    assert!(
-        warning_details(&envelope, "hosted_manifest_cleanup_failed").is_empty(),
-        "same_bytes={same_bytes}, retry: {stdout}"
-    );
 }
 
 /// Control: a record whose patch is on no copy (it was never applied here)
-/// goes as before, and nothing is rolled back or said to be.
+/// goes as before, with no other warning.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_pin_drops_the_record_of_an_unpatched_cache_copy() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3172,10 +3065,6 @@ async fn hosted_pin_drops_the_record_of_an_unpatched_cache_copy() {
     assert_eq!(std::fs::read(&fx.lib).unwrap(), fx.orig, "untouched");
     let dropped = warning_details(&envelope, "hosted_manifest_record_dropped");
     assert_eq!(dropped.len(), 1, "{stdout}");
-    assert!(
-        !dropped[0].contains("rolled back"),
-        "nothing was rolled back: {stdout}"
-    );
     assert_eq!(
         envelope["warnings"].as_array().map(Vec::len),
         Some(1),
@@ -3183,22 +3072,21 @@ async fn hosted_pin_drops_the_record_of_an_unpatched_cache_copy() {
     );
 }
 
-/// The pinned crate's own copy is never the record's to roll back, even
-/// when it is the only copy of the release in the cache and holds the very
+/// The pinned crate's own copy is not taken for the record's, even when
+/// it is the only copy of the release in the cache and holds the very
 /// bytes the record names: a checkout built on a pin whose patch was
 /// republished under a new id (or pinned before under the record's own),
 /// with a manifest that still records the old one.
 ///
 /// - The project resolves crates.io from crates.io: agent mode patched a
-///   crates.io copy, there is none, so nothing is the record's to restore
+///   crates.io copy, there is none, so no copy holds the record's patch
 ///   and the record goes.
-/// - The project resolves crates.io from another registry (in its cargo
-///   config, or through `CARGO_SOURCE_CRATES_IO_REPLACE_WITH`): a copy
-///   there may be one agent mode patched, and nothing tells it from the
-///   pinned crate's. The copy is left as it is, the record stays, and the
-///   warning says where the bytes are.
+/// - The project's cargo config resolves crates.io from another registry:
+///   a copy there may be one agent mode patched, and nothing tells it from
+///   the pinned crate's. The record stays, and the warning says where the
+///   bytes are.
 #[tokio::test(flavor = "multi_thread")]
-async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
+async fn hosted_pin_does_not_take_the_pinned_crates_copy_for_the_records() {
     let tmp = tempfile::tempdir().unwrap();
     let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
         return;
@@ -3246,44 +3134,39 @@ async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     std::fs::write(&manifest, recorded).unwrap();
     let config = proj.join(".cargo/config.toml");
     let pinned_config = std::fs::read_to_string(&config).unwrap();
-    for mirror in ["config", "env", "none"] {
-        let mirrored = mirror != "none";
+    for mirrored in [true, false] {
         let source = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
                       registry = \"sparse+http://127.0.0.1:9/mirror/\"\n";
-        let text = if mirror == "config" {
+        let text = if mirrored {
             format!("{pinned_config}{source}")
         } else {
             pinned_config.clone()
         };
         std::fs::write(&config, text).unwrap();
-        let env: &[(&str, &str)] = if mirror == "env" {
-            &[("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "mirror")]
-        } else {
-            &[]
-        };
         for dry_run in [true, false] {
-            let tag = format!("mirror={mirror}, dry_run={dry_run}");
+            let tag = format!("mirrored={mirrored}, dry_run={dry_run}");
             let args: Vec<&str> = scan
                 .iter()
                 .copied()
                 .chain(dry_run.then_some("--dry-run"))
                 .collect();
-            let (code, envelope, stdout) = fx.run_env(&proj, &cargo_home, &args, env);
+            let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &args);
             assert_eq!(code, 0, "{tag}: {stdout}");
             assert_eq!(
                 std::fs::read(&pinned_lib).unwrap(),
                 fx.patched_b,
                 "{tag}: the pinned crate's copy keeps its patch: {stdout}"
             );
-            let kept = warning_details(&envelope, "hosted_manifest_cleanup_failed");
+            let kept = warning_details(&envelope, "cargo_cache_patch_kept");
             let dropped = warning_details(&envelope, "hosted_manifest_record_dropped");
             if mirrored {
                 assert!(fx.recorded(&proj), "{tag}: the record stays: {stdout}");
                 assert!(
                     kept.len() == 1
                         && kept[0].starts_with(&format!("{}: its record ", fx.purl))
-                        && kept[0].contains("cannot identify the registry"),
-                    "{tag}: the warning says why: {stdout}"
+                        && kept[0].contains("cannot identify the registry")
+                        && !kept[0].contains("socket-patch rollback"),
+                    "{tag}: the warning says why, and promises no undo: {stdout}"
                 );
                 assert!(dropped.is_empty(), "{tag}: {stdout}");
             } else {
@@ -3293,15 +3176,7 @@ async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
                     "{tag}: the record goes on the run: {stdout}"
                 );
                 assert!(kept.is_empty(), "{tag}: {stdout}");
-                assert!(
-                    dropped.len() == 1 && !dropped[0].contains("roll"),
-                    "{tag}: nothing is rolled back or said to be: {stdout}"
-                );
-                assert!(
-                    warning_details(&envelope, "cargo_cache_copy_restored").is_empty()
-                        && warning_details(&envelope, "cargo_cache_copy_would_restore").is_empty(),
-                    "{tag}: {stdout}"
-                );
+                assert_eq!(dropped.len(), 1, "{tag}: {stdout}");
             }
         }
     }

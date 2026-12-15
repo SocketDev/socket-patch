@@ -47,9 +47,8 @@ pub(crate) enum OtherRegistries {
     /// patched.
     Judged,
     /// Only where the project's cargo config replaces crates.io with
-    /// another registry, or may (the environment names a replacement, a
-    /// config above the checkout, a global run): agent mode patched a
-    /// copy there. Elsewhere it patched a
+    /// another registry, or may (a config above the checkout, a global
+    /// run): agent mode patched a copy there. Elsewhere it patched a
     /// crates.io copy, and a copy in another registry's directory is not
     /// the record's. For a caller that keeps a hosted pin of the crate,
     /// whose own copy sits in such a directory and can hold the very bytes
@@ -62,8 +61,6 @@ impl OtherRegistries {
     async fn judged(self, common: &GlobalArgs) -> bool {
         self == Self::Judged
             || common.global
-            // Cargo reads this over every config file's `replace-with`.
-            || std::env::var_os("CARGO_SOURCE_CRATES_IO_REPLACE_WITH").is_some()
             || socket_patch_core::vendor::cargo_config::config_above_repo(&common.cwd).is_some()
             || socket_patch_core::crawlers::CargoCrawler::new()
                 .crates_io_is_mirrored(&common.cwd)

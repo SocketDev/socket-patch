@@ -586,8 +586,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Removing a record changes nothing else, also in a manifest whose
-    /// other records a rewrite through the schema would normalize.
     /// A record the schema rejects is reported by name and does not stop
     /// the records beside it from being read, where [`read_manifest`]
     /// fails the whole file.
@@ -634,6 +632,8 @@ mod tests {
         );
     }
 
+    /// Removing a record changes nothing else, also in a manifest whose
+    /// other records a rewrite through the schema would normalize.
     #[tokio::test]
     async fn remove_manifest_records_is_a_removal_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
