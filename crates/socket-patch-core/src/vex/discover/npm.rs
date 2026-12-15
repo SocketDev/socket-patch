@@ -1068,7 +1068,8 @@ async fn extract_pnpm_lock(
     // project document's refs (the project document's copies do withhold
     // its refs, [`TreePart::withheld_by`]).
     for document in lock.documents() {
-        let tree = PnpmTree::of(file, document);
+        let mut tree = PnpmTree::of(file, document);
+        tree.tar_integrity = document == PnpmDocument::Project && lock.tar_integrity();
         extract_pnpm_document(ctx, &tree, &lock, document, disabled, out).await;
     }
     match off {
@@ -1120,7 +1121,7 @@ async fn confirm_pnpm_routes(
     out: &mut Discovery,
 ) {
     use crate::formats::pnpm::named_registries::{
-        declared, routes, routes_unreadable, Address, Owned,
+        declared, named as named_registries, prefixes, routes, routes_unreadable, Address, Owned,
     };
     if crate::vendor::pnpm_lock::rush::is_lock_rel(file) {
         return;
@@ -1147,10 +1148,6 @@ async fn confirm_pnpm_routes(
         return;
     }
     let workspace = workspace.as_deref().map(strip_bom);
-    if workspace.is_some_and(routes_unreadable) {
-        return;
-    }
-    let owned = Owned::of(workspace, &|origin| ctx.on_patch_server(origin));
     // The routes the lock records: its `overrides:` entries onto a
     // registry named as hosted mode names one. The name is all a lock
     // says, and whose registry the workspace file makes of that name
@@ -1164,10 +1161,40 @@ async fn confirm_pnpm_routes(
     if recorded.is_empty() {
         return;
     }
+    let manifest = ctx
+        .read_advisory_text_if_present(PNPM_MANIFEST)
+        .await
+        .ok()
+        .flatten();
+    let modules = ctx
+        .read_advisory_text_if_present("node_modules/.modules.yaml")
+        .await
+        .ok()
+        .flatten();
+    let settings =
+        crate::formats::pnpm::registry_route_settings(manifest.as_deref(), modules.as_deref());
+    let requires_prefix =
+        crate::formats::pnpm::lock_version_major(lock.text()) == Some(13) || !settings.named;
+    if workspace.is_some_and(|text| routes_unreadable(text, requires_prefix)) {
+        return;
+    }
+    let owned = Owned::of(workspace, &|origin| ctx.on_patch_server(origin));
     let kept = workspace
         .map(|text| routes(text, &owned))
         .unwrap_or_default();
-    let registries = workspace.map(declared).unwrap_or_default();
+    let registries = workspace
+        .map(|text| match (requires_prefix, settings.prefixes) {
+            (true, true) => prefixes(text),
+            (true, false) => Vec::new(),
+            (false, false) => named_registries(text),
+            (false, true) => declared(text),
+        })
+        .unwrap_or_default();
+    let setting = if requires_prefix {
+        "registries"
+    } else {
+        "namedRegistries"
+    };
     // `(purl, why the file does not route it)` of each release the lock
     // keys through a recorded route the file does not declare.
     let mut unrouted: BTreeMap<String, String> = BTreeMap::new();
@@ -1182,15 +1209,16 @@ async fn confirm_pnpm_routes(
         let Some(purl) = npm_purl(&route.name, &route.version) else {
             continue;
         };
-        if kept
-            .iter()
-            .any(|(declared, address)| *declared == route && Address::serves(address, tarball))
-        {
-            continue;
-        }
         let registry = registries
             .iter()
             .any(|(alias, address)| *alias == route.alias && Address::serves(address, tarball));
+        if registry
+            && kept
+                .iter()
+                .any(|(declared, address)| *declared == route && Address::serves(address, tarball))
+        {
+            continue;
+        }
         let missing = match (workspace, registry) {
             (None, _) => format!("there is no {PNPM_WORKSPACE}"),
             (Some(_), true) => format!(
@@ -1198,8 +1226,11 @@ async fn confirm_pnpm_routes(
                 route.key(),
                 route.value()
             ),
+            (Some(_), false) if requires_prefix && !settings.prefixes => {
+                "the pinned pnpm versions cannot all read a registry prefix".to_owned()
+            }
             (Some(_), false) => format!(
-                "{PNPM_WORKSPACE} `namedRegistries` does not declare `{}` at the address the \
+                "{PNPM_WORKSPACE} `{setting}` does not declare `{}` at the address the \
                  lock's tarball is served from",
                 route.alias
             ),
@@ -1299,13 +1330,15 @@ async fn confirm_pnpm_overrides(
     // lockfileVersion 9 project whose package.json has none while the
     // workspace file carries an override the lock records, whatever pnpm
     // reads (the backend's own predicate).
-    let vendor_skips_manifest = crate::formats::pnpm::lock_version_major(lock.text())
-        .is_some_and(|v| v >= 9)
-        && crate::vendor::pnpm_lock::workspace_overrides_govern(
-            maps.manifest_doc.as_ref().unwrap_or(&Value::Null),
-            maps.workspace_text.as_deref(),
-            &crate::formats::pnpm::lines::split_lines(&lock.text().replace("\r\n", "\n")),
-        );
+    let lock_version = crate::formats::pnpm::lock_version_major(lock.text());
+    let vendor_skips_manifest = lock_version == Some(13)
+        || lock.tar_integrity()
+        || lock_version == Some(9)
+            && crate::vendor::pnpm_lock::workspace_overrides_govern(
+                maps.manifest_doc.as_ref().unwrap_or(&Value::Null),
+                maps.workspace_text.as_deref(),
+                &crate::formats::pnpm::lines::split_lines(&lock.text().replace("\r\n", "\n")),
+            );
     for r in dropped {
         let missing = undeclared(&r);
         let keys: Vec<String> = missing.iter().map(|(key, _)| format!("`{key}`")).collect();
@@ -1418,6 +1451,14 @@ impl PnpmOverrideReader {
         }
         let implied = crate::patch::redirect::upstream::npm::pnpm_settings_major(lock.text(), None);
         let (source, who) = match implied {
+            Some(13) => (
+                OverrideSource::Workspace,
+                "the pnpm 12 or newer that wrote the v13 lockfile",
+            ),
+            Some(12) => (
+                OverrideSource::Workspace,
+                "the pnpm 12 or newer that wrote the tar-integrity lockfile",
+            ),
             Some(major) if major >= 11 => (
                 OverrideSource::Workspace,
                 "the pnpm 11 or newer that wrote the lock's env document",
@@ -1675,6 +1716,7 @@ impl PnpmLockOff {
 /// [`TreePart`] its records carry, and the `label` its diagnostics name it
 /// by (`<file> (env lockfile)` for the env document).
 struct PnpmTree<'a> {
+    tar_integrity: bool,
     file: &'a str,
     part: TreePart,
     label: String,
@@ -1684,6 +1726,7 @@ impl<'a> PnpmTree<'a> {
     fn of(file: &'a str, document: PnpmDocument) -> Self {
         let part = TreePart::from(document);
         PnpmTree {
+            tar_integrity: false,
             file,
             part,
             label: part.label(file),
@@ -2183,9 +2226,13 @@ fn pnpm_entry_ref(
         record_pnpm_other_copy(tree, package, out);
         return;
     };
-    let integrity = integrity
-        .filter(|sri| is_sri_pin(sri))
-        .map(|sri| LockIntegrity::Sri(sri.to_string()));
+    let integrity = integrity.filter(|sri| is_sri_pin(sri)).map(|sri| {
+        if tree.tar_integrity {
+            LockIntegrity::TarSri(sri.to_string())
+        } else {
+            LockIntegrity::Sri(sri.to_string())
+        }
+    });
     let located = ctx.locate(tarball, LocateOpts::LITERAL_CHECKED);
     if located.vendored.is_some() && reflowed == Reflowed::More {
         // Not the map a vendored backend writes: pnpm picks what it
@@ -4919,7 +4966,7 @@ mod tests {
     }
 
     /// Real locks captured from EVERY pinned pnpm major (1.43.1 shrinkwrap
-    /// through 12.x lockfileVersion 9 — block and flow resolutions, `/n/v`,
+    /// through 13.x JSON — block and flow resolutions, `/n/v`,
     /// `/n@v` and `n@v` keys), rewritten by the real hosted rewriter, LF and
     /// CRLF: each yields exactly the patch uuid (not the uuid-shaped grant
     /// token before it) with the rewriter's sha512 pin.
@@ -4956,7 +5003,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 12, "every pinned pnpm major needs a captured lock");
+        assert_eq!(cases, 13, "every pinned pnpm major needs a captured lock");
     }
 
     /// Scoped names, quoted keys and both peer-suffix grammars (v5 `_peer`,
@@ -6156,6 +6203,25 @@ mod tests {
         let bare = |pins: &str| format!(r#"{{"name":"app",{pins}"private":true}}"#);
         let workspace = format!("packages:\n  - '.'\noverrides:\n  left-pad@1.3.0: file:{rel}\n");
         let detail = |out: &Discovery| out.diagnostics[0].detail.clone();
+
+        // A tar target proves the workspace override governs even if
+        // the project still carries a package.json table for older pnpm.
+        let tar = Project::new();
+        tar.write(
+            "pnpm-lock.yaml",
+            pnpm_vendored_lock("").replace(
+                "overrides:\n",
+                "settings:\n  integrityTarget: tar\n\noverrides:\n",
+            ),
+        );
+        tar.write("package.json", manifest(""));
+        assert_refs(&run(&tar).await, &[]);
+        tar.write(
+            "package.json",
+            bare(r#""pnpm":{"overrides":{"other":"1.0.0"}},"#),
+        );
+        tar.write("pnpm-workspace.yaml", &workspace);
+        assert_refs(&run(&tar).await, &wired);
 
         // The install record is machine-local: whichever pnpm installed
         // this checkout last decides nothing.
@@ -7726,6 +7792,82 @@ packages:
             "attested with the override gone from pnpm-workspace.yaml: {:#?}",
             out.refs
         );
+    }
+
+    #[tokio::test]
+    async fn pnpm_v13_vex_requires_the_registry_prefix_the_project_installs() {
+        let url = hosted_url("npm", "leaf", "1.0.0", UUID_A, "leaf-1.0.0.tgz");
+        let registry = url.strip_suffix("leaf-1.0.0.tgz").unwrap();
+        let lock = serde_json::json!({
+            "lockfileVersion": "13.0",
+            "settings": {"overrides":{"leaf@1.0.0":"socket-7c8d9e0f:1.0.0"}},
+            "projects":{".":{"dependencies":{"leaf":"socket-7c8d9e0f:1.0.0"}}},
+            "packages":{"leaf@socket-7c8d9e0f:1.0.0":{
+                "resolution":{"tarball":url},"integrity":SRI
+            }}
+        });
+        let v9 = format!("lockfileVersion: '9.0'\n\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n\nimporters:\n  .: {{}}\n\npackages:\n  leaf@socket-7c8d9e0f:1.0.0:\n    resolution: {{integrity: {SRI}, tarball: {url}}}\n\nsnapshots:\n  leaf@socket-7c8d9e0f:1.0.0: {{}}\n");
+        for (pin, works) in [
+            ("^11.21.0", false),
+            ("^11.23.0", true),
+            (">=12", true),
+            ("^11.21.0 || ^13.0.0", false),
+        ] {
+            let project = Project::new();
+            project.write(
+                "package.json",
+                &serde_json::json!({"engines":{"pnpm":pin}}).to_string(),
+            );
+            project.write("pnpm-lock.yaml", &v9);
+            project.write(
+                "pnpm-workspace.yaml",
+                &format!("registries:\n  '{registry}': {{prefix: socket-7c8d9e0f}}\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n"),
+            );
+            let out = run(&project).await;
+            assert_eq!(out.refs[0].lockfile_basis_ok(), works, "{pin}: {out:?}");
+        }
+        for lock in [lock.to_string(), v9] {
+            for (setting, wired) in [
+                (
+                    format!("registries:\n  '{registry}': {{prefix: socket-7c8d9e0f}}"),
+                    true,
+                ),
+                (
+                    format!("registries:\n  '{registry}':\n    prefix: socket-7c8d9e0f"),
+                    true,
+                ),
+                (
+                    format!("registries:\n  '{registry}': {{prefix: company}}"),
+                    false,
+                ),
+                (
+                    format!("namedRegistries:\n  socket-7c8d9e0f: {registry}"),
+                    false,
+                ),
+                (
+                    format!("namedRegistries: {{socket-7c8d9e0f: '{registry}'}}"),
+                    false,
+                ),
+            ] {
+                let project = Project::new();
+                project.write("package.json", r#"{"name":"app","packageManager":"pnpm@13.0.0-alpha.0","dependencies":{"leaf":"1.0.0"}}"#);
+                project.write("pnpm-lock.yaml", &lock);
+                project.write(
+                    "pnpm-workspace.yaml",
+                    &format!("{setting}\noverrides:\n  'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'\n"),
+                );
+                let out = run(&project).await;
+                assert_eq!(out.refs.len(), 1, "{out:?}");
+                assert_eq!(out.refs[0].lockfile_basis_ok(), wired, "{setting}: {out:?}");
+                assert_eq!(
+                    out.diagnostics
+                        .iter()
+                        .any(|d| d.detail.contains(super::PNPM_ROUTE_UNDECLARED)),
+                    !wired,
+                    "{out:?}"
+                );
+            }
+        }
     }
 
     /// The other rows of #2404, on the lock of
