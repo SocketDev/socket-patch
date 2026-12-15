@@ -263,7 +263,7 @@ pub(crate) mod testing {
         named_with_unicode_path("note.txt", path, stale)
     }
 
-    pub(super) fn named_with_unicode_path(name: &str, path: &[u8], stale: bool) -> Vec<u8> {
+    pub(crate) fn named_with_unicode_path(name: &str, path: &[u8], stale: bool) -> Vec<u8> {
         use std::io::{Cursor, Write as _};
 
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

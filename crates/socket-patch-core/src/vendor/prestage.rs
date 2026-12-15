@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::common::ZipKind;
 use crate::manifest::schema::PatchFileInfo;
 
 /// Archives extracted at once, off the runtime's workers: enough to keep a
@@ -79,9 +80,9 @@ enum Recipe {
         socket_dir: PathBuf,
         extract: Extractor,
     },
-    /// Check the archive's zip members against `files`' afterHashes (the
-    /// backend's `zip_bytes_match_after_hashes`).
+    /// Check the archive with the backend's member lookup rules.
     VerifyZip {
+        kind: ZipKind,
         files: HashMap<String, PatchFileInfo>,
     },
 }
@@ -99,7 +100,16 @@ impl PartialEq for PrestageRecipe {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Recipe::Extract { dir: a, .. }, Recipe::Extract { dir: b, .. }) => a == b,
-            (Recipe::VerifyZip { files: a }, Recipe::VerifyZip { files: b }) => a == b,
+            (
+                Recipe::VerifyZip {
+                    kind: left,
+                    files: a,
+                },
+                Recipe::VerifyZip {
+                    kind: right,
+                    files: b,
+                },
+            ) => left == right && a == b,
             _ => false,
         }
     }
@@ -128,8 +138,9 @@ impl PrestageRecipe {
     }
 
     /// Check the archive's zip members against `files`' afterHashes.
-    pub(crate) fn verify_zip(files: &HashMap<String, PatchFileInfo>) -> Self {
+    pub(crate) fn verify_zip(kind: ZipKind, files: &HashMap<String, PatchFileInfo>) -> Self {
         Self(Recipe::VerifyZip {
+            kind,
             files: files.clone(),
         })
     }
@@ -140,19 +151,21 @@ impl PrestageRecipe {
 pub(crate) struct Prestaged {
     /// The extracted tree, for the backend to claim.
     pub tree: Option<Arc<PrestagedTree>>,
-    /// `zip_bytes_match_after_hashes(bytes, files)`, with the `files` it
-    /// was computed against.
-    pub zip_after_hashes: Option<(HashMap<String, PatchFileInfo>, bool)>,
+    /// A verdict belongs to a specific archive kind and patch record.
+    pub zip_after_hashes: Option<(ZipKind, HashMap<String, PatchFileInfo>, bool)>,
 }
 
 impl Prestaged {
-    /// The afterHash verdict for `files`, when it was computed for exactly
-    /// those files.
-    pub(crate) fn zip_verdict(&self, files: &HashMap<String, PatchFileInfo>) -> Option<bool> {
+    /// Reuse a check only under the same archive and member rules.
+    pub(crate) fn zip_verdict(
+        &self,
+        kind: ZipKind,
+        files: &HashMap<String, PatchFileInfo>,
+    ) -> Option<bool> {
         self.zip_after_hashes
             .as_ref()
-            .filter(|(computed_for, _)| computed_for == files)
-            .map(|(_, verdict)| *verdict)
+            .filter(|(format, computed_for, _)| *format == kind && computed_for == files)
+            .map(|(_, _, verdict)| *verdict)
     }
 }
 
@@ -287,13 +300,13 @@ pub(crate) async fn run(recipe: &PrestageRecipe, bytes: Vec<u8>) -> (Vec<u8>, Pr
                     }
                 }
             }
-            Recipe::VerifyZip { files } => {
+            Recipe::VerifyZip { kind, files } => {
                 let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::common::zip_bytes_match_after_hashes(&job, &files)
+                    kind.matches_after_hashes(&job, &files)
                 }));
                 Prestaged {
                     tree: None,
-                    zip_after_hashes: verdict.ok().map(|verdict| (files, verdict)),
+                    zip_after_hashes: verdict.ok().map(|verdict| (kind, files, verdict)),
                 }
             }
         };
@@ -630,14 +643,23 @@ mod tests {
                 mode: None,
             },
         )]);
-        let (_, prestaged) = run(&PrestageRecipe::verify_zip(&files), b"not a zip".to_vec()).await;
+        let (_, prestaged) = run(
+            &PrestageRecipe::verify_zip(ZipKind::Nupkg, &files),
+            b"not a zip".to_vec(),
+        )
+        .await;
         assert_eq!(
-            prestaged.zip_verdict(&files),
+            prestaged.zip_verdict(ZipKind::Nupkg, &files),
             Some(super::super::common::zip_bytes_match_after_hashes(
                 b"not a zip",
                 &files
             ))
         );
-        assert_eq!(prestaged.zip_verdict(&HashMap::new()), None);
+        assert_eq!(prestaged.zip_verdict(ZipKind::Nupkg, &HashMap::new()), None);
+        assert_eq!(prestaged.zip_verdict(ZipKind::Jar, &files), None);
+        assert_ne!(
+            PrestageRecipe::verify_zip(ZipKind::Jar, &files),
+            PrestageRecipe::verify_zip(ZipKind::Nupkg, &files)
+        );
     }
 }

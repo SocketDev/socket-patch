@@ -13,7 +13,7 @@ use crate::vendor::lock_inventory::LockIntegrity;
 use crate::vendor::registry_fetch::{artifact_matches_integrity, verify_go_h1};
 use crate::vendor::VendorServiceConfig;
 use crate::vendor::{
-    common::{refused, service_offline_conflict, zip_bytes_match_after_hashes},
+    common::{refused, service_offline_conflict, ZipKind},
     VendorOutcome, VendorWarning,
 };
 
@@ -322,14 +322,19 @@ impl ServicePolicy<'_> {
 }
 
 /// Download + integrity-verify the prebuilt patched archive for the Tier-A
-/// backends. `noun` is the artifact kind used in messages (".jar" / ".nupkg").
+/// backends, using the member lookup appropriate for this archive.
 pub(crate) async fn service_archive_copy(
     service: Option<&VendorServiceConfig>,
     record: &PatchRecord,
     name: &str,
-    noun: &str,
+    kind: ZipKind,
     warnings: &mut Vec<VendorWarning>,
 ) -> Result<Vec<u8>, Box<VendorOutcome>> {
+    let noun = match kind {
+        ZipKind::Jar => ".jar",
+        ZipKind::Nupkg => ".nupkg",
+        ZipKind::Wheel => ".whl",
+    };
     // The maven/nuget flows have no earlier guard, so the fail-closed
     // `--vendor-source=service` refusals (`--offline`, no API client) live
     // here (the other backends check the same helper at their entry points).
@@ -348,8 +353,8 @@ pub(crate) async fn service_archive_copy(
     // extracted-tree check). A mismatching artifact always fails closed.
     if !archive
         .prestaged
-        .zip_verdict(&record.files)
-        .unwrap_or_else(|| zip_bytes_match_after_hashes(&archive.bytes, &record.files))
+        .zip_verdict(kind, &record.files)
+        .unwrap_or_else(|| kind.matches_after_hashes(&archive.bytes, &record.files))
     {
         return Err(policy.miss(format!(
             "prebuilt {noun} for {name} does not carry the patched files at their \
@@ -595,7 +600,7 @@ mod tests {
         mount_granted(&server, &wrong, body).await;
         let cfg = cfg_for(&server);
         let mut warnings = Vec::new();
-        match service_archive_copy(Some(&cfg), &record(), "x", ".jar", &mut warnings).await {
+        match service_archive_copy(Some(&cfg), &record(), "x", ZipKind::Jar, &mut warnings).await {
             Err(outcome) => match *outcome {
                 VendorOutcome::Refused { code, .. } => {
                     assert_eq!(code, "vendor_prebuilt_integrity_mismatch");
@@ -612,7 +617,7 @@ mod tests {
         let mut cfg = cfg_for(&server);
         cfg.offline = true;
         let mut warnings = Vec::new();
-        match service_archive_copy(Some(&cfg), &record(), "x", ".jar", &mut warnings).await {
+        match service_archive_copy(Some(&cfg), &record(), "x", ZipKind::Jar, &mut warnings).await {
             Err(outcome) => match *outcome {
                 VendorOutcome::Refused { code, .. } => {
                     assert_eq!(code, "vendor_service_offline_conflict");
@@ -693,7 +698,7 @@ mod tests {
             Some(&cfg_for(&server)),
             &record(),
             "x",
-            ".jar",
+            ZipKind::Jar,
             &mut warnings,
         )
         .await
@@ -726,7 +731,7 @@ mod tests {
             Some(&cfg_for(&server)),
             &record(),
             "x",
-            ".jar",
+            ZipKind::Jar,
             &mut warnings,
         )
         .await
@@ -754,7 +759,7 @@ mod tests {
             Some(&cfg_for(&server)),
             &record(),
             "x",
-            ".jar",
+            ZipKind::Jar,
             &mut warnings,
         )
         .await
@@ -784,7 +789,7 @@ mod tests {
             Some(&cfg_for(&server)),
             &record(),
             "x",
-            ".jar",
+            ZipKind::Jar,
             &mut warnings,
         )
         .await
@@ -871,7 +876,8 @@ mod tests {
             let mut cfg = cfg_for(&server);
             cfg.source = source;
             let mut warnings = Vec::new();
-            let copy = service_archive_copy(Some(&cfg), &rec, "x", ".jar", &mut warnings).await;
+            let copy =
+                service_archive_copy(Some(&cfg), &rec, "x", ZipKind::Jar, &mut warnings).await;
             match (source, copy) {
                 (VendorSource::Service, Err(outcome)) => match *outcome {
                     VendorOutcome::Refused { code, detail } => {

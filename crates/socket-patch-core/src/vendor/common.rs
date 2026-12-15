@@ -298,7 +298,39 @@ async fn read_zip_artifact_capped(archive_path: &Path, cap: u64) -> Option<Vec<u
     .flatten()
 }
 
-/// True when the committed archive (a plain zip: `.jar` / `.nupkg`) — its
+/// Use the same member rules for a pre-staged result as for a fresh
+/// download or a committed copy. In particular, the JVM reads UTF-8
+/// names regardless of the ZIP encoding flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZipKind {
+    Jar,
+    Nupkg,
+    Wheel,
+}
+
+impl ZipKind {
+    pub(crate) fn matches_after_hashes(
+        self,
+        bytes: &[u8],
+        files: &HashMap<String, PatchFileInfo>,
+    ) -> bool {
+        match self {
+            Self::Jar => {
+                let Ok(mut jar) = crate::patch::jar_members::Jar::of_bytes(bytes) else {
+                    return false;
+                };
+                files.iter().all(|(name, info)| {
+                    let name = normalize_file_path(name);
+                    is_safe_relative_subpath(name)
+                        && matches!(jar.member_git_sha256(name), Ok(Some(hash)) if hash == info.after_hash)
+                })
+            }
+            Self::Nupkg | Self::Wheel => zip_bytes_match_after_hashes(bytes, files),
+        }
+    }
+}
+
+/// True when the committed package zip — its
 /// bytes read once through [`read_zip_artifact`] — has every patched file
 /// already hashing to its `afterHash` (the zip twin of
 /// [`copy_matches_after_hashes`], reading the archive's entries).
@@ -1150,6 +1182,29 @@ mod tests {
             zip_matches_after_hashes(&jar, &files).await,
             "an archive matching every afterHash must read as in-sync"
         );
+    }
+
+    #[tokio::test]
+    async fn a_jar_uses_utf8_for_unflagged_members_before_and_after_prestaging() {
+        use crate::patch::jar_members::testing::without_utf8_flag;
+        use crate::utils::zip_entry::testing::named_with_unicode_path;
+        use crate::vendor::prestage::{run, PrestageRecipe};
+        let name = "café.class";
+        let bytes = without_utf8_flag(named_with_unicode_path(name, name.as_bytes(), false));
+        let files = HashMap::from([(
+            name.to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: compute_git_sha256_from_bytes(b"notes"),
+                mode: None,
+            },
+        )]);
+        assert!(ZipKind::Jar.matches_after_hashes(&bytes, &files));
+        assert!(!ZipKind::Nupkg.matches_after_hashes(&bytes, &files));
+        let recipe = PrestageRecipe::verify_zip(ZipKind::Jar, &files);
+        let (_, staged) = run(&recipe, bytes).await;
+        assert_eq!(staged.zip_verdict(ZipKind::Jar, &files), Some(true));
+        assert_eq!(staged.zip_verdict(ZipKind::Wheel, &files), None);
     }
 
     #[test]

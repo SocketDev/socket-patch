@@ -996,11 +996,10 @@ fn read_zip_within<R: Read + std::io::Seek + Clone>(
         }
         // SECURITY: bound the cumulative decompressed size — a
         // committed-but-tampered wheel must not balloon an audit's memory.
-        // The declared `entry.size()` is header data the attacker controls
-        // and the zip reader never enforces, so the binding budget is bytes
-        // ACTUALLY decompressed; the declared check just fails honest
-        // oversized wheels before reading anything. The budget is what an
-        // archive of this size may unpack to (`patch::archive_limits`).
+        // Check declared sizes to reject oversized wheels before reading.
+        // The ZIP reader can reject a member that exceeds its own declared
+        // size. Independently cap the actual bytes across all members by
+        // what this archive may unpack to (`patch::archive_limits`).
         declared = declared.saturating_add(entry.size());
         if declared > budget.bytes() {
             let unpacked = match declared_total {
@@ -2850,10 +2849,9 @@ mod tests {
         std::fs::write(zip_path, bytes).unwrap();
     }
 
-    /// SECURITY: the declared `entry.size()` is attacker-controlled header
-    /// data the zip reader never enforces — accounting must budget by bytes
-    /// ACTUALLY decompressed, or a wheel declaring 0 everywhere buffers up to
-    /// 64 MiB × 10_000 entries into the audit's memory.
+    /// The reader rejects the inconsistent member before the wheel can hit
+    /// the independent limit on total unpacked bytes. A malformed header
+    /// by itself does not establish how large the complete wheel would be.
     #[test]
     fn wheel_bomb_with_lying_declared_sizes_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2871,9 +2869,9 @@ mod tests {
         zip.finish().unwrap();
         zero_declared_sizes(&whl);
 
-        assert!(
-            read_wheel_to_map(&whl).is_err(),
-            "an 80 MiB-actual wheel declaring 0 bytes must not be buffered past its budget"
+        assert_eq!(
+            read_wheel_to_map(&whl).unwrap_err(),
+            "vendor_artifact_unreadable"
         );
     }
 
