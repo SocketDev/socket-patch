@@ -208,6 +208,8 @@ impl ReadBoundary {
     pub fn contains(&self, path: &Path) -> bool {
         match self {
             ReadBoundary::Workspace { root } => {
+                // An empty ancestor ends a relative walk. Accepting it
+                // would visit the current directory twice for ".".
                 root.is_absolute()
                     && !path.as_os_str().is_empty()
                     && canonical_or_lexical(path).is_ok_and(|p| p.starts_with(root))
@@ -218,6 +220,9 @@ impl ReadBoundary {
 
     /// The user-facing reason a read of `path` was refused.
     pub fn refusal(&self, path: &Path) -> String {
+        if let Err(error) = canonical_or_lexical(path) {
+            return error.to_string();
+        }
         format!(
             "{} is outside the repository root {}; socket-patch does not read project \
              files outside it",
@@ -313,11 +318,11 @@ pub fn upward_readable(scope: ReadScope, start: &Path, path: &Path) -> bool {
 
 /// `project_root.join(rel)` for a project file named by a root-relative
 /// `rel` (which may climb, `../shared/requirements.txt`, be absolute, or
-/// pass through a symlinked level); `Err` of kind `NotFound` (a refused
-/// read reads as a missing file) carrying [`ReadBoundary::refusal`] when,
-/// in a [`ReadScope::Workspace`] run, its REAL path lies outside the
-/// boundary ([`ReadBoundary::of`]). Every name is checked: an in-tree
-/// spelling through a link out of the repository is refused like a `..`.
+/// pass through a symlinked level). In a [`ReadScope::Workspace`] run
+/// a path outside [`ReadBoundary::of`] returns `NotFound`. A missing
+/// destination inside the boundary is allowed, including through a link.
+/// If the boundary or a link target cannot be resolved, the refusal
+/// retains its I/O error kind. Use [`is_refused_read`] for either refusal.
 /// A path that resolves inside the project itself (the common case) needs
 /// no repository lookup.
 pub fn bounded_project_path(
@@ -410,19 +415,20 @@ fn absolute(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 fn resolve_from(out: PathBuf, path: &Path) -> std::io::Result<PathBuf> {
-    walk_components(out, path, UnresolvedLink::Refuse)
+    // A missing target can itself lead through another link. Bound the
+    // work for the entire path, including expansions of earlier links.
+    walk_components(out, path, UnresolvedLink::FollowMissing(&mut 32))
 }
 
-#[derive(Clone, Copy)]
-enum UnresolvedLink {
+enum UnresolvedLink<'a> {
     KeepName,
-    Refuse,
+    FollowMissing(&'a mut u8),
 }
 
 fn walk_components(
     mut out: PathBuf,
     path: &Path,
-    links: UnresolvedLink,
+    mut links: UnresolvedLink<'_>,
 ) -> std::io::Result<PathBuf> {
     use std::path::Component;
     for component in path.components() {
@@ -438,24 +444,38 @@ fn walk_components(
                 out.push(name);
                 match std::fs::canonicalize(&out) {
                     Ok(real) => out = real,
-                    // Some filesystems cannot canonicalize ordinary files.
-                    // Keep the lexical fallback and the reader's own I/O
-                    // errors. A link whose target cannot be resolved is
-                    // different: a writer could create that target.
-                    Err(e)
-                        if matches!(links, UnresolvedLink::Refuse)
-                            && std::fs::symlink_metadata(&out)
-                                .is_ok_and(|meta| meta.is_symlink()) =>
-                    {
-                        return Err(std::io::Error::new(
-                            e.kind(),
-                            OutsideRepoRoot(format!(
-                                "cannot verify the repository boundary through {}: {e}",
-                                out.display()
-                            )),
-                        ));
+                    // A writer can create a dangling link's destination.
+                    // Check the destination even when the OS cannot
+                    // canonicalize the complete path. Keep ordinary missing
+                    // names lexical and propagate errors from loops.
+                    Err(e) => {
+                        let UnresolvedLink::FollowMissing(left) = &mut links else {
+                            continue;
+                        };
+                        if !std::fs::symlink_metadata(&out).is_ok_and(|meta| meta.is_symlink()) {
+                            continue;
+                        }
+                        let target = (e.kind() == std::io::ErrorKind::NotFound && **left > 0)
+                            .then(|| std::fs::read_link(&out).ok())
+                            .flatten();
+                        let Some(target) = target else {
+                            return Err(std::io::Error::new(
+                                e.kind(),
+                                OutsideRepoRoot(format!(
+                                    "cannot verify the repository boundary through {}: {e}",
+                                    out.display()
+                                )),
+                            ));
+                        };
+                        **left -= 1;
+                        out.pop();
+                        let target = absolute(&out.join(target))?;
+                        out = walk_components(
+                            PathBuf::new(),
+                            &target,
+                            UnresolvedLink::FollowMissing(left),
+                        )?;
                     }
-                    Err(_) => {}
                 }
             }
         }
@@ -624,7 +644,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_dangling_link_is_not_a_missing_file() {
+    fn a_dangling_link_outside_the_checkout_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
@@ -649,6 +669,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_missing_link_target_inside_the_checkout_stays_missing() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("child")).unwrap();
+        symlink("child/next", repo.join("go.work")).unwrap();
+        symlink("../missing", repo.join("child/next")).unwrap();
+        let scope = ReadScope::Workspace;
+        let bound = ReadBoundary::of(scope, &repo);
+        let path = bounded_project_path(scope, &repo, "go.work").unwrap();
+        assert!(bound.contains(&path));
+        let err = fs::read(path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!is_refused_read(&err));
+        symlink("../../missing", repo.join("child/out")).unwrap();
+        symlink("child/out", repo.join("package.json")).unwrap();
+        assert!(!bound.contains(&repo.join("package.json")));
+        assert!(bounded_project_path(scope, &repo, "package.json")
+            .is_err_and(|error| is_refused_read(&error)));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_unreadable_link_keeps_its_filesystem_error() {
         let tmp = tempfile::tempdir().unwrap();
         let link = tmp.path().join("loop");
@@ -657,6 +701,9 @@ mod tests {
         let actual = bounded_project_path(ReadScope::Workspace, tmp.path(), "loop").unwrap_err();
         assert_eq!(actual.kind(), expected);
         assert_ne!(actual.kind(), std::io::ErrorKind::NotFound);
+        let bound = ReadBoundary::of(ReadScope::Workspace, tmp.path());
+        assert!(!bound.contains(&link));
+        assert!(bound.refusal(&link).contains("cannot verify"));
     }
 
     #[test]
