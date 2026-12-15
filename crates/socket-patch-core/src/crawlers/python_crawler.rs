@@ -824,8 +824,11 @@ async fn managed_or_local_site_packages(
     // for the project under `venv.location` (#2310). A PDM project with
     // none of them, or with `use_venv` off, is a PEP 582 project (PDM
     // 1.x's default): its packages live in `__pypackages__/<X.Y>/lib`.
+    // Only a project PDM's own files mark gets `./env` and `venv.location`:
+    // a pdm-backend library pip installs (`[tool.pdm.version]` alone) keeps
+    // the generic probes and the interpreter fallback.
     if results.is_empty() && pdm_drives_project(cwd).await {
-        if pdm_uses_venv(cwd, var).await {
+        if pdm_owns_project_env(cwd).await && pdm_uses_venv(cwd, var).await {
             results = find_site_packages_under(&cwd.join("env"), "site-packages").await;
             if results.is_empty() {
                 results = pdm_location_venv_site_packages(cwd, var).await;
@@ -1084,7 +1087,18 @@ async fn pdm_location_venv_site_packages(
         .and_then(toml_edit::Item::as_str)
         .filter(|v| !v.is_empty())
     {
-        Some(configured) => cwd.join(expand_home(configured, var)),
+        Some(configured) => {
+            // PDM expands `~` with `Path.expanduser`, which on Windows reads
+            // `USERPROFILE` and never `HOME` (a Git Bash `HOME` can differ).
+            let tilde_var = |k: &str| {
+                if cfg!(windows) && k == "HOME" {
+                    None
+                } else {
+                    var(k)
+                }
+            };
+            cwd.join(expand_home(configured, &tilde_var))
+        }
         None => match pdm_user_data_dir(home.as_deref(), var) {
             Some(dir) => dir.join("venvs"),
             None => return Vec::new(),
@@ -1171,11 +1185,17 @@ fn pdm_venv_prefix(root: &Path) -> Option<String> {
 /// ahead of `pdm.lock`; see [`pdm_drives_project`]). A `[tool.pdm]` table
 /// alone does not: pdm-backend reads it (`[tool.pdm.version]`) for
 /// libraries pip installs.
+///
+/// A project `pdm.toml` (`pdm config --local`) alone counts here, though
+/// not for [`pdm_drives_project`]: it keeps such a project off the
+/// interpreter on `PATH` without making a `__pypackages__` PDM's.
 async fn pdm_owns_project_env(cwd: &Path) -> bool {
     [".pdm-python", "pdm.lock", ".pdm.toml", "pdm.toml"]
         .iter()
         .any(|file| cwd.join(file).is_file())
-        && pdm_drives_project(cwd).await
+        && !crate::formats::governing_locks::pypi_tool_lock_shadowed("pdm.lock", |lock| {
+            cwd.join(lock).is_file()
+        })
 }
 
 /// PEP 582 package dirs: `__pypackages__/<X.Y>/lib`.
@@ -7947,8 +7967,50 @@ G=
         .unwrap();
         assert!(pdm_drives_project(&project).await);
         assert!(!pdm_owns_project_env(&project).await);
+
+        // Nor does it take `./env` or a venv under `venv.location` as
+        // PDM's: those are PDM's picks only for a project PDM installs.
+        let (location, var) = pdm_location_env(tmp.path(), &[]);
+        fake_venv(
+            &location,
+            &format!("{}3.12", pdm_venv_prefix(&project).unwrap()),
+        );
+        let env_site = fake_venv(&project, "env");
+        let (sites, _) = local_sites_with(&project, &var).await;
+        assert!(!sites.contains(&env_site), "{sites:?}");
+        assert!(
+            !sites.iter().any(|site| site.starts_with(&location)),
+            "{sites:?}"
+        );
+
         std::fs::write(project.join("pdm.lock"), "[metadata]\n").unwrap();
         assert!(pdm_owns_project_env(&project).await);
+        assert_eq!(
+            local_sites_with(&project, &var).await,
+            (vec![env_site], false)
+        );
+    }
+
+    /// A project `pdm.toml` (`pdm config --local`) alone marks a project
+    /// PDM installs, so it loses the interpreter fallback too.
+    #[tokio::test]
+    async fn pdm_project_config_alone_owns_the_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert!(!pdm_owns_project_env(&project).await);
+        std::fs::write(project.join("pdm.toml"), "[venv]\nin_project = false\n").unwrap();
+        assert!(pdm_owns_project_env(&project).await);
+        let home = tmp.path().join("home").to_string_lossy().into_owned();
+        assert_eq!(
+            local_sites_with(&project, &env_of(&[("HOME", home)])).await,
+            (Vec::new(), false)
+        );
     }
 
     /// PDM's venv prefix for a project path: `<name>-<first 8 of
@@ -8001,6 +8063,30 @@ G=
             local_sites_with(&project, &var).await,
             (vec![env_site], false)
         );
+    }
+
+    /// On Windows PDM expands a `~` in `venv.location` with `USERPROFILE`
+    /// (`Path.expanduser`), so a Git Bash `HOME` elsewhere is not used.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pdm_venv_location_tilde_is_userprofile_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = pdm_project_fixture(tmp.path());
+        let profile = tmp.path().join("profile");
+        let config = tmp.path().join("pdm-config.toml");
+        std::fs::write(&config, "[venv]\nlocation = \"~/pdm-venvs\"\n").unwrap();
+        let var = env_of(&[
+            ("PDM_CONFIG_FILE", config.to_string_lossy().into_owned()),
+            ("PDM_IGNORE_SAVED_PYTHON", "1".to_string()),
+            ("USERPROFILE", profile.to_string_lossy().into_owned()),
+            (
+                "HOME",
+                tmp.path().join("msys-home").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let prefix = pdm_venv_prefix(&project).unwrap();
+        let own = fake_venv(&profile.join("pdm-venvs"), &format!("{prefix}3.12"));
+        assert_eq!(local_sites_with(&project, &var).await, (vec![own], false));
     }
 
     /// PDM uses one venv of the project: of several (one per Python it was
