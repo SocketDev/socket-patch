@@ -712,6 +712,11 @@ async fn scan_leaves_nothing_of_the_route_once_no_patch_is_hosted() {
     let lock_text = lock(&both_recorded(), &[GONE.routed(), KEPT.routed()]);
     let installed = || vec![GONE.upstream(), KEPT.upstream()];
     write_project(root, &installed(), Some(&workspace), &lock_text);
+    // Both pins come from this importer. Recover each dependency's own range.
+    let mut manifest: Value = serde_json::from_str(&read(root, "package.json").unwrap()).unwrap();
+    manifest["dependencies"][GONE.name] = json!("^2.0.0");
+    manifest["dependencies"][KEPT.name] = json!("~1.0.0");
+    std::fs::write(root.join("package.json"), format!("\u{feff}{manifest}")).unwrap();
     let (code, doc) = scan_hosted(root, &server, &["--dry-run"]);
     assert_eq!(code, Some(0), "{doc}");
     assert_unchanged(root, &workspace, &lock_text, "a dry run writes nothing");
@@ -721,6 +726,8 @@ async fn scan_leaves_nothing_of_the_route_once_no_patch_is_hosted() {
     assert_eq!(
         read(root, "pnpm-lock.yaml").unwrap(),
         lock(&[], &installed())
+            .replace("specifier: 2.0.0", "specifier: ^2.0.0")
+            .replace("specifier: 1.0.0", "specifier: ~1.0.0")
     );
 
     // The project's last dependency was removed: the scan crawls nothing,
