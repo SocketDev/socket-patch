@@ -211,6 +211,9 @@ pub(crate) fn lock_text_has_member_importers(text: &str) -> bool {
         .filter(|(_, kind)| *kind == PnpmDocument::Project)
         .any(|(span, _)| {
             let doc = strip_bom(&text[span]);
+            if super::v13::is_json(doc) {
+                return super::v13::members(doc).is_some_and(|members| !members.is_empty());
+            }
             lock_has_member_importers(&doc.split('\n').collect::<Vec<_>>())
         })
 }
@@ -226,6 +229,10 @@ pub(crate) fn lock_text_member_importers(text: &str) -> Vec<String> {
     let mut members = Vec::new();
     let project = |(_, kind): &(_, PnpmDocument)| *kind == PnpmDocument::Project;
     for (span, _) in documents(text).into_iter().filter(project) {
+        if super::v13::is_json(&text[span.clone()]) {
+            members.extend(super::v13::members(&text[span]).unwrap_or_default());
+            continue;
+        }
         let mut in_importers = false;
         for line in strip_bom(&text[span]).split('\n') {
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -260,6 +267,10 @@ pub(crate) fn lock_text_member_importers(text: &str) -> Vec<String> {
 pub(crate) fn lock_text_member_importers_exact(text: &str) -> Option<Vec<String>> {
     let mut members = Vec::new();
     for (span, _) in super::grammar::documents(text) {
+        if super::v13::is_json(&text[span.clone()]) {
+            members.extend(super::v13::members(&text[span])?);
+            continue;
+        }
         // Inside an `importers` section, and whether its first key is
         // still to come.
         let (mut in_importers, mut first) = (false, false);

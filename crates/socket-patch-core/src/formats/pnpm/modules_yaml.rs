@@ -32,7 +32,7 @@ pub(crate) struct Layout {
     pub(crate) virtual_store_dir: Option<String>,
 }
 
-/// The `layoutVersion` pnpm 6 to 12 record: a flat virtual store of
+/// The `layoutVersion` pnpm 6 to 13 record: a flat virtual store of
 /// `<entry>/node_modules/<name>` dirs.
 const FLAT_STORE_LAYOUT_VERSION: u64 = 5;
 

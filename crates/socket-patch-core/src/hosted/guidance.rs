@@ -128,7 +128,7 @@ impl RegistryEntry {
             file, key, value, ..
         } = self;
         match self.kind {
-            RegistryEntryKind::Registry => format!("namedRegistries entry `{key}` of {file}"),
+            RegistryEntryKind::Registry => format!("registry declaration `{key}` of {file}"),
             RegistryEntryKind::Override | RegistryEntryKind::LockOverride => {
                 format!("overrides entry `{key}` of {file}")
             }
@@ -384,7 +384,7 @@ pub fn npm_lock_url_needles(artifact_url: &str) -> Vec<String> {
 
 /// The HEAL-ON-RERUN gate: when this run spliced no governing pnpm lock
 /// (`root_spliced` false; the root pnpm-lock.yaml, or a member's own lock
-/// under `sharedWorkspaceLockfile: false`) but the on-disk lock is v9 and
+/// under `sharedWorkspaceLockfile: false`) but the on-disk lock is v9 or v13 and
 /// already carries a granted hosted artifact URL, return its text so the
 /// trust block engages anyway. Legacy (<9) and unparseable-version locks stay
 /// `None` (fail closed: never write config for a lock era we can't read),
@@ -701,7 +701,7 @@ pub fn pnpm_registry_unrouted_note(outcome: Result<(), &str>, dry_run: bool) -> 
     match outcome {
         Ok(()) => format!(
             "An earlier run routed the hosted patches through a named registry \
-             (`namedRegistries` and `overrides` in {PNPM_WORKSPACE_REL}); this project \
+             (registry declarations and `overrides` in {PNPM_WORKSPACE_REL}); this project \
              no longer qualifies for that, so those entries {} removed and the \
              lockfile keys that named the registry put back",
             if dry_run { "would be" } else { "were" }
@@ -774,8 +774,8 @@ pub enum RegistryWrite {
 /// and the first hex digits of the patch UUID), spelled `socket-<id>`
 /// here.
 const PNPM_REGISTRY_ROUTE_TEXT: &str =
-    "the patch server's registry of each patched package (`namedRegistries`, the \
-     `socket-<id>` entries, one per patch) and routes each patched release to its \
+    "the patch server's registry of each patched package (`namedRegistries` for v9 or a \
+     `registries` prefix for v13, one `socket-<id>` per patch) and routes each patched release to its \
      own (`overrides`, `<name>@<version>` to `socket-<id>:<version>`), which \
      pnpm-lock.yaml records in pnpm's own form (`<name>@socket-<id>:<version>`)";
 
@@ -2278,7 +2278,7 @@ mod tests {
                 "ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION",
                 "pnpm clean --lockfile",
                 "pnpm <=10",
-                "(`namedRegistries`, the `socket-<id>` entries, one per patch)",
+                "(`namedRegistries` for v9 or a `registries` prefix for v13, one `socket-<id>` per patch)",
                 "(`overrides`, `<name>@<version>` to `socket-<id>:<version>`)",
                 "`<name>@socket-<id>:<version>`",
                 "pnpm >=11.20",
