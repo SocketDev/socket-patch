@@ -948,23 +948,28 @@ fn resolve_install_path(
     )
 }
 
-/// `joined`, normalized in `--cwd`'s spelling, when it stays inside
-/// `project_root`; else `None`.
+/// `joined` when it stays inside `project_root`, spelled from the root
+/// (so in `--cwd`'s terms, and the root itself is the root's own
+/// spelling); else `None`.
 fn contain_in_project(project_root: &Path, joined: &Path) -> Option<PathBuf> {
-    let resolved = normalize_lexically_keeping_escapes(joined);
     // A RELATIVE vendor path (the CLI default is `--cwd .`, and a CI step
     // in a subdirectory passes `--cwd ..`) yields a relative project
     // root. An anchored install-path under one is refused whatever it
-    // names: require the resolved path to be anchored exactly when the
-    // boundary is.
-    if is_anchored(&resolved) != is_anchored(project_root) {
+    // names: require the path to be anchored exactly when the boundary
+    // is.
+    if is_anchored(joined) != is_anchored(project_root) {
         return None;
     }
     // Compared as absolute paths: the two spellings share a base that
     // may fold to the empty path (`.`), which every path starts with, or
     // start with `..`, where a climb out of the project (`../../evil`
     // under a root of `..`) starts with the root component for component.
-    relative_inside(project_root, &resolved).map(|_| resolved)
+    let inside = relative_inside(project_root, joined)?;
+    Some(if inside.as_os_str().is_empty() {
+        project_root.to_path_buf()
+    } else {
+        project_root.join(inside)
+    })
 }
 
 /// Whether a path is anchored to a filesystem root: absolute, or carrying
@@ -2326,6 +2331,33 @@ mod tests {
         assert_eq!(
             resolve_install_path(vendor, &root, "../.."),
             Some(PathBuf::from(".."))
+        );
+    }
+
+    /// A path that leaves the project and comes back in by its name is
+    /// the same directory in the root's spelling: composer/installers'
+    /// location filter compares a package directory with the project
+    /// root, which is never a package's.
+    #[test]
+    #[serial_test::serial]
+    fn a_contained_path_is_spelled_from_the_project_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let by_name = Path::new("..").join(cwd.file_name().unwrap());
+        for root in ["", "."] {
+            let root = normalize_lexically_keeping_escapes(Path::new(root));
+            assert_eq!(contain_in_project(&root, &by_name), Some(root.clone()));
+            assert_eq!(
+                contain_in_project(&root, &by_name.join("wp-content/plugins/x/")),
+                Some(PathBuf::from("wp-content/plugins/x"))
+            );
+        }
+        assert_eq!(
+            contain_in_project(&cwd, &cwd.join("a/../b/./c")),
+            Some(cwd.join("b/c"))
+        );
+        assert_eq!(
+            contain_in_project(&cwd, &cwd.join("a/..")),
+            Some(cwd.clone())
         );
     }
 

@@ -240,6 +240,7 @@ pub(crate) fn ancestors_keeping_spelling(dir: &Path) -> impl Iterator<Item = (Pa
 #[cfg(test)]
 mod tests {
     #[test]
+    #[serial_test::serial]
     fn ancestors_keeping_spelling_climbs_past_the_working_directory() {
         let cwd = absolute_lexically(Path::new("."));
         let walk = |dir: &str| -> Vec<(PathBuf, PathBuf)> {
