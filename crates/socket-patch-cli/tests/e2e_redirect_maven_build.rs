@@ -2286,7 +2286,7 @@ fn maven_hosted_pin_of_a_newer_patch_restores_the_agent_local_repository_copy() 
             );
             assert!(!recorded, "{tag}: the record is gone: {env}");
             assert!(
-                dropped.len() == 1 && dropped[0].contains("was rolled back there first (1 file)"),
+                dropped.len() == 1 && dropped[0].contains("was rolled back there first"),
                 "{tag}: the warning names the rollback: {env}"
             );
             assert!(kept.is_empty(), "{tag}: {env}");

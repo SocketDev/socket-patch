@@ -31,6 +31,7 @@
 //! and the record is the only thing that can put that copy back. So the
 //! record's patch is rolled back there before the record goes, and a
 //! record whose copy cannot be put back stays ([`roll_back_outliving`]).
+//! The pinned build's own copy is never written.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -49,7 +50,8 @@ use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vex::discover::Discovery;
 
 use crate::args::{GlobalArgs, RunApiClient};
-use crate::commands::agent_download::roll_back_records;
+use crate::commands::agent_download::{roll_back_records, REPLACED_PATCH_NOT_ON_COPY};
+use crate::commands::cargo_cache_restore;
 use crate::json_envelope::RunWarning;
 
 /// Records were removed from the manifest (on a dry run: would be).
@@ -230,21 +232,30 @@ struct Outliving {
     /// Record -> why it stays: its patch may still be on a copy and could
     /// not be rolled back there.
     kept: BTreeMap<String, String>,
-    /// Record -> the files a wet run put back on their original bytes.
-    restored: BTreeMap<String, usize>,
-    /// On a dry run, the records whose patch a wet run rolls back first.
-    pending: Vec<String>,
+    /// The records whose patch was rolled back in a copy (on a dry run:
+    /// would be). Sorted.
+    rolled_back: Vec<String>,
     /// What the rollback itself reported.
     warnings: Vec<RunWarning>,
 }
 
 /// Roll the patch of each record in `outliving` (manifest keys, each
-/// [`outlives_the_pin`]) back in the installed copies that still hold it,
-/// with the two passes agent mode runs before a newer patch replaces a
-/// record ([`roll_back_records`]): a record with nothing to roll back (no
-/// copy, or copies that hold none of its patch) goes as before, and one
-/// whose copy could not be put back, or could not be checked, is `kept`.
-/// A dry run only verifies.
+/// [`outlives_the_pin`]) back in the installed copies that still hold it.
+/// A record with nothing to roll back (no copy, or copies that hold none
+/// of its patch) goes as before; one whose copy could not be put back, or
+/// could not be checked, is `kept`. A dry run only verifies.
+///
+/// - **Cargo:** the restore a vendored run makes before a newer patch
+///   replaces an entry ([`cargo_cache_restore::restore`], #2658). Cargo's
+///   cache holds one copy of a crate per registry, the pinned build's own
+///   among them, and a newer patch can change a file to the very bytes
+///   the record names. That restore writes only a copy the record can
+///   have patched (a crates.io index, a `cargo vendor` directory) and
+///   never another registry's.
+/// - **Maven:** the two passes agent mode runs before a newer patch
+///   replaces a record ([`roll_back_records`]). The pinned build sits
+///   under its own version directory, which is no copy of the record's
+///   release.
 ///
 /// The record is read through the schema here, since the rollback works
 /// from its files: a manifest this version cannot read that way keeps
@@ -255,40 +266,65 @@ async fn roll_back_outliving(
     outliving: &[String],
 ) -> Outliving {
     let mut out = Outliving::default();
-    let unreadable = |why: String| -> BTreeMap<String, String> {
-        outliving
-            .iter()
-            .map(|purl| (purl.clone(), why.clone()))
-            .collect()
-    };
     let manifest = match read_manifest(manifest_path).await {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return out,
         Err(e) => {
-            out.kept = unreadable(format!("its record could not be read ({e})"));
+            out.kept = outliving
+                .iter()
+                .map(|purl| (purl.clone(), format!("its record could not be read ({e})")))
+                .collect();
             return out;
         }
     };
-    let mut records = PatchManifest::new();
+    // Built only if an original that is not on disk has to be downloaded.
+    let api_client = RunApiClient::new();
+    let mut maven = PatchManifest::new();
     for purl in outliving {
-        match manifest.patches.get(purl) {
-            Some(record) => {
-                records.patches.insert(purl.clone(), record.clone());
+        let Some(record) = manifest.patches.get(purl) else {
+            out.kept
+                .insert(purl.clone(), "its record could not be read".to_string());
+            continue;
+        };
+        if Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo) {
+            maven.patches.insert(purl.clone(), record.clone());
+            continue;
+        }
+        // Boxed, as the engine below: these futures are large, and this
+        // one is awaited on the hosted run's chain.
+        let restored = Box::pin(cargo_cache_restore::restore(
+            common,
+            purl,
+            record,
+            common.dry_run,
+            &api_client,
+        ))
+        .await;
+        match restored {
+            Ok(None) => {}
+            Ok(Some(restored)) => {
+                out.rolled_back.push(purl.clone());
+                let note = restored.note(purl, common.dry_run);
+                out.warnings.push(RunWarning::new(note.code, note.detail));
+                out.warnings.extend(
+                    restored
+                        .advisories
+                        .into_iter()
+                        .map(|advisory| RunWarning::new(advisory.code, advisory.detail)),
+                );
             }
-            None => {
+            Err(why) => {
                 out.kept
-                    .insert(purl.clone(), "its record could not be read".to_string());
+                    .insert(purl.clone(), why.trim_end_matches('.').to_string());
             }
         }
     }
-    // Boxed: the rollback engine's future is large, and this one is
-    // awaited on the hosted run's chain.
     let rollback = Box::pin(roll_back_records(
         common,
         &common.socket_dir(),
         &manifest,
-        records,
-        RunApiClient::new(),
+        maven,
+        &api_client,
     ))
     .await;
     for (purl, why) in rollback.refused {
@@ -300,14 +336,19 @@ async fn roll_back_outliving(
         };
         out.kept.insert(purl, why);
     }
-    out.restored = rollback.restored.into_iter().collect();
-    out.pending = rollback.pending;
-    out.warnings = rollback
-        .warnings
-        .into_iter()
-        .filter(|(code, _)| code != LEFT_TO_THE_PIN)
-        .map(|(code, detail)| RunWarning::new(code, detail))
-        .collect();
+    out.rolled_back.extend(rollback.restored.into_keys());
+    out.rolled_back.extend(rollback.pending);
+    out.rolled_back.sort();
+    // Not the engine's notes for a copy that holds none of the record's
+    // patch: the record goes because the pin superseded it, and such a
+    // copy is not its to restore.
+    out.warnings.extend(
+        rollback
+            .warnings
+            .into_iter()
+            .filter(|(code, _)| code != LEFT_TO_THE_PIN && code != REPLACED_PATCH_NOT_ON_COPY)
+            .map(|(code, detail)| RunWarning::new(code, detail)),
+    );
     out
 }
 
@@ -334,25 +375,22 @@ fn kept_warning(shown: &str, purl: &str, why: &str, dry_run: bool) -> RunWarning
 
 /// The clause of [`dropped_detail`] for the records whose patch was rolled
 /// back first (on a dry run: would be).
-fn rolled_back_clause(restored: &BTreeMap<String, usize>, pending: &[String]) -> String {
-    if !pending.is_empty() {
-        return format!(
-            " The recorded patch of {} is still applied to an installed copy that no install \
-             replaces: a wet run rolls it back there first.",
-            pending.join(", ")
-        );
-    }
-    if restored.is_empty() {
+fn rolled_back_clause(rolled_back: &[String], dry_run: bool) -> String {
+    if rolled_back.is_empty() {
         return String::new();
     }
-    let files: usize = restored.values().sum();
-    let purls: Vec<&str> = restored.keys().map(String::as_str).collect();
-    format!(
-        " The recorded patch of {} was still applied to an installed copy that no install \
-         replaces, and was rolled back there first ({}).",
-        purls.join(", "),
-        crate::ui::plural(files, "file", "files")
-    )
+    let purls = rolled_back.join(", ");
+    if dry_run {
+        format!(
+            " A wet run first rolls the recorded patch of {purls} back where an installed copy \
+             that no install replaces still holds it."
+        )
+    } else {
+        format!(
+            " The recorded patch of {purls} was still applied to an installed copy that no \
+             install replaces, and was rolled back there first."
+        )
+    }
 }
 
 fn dropped_detail(
@@ -503,14 +541,13 @@ async fn drop_superseded_records(
         match remove_manifest_records(&manifest_path, &dropped).await {
             Ok(now_empty) => emptied = now_empty,
             Err(e) => {
-                let rolled_back = if copies.restored.is_empty() {
+                let rolled_back = if copies.rolled_back.is_empty() {
                     String::new()
                 } else {
-                    let purls: Vec<&str> = copies.restored.keys().map(String::as_str).collect();
                     format!(
                         ". The recorded patch of {} was rolled back in its installed copy \
                          before that: `socket-patch apply` puts it back",
-                        purls.join(", ")
+                        copies.rolled_back.join(", ")
                     )
                 };
                 warning.push(RunWarning::new(
@@ -528,7 +565,7 @@ async fn drop_superseded_records(
             }
         }
     }
-    let rolled_back = rolled_back_clause(&copies.restored, &copies.pending);
+    let rolled_back = rolled_back_clause(&copies.rolled_back, common.dry_run);
     warning.insert(
         0,
         RunWarning::new(
@@ -775,45 +812,45 @@ mod tests {
     fn the_detail_says_what_was_rolled_back_first_and_a_kept_record_why() {
         let cargo = "pkg:cargo/cfg-if@1.0.5".to_string();
         let maven = "pkg:maven/g/a@1.0.0".to_string();
-        let restored = BTreeMap::from([(cargo.clone(), 2), (maven.clone(), 1)]);
-        let clause = rolled_back_clause(&restored, &[]);
+        let both = [cargo.clone(), maven];
         assert_eq!(
-            clause,
+            rolled_back_clause(&both, false),
             " The recorded patch of pkg:cargo/cfg-if@1.0.5, pkg:maven/g/a@1.0.0 was still \
              applied to an installed copy that no install replaces, and was rolled back there \
-             first (3 files)."
+             first."
         );
+        let one = std::slice::from_ref(&cargo);
         assert_eq!(
             dropped_detail(
                 ".socket/manifest.json",
-                std::slice::from_ref(&cargo),
+                one,
                 false,
                 false,
-                &rolled_back_clause(&BTreeMap::from([(cargo.clone(), 1)]), &[]),
+                &rolled_back_clause(one, false),
             ),
             "1 manifest record removed from .socket/manifest.json, because the hosted pin for \
              it names another patch: pkg:cargo/cfg-if@1.0.5. The recorded patch of \
              pkg:cargo/cfg-if@1.0.5 was still applied to an installed copy that no install \
-             replaces, and was rolled back there first (1 file). Commit .socket/manifest.json \
-             with the lockfiles."
+             replaces, and was rolled back there first. Commit .socket/manifest.json with the \
+             lockfiles."
         );
-        // A dry run names what a wet run would roll back, and restores
-        // nothing.
+        // A dry run names what a wet run would roll back.
         assert_eq!(
             dropped_detail(
                 ".socket/manifest.json",
-                std::slice::from_ref(&cargo),
+                one,
                 true,
                 true,
-                &rolled_back_clause(&BTreeMap::new(), std::slice::from_ref(&cargo)),
+                &rolled_back_clause(one, true),
             ),
             "1 manifest record would be removed from .socket/manifest.json, because the hosted \
-             pin for it names another patch: pkg:cargo/cfg-if@1.0.5. The recorded patch of \
-             pkg:cargo/cfg-if@1.0.5 is still applied to an installed copy that no install \
-             replaces: a wet run rolls it back there first."
+             pin for it names another patch: pkg:cargo/cfg-if@1.0.5. A wet run first rolls the \
+             recorded patch of pkg:cargo/cfg-if@1.0.5 back where an installed copy that no \
+             install replaces still holds it."
         );
         // Nothing rolled back, nothing said.
-        assert_eq!(rolled_back_clause(&BTreeMap::new(), &[]), "");
+        assert_eq!(rolled_back_clause(&[], false), "");
+        assert_eq!(rolled_back_clause(&[], true), "");
 
         let kept = kept_warning(".socket/manifest.json", &cargo, "a blob is missing", false);
         assert_eq!(kept.code, CLEANUP_FAILED);

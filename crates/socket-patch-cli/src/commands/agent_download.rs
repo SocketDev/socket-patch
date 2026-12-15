@@ -852,7 +852,8 @@ pub(crate) struct ReplacedRollback {
     /// Purl -> how many files were restored, over every installed copy.
     pub(crate) restored: HashMap<String, usize>,
     /// On a dry run, the purls a wet run would roll back: each has a copy
-    /// the recorded patch is on, and none was refused. Sorted.
+    /// the recorded patch is on (a Go or Maven package: an installed
+    /// copy, which is undone as a unit), and none was refused. Sorted.
     pub(crate) pending: Vec<String>,
     /// The rollback engine's run warnings `(code, detail)`.
     pub(crate) warnings: Vec<(String, String)>,
@@ -928,7 +929,7 @@ struct RollbackContext<'a> {
     socket_dir: &'a Path,
     vendored_keys: std::collections::HashSet<PurlKey>,
     hosted_pins: Vec<socket_patch_core::patch::redirect::upstream::HostedPin>,
-    api_client: crate::args::RunApiClient,
+    api_client: &'a crate::args::RunApiClient,
 }
 
 /// What one pass decided for the purls of its records.
@@ -1009,7 +1010,7 @@ async fn rollback_pass(
                 replacing: true,
             },
             &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
-            &context.api_client,
+            context.api_client,
         )
         .await;
         let outcome = match outcome {
@@ -1136,7 +1137,7 @@ pub(crate) async fn roll_back_replaced_patches(
         }
     }
     let api_client = crate::args::RunApiClient::new_with(Some(api_client.clone()));
-    roll_back_records(common, socket_dir, manifest, records, api_client).await
+    roll_back_records(common, socket_dir, manifest, records, &api_client).await
 }
 
 /// The two passes of [`roll_back_replaced_patches`] over `records` (taken
@@ -1152,7 +1153,7 @@ pub(crate) async fn roll_back_records(
     socket_dir: &Path,
     manifest: &PatchManifest,
     mut records: PatchManifest,
-    api_client: crate::args::RunApiClient,
+    api_client: &crate::args::RunApiClient,
 ) -> ReplacedRollback {
     let mut rollback = ReplacedRollback::default();
     if records.patches.is_empty() {
