@@ -528,11 +528,21 @@ impl OverrideLock {
             .into_iter()
             .filter(|pin| moves(pin))
             .collect();
-        if moved.is_empty() {
-            return Ok(moved);
+        if !moved.is_empty() {
+            *self = self.unpinned(&moved, specifier)?;
         }
+        Ok(moved)
+    }
+
+    /// Try removing already selected aliases on one copy of the lock.
+    /// Use the entries from [`Self::aliased`] in their original order.
+    pub(crate) fn unpinned<'a>(
+        &self,
+        pins: impl IntoIterator<Item = &'a HostedOverride>,
+        specifier: &dyn Fn(&str, &str) -> Option<String>,
+    ) -> Result<Self, String> {
         let mut edited = self.clone();
-        for pin in &moved {
+        for pin in pins {
             edited.retoken(
                 &pin.name,
                 &pin.version,
@@ -541,8 +551,7 @@ impl OverrideLock {
                 &Specifier::Manifest(specifier),
             )?;
         }
-        *self = edited;
-        Ok(moved)
+        Ok(edited)
     }
 
     /// Whether routing `name@version` (now spelled `from`) is a plain
@@ -1526,6 +1535,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn refusing_a_later_unpin_preserves_the_first_release_and_its_peers() {
+        let case = "peers-both";
+        let text = fixtures::read(case, "expected/pnpm-lock.yaml").unwrap();
+        let mut lock = OverrideLock::parse(&text, &fixtures::owned(case)).unwrap();
+        let before = lock.aliased();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let error = lock
+            .unpin(&|_| true, &|_, name| {
+                asked.borrow_mut().push(name.to_string());
+                (name == "host").then(|| "1.0.0".to_string())
+            })
+            .unwrap_err();
+        assert_eq!(asked.into_inner(), ["host", "peer-user"]);
+        assert!(error.contains("peer-user@1.0.0"), "{error}");
+        lock.finish().unwrap();
+        assert_eq!(lock.aliased(), before);
+        assert_eq!(lock.render(), None);
     }
 
     /// One release at a time comes back out, leaving the others' edits.
