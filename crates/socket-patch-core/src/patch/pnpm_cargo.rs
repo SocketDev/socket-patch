@@ -22,6 +22,17 @@ pub(super) fn is_entry(key: &str, path: &Path) -> bool {
         && crate::crawlers::Ecosystem::from_purl(key) == Some(crate::crawlers::Ecosystem::Cargo)
 }
 
+/// A ledger-only restore can encounter either a project copy or pnpm's
+/// original slot. Verify the same paths as rollback, which checks the
+/// link again and pins its destination before writing anything.
+pub(crate) async fn verified_recorded_link(key: &str, link: &Path) -> io::Result<bool> {
+    if !is_entry(key, link) {
+        return Ok(false);
+    }
+    Stage::for_rollback(key, link).await?;
+    Ok(true)
+}
+
 /// Match the real store, including a direct reference to a slot with no
 /// project link. Such a path must never reach the in-place write engine.
 pub(super) fn is_slot(dir: &Path) -> bool {

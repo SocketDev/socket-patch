@@ -1518,6 +1518,14 @@ source. On Windows the project-local link uses an NTFS junction.
 Rollback restores the original link when the copy matches the
 store again. Local edits keep the copy in place.
 
+**Recover an older shared Cargo patch.** With early pnpm 12 directory
+sources, older socket-patch releases could edit a crate in the shared store.
+If rollback reports that path, stop builds that use the store and move
+only the reported crate directory aside as a backup. Run
+`pnpm install --frozen-lockfile` in a workspace whose `Cargo.lock` still
+selects that crates.io release, using the same store. pnpm fetches the
+original crate again. Retry `socket-patch rollback` in the patched project.
+
 **Keep patches across installs** by scanning each ecosystem in its own
 mode, then verifying a frozen install.
 

@@ -134,6 +134,49 @@ async fn pnpm_cargo_rollback_can_precede_the_vendored_lock_revert() {
 }
 
 #[tokio::test]
+async fn pnpm_cargo_legacy_store_rollback_explains_recovery_and_preserves_the_slot() {
+    use crate::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+    use crate::manifest::schema::PatchFileInfo;
+    use crate::patch::rollback::rollback_package_patch;
+
+    let p = Project::new();
+    let file = p.slot.join("src/lib.rs");
+    let blobs = p.lock.parent().unwrap().join("blobs");
+    fs::create_dir(&blobs).unwrap();
+    fs::write(blobs.join(hash(b"original")), "original").unwrap();
+    fs::write(&file, "patched").unwrap();
+    let files = std::collections::HashMap::from([(
+        "src/lib.rs".to_string(),
+        PatchFileInfo {
+            before_hash: hash(b"original"),
+            after_hash: hash(b"patched"),
+            mode: None,
+        },
+    )]);
+    let checksum = fs::read(p.slot.join(CHECKSUM)).unwrap();
+    for dry in [true, false] {
+        let result =
+            rollback_package_patch(ReadScope::Workspace, KEY, &p.link, &files, &blobs, dry).await;
+        assert!(!result.success);
+        let message = result.error.unwrap();
+        assert!(
+            message.contains("pnpm install --frozen-lockfile"),
+            "{message}"
+        );
+        assert!(message.contains("backup"), "{message}");
+        assert_eq!(fs::read(&file).unwrap(), b"patched");
+        assert_eq!(fs::read(p.slot.join(CHECKSUM)).unwrap(), checksum);
+    }
+    // pnpm has fetched the original crate again. Even now, the engine
+    // must leave the shared checksum file alone.
+    fs::write(&file, "original").unwrap();
+    let result =
+        rollback_package_patch(ReadScope::Workspace, KEY, &p.link, &files, &blobs, false).await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(fs::read(p.slot.join(CHECKSUM)).unwrap(), checksum);
+}
+
+#[tokio::test]
 async fn pnpm_cargo_reapply_and_rollback_stay_on_the_private_copy_during_install() {
     for rollback in [false, true] {
         let p = Project::new();
@@ -184,9 +227,11 @@ async fn pnpm_cargo_will_not_patch_a_foreign_link_checksum_or_source() {
         .unwrap();
     fs::write(p.slot.join(CHECKSUM), "{}").unwrap();
     assert!(Stage::prepare(KEY, &p.link, true).await.is_err());
+    assert!(verified_recorded_link(KEY, &p.link).await.is_err());
     crate::utils::fs::remove_link(&p.link).await.unwrap();
     symlink_dir(p.lock.parent().unwrap(), &p.link).unwrap();
     assert!(Stage::prepare(KEY, &p.link, false).await.is_err());
+    assert!(verified_recorded_link(KEY, &p.link).await.is_err());
     assert_eq!(
         shared_store_of(ReadScope::Workspace, &p.link)
             .await
@@ -199,10 +244,12 @@ async fn pnpm_cargo_will_not_patch_a_foreign_link_checksum_or_source() {
 #[tokio::test]
 async fn pnpm_cargo_relink_preserves_local_edits_and_restores_only_a_pristine_copy() {
     let p = Project::new();
+    assert!(verified_recorded_link(KEY, &p.link).await.unwrap());
     let stage = Stage::prepare(KEY, &p.link, false).await.unwrap().unwrap();
     let private = stage.source.clone();
     stage.publish().await.unwrap();
     assert!(is_private(&p.link));
+    assert!(verified_recorded_link(KEY, &p.link).await.unwrap());
     assert!(shared_store_of(ReadScope::Workspace, &p.link)
         .await
         .is_none());

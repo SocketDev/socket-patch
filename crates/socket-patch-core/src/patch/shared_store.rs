@@ -108,11 +108,19 @@ impl SharedStore {
     pub fn refusal(&self, action: &str) -> String {
         let (what, remedy) = match self.kind {
             SharedStoreKind::PnpmCrate => {
+                let remedy = if action == ROLL_BACK_ACTION {
+                    "To undo a patch from an older release, stop builds using this store, move \
+                     the crate directory shown here aside as a backup, run `pnpm install \
+                     --frozen-lockfile` from a workspace using this crate and store, then retry rollback"
+                } else {
+                    "Run from the Cargo workspace to patch a project-local copy or use \
+                     --mode vendored --ecosystems cargo"
+                };
                 return format!(
                     "Refusing to {action} {} directly in pnpm's Cargo store, which is \
-                     {SHARED_STORE_REFUSAL_MARKER}. Run from the Cargo workspace to patch a \
-                     project-local copy or use --mode vendored --ecosystems cargo",
-                    self.real_path.display()
+                     {SHARED_STORE_REFUSAL_MARKER}. {remedy}",
+                    self.real_path.ancestors().find(|dir| super::pnpm_cargo::is_slot(dir))
+                        .unwrap_or(&self.real_path).display()
                 );
             }
             SharedStoreKind::PdmPackageCache => (

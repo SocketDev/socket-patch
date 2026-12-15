@@ -59,7 +59,9 @@ impl CargoCrawler {
             )
         };
         if let Some(pkg) = found {
-            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink() {
+            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink()
+                && !crate::patch::pnpm_cargo::verified_recorded_link(purl, &pkg.path).await?
+            {
                 return Err(reject_link(&pkg.path));
             }
             return Ok(Some(pkg.path));

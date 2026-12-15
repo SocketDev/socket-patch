@@ -365,6 +365,30 @@ fn mixed(root: &Path, pm: &str) {
     run(root, &["rollback", "--offline", "--yes", "--json"]);
     assert_eq!(fs::read_link(&crate_link).unwrap(), original_link);
 
+    // A vendored scan keeps the record in the ledger alone. Its cache
+    // restore must recognize both the original slot and an agent copy.
+    let slot = crate_link.canonicalize().unwrap();
+    let pristine = fs::read(slot.join("src/lib.rs")).unwrap();
+    for private in [false, true] {
+        stage_vendor(root);
+        if private {
+            run(root, &["apply", "--offline", "--json"]);
+        }
+        let live = fs::read_link(&crate_link).unwrap();
+        assert_eq!(live != original_link, private);
+        vendor();
+        fs::remove_file(root.join(".socket/manifest.json")).unwrap();
+        run(
+            root,
+            &["rollback", "--offline", "--dry-run", "--yes", "--json"],
+        );
+        assert_eq!(fs::read_link(&crate_link).unwrap(), live);
+        run(root, &["rollback", "--offline", "--yes", "--json"]);
+        assert_eq!(fs::read_link(&crate_link).unwrap(), original_link);
+        assert!(fs::read(slot.join("src/lib.rs")).unwrap() == pristine);
+        assert!(!root.join(".socket/vendor/cargo").join(CRATE_UUID).exists());
+    }
+
     stage_vendor(root);
     vendor();
     let uuid = root.join(".socket/vendor/cargo").join(CRATE_UUID);
