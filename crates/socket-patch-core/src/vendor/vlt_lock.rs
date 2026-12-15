@@ -500,36 +500,38 @@ fn linked_importer(project_root: &Path, pkg_rel: &str) -> Option<String> {
 fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refusal> {
     let options = doc.options();
     let mut defaults = Vec::new();
-    let mut foreign = Vec::new();
+    let mut foreign = None;
     let mut ours = Vec::new();
-    let mut outside = Vec::new();
+    let mut outside = None;
+    // parse_doc checked that every entry has a unique literal key in
+    // the top-level nodes object. Reuse its decoded package name.
+    let nodes = doc.parsed.nodes();
+    let node_name = |key: &str| nodes?.get(key)?.get(1)?.as_str();
     for (i, e) in doc.nodes.entries.iter().enumerate() {
         let Some(dep_id) = split_dep_id(&e.key) else {
             continue;
         };
-        let slot1 = parse_node_entry_text(&e.text()).and_then(|n| n.name());
-        if slot1
-            .as_deref()
-            .is_some_and(|slot1| installs_outside_registry(&dep_id, slot1, name, version))
-        {
-            outside.push(i);
-        }
         match dep_id.kind {
             DepIdKind::Registry if dep_id.registry_identity() == Some((name, version)) => {
                 if is_default_registry(&dep_id.first, options) {
                     let variant = dep_id.extra.is_some() && !dep_id.has_peer_extra_only();
                     defaults.push((i, variant));
                 } else {
-                    foreign.push(i);
+                    foreign.get_or_insert(i);
                 }
             }
-            DepIdKind::File => {
-                let named = parse_node_entry_text(&e.text())
-                    .and_then(|n| n.name())
-                    .is_some_and(|n| n == name);
-                let vendored = parse_vendored_dir_path(&dep_id.first)
-                    .is_some_and(|p| p.name == name && p.version == version);
-                if named && vendored {
+            DepIdKind::Git | DepIdKind::Remote | DepIdKind::File => {
+                let Some(slot1) = node_name(&e.key) else {
+                    continue;
+                };
+                if installs_outside_registry(&dep_id, slot1, name, version) {
+                    outside.get_or_insert(i);
+                }
+                if dep_id.kind == DepIdKind::File
+                    && slot1 == name
+                    && parse_vendored_dir_path(&dep_id.first)
+                        .is_some_and(|p| p.name == name && p.version == version)
+                {
                     ours.push(i);
                 }
             }
@@ -537,7 +539,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
         }
     }
     let key = |i: usize| doc.nodes.entries[i].key.clone();
-    if let Some(&i) = foreign.first() {
+    if let Some(i) = foreign {
         return Err((
             UNSUPPORTED,
             format!(
@@ -547,7 +549,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
             ),
         ));
     }
-    if let Some(&i) = outside.first() {
+    if let Some(i) = outside {
         return Err((
             UNSUPPORTED,
             format!(
@@ -2875,6 +2877,23 @@ mod tests {
         assert_eq!(read(&fx, VLT_LOCK).await, basic_lock());
         assert_eq!(read(&fx, PACKAGE_JSON).await, ROOT_PKG);
         assert!(!fx.root.join(".socket").exists());
+    }
+
+    #[test]
+    fn target_analysis_decodes_names_and_preserves_refusal_order() {
+        let file = r#""file~first": [0,"left\u002dpad"]"#;
+        let git = r#""git~github_cfoo+left-pad~v1.3.0": [0,"left-pad"]"#;
+        let other = r#""file~unrelated": [0,"other"]"#;
+        let foreign = r#""~acme~left-pad@1.3.0": [0,"left-pad"]"#;
+        let reason = |nodes: &[&str]| {
+            let doc = parse_doc(&render(1, nodes, &[])).unwrap();
+            let (code, detail) = find_target(&doc, "left-pad", "1.3.0").unwrap_err();
+            assert_eq!(code, UNSUPPORTED);
+            detail
+        };
+        assert!(reason(&[other, file, git, REG_NODE]).contains("from file~first,"));
+        assert!(reason(&[other, git, file, REG_NODE]).contains("from git~github_cfoo"));
+        assert!(reason(&[file, git, foreign, REG_NODE]).contains("as ~acme~left-pad@1.3.0,"));
     }
 
     #[tokio::test]
