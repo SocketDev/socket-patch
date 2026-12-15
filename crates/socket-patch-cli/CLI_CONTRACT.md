@@ -2404,7 +2404,8 @@ worse, lets a warm cache silently serve unpatched bytes):
   its line; a line that pins another version, carries a statement modifier or a second
   statement, or sits in a `source` / `git` / `github` / `path` block stays drift, as does any
   edited line while another line declares the gem too, and a wrapped declaration with a comment
-  or a blank line inside it, or broken anywhere but after a comma between its arguments); composer / maven / nuget, whose
+  or a blank line inside it, or broken anywhere but after a comma between its arguments (a comma
+  inside a string or a bracket is not one)); composer / maven / nuget, whose
   whole-file wiring cannot tell a converged fragment from a drifted one, keep the artifact exactly
   while the live `composer.lock` / `pom.xml` / `nuget.config` still names its
   `.socket/vendor/<eco>/<uuid>` dir — a file that no longer references it is warned about and the
