@@ -302,8 +302,19 @@ pub fn bounded_project_path(
     if scope == ReadScope::Global {
         return Ok(path);
     }
-    let real = canonical_or_lexical(&path);
-    if real.starts_with(canonical_or_lexical(project_root)) {
+    let abs = absolute(&path);
+    let resolved = std::fs::canonicalize(&abs);
+    let project = canonical_or_lexical(project_root);
+    let real = resolved.unwrap_or_else(|_| {
+        // For a missing file, the project's components have just been
+        // resolved. Walk only the suffix, still following links before
+        // each `..`. An absolute path may not start inside the project.
+        match abs.strip_prefix(absolute(project_root)) {
+            Ok(rest) => resolve_from(project.clone(), rest),
+            Err(_) => resolve_from(PathBuf::new(), &abs),
+        }
+    });
+    if real.starts_with(&project) {
         return Ok(path);
     }
     let bound = ReadBoundary::of(scope, project_root);
@@ -343,14 +354,17 @@ pub fn is_refused_read(e: &std::io::Error) -> bool {
 /// Components past the deepest existing level fold lexically (nothing on
 /// disk can redirect them).
 fn canonical_or_lexical(path: &Path) -> PathBuf {
+    let abs = absolute(path);
+    std::fs::canonicalize(&abs).unwrap_or_else(|_| resolve_from(PathBuf::new(), &abs))
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_from(mut out: PathBuf, path: &Path) -> PathBuf {
     use std::path::Component;
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // The OS resolves an existing path physically in one call.
-    if let Ok(real) = std::fs::canonicalize(&abs) {
-        return real;
-    }
-    let mut out = PathBuf::new();
-    for component in abs.components() {
+    for component in path.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
             Component::CurDir => {}
@@ -565,6 +579,50 @@ mod tests {
             &project,
             &base.join("x")
         ));
+    }
+
+    #[test]
+    fn missing_files_use_the_same_project_boundary_as_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let project = repo.join("app");
+        fs::create_dir(&project).unwrap();
+        let check = |rel: &str| bounded_project_path(ReadScope::Workspace, &project, rel);
+        for rel in [
+            "missing",
+            ".mvn/wrapper/options",
+            "missing/../../other/file",
+        ] {
+            assert_eq!(check(rel).unwrap(), project.join(rel));
+        }
+        assert!(check("../../elsewhere/file").is_err_and(|e| is_refused_read(&e)));
+        let outside = base.join("elsewhere/file");
+        assert!(check(outside.to_str().unwrap()).is_err_and(|e| is_refused_read(&e)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_files_under_a_linked_project_still_follow_intermediate_links() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        let project = base.join("checkout");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(base.join("outside/sub")).unwrap();
+        symlink(&repo, &project).unwrap();
+        symlink(base.join("outside/sub"), repo.join("shared")).unwrap();
+        let check = |rel: &str| bounded_project_path(ReadScope::Workspace, &project, rel);
+        assert_eq!(
+            check("missing/pom.xml").unwrap(),
+            project.join("missing/pom.xml")
+        );
+        for rel in ["shared/../missing", "gone/../shared/../missing"] {
+            assert!(check(rel).is_err_and(|e| is_refused_read(&e)), "{rel}");
+        }
     }
 
     /// A symlink inside the tree that points out of it does not carry a
