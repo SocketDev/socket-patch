@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-15 · 230 charter runs · `main` at 47afb28._
+_Updated 2026-12-15 · 231 charter runs · `main` at 47afb28._
 
 ### In flight
 | PR | Issue | State |
@@ -12,7 +12,7 @@ _Updated 2026-12-15 · 230 charter runs · `main` at 47afb28._
 | #2842 | #2796 | ready |
 | #2849 | #2756 | ready |
 
-**Next PR:** #2859 (built: the 12-15 `.patch`), #2765, #2754, #2755, #2774, #2775, #2779, #2783, #2788, #2786, #2770, #2772, #2292 (`bughunt`) with #2759, #2691, #2702, #2710, #2718, #2735, #2741, #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2549, #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629, #2637, #2640, #2645, #2649, #2650, #2653, #2654, #2664, #2670, #2676, #2678, #2679, #2686, #2712, #2719, #2736, #2752, #2761, #2762, #2767, #2768, #2769, #2771, #2773, #2776, #2787, #2669, #2677, #2671, #2672, #2675; after #2838: #2822's rest (comment 12-15); NuGet after #2538. Then the low and test-only lists: entry 12-09 05:00Z, #2785, #2790, #2823. #2455. #2612. #2618. #2643. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2561, #2577, #2601, #2635, #2657, #2682, #2758, #2764 and #2766 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576, #2756: due. #2592's old env pin unwind: unblocked. #2607: claimed elsewhere. #2623: see #2620 first.
+**Next PR:** #2859 (built: `.patch`), #2765, #2754, #2755, #2774, #2775, #2779, #2783, #2788, #2786, #2770, #2772, #2292 (`bughunt`) with #2759, #2691, #2702, #2710, #2718, #2735, #2741, #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2549, #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629, #2637, #2640, #2645, #2649, #2650, #2653, #2654, #2664, #2670, #2676, #2678, #2679, #2686, #2712, #2719, #2736, #2752, #2761, #2762, #2767, #2768, #2769, #2771, #2773, #2776, #2787, #2669, #2677, #2671, #2672, #2675; after #2838: #2822's rest (comment 12-15); NuGet after #2538. Then the low and test-only lists: entry 12-09 05:00Z, #2785, #2790, #2823. #2455. #2612. #2618. #2643. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2561, #2577, #2601, #2635, #2657, #2682, #2758, #2764 and #2766 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576, #2756: due. #2592's old env pin unwind: unblocked. #2607: claimed elsewhere. #2623: see #2620 first.
 
 ### Merged
 | PR | Fixed |
@@ -26,23 +26,23 @@ _Updated 2026-12-15 · 230 charter runs · `main` at 47afb28._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 317 leads, L01 to L761 | — | in the entries | rejected (314) or already fixed (L05, L11, L12) |
+| 318 leads, L01 to L768 | — | in the entries | rejected (315) or already fixed (L05, L11, L12) |
 | 31 leads, L04 to L523, #2448, #2551 | — | named in the PRs | fixed (25 PRs, #2261 to #2661) |
 | L745, L749 to L752 | two ledger entries after the eject | #2822, #2828 | in PR #2838 |
-| L758, L760, L762 to L764, L767 | upward walks by spelling | entry 12-15 05Z | filed #2859 |
-| L765, L766, L768 to L771 | — | entries 12-15 05Z | to verify |
+| L758, L760, L762 to L767, L772 | upward walks by spelling | entries 12-15 | filed #2859 |
+| L770, L771 | — | entry 12-15 05Z | to verify |
 | L532 | the 5.4 / 6.0 writer rewrites a formatted entry each run; the 9.0 one at `--print-width 320` | entries 12-11 01Z, 12-13 09Z | to verify, then file |
 | L535 | a formatter over a vendored uv `pyproject.toml` | entry 12-11 03Z | to verify; its formatter runs were refused twice (12-14 13Z): the owner's call |
 | 87 leads, L119 to L756 | — | in the entries | filed as comments, #905, #2292 to #2828 |
 | 65 leads, L08 to L734 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131: #2419 |
-| other leads, L06 to L751 | — | in the issues | filed #2259 to #2828; L22: #1910: in Next PR |
+| other leads, L06 to L769 | — | in the issues | filed #2259 to #2828; L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548, #2757. All open at 12-14 21Z seen.
 
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt), `--preserve-state`; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; Go: env, directives, crawl scope, stale records, `go.mod` edits, readers, pseudo-versions, vendor copy rule; prune across scopes, caches, unread locks, absent ecosystems; a bundled copy after a production install on 4 tools and in the hosted and vendored totals; a dev or optional dependency left out by one on 11 tools; a git or URL copy, a credential in its URL, on 8 tools, agent and vendored; vendored, 12 tools, after add, lock, update, remove (undo, a newer patch, a bump), `bundle lock` flags, Composer's autoload dump and `require`, `cargo vendor` (hosted too); a transitive package after its parent moves (4 tools); the group commit's writes against the disk, dry runs (25 suites), `..` paths; `--cwd` relative or linked (21 hosted fixtures, 17 agent, 9 nested layouts); vex output channels; a Cargo name under both purl spellings (3 modes, real cargo), a spelling or a patch changed between runs, the eject; the eject then a scan, a prune, a newer patch, each undo (Composer, PyPI, NuGet, scoped npm); a two-entry ledger; upward lookups under each spelling of a directory (5 tools); pnpm after `update` | 11-25 to 12-15 | 332b3e8 to 47afb28 | PRs, issues; rest clean |
+| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt), `--preserve-state`; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; Go: env, directives, crawl scope, stale records, `go.mod` edits, readers, pseudo-versions, vendor copy rule; prune across scopes, caches, unread locks, absent ecosystems; a bundled copy after a production install on 4 tools and in the hosted and vendored totals; a dev or optional dependency left out by one on 11 tools; a git or URL copy, a credential in its URL, on 8 tools, agent and vendored; vendored, 12 tools, after add, lock, update, remove (undo, a newer patch, a bump), `bundle lock` flags, Composer's autoload dump and `require`, `cargo vendor` (hosted too); a transitive package after its parent moves (4 tools); the group commit's writes against the disk, dry runs (25 suites), `..` paths; `--cwd` relative or linked (21 hosted fixtures, 17 agent, 9 nested layouts); vex output channels; a Cargo name under both purl spellings (3 modes, real cargo), a spelling or a patch changed between runs, the eject; the eject then a scan, a prune, a newer patch, each undo (Composer, PyPI, NuGet, scoped npm); a two-entry ledger; upward lookups under each spelling of a directory (5 tools; Yarn's rc and store); pnpm after `update` | 11-25 to 12-15 | 332b3e8 to 47afb28 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once, no `CARGO_TARGET_DIR`.

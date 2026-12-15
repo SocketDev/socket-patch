@@ -1,7 +1,7 @@
-From 048b5e0f76d661b3e0a75a8bd140e59d62488883 Mon Sep 17 00:00:00 2001
+From 294f7505c31adbef5b159a9c5d8678f11718aba6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 15 Dec 2026 05:39:57 +0000
-Subject: [PATCH 1/3] Find a Gradle root build from any --cwd spelling
+Subject: [PATCH 1/5] Find a Gradle root build from any --cwd spelling
 
 The root build of a Gradle subproject was looked for along the
 lexical parents of --cwd as spelled. The default `.` has none, the
@@ -243,10 +243,10 @@ index c3ab7ed5..878a42f7 100644
 2.43.0
 
 
-From 0b0edbcd890f68411ae51a32e3e6266b95f7cbf1 Mon Sep 17 00:00:00 2001
+From 75d3e99d729ada3475dea7ec8d5857d63bc8dc70 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 15 Dec 2026 05:39:57 +0000
-Subject: [PATCH 2/3] Fold .. before the Maven and NuGet upward walks
+Subject: [PATCH 2/5] Fold .. before the Maven and NuGet upward walks
 
 Maven's .mvn lookup and NuGet's settings chain made --cwd absolute
 but kept a `..` in it. The lexical parent of such a path is the
@@ -385,10 +385,10 @@ index f0cfdb71..9ea768ca 100644
 2.43.0
 
 
-From fd11b9493d10c1b167c67fbf076bbe922fb63fe8 Mon Sep 17 00:00:00 2001
+From 2e738883bc1c5a1b5939566710399c15ce5acd40 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 15 Dec 2026 05:56:52 +0000
-Subject: [PATCH 3/3] Read NuGet's inherited sources from any --cwd
+Subject: [PATCH 3/5] Read NuGet's inherited sources from any --cwd
 
 The sources a project inherits from the configs above it were
 collected along the lexical parents of the project root as given.
@@ -582,6 +582,369 @@ index 9ea768ca..3679083c 100644
      /// A parent config above the repository root is never read: its
      /// sources and mappings do not show, and it is named so writers refuse.
      #[tokio::test]
+-- 
+2.43.0
+
+
+From ced63861a6bc608a56512f42f36e5a28e5aad626 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 07:23:46 +0000
+Subject: [PATCH 4/5] Fold .. before the Yarn rc walks
+
+Yarn berry's nodeLinker, pnpmStoreFolder and env-file lookups and
+Yarn 1's outer yarn-offline-mirror lookup made the project
+directory absolute but kept `..`. Under `--cwd ..` the second
+directory they read was the one the command was started in, which
+is below the project. A nested folder's .yarnrc.yml then decided
+the project's linker, so `apply --check` passed the Plug'n'Play
+gate and reported the project in sync, and a nested .yarnrc made a
+hosted scan report an offline mirror the project does not set.
+
+All four start from relpath::absolute_lexically, as the Yarn 1,
+pnpm and Cargo walks already do.
+
+Assisted-by: Claude Code
+---
+ .../tests/apply/apply_failure_paths.rs        | 37 ++++++++++++++++++
+ .../src/crawlers/pkg_managers.rs              | 38 +++++++++++++++++--
+ .../src/patch/redirect/yarnrc.rs              |  6 ++-
+ .../src/patch/redirect/yarnrc_tests.rs        | 24 ++++++++++++
+ 4 files changed, 99 insertions(+), 6 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+index 263ce1ca..054f2c2d 100644
+--- a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+@@ -352,6 +352,43 @@ fn corrupt_manifest_under_pnp_layout_reports_manifest_error_not_refusal() {
+     }
+ }
+ 
++/// The yarn-PnP gate asks for the project's `nodeLinker` however `--cwd`
++/// spells the project. A folder inside it with its own `.yarnrc.yml` is
++/// not the project: from that folder `--cwd ..` refuses like the absolute
++/// path (#2859). Past the gate `--check` reads the patch as not installed
++/// and reports the project in sync.
++#[test]
++fn pnp_refusal_holds_under_every_cwd_spelling() {
++    let tmp = tempfile::tempdir().unwrap();
++    let app = tmp.path().join("app");
++    let nested = app.join("sub");
++    std::fs::create_dir_all(&nested).unwrap();
++    write_pnp_npm_project(&app);
++    std::fs::write(nested.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
++
++    let absolute = app.to_str().unwrap();
++    let mut rows = Vec::new();
++    for (from, cwd) in [
++        (tmp.path(), absolute),
++        (tmp.path(), "app"),
++        (app.as_path(), "."),
++        (nested.as_path(), ".."),
++    ] {
++        for extra in [None, Some("--check")] {
++            let mut args = vec!["--offline", "--json", "--cwd", cwd];
++            args.extend(extra);
++            let (code, stdout, _) = run_apply(from, &args, &[]);
++            let env = parse_json_envelope(stdout.trim());
++            let refused = envelope_error_code(&env) == Some("yarn_pnp_unsupported");
++            rows.push((cwd == absolute, cwd, extra, code, refused));
++        }
++    }
++    for (is_absolute, cwd, extra, code, refused) in rows {
++        let cwd = if is_absolute { "<absolute>" } else { cwd };
++        assert_eq!((code, refused), (1, true), "--cwd {cwd} {extra:?}");
++    }
++}
++
+ // ═══════════ 4. apply-loop wiring ═══════════
+ 
+ /// A vendored release-variant base WITH its installed tree present must be
+diff --git a/crates/socket-patch-core/src/crawlers/pkg_managers.rs b/crates/socket-patch-core/src/crawlers/pkg_managers.rs
+index 3aa4f449..f47b369a 100644
+--- a/crates/socket-patch-core/src/crawlers/pkg_managers.rs
++++ b/crates/socket-patch-core/src/crawlers/pkg_managers.rs
+@@ -255,8 +255,7 @@ impl YarnEnv {
+     /// at or above the project that sets it, else the home rc file's,
+     /// else `.env.yarn`), a later file winning.
+     pub(crate) fn with_env_files(mut self, project_root: &Path, env_list: Option<&str>) -> Self {
+-        let start =
+-            std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
++        let start = crate::utils::relpath::absolute_lexically(project_root);
+         self.env_files = EnvFiles {
+             run: Some((start, env_list.map(str::to_string))),
+             vars: Default::default(),
+@@ -462,7 +461,7 @@ pub(crate) fn yarn_node_linker_in(project_root: &Path, env: &YarnEnv) -> Option<
+     if let Some(linker) = &env.node_linker {
+         return Some(env.resolve_linker(linker));
+     }
+-    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
++    let start = crate::utils::relpath::absolute_lexically(project_root);
+     let bound = crate::utils::repo_root::upward_bound(env.scope, &start);
+     start
+         .ancestors()
+@@ -498,7 +497,7 @@ pub(crate) fn yarn_pnpm_store_folder_in(project_root: &Path, env: &YarnEnv) -> O
+             .ok()
+             .filter(|v| !v.is_empty())
+     };
+-    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
++    let start = crate::utils::relpath::absolute_lexically(project_root);
+     if let Some(raw) = &env.pnpm_store_folder {
+         return Some(start.join(expand(raw)?));
+     }
+@@ -1137,6 +1136,37 @@ mod tests {
+         assert_eq!(store(&env), Some(member.join("from-env")), "environment");
+     }
+ 
++    /// A project reached through `..` (`--cwd ..` from a folder inside
++    /// it): yarn run in the project reads the rc files at and above it,
++    /// never the nested folder's, whose linker, store folder and env
++    /// files are that folder's own (#2859).
++    #[test]
++    fn a_start_through_dotdot_reads_no_rc_below_the_project() {
++        let d = tempfile::tempdir().unwrap();
++        let app = d.path().join("app");
++        let nested = app.join("sub");
++        std::fs::create_dir_all(&nested).unwrap();
++        std::fs::write(
++            nested.join(".yarnrc.yml"),
++            "nodeLinker: \"${L:-node-modules}\"\npnpmStoreFolder: nested-store\n\
++             injectEnvironmentFiles: [linker.env]\n",
++        )
++        .unwrap();
++        std::fs::write(nested.join("linker.env"), "L=pnpm\n").unwrap();
++        let spelled = nested.join("..");
++
++        assert_eq!(yarn_node_linker_in(&spelled, &bare_env(None)), None);
++        assert_eq!(
++            yarn_pnpm_store_folder_in(&spelled, &bare_env(None)),
++            Some(app.join("node_modules").join(".store"))
++        );
++        // The project's own rc file reads no variable the nested folder's
++        // env file injects.
++        std::fs::write(app.join(".yarnrc.yml"), "nodeLinker: \"${L:-pnp}\"\n").unwrap();
++        let env = bare_env(None).with_env_files(&spelled, None);
++        assert_eq!(yarn_node_linker_in(&spelled, &env).as_deref(), Some("pnp"));
++    }
++
+     /// A [`YarnEnv`] with no home folder and the default rc file name.
+     fn bare_env(node_linker: Option<&str>) -> YarnEnv {
+         YarnEnv {
+diff --git a/crates/socket-patch-core/src/patch/redirect/yarnrc.rs b/crates/socket-patch-core/src/patch/redirect/yarnrc.rs
+index 4cb6df9e..17de8cd0 100644
+--- a/crates/socket-patch-core/src/patch/redirect/yarnrc.rs
++++ b/crates/socket-patch-core/src/patch/redirect/yarnrc.rs
+@@ -708,9 +708,11 @@ pub const MEMBER_SEARCH_DIR_BUDGET: usize = 20_000;
+ /// [`resolve_outer_yarn_mirror`] for this process, reading regular files
+ /// only, with [`OuterYarnMirror::member`] from the project's yarn classic
+ /// workspace members. A relative `project` is taken against the process
+-/// cwd, as yarn run there would (its ancestors must be walkable).
++/// cwd, as yarn run there would (its ancestors must be walkable), with
++/// `..` folded: under `--cwd ..` the folder the run started in is below
++/// the project, not above it.
+ pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror {
+-    let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
++    let project = crate::utils::relpath::absolute_lexically(project);
+     let env = NpmConfigEnv::from_process();
+     let root_user = process_is_root_user();
+     let read = |path: &Path| crate::utils::fs::read_regular_to_string_sync(path).ok();
+diff --git a/crates/socket-patch-core/src/patch/redirect/yarnrc_tests.rs b/crates/socket-patch-core/src/patch/redirect/yarnrc_tests.rs
+index e5d4ca18..a81a8c48 100644
+--- a/crates/socket-patch-core/src/patch/redirect/yarnrc_tests.rs
++++ b/crates/socket-patch-core/src/patch/redirect/yarnrc_tests.rs
+@@ -707,3 +707,27 @@ fn yarn_1_0_default_global_folder_follows_yarn_1_0_2() {
+         )
+     );
+ }
++
++/// A project reached through `..` (`--cwd ..` from a folder inside it):
++/// yarn 1 run in the project reads the rc files above it, never the nested
++/// folder's, so a mirror set there is not the project's (#2859).
++#[test]
++#[serial_test::serial]
++fn a_project_through_dotdot_reads_no_rc_below_it() {
++    let d = tempfile::tempdir().unwrap();
++    let home = d.path().join("home");
++    let app = d.path().join("work").join("app");
++    let nested = app.join("sub");
++    std::fs::create_dir_all(&home).unwrap();
++    std::fs::create_dir_all(&nested).unwrap();
++    std::fs::write(nested.join(".yarnrc"), "yarn-offline-mirror \"./mirror\"\n").unwrap();
++    std::fs::write(nested.join(".npmrc"), "yarn-offline-mirror=./mirror\n").unwrap();
++    let _env = crate::test_env::EnvGuard::many([
++        ("HOME", Some(home.as_os_str())),
++        ("USERPROFILE", Some(home.as_os_str())),
++    ]);
++    assert_eq!(
++        resolve_outer_yarn_mirror_for_process(&nested.join("..")),
++        resolve_outer_yarn_mirror_for_process(&app),
++    );
++}
+-- 
+2.43.0
+
+
+From 28e24559bc2cfdc6a62e089f51cc08e3f409a01e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 07:23:46 +0000
+Subject: [PATCH 5/5] Find the Yarn project above a relative path
+
+The shared-store check tells a copy in Yarn's relocated
+pnpm-linker store from first-party source by finding the Yarn
+project above node_modules. It walked the path as spelled, so a
+run started in a workspace member (the default --cwd) never
+reached the root's yarn.lock, and the member's bare name from the
+root reached it as the empty path. `apply` then refused a registry
+package as linked first-party source and exited 1.
+
+The walk starts from relpath::absolute_lexically. The crawler's
+copy of this lookup was fixed the same way for #1902.
+
+Assisted-by: Claude Code
+---
+ .../tests/apply/apply_failure_paths.rs        | 61 +++++++++++++++++++
+ .../src/patch/shared_store.rs                 | 50 +++++++++++++++
+ 2 files changed, 111 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+index 054f2c2d..e4f072ec 100644
+--- a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+@@ -389,6 +389,67 @@ fn pnp_refusal_holds_under_every_cwd_spelling() {
+     }
+ }
+ 
++/// Yarn's pnpm linker with a relocated store (`pnpmStoreFolder`) links a
++/// workspace member's `node_modules/<name>` into the root's store. Run in
++/// the member with no `--cwd`, `apply` patches that copy as it does under
++/// the member's absolute path, instead of refusing it as first-party
++/// source: the Yarn project is above the directory the run starts in
++/// (#2859).
++#[cfg(unix)]
++#[test]
++fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
++    let rows: Vec<(&str, bool, String)> = ["absolute", "default", "dot", "named"]
++        .into_iter()
++        .map(|spelling| {
++            let tmp = tempfile::tempdir().unwrap();
++            let ws = tmp.path().join("ws");
++            let member = ws.join("packages").join("a");
++            let entry = ws
++                .join(".cache")
++                .join(".store")
++                .join("left-pad-npm-1.0.0-0123456789")
++                .join("package");
++            std::fs::create_dir_all(&entry).unwrap();
++            std::fs::create_dir_all(member.join("node_modules")).unwrap();
++            std::fs::write(ws.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
++            std::fs::write(
++                ws.join(".yarnrc.yml"),
++                "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
++            )
++            .unwrap();
++            std::fs::write(
++                entry.join("package.json"),
++                r#"{"name":"left-pad","version":"1.0.0"}"#,
++            )
++            .unwrap();
++            std::fs::write(entry.join("index.js"), MM_BEFORE).unwrap();
++            link_dir(&entry, &member.join("node_modules").join("left-pad"));
++            write_npm_patch(&member, "left-pad", "72727272-7272-4272-8272-727272727272");
++
++            let absolute = member.to_str().unwrap();
++            let (from, args): (&std::path::Path, Vec<&str>) = match spelling {
++                "absolute" => (tmp.path(), vec!["--cwd", absolute]),
++                "default" => (&member, vec![]),
++                "dot" => (&member, vec!["--cwd", "."]),
++                _ => (&ws, vec!["--cwd", "packages/a"]),
++            };
++            let mut argv = vec!["--offline", "--json"];
++            argv.extend(args);
++            let (code, stdout, _) = run_apply(from, &argv, &[]);
++            let patched = std::fs::read(entry.join("index.js")).unwrap() == MM_AFTER;
++            let status = json_string(&parse_json_envelope(stdout.trim()), "status")
++                .unwrap_or("?")
++                .to_string();
++            (spelling, code == 0 && patched, status)
++        })
++        .collect();
++    let want: Vec<(&str, bool, String)> = rows
++        .iter()
++        .map(|(spelling, ..)| (*spelling, true, "success".to_string()))
++        .collect();
++    assert_eq!(rows, want);
++}
++
+ // ═══════════ 4. apply-loop wiring ═══════════
+ 
+ /// A vendored release-variant base WITH its installed tree present must be
+diff --git a/crates/socket-patch-core/src/patch/shared_store.rs b/crates/socket-patch-core/src/patch/shared_store.rs
+index ce3dd01d..042e0f56 100644
+--- a/crates/socket-patch-core/src/patch/shared_store.rs
++++ b/crates/socket-patch-core/src/patch/shared_store.rs
+@@ -351,6 +351,9 @@ fn in_yarn_pnpm_store(
+     node_modules: &Path,
+     real: &Path,
+ ) -> bool {
++    // Absolute first: a relative `node_modules` has no ancestor above the
++    // working directory, and the parent of a bare name is the empty path.
++    let node_modules = crate::utils::relpath::absolute_lexically(node_modules);
+     let Some(project) = node_modules
+         .ancestors()
+         .skip(1)
+@@ -927,6 +930,53 @@ mod tests {
+         );
+     }
+ 
++    /// The Yarn project is found above a workspace member however the
++    /// member's `node_modules` is spelled: the default `--cwd .` run in the
++    /// member, and the member's bare name from the root, whose walk ends at
++    /// the empty path (#2859). The crawler's lookup already does (#1902).
++    #[cfg(unix)]
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn relocated_yarn_pnpm_store_is_found_from_a_relative_member() {
++        use std::os::unix::fs::symlink;
++        let dir = tempfile::tempdir().unwrap();
++        let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
++        let member = root.join("packages").join("a");
++        let nm = member.join("node_modules");
++        std::fs::create_dir_all(&nm).unwrap();
++        let entry = root
++            .join(".cache")
++            .join(".store")
++            .join("left-pad-npm-1.3.0-0123456789")
++            .join("package");
++        std::fs::create_dir_all(&entry).unwrap();
++        symlink(&entry, nm.join("left-pad")).unwrap();
++        std::fs::write(root.join("yarn.lock"), "").unwrap();
++        std::fs::write(
++            root.join(".yarnrc.yml"),
++            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
++        )
++        .unwrap();
++
++        let prev = std::env::current_dir().unwrap();
++        let mut found = Vec::new();
++        for (from, pkg) in [
++            (&prev, nm.join("left-pad")),
++            (&member, PathBuf::from("./node_modules/left-pad")),
++            (&member, PathBuf::from("node_modules/left-pad")),
++            (&root, PathBuf::from("packages/a/node_modules/left-pad")),
++            (&nm, PathBuf::from("../node_modules/left-pad")),
++        ] {
++            std::env::set_current_dir(from).unwrap();
++            let store = shared_store_of(crate::utils::repo_root::ReadScope::Workspace, &pkg).await;
++            found.push((pkg, store.map(|s| s.kind)));
++        }
++        std::env::set_current_dir(prev).unwrap();
++        for (pkg, kind) in found {
++            assert_eq!(kind, None, "{}", pkg.display());
++        }
++    }
++
+     /// Yarn's pnpm linker with a relocated `pnpmStoreFolder` links
+     /// `node_modules/<name>` to `<store>/<entry>/package` outside every
+     /// `node_modules`: an installed copy, still patchable. Only an active
 -- 
 2.43.0
 
