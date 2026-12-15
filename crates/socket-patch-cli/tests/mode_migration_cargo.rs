@@ -2838,17 +2838,27 @@ impl SupersededAgentPatch {
         cargo_home: &Path,
         args: &[&str],
     ) -> (i32, serde_json::Value, String) {
+        self.run_env(proj, cargo_home, args, &[])
+    }
+
+    /// [`Self::run`] with `env` on top.
+    fn run_env(
+        &self,
+        proj: &Path,
+        cargo_home: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (i32, serde_json::Value, String) {
         let args: Vec<&str> = args
             .iter()
             .copied()
             .chain(self.online.iter().map(String::as_str))
             .collect();
-        let (code, stdout, stderr) = run_socket_env(
-            proj,
-            &args,
-            cargo_home,
-            &[("SOCKET_CRATES_INDEX", self.index.as_str())],
-        );
+        let env: Vec<(&str, &str)> = [("SOCKET_CRATES_INDEX", self.index.as_str())]
+            .into_iter()
+            .chain(env.iter().copied())
+            .collect();
+        let (code, stdout, stderr) = run_socket_env(proj, &args, cargo_home, &env);
         let envelope: serde_json::Value = serde_json::from_str(&stdout)
             .unwrap_or_else(|e| panic!("{args:?}: no json envelope ({e}): {stdout}\n{stderr}"));
         (code, envelope, stdout)
@@ -3182,10 +3192,11 @@ async fn hosted_pin_drops_the_record_of_an_unpatched_cache_copy() {
 /// - The project resolves crates.io from crates.io: agent mode patched a
 ///   crates.io copy, there is none, so nothing is the record's to restore
 ///   and the record goes.
-/// - The project's cargo config resolves crates.io from another registry:
-///   a copy there may be one agent mode patched, and nothing tells it from
-///   the pinned crate's. The copy is left as it is, the record stays, and
-///   the warning says where the bytes are.
+/// - The project resolves crates.io from another registry (in its cargo
+///   config, or through `CARGO_SOURCE_CRATES_IO_REPLACE_WITH`): a copy
+///   there may be one agent mode patched, and nothing tells it from the
+///   pinned crate's. The copy is left as it is, the record stays, and the
+///   warning says where the bytes are.
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3235,23 +3246,29 @@ async fn hosted_pin_never_rolls_back_the_pinned_crates_own_copy() {
     std::fs::write(&manifest, recorded).unwrap();
     let config = proj.join(".cargo/config.toml");
     let pinned_config = std::fs::read_to_string(&config).unwrap();
-    for mirrored in [true, false] {
-        let mirror = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+    for mirror in ["config", "env", "none"] {
+        let mirrored = mirror != "none";
+        let source = "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
                       registry = \"sparse+http://127.0.0.1:9/mirror/\"\n";
-        let text = if mirrored {
-            format!("{pinned_config}{mirror}")
+        let text = if mirror == "config" {
+            format!("{pinned_config}{source}")
         } else {
             pinned_config.clone()
         };
         std::fs::write(&config, text).unwrap();
+        let env: &[(&str, &str)] = if mirror == "env" {
+            &[("CARGO_SOURCE_CRATES_IO_REPLACE_WITH", "mirror")]
+        } else {
+            &[]
+        };
         for dry_run in [true, false] {
-            let tag = format!("mirrored={mirrored}, dry_run={dry_run}");
+            let tag = format!("mirror={mirror}, dry_run={dry_run}");
             let args: Vec<&str> = scan
                 .iter()
                 .copied()
                 .chain(dry_run.then_some("--dry-run"))
                 .collect();
-            let (code, envelope, stdout) = fx.run(&proj, &cargo_home, &args);
+            let (code, envelope, stdout) = fx.run_env(&proj, &cargo_home, &args, env);
             assert_eq!(code, 0, "{tag}: {stdout}");
             assert_eq!(
                 std::fs::read(&pinned_lib).unwrap(),

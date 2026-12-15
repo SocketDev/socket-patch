@@ -851,9 +851,6 @@ pub(crate) struct ReplacedRollback {
     pub(crate) partial: std::collections::HashSet<String>,
     /// Purl -> how many files were restored, over every installed copy.
     pub(crate) restored: HashMap<String, usize>,
-    /// On a dry run, the purls a wet run would restore a file of, as far
-    /// as the verifying pass can tell; none was refused. Sorted.
-    pub(crate) pending: Vec<String>,
     /// The rollback engine's run warnings `(code, detail)`.
     pub(crate) warnings: Vec<(String, String)>,
 }
@@ -928,7 +925,7 @@ struct RollbackContext<'a> {
     socket_dir: &'a Path,
     vendored_keys: std::collections::HashSet<PurlKey>,
     hosted_pins: Vec<socket_patch_core::patch::redirect::upstream::HostedPin>,
-    api_client: &'a crate::args::RunApiClient,
+    api_client: crate::args::RunApiClient,
 }
 
 /// What one pass decided for the purls of its records.
@@ -941,10 +938,6 @@ struct PassOutcome {
     restored: HashMap<String, usize>,
     /// Purls with a copy the record's patch is on (a dry pass).
     patched: std::collections::HashSet<String>,
-    /// The `patched` purls a wet pass would restore a file of, as far as
-    /// the dry pass can tell: a copy with a patched file, or one undone as
-    /// a unit whose result lists no file.
-    restorable: std::collections::HashSet<String>,
     /// Purls with a copy this pass wrote to, or may have (a wet pass).
     wrote: std::collections::HashSet<String>,
     /// `(purl, copy, failure)` of each copy left alone because it holds
@@ -1013,7 +1006,7 @@ async fn rollback_pass(
                 replacing: true,
             },
             &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
-            context.api_client,
+            &context.api_client,
         )
         .await;
         let outcome = match outcome {
@@ -1070,13 +1063,6 @@ async fn rollback_pass(
                     });
                 if patched && !siblings {
                     pass.patched.insert(purl.clone());
-                    let ready = result.files_verified.iter().any(|file| {
-                        file.status
-                            == socket_patch_core::patch::rollback::VerifyRollbackStatus::Ready
-                    });
-                    if ready || result.files_verified.is_empty() {
-                        pass.restorable.insert(purl.clone());
-                    }
                 }
                 *pass.restored.entry(purl).or_default() += result.files_rolled_back.len();
                 continue;
@@ -1134,6 +1120,7 @@ pub(crate) async fn roll_back_replaced_patches(
     replaced: &[(&str, &HashMap<String, PatchFileInfo>)],
     api_client: &ApiClient,
 ) -> ReplacedRollback {
+    let mut rollback = ReplacedRollback::default();
     let mut records = PatchManifest::new();
     for (purl, new_files) in replaced {
         let Some(old) = manifest.patches.get(*purl) else {
@@ -1146,51 +1133,6 @@ pub(crate) async fn roll_back_replaced_patches(
             records.patches.insert((*purl).to_string(), old.clone());
         }
     }
-    let api_client = crate::args::RunApiClient::new_with(Some(api_client.clone()));
-    roll_back_records(
-        common,
-        socket_dir,
-        manifest,
-        records,
-        &api_client,
-        PinnedCopies::LeftToThePin,
-    )
-    .await
-}
-
-/// What [`roll_back_records`] makes of a copy that holds neither side of a
-/// record a live hosted pin superseded.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PinnedCopies {
-    /// It is the pinned build's, which the next install puts back: left
-    /// alone, as `rollback` and `remove` leave it. A copy with one such
-    /// file is left whole, patched files included.
-    LeftToThePin,
-    /// The caller's records have no copy the pin's install replaces (the
-    /// pinned build installs somewhere else), so every copy is judged as
-    /// a record with no pin: one the record's patch is partly on, or may
-    /// be on, fails and keeps its record.
-    Judged,
-}
-
-/// The two passes of [`roll_back_replaced_patches`] over `records` (taken
-/// from `manifest`), for any caller about to take those records out of
-/// the manifest while a copy may still hold their patch: the purls in
-/// `refused` keep their record.
-///
-/// With `common.dry_run` only the verifying pass runs: nothing is
-/// restored, and `pending` lists the purls a wet run would roll back.
-/// `api_client` is built only if a missing original has to be downloaded.
-/// `pinned`: see [`PinnedCopies`].
-pub(crate) async fn roll_back_records(
-    common: &GlobalArgs,
-    socket_dir: &Path,
-    manifest: &PatchManifest,
-    mut records: PatchManifest,
-    api_client: &crate::args::RunApiClient,
-    pinned: PinnedCopies,
-) -> ReplacedRollback {
-    let mut rollback = ReplacedRollback::default();
     if records.patches.is_empty() {
         return rollback;
     }
@@ -1212,16 +1154,14 @@ pub(crate) async fn roll_back_records(
         // A record a live hosted pin superseded is left to the hosted leg
         // where its copy holds neither side of it, as `rollback` and
         // `remove` do.
-        hosted_pins: if pinned == PinnedCopies::LeftToThePin
-            && crate::commands::project_state_in_scope(&muted)
-        {
+        hosted_pins: if crate::commands::project_state_in_scope(&muted) {
             crate::commands::hosted_inventory(&muted, &project_root)
                 .await
                 .unwindable()
         } else {
             Vec::new()
         },
-        api_client,
+        api_client: crate::args::RunApiClient::new_with(Some(api_client.clone())),
     };
 
     let verify = GlobalArgs {
@@ -1259,15 +1199,6 @@ pub(crate) async fn roll_back_records(
         .patches
         .retain(|purl, _| verified.patched.contains(purl) && !rollback.refused.contains_key(purl));
     if records.patches.is_empty() {
-        return rollback;
-    }
-    if common.dry_run {
-        rollback.pending = records
-            .patches
-            .into_keys()
-            .filter(|purl| verified.restorable.contains(purl))
-            .collect();
-        rollback.pending.sort();
         return rollback;
     }
     let wet = GlobalArgs {
