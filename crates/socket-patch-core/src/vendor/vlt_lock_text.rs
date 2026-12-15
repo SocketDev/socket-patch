@@ -122,33 +122,28 @@ pub(crate) fn dep_id_era(id: &str) -> Option<DepIdEra> {
 /// undecodable segment is `None`, and an undecodable id never matches.
 pub(crate) fn split_dep_id(id: &str) -> Option<DepId> {
     let era = dep_id_era(id)?;
-    let fields: Vec<&str> = id.split(era.delimiter()).collect();
-    let kind = match fields[0] {
+    let mut fields = id.split(era.delimiter());
+    let kind = match fields.next()? {
         "" => DepIdKind::Registry,
         type_field => PREFIXED_KINDS
             .iter()
             .find(|(name, _)| *name == type_field)
             .map(|(_, kind)| *kind)?,
     };
-    let first = decode_segment(fields.get(1)?, era)?;
+    let first = decode_segment(fields.next()?, era)?;
     if kind != DepIdKind::Registry && first.is_empty() {
         return None;
     }
-    let (second, extra) = match kind {
+    let second = match kind {
         DepIdKind::Registry | DepIdKind::Git => {
-            if !(3..=4).contains(&fields.len()) {
-                return None;
-            }
-            let second = decode_segment(fields[2], era).filter(|s| !s.is_empty())?;
-            (Some(second), fields.get(3))
+            Some(decode_segment(fields.next()?, era).filter(|s| !s.is_empty())?)
         }
-        DepIdKind::File | DepIdKind::Remote | DepIdKind::Workspace => {
-            if fields.len() > 3 {
-                return None;
-            }
-            (None, fields.get(2))
-        }
+        DepIdKind::File | DepIdKind::Remote | DepIdKind::Workspace => None,
     };
+    let extra = fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
     if let Some(extra) = extra {
         decode_segment(extra, era)?;
     }
@@ -157,7 +152,7 @@ pub(crate) fn split_dep_id(id: &str) -> Option<DepId> {
         kind,
         first,
         second,
-        extra: extra.map(|e| (*e).to_string()),
+        extra: extra.map(str::to_owned),
     })
 }
 
@@ -204,8 +199,8 @@ fn tilde_escape(c: char) -> Option<&'static str> {
     })
 }
 
-fn tilde_unescape(c: char) -> Option<char> {
-    Some(match c {
+fn tilde_unescape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    Some(match chars.next()? {
         '_' => '_',
         'p' => '+',
         'b' => '\\',
@@ -219,6 +214,10 @@ fn tilde_unescape(c: char) -> Option<char> {
         'a' => '*',
         'd' => '.',
         's' => ' ',
+        high @ ('0' | '1') => {
+            let low = chars.next()?.to_digit(16)?;
+            char::from((high.to_digit(16)? * 16 + low) as u8)
+        }
         _ => return None,
     })
 }
@@ -244,36 +243,23 @@ fn encode_tilde(s: &str) -> String {
 }
 
 fn decode_tilde(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    let mut chars = s.chars();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '+' {
-            out.push('/');
-            i += 1;
-            continue;
-        }
-        if c != '_' {
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if let Some(unescaped) = chars.get(i + 1).and_then(|n| tilde_unescape(*n)) {
-            out.push(unescaped);
-            i += 2;
-            continue;
-        }
-        if let (Some(high @ ('0' | '1')), Some(low)) = (chars.get(i + 1), chars.get(i + 2)) {
-            if let Some(low) = low.to_digit(16) {
-                let high = high.to_digit(16).unwrap_or_default();
-                out.push(char::from((high * 16 + low) as u8));
-                i += 3;
-                continue;
+    while let Some(c) = chars.next() {
+        match c {
+            '+' => out.push('/'),
+            '_' => {
+                // Only consume a suffix if the whole escape is valid.
+                let mut rest = chars.clone();
+                if let Some(decoded) = tilde_unescape(&mut rest) {
+                    out.push(decoded);
+                    chars = rest;
+                } else {
+                    out.push('_');
+                }
             }
+            _ => out.push(c),
         }
-        out.push('_');
-        i += 1;
     }
     out
 }
@@ -283,6 +269,9 @@ fn decode_tilde(s: &str) -> String {
 /// malformed escape through where JS throws.
 fn decode_legacy(s: &str) -> Option<String> {
     let s = s.replace('§', "%2F");
+    if !s.contains('%') {
+        return Some(s);
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1659,6 +1648,15 @@ mod tests {
     }
 
     #[test]
+    fn accepts_one_empty_extra_but_no_further_fields() {
+        for id in ["~npm~a@1.0.0~", "git~url~rev~", "file·dir·"] {
+            let dep = split_dep_id(id).unwrap();
+            assert_eq!(dep.extra.as_deref(), Some(""), "{id}");
+            assert!(split_dep_id(&format!("{id}{}", dep.era.delimiter())).is_none());
+        }
+    }
+
+    #[test]
     fn decides_the_era_by_prefix_only() {
         assert_eq!(split_dep_id("~npm~a·b@1.0.0").map(|d| d.era), Some(Tilde));
         assert_eq!(split_dep_id("·npm·a~b@1.0.0").map(|d| d.era), Some(Legacy));
@@ -1797,6 +1795,10 @@ mod tests {
             ("_2A", "_2A"),
             ("_1f", "\u{1f}"),
             ("_0g", "_0g"),
+            ("_0_p", "_0+"),
+            ("_1+", "_1/"),
+            ("_0λ_d", "_0λ."),
+            ("_1", "_1"),
             ("___", "__"),
             ("_d_d", ".."),
         ];
