@@ -955,15 +955,24 @@ pub fn build_roots(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> Vec
     }
     let mut roots = vec![cwd.to_path_buf()];
     if !has_settings(cwd) {
+        // Walk the real parents: the default `--cwd .` has no lexical
+        // parent, and the lexical parent of `..` is the working directory,
+        // which is below the project (#2859). Each is probed by its
+        // absolute path (the working directory is the empty path as `sub`
+        // spells it, which the repository bound cannot place), and the
+        // root found is spelled in `cwd`'s terms.
+        let folded = crate::utils::relpath::normalize_lexically_keeping_escapes(cwd);
         // Settings above the repository root are never read: that build
         // reads as absent (the crawler is a reader).
-        if let Some(up) = cwd
-            .ancestors()
+        if let Some((_, up)) = crate::utils::relpath::ancestors_keeping_spelling(&folded)
             .skip(1)
-            .find(|d| has_settings(d))
-            .filter(|up| crate::utils::repo_root::upward_readable(scope, cwd, up))
+            .find(|(absolute, _)| has_settings(absolute))
+            .filter(|(absolute, _)| crate::utils::repo_root::upward_readable(scope, cwd, absolute))
         {
-            roots.push(up.to_path_buf());
+            roots.push(match up.as_os_str().is_empty() {
+                true => PathBuf::from("."),
+                false => up,
+            });
         }
     }
     roots
@@ -1035,6 +1044,74 @@ pub fn locked_gavs(cwd: &Path) -> BTreeSet<Gav> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2859: the root build of a subproject is found however the
+    /// subproject's directory is spelled, inside a git checkout and
+    /// outside one. The default `--cwd .` has no lexical parent, the
+    /// lexical parent of `..` is the working directory, which is below
+    /// the project, and the lexical parent of `sub` is the empty path,
+    /// which no repository holds.
+    #[test]
+    #[serial_test::serial]
+    fn build_roots_find_the_root_build_under_every_spelling() {
+        for git in [false, true] {
+            build_roots_under_every_spelling(git);
+        }
+    }
+
+    fn build_roots_under_every_spelling(git: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        // A nested build below the subproject (as `buildSrc` is): its
+        // settings script is not the subproject's.
+        let nested = sub.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        if git {
+            std::fs::create_dir(root.join(".git")).unwrap();
+        }
+        std::fs::write(root.join("settings.gradle"), "include 'sub'\n").unwrap();
+        std::fs::write(sub.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        std::fs::write(nested.join("settings.gradle"), "").unwrap();
+        let scope = crate::utils::repo_root::ReadScope::Workspace;
+        let real = |roots: Vec<PathBuf>| -> Vec<PathBuf> {
+            roots
+                .iter()
+                .map(|root| std::fs::canonicalize(root).unwrap())
+                .collect()
+        };
+        // Each spelling of the subproject's directory, with the directory
+        // the command is started in.
+        let spellings: [(&str, &Path, PathBuf); 6] = [
+            ("the absolute path", &root, sub.clone()),
+            ("an absolute path through `..`", &root, nested.join("..")),
+            ("`sub` from the root", &root, PathBuf::from("sub")),
+            ("`./sub` from the root", &root, PathBuf::from("./sub")),
+            (
+                "the default `.` from the subproject",
+                &sub,
+                PathBuf::from("."),
+            ),
+            (
+                "`..` from a directory below it",
+                &nested,
+                PathBuf::from(".."),
+            ),
+        ];
+        let prev = std::env::current_dir().unwrap();
+        let found: Vec<(&str, Vec<PathBuf>)> = spellings
+            .iter()
+            .map(|(spelling, from, cwd)| {
+                std::env::set_current_dir(from).unwrap();
+                (*spelling, real(build_roots(scope, cwd)))
+            })
+            .collect();
+        std::env::set_current_dir(prev).unwrap();
+        let want = real(vec![sub.clone(), root.clone()]);
+        for (spelling, roots) in found {
+            assert_eq!(roots, want, "{spelling} (in a git checkout: {git})");
+        }
+    }
 
     /// #2287: a wrapper's distribution server takes its credentials in
     /// `distributionUrl`. The note that the distribution is not unpacked
