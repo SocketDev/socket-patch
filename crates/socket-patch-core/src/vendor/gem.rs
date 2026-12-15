@@ -5445,12 +5445,12 @@ async fn revert_gemfile_record(
             // it stood, which was not code. Still restored.
             let wired = find_wired_gemfile_line(&lines, &is_text, written)
                 .or_else(|| wired_text_line(text, &lines, &is_text, written, own));
-            let (i, line) = match wired {
+            let (at, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
                         return Err(own.refused(w, why));
                     }
-                    (i, restore_gemfile_line(lines[i], written, original))
+                    (i..=i, restore_gemfile_line(lines[i], written, original))
                 }
                 None => match restore_edited_gemfile_line(text, written, original, own) {
                     // STILL WIRED, EDITED (#2338): restored around the
@@ -5474,7 +5474,7 @@ async fn revert_gemfile_record(
                     }
                 },
             };
-            lines[i] = &line;
+            lines.splice(at, [line.as_str()]);
             lines.join("\n")
         }
         WiringAction::Added => {
@@ -5655,6 +5655,69 @@ impl OwnGem<'_> {
         let (i, (line, _)) = declared.next()?;
         declared.next().is_none().then_some((i, line))
     }
+
+    /// [`Self::sole_declaration`] as the one statement it is (#2782): the
+    /// lines a formatter wrapped it over (`rubocop -a` breaks a line of
+    /// more than 120 characters after a comma) read as one. A line of the
+    /// statement that ends in a comma continues on the next, which is
+    /// joined on behind one space. `None` as well where the wrapped
+    /// statement is not plain arguments line after line: a comment behind
+    /// one of those commas, a blank line, a comment line or text
+    /// ([`text_lines`]) where the next argument should stand, or no line
+    /// left to end it. A break anywhere else (inside brackets, behind
+    /// `=>`) is not joined, so the first line is read alone and
+    /// [`Self::edited_wired_line`] refuses it.
+    fn sole_statement<'l>(&self, text: &'l str) -> Option<LiveDeclaration<'l>> {
+        let (first, line) = self.sole_declaration(text)?;
+        // The comment behind a line's trailing comma, where it has one.
+        fn continues(line: &str) -> Option<&str> {
+            let (code, comment) = split_line_comment(line);
+            code.trim_end().ends_with(',').then_some(comment)
+        }
+        if continues(line).is_none() {
+            return Some(LiveDeclaration {
+                lines: first..=first,
+                line: line.into(),
+            });
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let is_text = text_lines(text);
+        let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
+        let mut joined = String::new();
+        let mut last = first;
+        while let Some(comment) = continues(lines[last]) {
+            let next = lines.get(last + 1)?.trim();
+            if !comment.is_empty() || next.is_empty() || next.starts_with('#') || is_text[last + 1]
+            {
+                return None;
+            }
+            joined.push_str(if last == first {
+                body(last).trim_end()
+            } else {
+                body(last).trim()
+            });
+            joined.push(' ');
+            last += 1;
+        }
+        joined.push_str(body(last).trim());
+        // The joined line ends as the file's lines do.
+        if line.ends_with('\r') {
+            joined.push('\r');
+        }
+        Some(LiveDeclaration {
+            lines: first..=last,
+            line: joined.into(),
+        })
+    }
+}
+
+/// The Gemfile's one declaration of a gem ([`OwnGem::sole_statement`]).
+struct LiveDeclaration<'l> {
+    /// The indexes of the lines it stands on, among the Gemfile's lines
+    /// split at `\n`: one, or every line of a wrapped statement.
+    lines: std::ops::RangeInclusive<usize>,
+    /// The statement on one line, a wrapped one joined.
+    line: std::borrow::Cow<'l, str>,
 }
 
 /// Whether `code` holds `pat` outside its string literals.
@@ -5677,8 +5740,9 @@ fn outside_strings(code: &str, pat: &str) -> bool {
 
 /// The Gemfile's one declaration of `own`'s gem, when the user edited the
 /// code of the line vendor wrote and it still wires the gem to this
-/// patch's copy at the vendored version (#2338): its index in `lines` and
-/// the line to put there. Vendor reads such a line as wired, and so do
+/// patch's copy at the vendored version (#2338): the indexes of its lines
+/// in the Gemfile, more than one where a formatter wrapped it (#2782), and
+/// the one line to put there. Vendor reads such a line as wired, and so do
 /// `vendor --check` and bundler, so the revert does as well, and undoes
 /// only what vendor did:
 ///
@@ -5702,14 +5766,19 @@ fn restore_edited_gemfile_line(
     written: &str,
     original: &str,
     own: &OwnGem<'_>,
-) -> Option<(usize, String)> {
+) -> Option<(std::ops::RangeInclusive<usize>, String)> {
     // The ledger's lines are held to the rule of an unedited restore.
     if own.rewrite_refusal(written, original).is_some() {
         return None;
     }
-    let (i, live) = own.sole_declaration(text)?;
+    let statement = own.sole_statement(text)?;
+    let live: &str = &statement.line;
     let edited = own.edited_wired_line(live)?;
-    let line_start: usize = text.split('\n').take(i).map(|l| l.len() + 1).sum();
+    let line_start: usize = text
+        .split('\n')
+        .take(*statement.lines.start())
+        .map(|l| l.len() + 1)
+        .sum();
     if crate::formats::gem::ruby::block_stack(text, line_start)
         .iter()
         .any(|frame| frame.source.is_some())
@@ -5786,30 +5855,34 @@ fn restore_edited_gemfile_line(
     if ends_cr {
         line.push('\r');
     }
-    Some((i, line))
+    Some((statement.lines, line))
 }
 
 /// The byte range of `own`'s managed block in the Gemfile `text`, when the
 /// user edited the declaration between its fences (#2338): the two fence
 /// lines around the Gemfile's one declaration of the gem, which still
 /// wires it to this patch's copy at the vendored version
-/// ([`EditedWiredLine`]). The block is vendor's own text and the gem had
-/// no declaration before it, so the whole of it goes, the user's option or
-/// comment on that line included. `None` leaves the block to the drift
-/// rule.
+/// ([`EditedWiredLine`]), on one line or wrapped over several (#2782).
+/// The block is vendor's own text and the gem had no declaration before
+/// it, so the whole of it goes, the user's option or comment on the
+/// declaration included. `None` leaves the block to the drift rule.
 fn edited_managed_block(text: &str, own: &OwnGem<'_>) -> Option<std::ops::Range<usize>> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let (i, live) = own.sole_declaration(text)?;
-    own.edited_wired_line(live)?;
+    let statement = own.sole_statement(text)?;
+    own.edited_wired_line(&statement.line)?;
+    let (first, last) = (*statement.lines.start(), *statement.lines.end());
     let fence = |at: Option<usize>, want: &str| {
         at.and_then(|at| lines.get(at))
             .is_some_and(|l| l.strip_suffix('\r').unwrap_or(l) == want)
     };
-    if !fence(i.checked_sub(1), MANAGED_OPEN) || !fence(Some(i + 1), MANAGED_CLOSE) {
+    if !fence(first.checked_sub(1), MANAGED_OPEN) || !fence(Some(last + 1), MANAGED_CLOSE) {
         return None;
     }
-    let start: usize = lines[..i - 1].iter().map(|l| l.len() + 1).sum();
-    let len: usize = lines[i - 1..=i + 1].iter().map(|l| l.len() + 1).sum();
+    let start: usize = lines[..first - 1].iter().map(|l| l.len() + 1).sum();
+    let len: usize = lines[first - 1..=last + 1]
+        .iter()
+        .map(|l| l.len() + 1)
+        .sum();
     Some(start..(start + len).min(text.len()))
 }
 
