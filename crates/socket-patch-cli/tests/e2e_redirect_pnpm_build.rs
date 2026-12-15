@@ -3026,7 +3026,9 @@ async fn routed_package_keeps_its_approved_install_script(
         } else {
             String::new()
         };
-        let (setting, line) = if v13 {
+        // The open-ended fixture admits pnpm 13 even when pnpm 12
+        // produced a v9 lock. Both read the URL-keyed registry prefix.
+        let (setting, line) = if engines == Some(">=12") {
             ("registries", BUILT_PATCH.prefix_line(&server))
         } else {
             ("namedRegistries", BUILT_PATCH.registry_line(&server))
@@ -3097,6 +3099,13 @@ async fn routed_package_keeps_its_approved_install_script(
 #[ignore = "wall-bound real-pnpm installs (~60s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm12_routed_package_keeps_its_approved_install_script() {
     let pm = PNPM_NAMED_REGISTRY;
+    routed_package_keeps_its_approved_install_script(
+        pm,
+        "pnpm12-build-named",
+        Some("^12.0.0"),
+        true,
+    )
+    .await;
     routed_package_keeps_its_approved_install_script(pm, "pnpm12-build", Some(">=12"), true).await;
 }
 
@@ -4359,8 +4368,11 @@ fn write_route_workspace(proj: &Path, registry: &MockServer, modules_dir: Option
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     };
+    // Exercise the nested layout on both majors with a range that
+    // supports named registries throughout. An open upper bound admits
+    // pnpm 13, which has no registry syntax in common with 11.20.
     let engines = match modules_dir {
-        Some(_) => r#","engines":{"pnpm":">=11.20.0"}"#,
+        Some(_) => r#","engines":{"pnpm":">=11.20.0 <13"}"#,
         None => "",
     };
     put(
