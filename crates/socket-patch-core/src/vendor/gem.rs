@@ -5881,14 +5881,14 @@ fn restore_edited_gemfile_line(
     }
     let (live_code, live_comment) = split_line_comment(live);
     // The comment vendor wrote. Behind a wrapped statement the ledger does
-    // not hold it: vendor carries the original's comment along with the
-    // options it keeps, and drops one that trails the constraints alone.
-    let written_comment = if !recorded_wrapped {
-        split_line_comment(written).1
-    } else if kept.is_empty() {
-        ""
+    // not hold it, so it is read off the original as the rewrite does
+    // ([`split_kept_tail`]): the comment rides along with the tail the
+    // rewrite keeps, and one that trails quoted constraints alone goes.
+    let kept_tail = gemfile::trailing_options(original_decl.rest);
+    let written_comment = if recorded_wrapped {
+        split_kept_tail(&kept_tail).comment
     } else {
-        split_line_comment(original).1
+        split_line_comment(written).1
     };
     if live_comment.trim() == written_comment.trim() {
         line.push_str(&original_body[split_line_comment(original).0.trim_end().len()..]);
@@ -9681,13 +9681,64 @@ mod tests {
             ),
         ];
         for (what, edit, restored) in cases {
-            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+            wrapped_patch_update_revert(&gemfile, what, edit, restored).await;
+        }
+    }
+
+    /// #2782: vendor carries the comment behind a positional argument it
+    /// drops (`VERSION`) with no option kept. After a patch update over
+    /// the wrapped line, a comment the user took off stays off, and an
+    /// untouched one comes back with the original.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_line_with_a_dropped_positional() {
+        const ORIGINAL_LINE: &str = "gem \"rack\", RACK_VERSION # web";
+        let gemfile = format!(
+            "source \"https://rubygems.org\"\n\nRACK_VERSION = \"~> 3.1\"\ngem \"puma\"\n{ORIGINAL_LINE}\n"
+        );
+        type Edit = fn(&str) -> String;
+        let cases: [(&str, Edit, String); 2] = [
+            (
+                "wrapped, an option added",
+                |g| g.to_string(),
+                gemfile.replace(
+                    ORIGINAL_LINE,
+                    "gem \"rack\", RACK_VERSION, require: false # web",
+                ),
+            ),
+            (
+                "the comment removed",
+                |g| g.replace("require: false # web", "require: false"),
+                gemfile.replace(ORIGINAL_LINE, "gem \"rack\", RACK_VERSION, require: false"),
+            ),
+        ];
+        for (what, edit, restored) in cases {
+            wrapped_patch_update_revert(&gemfile, what, edit, restored).await;
+        }
+    }
+
+    /// Vendor rack into `gemfile`, whose wired line ends in ` # web`,
+    /// wrap that line with `require: false` on the continuation (the
+    /// original's own, or else one the user adds), re-vendor
+    /// under a new patch uuid, let the user `edit` the Gemfile, and revert:
+    /// the Gemfile is `restored` and the lock [`LOCK_DIRECT`].
+    async fn wrapped_patch_update_revert(
+        gemfile: &str,
+        what: &str,
+        edit: fn(&str) -> String,
+        restored: String,
+    ) {
+        {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
             let (r1, e1, _) =
                 unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
             assert!(r1.success, "{what}: {:?}", r1.error);
             let entry1 = e1.unwrap();
             let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
-            let wrapped = wired.replace(", require: false # web", ",\n  require: false # web");
+            let wrapped = if wired.contains(", require: false # web") {
+                wired.replace(", require: false # web", ",\n  require: false # web")
+            } else {
+                wired.replace(" # web", ",\n  require: false # web")
+            };
             assert_ne!(wrapped, wired, "test premise:\n{wired}");
             tokio::fs::write(root.join(GEMFILE), &wrapped)
                 .await
