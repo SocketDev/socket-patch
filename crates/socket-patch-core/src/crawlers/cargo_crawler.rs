@@ -559,17 +559,16 @@ impl CratesIoMirror {
         }
     }
 
-    /// This, counting only a copy its archive proves to be the crate: for
-    /// a caller that refuses over each copy it is handed.
-    pub fn proven_only(mut self) -> Self {
-        self.unproven = false;
-        self
-    }
-
     /// Whether `copy` (`registry/src/<dir>/<name>-<version>`) was unpacked
     /// from the archive of the crates.io crate `purl` names, or, where an
     /// unproven copy counts, may have been.
     pub async fn unpacked_crates_io_crate(&self, purl: &str, copy: &Path) -> bool {
+        self.identifies(purl, copy, self.unproven).await
+    }
+
+    /// [`Self::unpacked_crates_io_crate`], with `unproven` saying whether
+    /// this copy counts when its archive says nothing.
+    async fn identifies(&self, purl: &str, copy: &Path, unproven: bool) -> bool {
         let Some((name, version)) = crate::utils::purl::parse_cargo_purl(purl) else {
             return false;
         };
@@ -577,7 +576,7 @@ impl CratesIoMirror {
         let pinned = self.locked.get(&key).cloned();
         let elsewhere = self.elsewhere.get(&key).cloned().unwrap_or_default();
         let local_registry = self.local_registry.clone();
-        let (copy, unproven) = (copy.to_path_buf(), self.unproven);
+        let copy = copy.to_path_buf();
         run_blocking(move || {
             let pins = Pins {
                 crates_io: pinned.as_deref(),
@@ -591,17 +590,29 @@ impl CratesIoMirror {
 
 impl CratesIoMirror {
     /// [`Self::unpacked_crates_io_crate`] for the copy of `purl` under the
-    /// registry directory `index` (`registry/src/<dir>`): the copy as a
-    /// lookup finds it, else where the purl spells it. A copy that cannot
-    /// be read as a crate still has its archive.
+    /// registry directory `index` (`registry/src/<dir>`), for a caller
+    /// that refuses over each copy it is handed: the copy as a lookup
+    /// finds it, else where the purl spells it.
+    ///
+    /// A crate directory the lookup finds counts as it does for the
+    /// commands that patch it, so the caller judges every copy they
+    /// reach. Anything else under the crate's name (a link, a directory
+    /// that cannot be read as the crate) still has its archive, and
+    /// counts only when that proves it: what cargo never unpacked there
+    /// is not the build's, and must not fail the caller.
     pub async fn holds_crates_io_crate(&self, purl: &str, index: &Path) -> bool {
         let found = CargoCrawler::new()
             .find_by_purls(index, &[purl.to_string()])
             .await
             .ok()
             .and_then(|mut found| found.remove(purl));
-        let copy = match found {
-            Some(package) => package.path,
+        let (copy, unpacked) = match found {
+            Some(package) => {
+                let unpacked = tokio::fs::symlink_metadata(&package.path)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir());
+                (package.path, unpacked)
+            }
             None => {
                 let Some((name, version)) = crate::utils::purl::parse_cargo_purl(purl) else {
                     return false;
@@ -609,10 +620,11 @@ impl CratesIoMirror {
                 if !path_safety::is_safe_name_version(&name, &version) {
                     return false;
                 }
-                index.join(format!("{name}-{version}"))
+                (index.join(format!("{name}-{version}")), false)
             }
         };
-        self.unpacked_crates_io_crate(purl, &copy).await
+        self.identifies(purl, &copy, self.unproven && unpacked)
+            .await
     }
 }
 
@@ -2454,12 +2466,30 @@ version = "fake"
             let behind = crawler.crates_io_mirror(&local(root)).await.unwrap();
             assert!(behind.unpacked_crates_io_crate(serde, &mirror).await);
             // A copy the build may read counts until its archive says
-            // otherwise; a caller that refuses over a copy asks for proof.
+            // otherwise, for a caller that refuses over a copy as well
+            // when it is a crate directory there. A link under the
+            // crate's name is nothing cargo unpacked: it needs proof.
             let unpinned = "pkg:cargo/serde@1.0.201";
             assert!(behind.unpacked_crates_io_crate(unpinned, &mirror).await);
-            let proven = behind.proven_only();
-            assert!(proven.unpacked_crates_io_crate(serde, &mirror).await);
-            assert!(!proven.unpacked_crates_io_crate(unpinned, &mirror).await);
+            let index = mirror.parent().unwrap();
+            assert!(behind.holds_crates_io_crate(serde, index).await);
+            let bare = unpacked(home.path(), "bare.example-0000000000000000", None);
+            let bare_index = bare.parent().unwrap();
+            assert!(behind.holds_crates_io_crate(serde, bare_index).await);
+            #[cfg(unix)]
+            {
+                let linked = home
+                    .path()
+                    .join("registry/src/linked.example-0000000000000000");
+                mkdir(&linked);
+                std::os::unix::fs::symlink(&bare, linked.join("serde-1.0.200")).unwrap();
+                assert!(!behind.holds_crates_io_crate(serde, &linked).await);
+                let archive = home
+                    .path()
+                    .join("registry/cache/linked.example-0000000000000000");
+                write(&archive.join("serde-1.0.200.crate"), ARCHIVE);
+                assert!(behind.holds_crates_io_crate(serde, &linked).await);
+            }
             // A global run asks for no project: its build reads nothing,
             // and what an earlier run patched is told by the crates.io
             // archive in the cache alone.
@@ -2480,8 +2510,10 @@ version = "fake"
                 &pinned("sparse+https://corp.example/index/", "another crate"),
             );
             let behind = crawler.crates_io_mirror(&local(root)).await.unwrap();
-            let proven = behind.proven_only();
-            assert!(!proven.unpacked_crates_io_crate(serde, &mirror).await);
+            // Under such a lock a copy with no archive does not count:
+            // the build reads the pinned registry's copy, which it may be.
+            assert!(!behind.unpacked_crates_io_crate(serde, &bare).await);
+            assert!(!behind.holds_crates_io_crate(serde, bare_index).await);
             let earlier = crawler.earlier_crates_io_mirror(&global).await;
             assert!(!earlier.unpacked_crates_io_crate(serde, &mirror).await);
 

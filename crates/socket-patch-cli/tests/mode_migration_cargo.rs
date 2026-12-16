@@ -2589,7 +2589,8 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
 ///   without writing to the mirror.
 /// * Behind a registry mirror, agent mode patches the mirror's copy of the
 ///   crate beside any crates.io copy (#2909). A pristine crates.io copy
-///   does not make that copy's patch go away: the entry stays here too.
+///   does not make that copy's patch go away: the entry stays here too,
+///   with the archive cargo unpacked the mirror's copy from or without it.
 /// * A linked crate directory in a registry that is neither crates.io nor
 ///   such a mirror is none of the record's: the undo goes ahead.
 #[tokio::test(flavor = "multi_thread")]
@@ -2600,6 +2601,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         "unreadable manifest",
         "mirror",
         "mirror beside crates.io",
+        "mirror beside crates.io, archive gone",
         "linked copy elsewhere",
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -2635,10 +2637,12 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                 )
                 .unwrap();
             }
-            "mirror beside crates.io" => {
+            "mirror beside crates.io" | "mirror beside crates.io, archive gone" => {
                 // The mirror's copy, beside the archive cargo unpacked it
                 // from (crates.io's own bytes), holds the patch. The
-                // crates.io copy is as cargo unpacks it.
+                // crates.io copy is as cargo unpacks it. In a trimmed
+                // cache the mirror's copy has no archive left, and agent
+                // mode behind the mirror patches it all the same.
                 let registry = cargo_home.join("registry");
                 let index = crate_dir.parent().unwrap().file_name().unwrap();
                 let leaf = crate_dir.file_name().unwrap().to_str().unwrap();
@@ -2649,13 +2653,15 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                     std::fs::copy(crate_dir.join(file), copy.join(file)).unwrap();
                 }
                 std::fs::write(&lib, &orig).unwrap();
-                let archive = format!("{leaf}.crate");
-                std::fs::create_dir_all(registry.join("cache").join(mirror)).unwrap();
-                std::fs::copy(
-                    registry.join("cache").join(index).join(&archive),
-                    registry.join("cache").join(mirror).join(&archive),
-                )
-                .unwrap();
+                if case == "mirror beside crates.io" {
+                    let archive = format!("{leaf}.crate");
+                    std::fs::create_dir_all(registry.join("cache").join(mirror)).unwrap();
+                    std::fs::copy(
+                        registry.join("cache").join(index).join(&archive),
+                        registry.join("cache").join(mirror).join(&archive),
+                    )
+                    .unwrap();
+                }
                 std::fs::create_dir_all(proj.join(".cargo")).unwrap();
                 let config = proj.join(".cargo/config.toml");
                 let mut text = std::fs::read_to_string(&config).unwrap_or_default();

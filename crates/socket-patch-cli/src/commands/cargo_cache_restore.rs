@@ -12,8 +12,9 @@
 //! record cannot identify a mirror by its cache directory. When no
 //! crates.io copy exists, check other registries for matching bytes but
 //! never write to them. The copy agent mode patches behind a registry
-//! mirror beside the crates.io ones (the crates.io crate by its archive)
-//! is checked the same way, whatever else the cache holds. Only an
+//! mirror beside the crates.io ones (the crates.io crate by its archive,
+//! or a copy whose archive is gone) is checked the same way, whatever
+//! else the cache holds. Only an
 //! identified copy that holds the record's patched bytes is written, and a
 //! before-blob that is not in `.socket/blobs` is downloaded. The bytes are
 //! the whole test: a
@@ -265,20 +266,17 @@ async fn recorded_copies(
         !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await;
     // Behind a registry mirror or a local registry it also patches the
     // copy that is the crates.io crate, beside any crates.io copy
-    // (#2909). Only a copy its archive proves to be that crate is judged
-    // here: each judged copy can fail the restore.
-    let mirror = crawler
-        .crates_io_mirror(&common.crawler_options())
-        .await
-        .map(|mirror| mirror.proven_only());
+    // (#2909). Each judged copy can fail the restore, so a directory is
+    // read only when it holds a copy agent mode patches there.
+    let mirror = crawler.crates_io_mirror(&common.crawler_options()).await;
     for root in other_indexes {
         // Any other directory's copy is none of the record's, readable
         // or not.
-        let proven = match &mirror {
+        let patched_there = match &mirror {
             Some(mirror) if !first_found => mirror.holds_crates_io_crate(purl, &root).await,
             _ => false,
         };
-        if !first_found && !proven {
+        if !first_found && !patched_there {
             continue;
         }
         // A copy that cannot be read is no proof that the patch is
