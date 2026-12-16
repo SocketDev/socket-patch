@@ -1277,9 +1277,12 @@ pub async fn run(args: VendorArgs) -> i32 {
         .vex
         .watch(&args.common, !args.check && !args.revert)
         .await;
-    let code = run_vendor_command(args).await;
-    previous_vex.settle(code).await;
-    code
+    crate::commands::lock_cli::noting_refusals(async {
+        let code = run_vendor_command(args).await;
+        previous_vex.settle(code).await;
+        code
+    })
+    .await
 }
 
 /// [`run`], which settles the `--vex` path on the way out.

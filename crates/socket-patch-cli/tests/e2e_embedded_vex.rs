@@ -1138,19 +1138,6 @@ fn apply_with_vex(cwd: &Path, vex_path: &Path, extra: &[&str]) -> std::process::
         .expect("invoke apply")
 }
 
-/// The codes of the envelope's run-level `warnings[]`.
-fn warning_codes(envelope: &Value) -> Vec<&str> {
-    envelope["warnings"]
-        .as_array()
-        .map(|warnings| {
-            warnings
-                .iter()
-                .filter_map(|warning| warning["code"].as_str())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// How many times a run said it removed the previous document: on stderr,
 /// and in the `warnings[]` of a `--json` envelope on stdout.
 fn removal_reports(out: &std::process::Output) -> usize {
@@ -1159,9 +1146,9 @@ fn removal_reports(out: &std::process::Output) -> usize {
         .count();
     let in_envelope = serde_json::from_slice::<Value>(&out.stdout)
         .map(|envelope| {
-            warning_codes(&envelope)
+            common::envelope::warning_codes(&envelope)
                 .iter()
-                .filter(|code| **code == "vex_stale_doc_removed")
+                .filter(|code| *code == "vex_stale_doc_removed")
                 .count()
         })
         .unwrap_or(0);
@@ -1187,7 +1174,7 @@ fn failed_apply_removes_the_previous_vex_document() {
     let envelope: Value = serde_json::from_slice(&day2.stdout).expect("apply envelope JSON");
     assert_eq!(envelope["vex"], Value::Null, "{envelope}");
     assert_eq!(
-        warning_codes(&envelope),
+        common::envelope::warning_codes(&envelope),
         ["vex_stale_doc_removed"],
         "{envelope}"
     );
@@ -1248,7 +1235,10 @@ fn failed_apply_keeps_a_file_that_is_not_openvex() {
     assert_eq!(day2.status.code(), Some(1), "the apply fails");
     assert_eq!(std::fs::read(&precious).unwrap(), original);
     let envelope: Value = serde_json::from_slice(&day2.stdout).expect("apply envelope JSON");
-    assert!(warning_codes(&envelope).is_empty(), "{envelope}");
+    assert!(
+        common::envelope::warning_codes(&envelope).is_empty(),
+        "{envelope}"
+    );
 }
 
 /// A dry run and `apply --check` change nothing, the document included,
@@ -1390,4 +1380,40 @@ fn failed_vendor_removes_the_previous_vex_document() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+/// A run refused the project lock knows nothing of the tree: the run that
+/// holds the lock may have written the document just before this one
+/// started, so the document stays.
+#[test]
+fn apply_refused_the_lock_keeps_the_previous_vex_document() {
+    use fs2::FileExt as _;
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let vex_path = attested_then_reinstalled(cwd);
+    let day1 = std::fs::read(&vex_path).unwrap();
+
+    // Another run's lock: same path, a real flock (the e2e_safety_lock.rs
+    // pattern).
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cwd.join(".socket/apply.lock"))
+        .expect("open lock file");
+    lock_file.try_lock_exclusive().expect("hold the lock");
+
+    for extra in [&[][..], &["--json"][..]] {
+        let out = apply_with_vex(cwd, &vex_path, extra);
+        assert_eq!(out.status.code(), Some(1), "{extra:?}: the lock is held");
+        assert_eq!(std::fs::read(&vex_path).ok().as_ref(), Some(&day1));
+        assert_eq!(removal_reports(&out), 0, "{extra:?}");
+    }
+
+    // The same run with the lock free fails on the patch and removes it.
+    drop(lock_file);
+    let out = apply_with_vex(cwd, &vex_path, &[]);
+    assert_eq!(out.status.code(), Some(1), "the apply fails");
+    assert!(!vex_path.exists(), "the document stayed");
 }

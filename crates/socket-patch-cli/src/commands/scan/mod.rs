@@ -1816,13 +1816,16 @@ pub async fn run(args: ScanArgs) -> i32 {
     // A run that fails without reaching its VEX step leaves no previous
     // document at `--vex` (#2315).
     let previous_vex = args.vex.watch(&args.common, true).await;
-    // One report per invocation: every project directory's run adds to
-    // it, and the totals print once, under the last of them.
-    let mut report = report::Run::new(&args.common);
-    let code = Box::pin(run_scan(args, None, true, None, &mut report)).await;
-    report.finish().await;
-    previous_vex.settle(code).await;
-    code
+    crate::commands::lock_cli::noting_refusals(async {
+        // One report per invocation: every project directory's run adds
+        // to it, and the totals print once, under the last of them.
+        let mut report = report::Run::new(&args.common);
+        let code = Box::pin(run_scan(args, None, true, None, &mut report)).await;
+        report.finish().await;
+        previous_vex.settle(code).await;
+        code
+    })
+    .await
 }
 
 /// The project directories a hosted or vendored scan's PATHs name: each

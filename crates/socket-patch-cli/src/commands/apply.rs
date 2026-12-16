@@ -1745,9 +1745,12 @@ pub async fn run(args: ApplyArgs) -> i32 {
     // A run that fails without reaching its VEX step leaves no previous
     // document at `--vex` (#2315). `--check` never writes one.
     let previous_vex = args.vex.watch(&args.common, !args.check).await;
-    let code = run_apply(args).await;
-    previous_vex.settle(code).await;
-    code
+    crate::commands::lock_cli::noting_refusals(async {
+        let code = run_apply(args).await;
+        previous_vex.settle(code).await;
+        code
+    })
+    .await
 }
 
 /// [`run`], which settles the `--vex` path on the way out.

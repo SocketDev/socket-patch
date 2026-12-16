@@ -138,9 +138,32 @@ fn waiting_message(lock_path: &Path, timeout: Duration) -> String {
 pub(crate) const HELD_RETRY_HINT: &str =
     "Wait for it to finish, or retry with --lock-timeout <secs> to wait for the lock.";
 
+tokio::task_local! {
+    /// Whether a lock site refused the command running in this scope the
+    /// apply lock ([`noting_refusals`]).
+    static REFUSED: std::cell::Cell<bool>;
+}
+
+/// Run `command`, noting whether a lock site refuses it the apply lock:
+/// [`refused_in_this_run`] answers inside it. A refused run knows nothing
+/// of what the run holding the lock has written, so it must not clean up
+/// after that run (the previous document at `--vex`).
+pub(crate) async fn noting_refusals<F: std::future::Future>(command: F) -> F::Output {
+    REFUSED.scope(std::cell::Cell::new(false), command).await
+}
+
+/// Whether a lock site refused this run the apply lock. False outside
+/// [`noting_refusals`].
+pub(crate) fn refused_in_this_run() -> bool {
+    REFUSED.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
 /// The one `LockError` → (`errorCode`, message) mapping every lock site
-/// renders, so the error message cannot drift between commands.
+/// renders, so the error message cannot drift between commands. Every
+/// refusal is rendered through it, so it is also where a refusal is noted
+/// ([`noting_refusals`]).
 pub(crate) fn lock_failure(err: &LockError, timeout: Duration) -> (&'static str, String) {
+    let _ = REFUSED.try_with(|refused| refused.set(true));
     const HELD: &str = "another socket-patch process is operating in this directory";
     match err {
         // A zero budget never waited, so it claims no wait.
