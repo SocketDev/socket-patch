@@ -233,14 +233,23 @@ pub(crate) async fn adds_metadata_directory<'f>(
     site_packages: &Path,
     files: &'f HashMap<String, PatchFileInfo>,
 ) -> Option<(&'f str, &'f str)> {
+    use crate::patch::apply::{files_in_order, is_safe_relative_subpath, normalize_file_path};
     if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) {
         return None;
     }
-    for (file, info) in crate::patch::apply::files_in_order(files) {
+    // A path that leaves the package is `apply`'s to refuse, by its own
+    // name, and is never looked up here.
+    if !files
+        .keys()
+        .all(|file| is_safe_relative_subpath(normalize_file_path(file)))
+    {
+        return None;
+    }
+    for (file, info) in files_in_order(files) {
         if !info.before_hash.is_empty() {
             continue;
         }
-        let Some((dir, rest)) = file.split_once(['/', '\\']) else {
+        let Some((dir, rest)) = normalize_file_path(file).split_once(['/', '\\']) else {
             continue;
         };
         if rest.is_empty() || !dir.to_ascii_lowercase().ends_with(".dist-info") {
@@ -618,6 +627,11 @@ mod tests {
         // The directory as the record names it: the file is written.
         let dir = site("six", "1.16.0", None);
         assert_eq!(named(dir.path(), std::slice::from_ref(&notice)).await, None);
+        // A record with a path that leaves the package is `apply`'s to
+        // refuse as unsafe: nothing of it is looked up.
+        let dir = site("six", "1.16", None);
+        let escaping = [notice.clone(), added("x.dist-info/../../escape", "a")];
+        assert_eq!(named(dir.path(), &escaping).await, None);
         // Another ecosystem's record is not asked.
         let files = HashMap::from([notice]);
         let dir = site("six", "1.16", None);

@@ -815,6 +815,56 @@ mod tests {
         assert_eq!(conda_build(purl, &site).await, None);
     }
 
+    /// A compiled conda build is the copy a command skips with the conda
+    /// refusal as its warning. A record that also adds a file under the
+    /// wheel's `.dist-info`, which a conda build described by an
+    /// `.egg-info` does not have, is refused for the same reason and not
+    /// as a missing file, which would fail the run.
+    #[tokio::test]
+    async fn a_compiled_conda_build_is_refused_as_condas_before_its_metadata_directory_is_asked() {
+        use crate::patch::apply::{
+            apply_package_patch, ApplyFailureCause, MismatchPolicy, PatchSources,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        let purl = "pkg:pypi/pysam@0.24.0?artifact_id=py3-none-any-whl";
+        egg_info(&site, "pysam", "0.24.0", "pysam\n");
+        std::fs::create_dir_all(site.join("pysam")).unwrap();
+        std::fs::write(
+            site.join("pysam").join("libchtslib.cpython-313-darwin.so"),
+            "",
+        )
+        .unwrap();
+        assert_eq!(compiled(purl, &site).await, Some(Some(true)));
+
+        let mut files = replaces("pysam/__init__.py");
+        files.insert(
+            "pysam-0.24.0.dist-info/NOTICE".to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: "a".repeat(64),
+                mode: None,
+            },
+        );
+        let result = apply_package_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            purl,
+            &site,
+            &files,
+            &PatchSources::blobs_only(tmp.path()),
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert_eq!(
+            result.failure_cause(),
+            Some(ApplyFailureCause::CondaBuild),
+            "{:?}",
+            result.error
+        );
+        assert!(!site.join("pysam-0.24.0.dist-info").exists());
+    }
+
     #[tokio::test]
     async fn a_pure_python_conda_build_takes_a_pure_python_patch() {
         let tmp = tempfile::tempdir().unwrap();
