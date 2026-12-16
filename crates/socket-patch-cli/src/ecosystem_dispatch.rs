@@ -1998,16 +1998,14 @@ async fn drop_prebuilds_bundler_never_loads(
     // also load from by itself.
     let stores = RubyCrawler::discover_bundle_stores(cwd).await.stores;
     let config_stores = RubyCrawler.verification_only_gem_paths(options).await;
-    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let rubygems_homes: Vec<PathBuf> = ["GEM_HOME", "GEM_PATH"]
         .iter()
         .filter_map(std::env::var_os)
         .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .map(|home| absolute(&home.join("gems")))
         .collect();
     let own_stores: Vec<PathBuf> = bundler_gem_homes_from(cwd, &stores, &config_stores, &[])
         .into_iter()
-        .filter(|home| home.project_local && !rubygems_homes.contains(&absolute(&home.gems_dir)))
+        .filter(|home| home.project_local && !is_rubygems_home(&home.gems_dir, &rubygems_homes))
         .map(|home| home.gems_dir)
         .collect();
     if own_stores.is_empty() {
@@ -2061,6 +2059,23 @@ async fn drop_prebuilds_bundler_never_loads(
             }
         }
     }
+}
+
+/// Whether `gems_dir` (a gem home's `gems/` dir) belongs to one of
+/// `homes`, the gem homes `GEM_HOME` and `GEM_PATH` name. Compared as
+/// resolved paths, so a home reached through a symlink, a `..` or
+/// another spelling is still the same home. A side that cannot be
+/// resolved (it does not exist) is compared as an absolute path.
+fn is_rubygems_home(gems_dir: &Path, homes: &[PathBuf]) -> bool {
+    let resolved = |path: &Path| {
+        std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let gems_dir = resolved(gems_dir);
+    homes
+        .iter()
+        .any(|home| resolved(&home.join("gems")) == gems_dir)
 }
 
 // ── JVM copies ──────────────────────────────────────────────────────────
@@ -3525,6 +3540,37 @@ mod tests {
         let disclosed = HashSet::from([PurlKey::new(&bare_key)]);
         drop_prebuilds_bundler_never_loads(&mut copies, &opts, &disclosed).await;
         assert_eq!(copies[&bare_key], all_rack);
+    }
+
+    /// A gem home `GEM_HOME` or `GEM_PATH` names is the same home under
+    /// another spelling: through `..`, and through a symlink.
+    #[test]
+    fn a_rubygems_home_is_recognized_under_another_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("vendor/bundle/ruby/3.3.0");
+        let gems = home.join("gems");
+        std::fs::create_dir_all(&gems).unwrap();
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(other.join("gems")).unwrap();
+
+        assert!(is_rubygems_home(&gems, std::slice::from_ref(&home)));
+        let dotted = tmp.path().join("other/../vendor/bundle/ruby/3.3.0");
+        assert!(is_rubygems_home(&gems, &[other.clone(), dotted]));
+        assert!(!is_rubygems_home(&gems, std::slice::from_ref(&other)));
+        assert!(!is_rubygems_home(&gems, &[]));
+        // A home that does not exist is compared as written.
+        let missing = tmp.path().join("missing");
+        assert!(is_rubygems_home(
+            &missing.join("gems"),
+            std::slice::from_ref(&missing)
+        ));
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("gem-home");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            assert!(is_rubygems_home(&gems, std::slice::from_ref(&link)));
+            assert!(is_rubygems_home(&link.join("gems"), &[home]));
+        }
     }
 
     fn npm_scope(root: &std::path::Path) -> crate::args::GlobalArgs {
