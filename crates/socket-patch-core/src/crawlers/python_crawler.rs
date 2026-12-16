@@ -4255,34 +4255,53 @@ impl<'l> ListedReleases<'l> {
     }
 }
 
-/// The copy of the release `name@version` in `listing`, under `purl`.
-fn listed_copy(
-    listed: &ListedReleases<'_>,
-    site_packages_path: &Path,
-    (name, version, purl): (&str, &str, &str),
-) -> Option<CrawledPackage> {
-    Some(CrawledPackage {
-        name: name.to_string(),
-        version: listed.release(name, version)?.to_string(),
-        namespace: None,
-        purl: purl.to_string(),
-        path: site_packages_path.to_path_buf(),
-    })
-}
-
 /// The listed copies of the releases `purl_lookup` names, each under the
 /// PURL that names it.
+///
+/// A slot spelled as a listed copy has that copy, as it did when copies
+/// were matched by text. A slot that spells the release another way has
+/// the copy only when no slot is spelled as the copy: two records can
+/// name one release two ways (`six@1.16` and `six@1.16.0`), and a copy
+/// handed to both would be patched twice, the second record over the
+/// first. Of several slots that all respell it, the first by PURL has
+/// the copy. The others stay unmatched.
 fn match_listing(
     purl_lookup: &HashMap<String, (String, String, &str)>,
     site_packages_path: &Path,
     listing: &[(String, String)],
 ) -> HashMap<String, CrawledPackage> {
     let listed = ListedReleases::of(listing);
-    purl_lookup
-        .values()
-        .filter_map(|(name, version, purl)| {
-            let copy = listed_copy(&listed, site_packages_path, (name, version, purl))?;
-            Some((purl.to_string(), copy))
+    // (name, version as the copy spells it) -> the PURL that has the copy.
+    let mut as_listed: HashMap<(&str, &str), &str> = HashMap::new();
+    let mut respelled: HashMap<(&str, &str), &str> = HashMap::new();
+    for (name, version, purl) in purl_lookup.values() {
+        let Some(installed) = listed.release(name, version) else {
+            continue;
+        };
+        if installed == version {
+            as_listed.insert((name, installed), purl);
+        } else {
+            let first = respelled.entry((name, installed)).or_insert(purl);
+            *first = (*first).min(purl);
+        }
+    }
+    respelled.retain(|(name, installed), _| {
+        !as_listed
+            .keys()
+            .any(|(listed_name, version)| listed_name == name && same_release(version, installed))
+    });
+    as_listed
+        .into_iter()
+        .chain(respelled)
+        .map(|((name, installed), purl)| {
+            let copy = CrawledPackage {
+                name: name.to_string(),
+                version: installed.to_string(),
+                namespace: None,
+                purl: purl.to_string(),
+                path: site_packages_path.to_path_buf(),
+            };
+            (purl.to_string(), copy)
         })
         .collect()
 }
@@ -4321,7 +4340,13 @@ impl PythonCrawler {
             .zip(purls)
             .map(|(wanted, purl)| {
                 let (name, version) = wanted.as_ref()?;
-                listed_copy(&listed, site_packages_path, (name, version, purl))
+                Some(CrawledPackage {
+                    name: name.clone(),
+                    version: listed.release(name, version)?.to_string(),
+                    namespace: None,
+                    purl: purl.clone(),
+                    path: site_packages_path.to_path_buf(),
+                })
             })
             .collect()
     }
@@ -9651,6 +9676,43 @@ G=
             matches!(found.as_deref(), Some("2015.04.28" | "2015.4.28")),
             "{found:?}"
         );
+    }
+
+    /// Two records that spell one release two ways are not both handed
+    /// the copy: the second would be written over the first. The record
+    /// spelled as the copy has it, the one a match by text found. With
+    /// none spelled so, one record has it, the same one on every run.
+    /// Each asked on its own still finds the copy.
+    #[tokio::test]
+    async fn one_record_has_a_copy_that_several_spell() {
+        let site = site_holding("six", "1.16").await;
+        let crawler = PythonCrawler::new();
+        let purl = |version: &str| format!("pkg:pypi/six@{version}");
+        let found = |versions: &[&str]| {
+            let purls: Vec<String> = versions.iter().map(|v| purl(v)).collect();
+            let site = site.path().to_path_buf();
+            let crawler = &crawler;
+            async move {
+                let mut found: Vec<String> = crawler
+                    .find_by_purls(&site, &purls)
+                    .await
+                    .unwrap()
+                    .into_keys()
+                    .collect();
+                found.sort();
+                found
+            }
+        };
+        assert_eq!(found(&["1.16.0", "1.16"]).await, [purl("1.16")]);
+        assert_eq!(found(&["1.16", "1.16.0"]).await, [purl("1.16")]);
+        assert_eq!(found(&["1.16.0.0", "1.16.0"]).await, [purl("1.16.0")]);
+        assert_eq!(found(&["1.16.0", "1.16.0.0"]).await, [purl("1.16.0")]);
+        assert_eq!(found(&["1.16.0", "1.17"]).await, [purl("1.16.0")]);
+
+        let each = crawler
+            .find_each_by_purl(site.path(), &[purl("1.16.0"), purl("1.16")])
+            .await;
+        assert!(each.iter().all(Option::is_some), "{each:?}");
     }
 
     /// The base interpreter's copy a `--system-site-packages` venv falls
