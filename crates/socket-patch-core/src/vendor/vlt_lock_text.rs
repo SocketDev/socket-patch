@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use regex::Regex;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
@@ -150,8 +149,9 @@ pub(crate) fn split_dep_id(id: &str) -> Option<DepId> {
         Some(raw) => Some(decode_segment(raw, era)?),
         None => None,
     };
-    if let Some(extra) = extra {
-        decode_segment(extra, era)?;
+    // Only a legacy escape can make this raw field invalid.
+    if let (DepIdEra::Legacy, Some(extra)) = (era, extra) {
+        decode_legacy(extra)?;
     }
     Some(DepId {
         era,
@@ -295,13 +295,6 @@ fn decode_legacy(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-static SEMVER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
-    )
-    .expect("semver regex")
-});
-
 const NPM_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
 
 const NPM_BLOCKED_NAMES: [&str; 2] = ["node_modules", "favicon.ico"];
@@ -311,13 +304,8 @@ const NPM_BLOCKED_NAMES: [&str; 2] = ["node_modules", "favicon.ico"];
 /// node-semver's `Number.MAX_SAFE_INTEGER`; the TS twin's `isNpmSemver`.
 /// A numeric prerelease identifier stays unbounded.
 pub(crate) fn is_npm_semver(version: &str) -> bool {
-    SEMVER_RE.captures(version).is_some_and(|caps| {
-        (1..=3).all(|i| {
-            caps[i]
-                .parse::<u64>()
-                .is_ok_and(|n| n <= NPM_SAFE_INTEGER_MAX)
-        })
-    })
+    semver::Version::parse(version)
+        .is_ok_and(|v| v.major.max(v.minor).max(v.patch) <= NPM_SAFE_INTEGER_MAX)
 }
 
 fn is_npm_url_safe(part: &str) -> bool {
@@ -337,7 +325,9 @@ pub(crate) fn is_registry_package_name(name: &str) -> bool {
     }
     is_npm_url_safe(name)
         && !name.starts_with(['.', '_'])
-        && !NPM_BLOCKED_NAMES.contains(&name.to_ascii_lowercase().as_str())
+        && !NPM_BLOCKED_NAMES
+            .iter()
+            .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
 /// `(name, version)` from a registry id's decoded `name@version`, split at
@@ -1773,6 +1763,7 @@ mod tests {
             ("node_modules@1.0.0", None),
             ("Node_Modules@1.0.0", None),
             ("favicon.ico@1.0.0", None),
+            ("Favicon.ICO@1.0.0", None),
             ("@s/node_modules@1.0.0", Some(("@s/node_modules", "1.0.0"))),
             ("@/p@1.0.0", None),
             ("@s/@1.0.0", None),
@@ -1786,6 +1777,9 @@ mod tests {
             assert_eq!(registry_name_version(second), expected, "{second}");
         }
         assert!(is_npm_semver("1.0.0-0a.01b+001"));
+        assert!(is_npm_semver("1.0.0-999999999999999999999999999999+01"));
+        assert!(!is_npm_semver("1.0.0-01+001"));
+        assert!(!is_npm_semver("1.0.0+foo..bar"));
         assert!(!is_npm_semver("1.0.0\n"));
         assert!(!is_npm_semver("١.0.0"));
         assert!(!is_npm_semver("18446744073709551616.0.0"));
