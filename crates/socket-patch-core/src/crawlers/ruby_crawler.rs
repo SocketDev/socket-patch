@@ -2635,6 +2635,9 @@ pub enum BundlerPlatformUncertainty {
 pub struct BundlerRubyPlatforms {
     choices: HashMap<String, Option<bool>>,
     unattributed: Option<BundlerPlatformUncertainty>,
+    /// The gems with a forcing declaration Bundler can leave out of a
+    /// run (a group, a `platforms` or an `install_if` option).
+    excludable: HashSet<String>,
 }
 
 impl BundlerRubyPlatforms {
@@ -2666,6 +2669,15 @@ impl BundlerRubyPlatforms {
         } else {
             self.choices.get(name).copied().unwrap_or(Some(false))
         }
+    }
+
+    /// Whether the ruby platform is forced for the gem in every run:
+    /// [`Self::forces_ruby`], by a declaration no group, `platforms` or
+    /// `install_if` option can leave out. Where one can, the gem may
+    /// still load as another gem's dependency, and then nothing forces
+    /// it. For a check that must not vouch for a prebuild.
+    pub fn always_forces_ruby(&self, name: &str) -> bool {
+        self.forces_ruby(name) == Some(true) && !self.excludable.contains(name)
     }
 }
 
@@ -2719,6 +2731,7 @@ async fn declared_ruby_platforms(view: &ProjectView<'_>, lock: &str) -> BundlerR
             forced.record(name, choice);
         }
         forced.unattributed = forced.unattributed.or(local.unattributed);
+        forced.excludable.extend(local.excludable);
     })
     .await;
     if !complete {
@@ -2748,7 +2761,9 @@ pub struct RubyGemLoads {
 ///   nothing;
 /// - the ruby platform is forced: by Bundler's `force_ruby_platform`
 ///   setting, or by one unconditional `force_ruby_platform: true` on the
-///   gem in the active manifest.
+///   gem in the active manifest that no group, `platforms` or
+///   `install_if` option can leave out of a run
+///   ([`BundlerRubyPlatforms::always_forces_ruby`]).
 ///
 /// Everything else is `false`. With only `PLATFORMS ruby` and nothing
 /// forced, Bundler loads the machine's precompiled build where one is
@@ -2820,7 +2835,7 @@ pub async fn gems_loaded_as_ruby_gem_with_env(
     for ((purl, alone), ruby) in purls.iter().zip(alone).zip(&mut loads.ruby) {
         *ruby = alone
             && crate::utils::purl::purl_parts(purl)
-                .is_some_and(|(_, name, _)| declared.forces_ruby(&name) == Some(true));
+                .is_some_and(|(_, name, _)| declared.always_forces_ruby(&name));
     }
     loads
 }
@@ -2841,6 +2856,9 @@ fn declaration_choices(
     };
     for decl in calls.literal {
         let choice = decl.force_ruby_platform(text);
+        if choice == Some(true) && decl.excludable(text) {
+            forced.excludable.insert(decl.name.clone());
+        }
         forced.record(decl.name, choice);
     }
     forced
@@ -7361,6 +7379,16 @@ mod tests {
             "gem 'ffi', force_ruby_platform: false\n",
             "gem 'rack', force_ruby_platform: true\ngem 'ffi'\n",
             "gem name, force_ruby_platform: true\ngem 'ffi'\n",
+            // A declaration Bundler can leave out: the gem may still load
+            // as a dependency, and then nothing forces it.
+            "gem 'ffi', force_ruby_platform: true, platforms: :jruby\n",
+            "gem 'ffi', force_ruby_platform: true, platform: [:jruby]\n",
+            "gem 'ffi', force_ruby_platform: true, group: :test\n",
+            "gem 'ffi', :groups => [:test], :force_ruby_platform => true\n",
+            "gem 'ffi', force_ruby_platform: true, install_if: -> { musl? }\n",
+            "group :test do\n  gem 'ffi', force_ruby_platform: true\nend\n",
+            "platforms :jruby do\n  gem 'ffi', force_ruby_platform: true\nend\n",
+            "gem 'ffi', force_ruby_platform: true\ngem 'ffi', force_ruby_platform: true, group: :test\n",
         ] {
             write(unclear, "  ruby");
             assert_eq!(ask(None).await, none, "{unclear}");

@@ -3325,6 +3325,10 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         declared,
         "gem \"rails\", \"7.0.0\", force_ruby_platform: true, ",
     );
+    let excludable_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: true, platforms: :jruby, ",
+    );
     let unclear_gemfile = gemfile.replace(
         declared,
         "gem \"rails\", \"7.0.0\", force_ruby_platform: ENV[\"MUSL\"] == \"1\", ",
@@ -3397,6 +3401,11 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         Case {
             what: "an unclear Gemfile line",
             gemfile: &unclear_gemfile,
+            ..base
+        },
+        Case {
+            what: "a Gemfile line a `platforms` option can leave out",
+            gemfile: &excludable_gemfile,
             ..base
         },
         Case {

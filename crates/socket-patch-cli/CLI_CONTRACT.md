@@ -1943,7 +1943,9 @@ the model is **not uniform** today:
   unconditional `force_ruby_platform: true`. A hosted scan leaves that build alone (it is the one
   `bundle install` kept from before the project moved to the ruby platform), so it no longer
   withholds the `vex` statement (#2892); `bundle clean` removes it. The build stays a copy on any
-  doubt: an unclear choice (a computed or conditional option); a lock that names a platform build
+  doubt: an unclear choice (a computed or conditional option); a forcing declaration in a group
+  or with a `group`, `platforms` or `install_if` option, which Bundler can leave out while the gem
+  still loads as a dependency; a lock that names a platform build
   of the gem, or that Bundler would refuse; a lock that only lists a specific platform, which
   Bundler 2.1 and earlier and JRuby under a `java` platform do not take as the exact build; the
   record of that platform's own gem (`?platform=`); no `ruby` platform build in that gem home; a
