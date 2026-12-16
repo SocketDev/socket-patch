@@ -840,7 +840,7 @@ fn edit_overrides(
                     .iter()
                     .position(|line| {
                         !line.is_empty()
-                            && !line.starts_with(' ')
+                            && !line.starts_with([' ', '#'])
                             && !["lockfileVersion", "settings", "catalogs"]
                                 .contains(&line.split(':').next().unwrap_or(""))
                     })

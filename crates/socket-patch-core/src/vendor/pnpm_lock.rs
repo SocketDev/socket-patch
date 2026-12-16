@@ -2335,21 +2335,40 @@ fn check_rewritable_refs_with(
     // Check every registry spelling the edit recognizes. If two coexist,
     // even a pin after the first match would make the next run refuse.
     use crate::formats::pnpm::grammar::REVISION_PIN;
-    let pinned = |key: &str, header: usize, end: usize| {
-        target_key(key, name, version) == Some(false)
-            && registry_revision_pinned(&reg_key, &lines[header + 1..end])
+    let check = |key: &str, header: usize, end: usize| {
+        let Some(ours) = target_key(key, name, version) else {
+            return Ok(());
+        };
+        if !ours && registry_revision_pinned(&reg_key, &lines[header + 1..end]) {
+            return Err(format!(
+                "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
+            ));
+        }
+        // The block reader stops at a blank line. Rebuilding only the
+        // first paragraph could leave the rest attached to the version.
+        for line in &lines[end..] {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with("    ") {
+                return Err(format!(
+                    "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line"
+                ));
+            }
+            if !line.trim_start().starts_with('#') {
+                break;
+            }
+        }
+        Ok(())
     };
-    let has_revision = match index {
+    match index {
         Some(index) => index
             .packages
             .candidates(name, version)
-            .any(|block| pinned(&block.key, block.header, block.end)),
-        None => package_blocks(lines).any(|block| pinned(block.key, block.header, block.end)),
-    };
-    if has_revision {
-        return Err(format!(
-            "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
-        ));
+            .try_for_each(|block| check(&block.key, block.header, block.end))?,
+        None => {
+            package_blocks(lines).try_for_each(|block| check(block.key, block.header, block.end))?
+        }
     }
     let key_peer_prefix = format!("{reg_key}(");
     let val_peer_prefix = format!("{version}(");
@@ -3175,7 +3194,7 @@ fn edit_lock_overrides<L: EditLines>(
             .iter()
             .position(|line| {
                 !line.is_empty()
-                    && !line.starts_with(' ')
+                    && !line.starts_with([' ', '#'])
                     && ![
                         "lockfileVersion",
                         "settings",
@@ -3372,12 +3391,13 @@ fn edit_packages<L: EditLines>(
                 Some("resolution") => {
                     new_lines.push(expected_resolution.clone());
                     new_lines.push(format!("    version: {}", ctx.version));
+                    new_lines.extend(field_comments(lines));
                     replaced_resolution = true;
                 }
                 // deprecated: dropped (pnpm drops it for file: entries),
                 // with the lines of a block scalar under it. version:
                 // re-inserted canonically after resolution.
-                Some("deprecated" | "version") => {}
+                Some("deprecated" | "version") => new_lines.extend(field_comments(lines)),
                 _ => new_lines.extend(lines.iter().cloned()),
             }
         }
@@ -4408,14 +4428,36 @@ pub(super) fn revert_block(
             )));
             return;
         };
-        let restored = merge_live_dep_refs(&original, &new_lines, live);
+        // Older ledgers ended the entry at a comment between fields.
+        // Only the recorded prefix belongs to that edit. For a legacy
+        // move the old writer left the section trailer in place.
+        let recorded = recorded_prefix(live, &new_lines);
+        let restored = merge_live_dep_refs(&original, &new_lines, recorded);
+        let stop = block.header + recorded.len();
         // Legacy's bare `file:` rekey moved the block across the `/` vs
         // `file:` sort boundary, so it goes back to its byte-sorted place
         // (byte-identity with the pre-vendor lock); v9 rekeys in place.
         if !new_key.starts_with("file:") {
-            lines.splice(block.header..block.end, restored);
+            lines.splice(block.header..stop, restored);
         } else if let Some(orig_key) = original.first().and_then(|l| parse_key_line(l, 2)) {
-            if swap_block_sorted(lines, section, new_key, orig_key.0, &restored).is_err() {
+            let mut restored = restored;
+            let trailer = if stop == block.end {
+                None
+            } else if block_headers(lines, (block.header, end))
+                .all(|b| lines[b.header].starts_with("  #"))
+            {
+                Some(lines.split_off(stop))
+            } else {
+                // A later package now follows the old fragment. Keep
+                // intervening fields with the package they belong to.
+                restored.extend_from_slice(&lines[stop..block.end]);
+                None
+            };
+            let result = swap_block_sorted(lines, section, new_key, orig_key.0, &restored);
+            if let Some(trailer) = trailer {
+                lines.extend(trailer);
+            }
+            if result.is_err() {
                 warnings.push(drifted(format!(
                     "{section} entry `{new_key}` vanished mid-restore; left alone"
                 )));
@@ -4438,7 +4480,7 @@ pub(super) fn revert_block(
     // the artifacts forever.
     if let Some(orig) = rec.original.as_ref().and_then(value_lines) {
         if block_headers(lines, (start, end))
-            .any(|b| same_modulo_dep_refs(&lines[b.header..b.end], &orig))
+            .any(|b| same_modulo_dep_refs(recorded_prefix(&lines[b.header..b.end], &orig), &orig))
         {
             return;
         }
@@ -4709,6 +4751,21 @@ fn merge_live_dep_refs(original: &[String], new: &[String], live: &[String]) -> 
         }
     }
     merged
+}
+
+/// A comment less indented than a field stopped the old block reader.
+/// Match the entire saved fragment, allowing only refs moved by another
+/// package, so a reflowed current entry still reverts as a whole.
+fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
+    if live
+        .get(saved.len())
+        .is_some_and(|line| !line.starts_with("    ") && line.trim_start().starts_with('#'))
+        && same_modulo_dep_refs(&live[..saved.len()], saved)
+    {
+        &live[..saved.len()]
+    } else {
+        live
+    }
 }
 
 /// Are two blocks equal up to their dependency-ref VALUES (what
@@ -4995,6 +5052,15 @@ async fn unwind_override_surfaces(
 }
 
 // ───────────────────────── packages entry rebuild ─────────────────────────
+
+/// A comment at field indentation or above is outside the field's
+/// value. More deeply indented `#` lines may be block scalar text.
+pub(super) fn field_comments(lines: &[String]) -> impl Iterator<Item = String> + '_ {
+    lines
+        .iter()
+        .filter(|line| !line.starts_with("     ") && line.trim_start().starts_with('#'))
+        .cloned()
+}
 
 /// The body of a packages entry (its lines after the key line) as fields:
 /// each 4-space key line with every line under it — a nested map's
@@ -7041,6 +7107,57 @@ snapshots:
             ORIG_INDEX,
             "vendor never patches in place"
         );
+    }
+
+    #[tokio::test]
+    async fn v9_revert_respects_the_old_block_boundary() {
+        // An older writer recorded everything before the comment.
+        // Simulate the untouched tail on both the package and snapshot.
+        let before = P1_BEFORE_LOCK.replace("  left-pad@1.3.0: {}", "  left-pad@1.3.0:");
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let tail = "  # note\n    engines: {node: '>=4'}\n";
+        let deps = "# keep\n    dependencies:\n      left-pad: 1.2.0\n";
+        let with_tails = |text: &str| {
+            format!(
+                "{}{deps}",
+                text.replace("\n\nsnapshots:", &format!("\n{tail}\nsnapshots:"))
+            )
+        };
+        let current = with_tails(&fx.read(PNPM_LOCK).await);
+        std::fs::write(fx.root().join(PNPM_LOCK), current).unwrap();
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(outcome.success, "{outcome:?}");
+        assert!(outcome.warnings.is_empty(), "{outcome:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tails(&before));
+    }
+
+    #[tokio::test]
+    async fn v9_commented_fields_survive_replacement() {
+        let note = "# why this resolution\n    engines: {node: '>=4'}\n";
+        let before = P1_BEFORE_LOCK.replace("\n\nsnapshots:", &format!("\n{note}\nsnapshots:"));
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        assert!(fx.read(PNPM_LOCK).await.contains(note));
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_target_field_with_two_paragraphs_is_refused_before_writing() {
+        let before = P1_BEFORE_LOCK.replace(
+            "    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+            "    deprecated: |-\n      first\n\n      last\n    engines: {node: '>=4'}\n\nsnapshots:",
+        );
+        assert_ne!(before, P1_BEFORE_LOCK);
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        for dry in [true, false] {
+            let detail = expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+            assert!(detail.contains("multiline"), "{detail}");
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        }
     }
 
     #[tokio::test]

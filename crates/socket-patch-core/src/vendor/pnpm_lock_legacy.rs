@@ -63,9 +63,9 @@ use crate::patch::apply::PatchSources;
 use super::common::refused;
 use super::path::parse_vendor_path_or_machine_absolute;
 use super::pnpm_lock::{
-    check_rebuilt_entry, dep_entries, drifted, entry_fields, lines_value, lock_has_target_package,
-    removed, revert_block, revert_overrides_line, target_block, DepPair, EditCtx, PnpmDialect,
-    KIND_LOCK_OVERRIDES, KIND_LOCK_PACKAGE,
+    check_rebuilt_entry, dep_entries, drifted, entry_fields, field_comments, lines_value,
+    lock_has_target_package, removed, revert_block, revert_overrides_line, target_block, DepPair,
+    EditCtx, PnpmDialect, KIND_LOCK_OVERRIDES, KIND_LOCK_PACKAGE,
 };
 use super::source::PackageSource;
 use super::state::{VendorEntry, WiringAction, WiringRecord};
@@ -730,11 +730,12 @@ fn edit_packages(
                     new_lines.push(expected_resolution.clone());
                     new_lines.push(expected_name.clone());
                     new_lines.push(format!("    version: {}", ctx.version));
+                    new_lines.extend(field_comments(lines));
                     replaced_resolution = true;
                 }
                 // Re-emitted canonically after resolution / dropped
                 // (pnpm drops `deprecated:` for file: entries — captured).
-                Some("name" | "version" | "deprecated") => {}
+                Some("name" | "version" | "deprecated") => new_lines.extend(field_comments(lines)),
                 _ => new_lines.extend(lines.iter().cloned()),
             }
         }
@@ -1163,6 +1164,58 @@ mod tests {
             assert_eq!(plan, Ok(()));
             assert_eq!(actual, Ok(()));
             assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settings_comment_is_not_an_overrides_anchor() {
+        let before = T8_BEFORE_LOCK.replace("  excludeLinks", "# settings note\n  excludeLinks");
+        let (fx, entry) = vendored(&before).await;
+        let current = fx.read(PNPM_LOCK).await;
+        assert!(current.find("  excludeLinks").unwrap() < current.find("overrides:").unwrap());
+        let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn legacy_commented_fields_survive_replacement() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let note = "  # keep this note\n    dev: false";
+            let lock = before.replace("    dev: false", note);
+            let (fx, entry) = vendored(&lock).await;
+            assert_eq!(
+                fx.read(PNPM_LOCK).await.matches(note).count(),
+                lock.matches(note).count()
+            );
+            let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+            assert!(result.success, "{result:?}");
+            assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_revert_respects_the_old_block_boundary() {
+        // An older writer kept the trailer after the last sorted entry.
+        for (before, sibling) in [(T7_BEFORE_LOCK, "/z/2.0.0"), (T8_BEFORE_LOCK, "/z@2.0.0")] {
+            // Keep only registry siblings, so the file key sorts last.
+            let last = format!("  {sibling}:\n");
+            let before = before.replace("  file:consumer:\n", &last);
+            for later in ["", "\n  file:z: {}\n"] {
+                let (fx, entry) = vendored(&before).await;
+                let tail = "  # end note: keep\n    extra: true\n";
+                let live = format!("{}{tail}{later}", fx.read(PNPM_LOCK).await);
+                std::fs::write(fx.root().join(PNPM_LOCK), live).unwrap();
+                let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+                assert!(result.success, "{result:?}");
+                let expected = if later.is_empty() {
+                    format!("{before}{tail}")
+                } else {
+                    let lock = before.replace(&format!("\n{last}"), &format!("{tail}\n{last}"));
+                    format!("{lock}{later}")
+                };
+                assert_eq!(fx.read(PNPM_LOCK).await, expected);
+            }
         }
     }
 
