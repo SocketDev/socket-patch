@@ -4347,7 +4347,12 @@ mod mirror_refusal_tests {
     /// paid-only gem, withdrawn offer) emits no mirror refusal warning, yet
     /// its embedded VEX still rediscovers older hosted gem pins. The check
     /// runs over the plan's own pin sources, independently of candidates.
+    ///
+    /// Serial: it reads `.bundle/config`, which tests that set
+    /// `BUNDLE_IGNORE_CONFIG` for the process (the gem takeover and
+    /// refresh tests) switch off.
     #[tokio::test]
+    #[serial_test::serial]
     async fn mirror_check_refuses_rediscovered_pins_without_gem_candidates() {
         use socket_patch_core::vex::discover::PatchedRef;
         let tmp = tempfile::tempdir().unwrap();
