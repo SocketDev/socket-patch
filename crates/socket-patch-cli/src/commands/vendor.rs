@@ -4591,9 +4591,25 @@ pub(crate) async fn vendor_records_reusing(
     let mut fetch_failed: HashSet<String> = HashSet::new();
     let references =
         crate::commands::vendored_backend::repair::scan_vendor_references(&common.cwd).await;
+    // A gem left to the project whose manifest the Gemfile loads (#2904):
+    // once this lock follows that project's vendored run, it names that
+    // project's copy, and the ledger entry of that copy is there, not
+    // lost here. Such a gem goes on to its skip.
+    let loaded_project_gems = {
+        let gems: Vec<&str> = vendorable
+            .iter()
+            .map(String::as_str)
+            .filter(|purl| purl.starts_with("pkg:gem/"))
+            .collect();
+        match gems.is_empty() || references.is_empty() {
+            true => HashSet::new(),
+            false => vendor::gem::gem_loaded_project_skips(&common.cwd, &gems).await,
+        }
+    };
     for purl in &vendorable {
         let record = &records[purl];
         if lookup_entry(&state.entries, purl).is_none_or(|entry| entry.uuid != record.uuid)
+            && !loaded_project_gems.contains(purl)
             && references.iter().any(|(eco, uuid, _)| {
                 uuid == &record.uuid
                     && (vendor::ecosystem_dir_for_purl(purl) == Some(eco.as_str())

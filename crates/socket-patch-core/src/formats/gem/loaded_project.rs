@@ -10,7 +10,7 @@
 //! reports the gem as listed more than once from then on.
 //!
 //! So the gem rewriter adds no line for a gem the loaded project's lock
-//! locks too. At the same version the loaded project's scan wires it and
+//! locks too, and vendored mode adds no managed block for one (#2904). At the same version the loaded project's scan wires it and
 //! the nested lock follows with `bundle install`. At another version a
 //! line here would pin what the loaded project's own line contradicts as
 //! soon as its version has a patch, and Bundler refuses a gem declared
@@ -34,6 +34,10 @@ pub(crate) const LOADED_PROJECTS_KEY: &str = "<socket-patch:gem-loaded-projects>
 /// The hosted warning for a gem left to the project whose manifest the
 /// Gemfile loads.
 pub(crate) const HOSTED_CODE: &str = "redirect_gem_loaded_project_owns_gem";
+
+/// The vendored skip for a gem left to the project whose manifest the
+/// Gemfile loads (#2904).
+pub(crate) const VENDORED_CODE: &str = "vendor_gem_loaded_project_owns_gem";
 
 /// Another Bundler project whose manifest the Gemfile loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +127,75 @@ impl LoadedProject {
         )
     }
 
+    /// Why vendored mode leaves the managed block an earlier run added to
+    /// `gemfile_name` for `name` as it is, and how to take it out.
+    pub(crate) fn vendored_block_detail(
+        &self,
+        (name, version): (&str, &str),
+        gemfile_name: &str,
+        lock_name: &str,
+    ) -> String {
+        let (manifest, lock) = (&self.manifest, &self.lock);
+        format!(
+            "{gemfile_name} holds the managed block an earlier vendored run added for \
+             {name}, and it loads {manifest} with `eval_gemfile`, whose lock {lock} locks \
+             {name} too: {manifest} is the manifest of another project, and a vendored run \
+             in that project declares {name} there. The block here is then a second \
+             declaration, which Bundler refuses when the two name different copies, so it \
+             was left as it is and not updated. Run `socket-patch rollback \
+             pkg:gem/{name}@{version}` here to take the block out, then vendor {name} in \
+             the project of {manifest}, then `bundle install` here, and commit \
+             {gemfile_name} and {lock_name}"
+        )
+    }
+
+    /// Why vendored mode adds no managed block for `name`, locked here at
+    /// `version`, to `gemfile_name`, and what to do instead.
+    pub(crate) fn vendored_detail(
+        &self,
+        (name, version): (&str, &str),
+        gemfile_name: &str,
+        lock_name: &str,
+    ) -> String {
+        let (manifest, lock) = (&self.manifest, &self.lock);
+        if self.undecodable {
+            return format!(
+                "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} is not text \
+                 this run can read, so whether that project locks {name} too is not known: \
+                 {manifest} is the manifest of another project, and a managed block added \
+                 to {gemfile_name} could be a second declaration beside the one a vendored \
+                 run in that project adds. Nothing was changed for {name}. Write {lock} \
+                 again (`bundle lock` in that project) and run again, or patch {name} with \
+                 `--mode agent`"
+            );
+        }
+        let theirs = self.gems.get(name).cloned().unwrap_or_default();
+        let opening = format!(
+            "{gemfile_name} loads {manifest} with `eval_gemfile`, and {lock} locks {name} too"
+        );
+        if theirs.contains(version) {
+            return format!(
+                "{opening}: {manifest} is the manifest of another project, and a vendored \
+                 run in that project wires {name} there, which is part of {gemfile_name} \
+                 too. A managed block added to {gemfile_name} would then be a second \
+                 declaration, which Bundler refuses when the two name different copies, so \
+                 nothing was changed for {name}. Vendor {name} in the project of \
+                 {manifest}, then run `bundle install` here and commit {lock_name}. If \
+                 that run cannot vendor {name}, patch it with `--mode agent`"
+            );
+        }
+        let theirs: Vec<&str> = theirs.iter().map(String::as_str).collect();
+        format!(
+            "{opening}, at {theirs} where {lock_name} locks {version}: {manifest} is the \
+             manifest of another project, and a managed block added to {gemfile_name} for \
+             {version} would contradict the one a vendored run in that project adds once \
+             its version has a patch. Bundler refuses a gem declared twice with different \
+             requirements, so nothing was changed for {name}. Bring both locks to one \
+             version of {name} and run again, or patch it with `--mode agent`",
+            theirs = theirs.join(", "),
+        )
+    }
+
     /// Why hosted mode adds no declaration of `name`, locked here at
     /// `version`, to `gemfile_name`, and what to do instead.
     pub(crate) fn hosted_detail(
@@ -204,6 +277,15 @@ pub(crate) fn locking(
 ) -> Option<LoadedProject> {
     let projects: Vec<LoadedProject> =
         serde_json::from_str(files.get(LOADED_PROJECTS_KEY)?).ok()?;
+    locking_among(projects, name, version)
+}
+
+/// [`locking`] over the loaded `projects` themselves, as they were read.
+pub(crate) fn locking_among(
+    projects: Vec<LoadedProject>,
+    name: &str,
+    version: &str,
+) -> Option<LoadedProject> {
     let mut locking: Vec<LoadedProject> = projects
         .into_iter()
         .filter(|project| project.locks(name))
@@ -357,5 +439,49 @@ mod tests {
             "{detail}"
         );
         assert!(!detail.contains("Run the hosted scan"), "{detail}");
+    }
+
+    #[test]
+    fn the_vendored_detail_names_both_projects_and_a_way_on_that_works() {
+        let opening = "Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock \
+                       locks tilt too";
+        // The version the loaded project locks: its run wires the gem.
+        let detail = root().vendored_detail(("tilt", "2.10.0"), "Gemfile", "Gemfile.lock");
+        assert!(detail.starts_with(&format!("{opening}: ")), "{detail}");
+        assert!(
+            detail.ends_with(
+                "Vendor tilt in the project of ../../Gemfile, then run `bundle install` here \
+                 and commit Gemfile.lock. If that run cannot vendor tilt, patch it with \
+                 `--mode agent`"
+            ),
+            "{detail}"
+        );
+        // The block an earlier run added here: the rollback takes it out.
+        let block = root().vendored_block_detail(("tilt", "2.10.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            block.starts_with("Gemfile holds the managed block an earlier vendored run added")
+                && block.contains("Run `socket-patch rollback pkg:gem/tilt@2.10.0` here"),
+            "{block}"
+        );
+        // Another version: that run has nothing for this one.
+        let detail = root().vendored_detail(("tilt", "2.9.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            detail.starts_with(&format!(
+                "{opening}, at 2.10.0 where Gemfile.lock locks 2.9.0: "
+            )) && detail.ends_with(
+                "Bring both locks to one version of tilt and run again, or patch it with \
+                 `--mode agent`"
+            ),
+            "{detail}"
+        );
+        assert!(!detail.contains("Vendor tilt in the project"), "{detail}");
+        // A lock that cannot be read may lock any gem.
+        let unknown = LoadedProject::undecodable("../Gemfile", "../Gemfile.lock".into(), None);
+        let detail = unknown.vendored_detail(("rake", "13.0.0"), "Gemfile", "Gemfile.lock");
+        assert!(
+            detail.contains("../Gemfile.lock is not text this run can read")
+                && detail.ends_with("or patch rake with `--mode agent`"),
+            "{detail}"
+        );
     }
 }
