@@ -80,6 +80,20 @@ pub struct RollbackResult {
     pub sidecar: Option<crate::patch::sidecars::SidecarRecord>,
 }
 
+impl RollbackResult {
+    fn new(package_key: &str, pkg_path: &Path) -> Self {
+        Self {
+            package_key: package_key.to_string(),
+            package_path: pkg_path.display().to_string(),
+            success: false,
+            files_verified: Vec::new(),
+            files_rolled_back: Vec::new(),
+            error: None,
+            sidecar: None,
+        }
+    }
+}
+
 /// Verify a single file can be rolled back.
 ///
 /// A file is ready for rollback if:
@@ -397,10 +411,37 @@ pub async fn rollback_package_patch(
     // One copy's engine runs behind a pointer, as apply's does (see
     // `apply::boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        crate::patch::apply::boxed(|| {
-            rollback_package_patch_at(scope, package_key, &path, files, blobs_path, dry_run)
+        let stage = if super::pnpm_cargo::is_entry(package_key, &path) {
+            match super::pnpm_cargo::Stage::for_rollback(package_key, &path).await {
+                Ok(stage) => Some(stage),
+                Err(e) => {
+                    let mut refused = RollbackResult::new(package_key, &path);
+                    refused.error = Some(format!("Cannot verify pnpm's Cargo source: {e}"));
+                    return refused;
+                }
+            }
+        } else {
+            None
+        };
+        let target = stage.as_ref().map_or(&path, |s| &s.source);
+        let mut result = crate::patch::apply::boxed(|| {
+            rollback_package_patch_at(scope, package_key, target, files, blobs_path, dry_run)
         })
-        .await
+        .await;
+        if let Some(stage) = stage {
+            result.package_path = path.display().to_string();
+            if result.success && !dry_run {
+                if let Err(e) = stage.publish().await {
+                    result.files_rolled_back.clear();
+                    result.sidecar = None;
+                    result.success = false;
+                    result.error = Some(format!("Cannot verify pnpm's Cargo source: {e}"));
+                } else {
+                    super::pnpm_cargo::relink_if_pristine(package_key, &path).await;
+                }
+            }
+        }
+        result
     })
     .await
 }
@@ -442,13 +483,8 @@ pub async fn rollback_store_copies_holding_patch(
         })
         .await;
         let result = folded.get_or_insert_with(|| RollbackResult {
-            package_key: package_key.to_string(),
-            package_path: pkg_path.display().to_string(),
             success: true,
-            files_verified: Vec::new(),
-            files_rolled_back: Vec::new(),
-            error: None,
-            sidecar: None,
+            ..RollbackResult::new(package_key, pkg_path)
         });
         crate::patch::store_copies::fold(result, &copy, copy_result);
     }
@@ -630,15 +666,7 @@ async fn rollback_package_patch_at(
     blobs_path: &Path,
     dry_run: bool,
 ) -> RollbackResult {
-    let mut result = RollbackResult {
-        package_key: package_key.to_string(),
-        package_path: pkg_path.display().to_string(),
-        success: false,
-        files_verified: Vec::new(),
-        files_rolled_back: Vec::new(),
-        error: None,
-        sidecar: None,
-    };
+    let mut result = RollbackResult::new(package_key, pkg_path);
 
     // First, verify all files
     for (file_name, file_info) in files_in_order(files) {
@@ -680,7 +708,8 @@ async fn rollback_package_patch_at(
     // symlink cache, pnpm's global virtual store) would silently unpatch
     // them. Refused whenever a write would happen, dry run included; an
     // already-original shared copy needs no write and passes.
-    if !all_original {
+    let ecosystem = crate::crawlers::Ecosystem::from_purl(package_key);
+    if !all_original || ecosystem == Some(crate::crawlers::Ecosystem::Cargo) {
         if let Some(store) = crate::patch::shared_store::shared_store_of_patch_dirs(
             scope,
             pkg_path,
@@ -688,6 +717,12 @@ async fn rollback_package_patch_at(
         )
         .await
         {
+            // pnpm may already have reinstalled the pristine source.
+            // Even a sidecar refresh would write into the shared slot.
+            if all_original {
+                result.success = true;
+                return result;
+            }
             result.error = Some(store.refusal(crate::patch::shared_store::ROLL_BACK_ACTION));
             return result;
         }
@@ -710,8 +745,7 @@ async fn rollback_package_patch_at(
         .filter(|v| v.status == VerifyRollbackStatus::AlreadyOriginal)
         .filter_map(|v| Some((v.file.clone(), files.get(&v.file)?.after_hash.clone())))
         .collect();
-    let pypi_pre_applies = crate::crawlers::Ecosystem::from_purl(package_key)
-        == Some(crate::crawlers::Ecosystem::Pypi);
+    let pypi_pre_applies = ecosystem == Some(crate::crawlers::Ecosystem::Pypi);
     if all_original || dry_run {
         // This run restores nothing, so it never reaches the sidecar
         // resync below; an earlier rollback that died after its last
@@ -2324,9 +2358,7 @@ mod tests {
     async fn test_rollback_package_patch_cargo_resyncs_checksum_sidecar() {
         use sha2::{Digest, Sha256};
         fn sha256_hex(bytes: &[u8]) -> String {
-            let mut h = Sha256::new();
-            h.update(bytes);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(bytes))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();
@@ -2614,9 +2646,7 @@ mod tests {
     async fn test_rollback_retry_resyncs_already_original_checksum_entries() {
         fn plain_sha256(b: &[u8]) -> String {
             use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(b))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();

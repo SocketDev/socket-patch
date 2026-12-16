@@ -2425,27 +2425,32 @@ async fn run_redirect_selected_untracked(
             .get_or_init(|| resolve_outer_yarn_mirror_for_process(&common.cwd))
             .clone()
     };
-    let classic_targets: Vec<(String, String, DepOverride)> = reference_metadata
-        .answer_classic_artifacts(
-            engine::yarn_classic_artifact_targets(&candidates, &read.files, &yarn_classic_outer()),
-            &mut python_metadata,
-        )
-        .into_iter()
-        .filter_map(|dep| {
-            let sha512 = dep.integrity.sha512.clone()?;
-            Some((dep.artifact_url.clone(), sha512, dep.clone()))
-        })
-        .collect();
-    for (url, sha512, dep) in classic_targets {
-        status.set(format!("Fetching hosted tarball for {}", dep.name));
-        match socket_patch_core::hosted::npm_manifest::fetch_hosted_classic_artifact(
+    // A pnpm lock using integrityTarget: tar needs the uncompressed
+    // SHA-512 from this same verified archive.
+    let npm_targets: Vec<_> = engine::npm_artifact_targets(
+        &reference_metadata,
+        &mut python_metadata,
+        &candidates,
+        &read.files,
+        &yarn_classic_outer(),
+    )
+    .into_iter()
+    .filter_map(|(dep, needs)| {
+        let sha512 = dep.integrity.sha512.clone()?;
+        Some((dep.artifact_url.clone(), sha512, dep.name.clone(), needs))
+    })
+    .collect();
+    for (url, sha512, name, needs) in npm_targets {
+        status.set(format!("Fetching hosted tarball for {name}"));
+        match socket_patch_core::hosted::npm_manifest::fetch_hosted_npm_artifact(
             api_client,
             mirror_sources.fetch_artifact_url(&url),
             &sha512,
+            needs,
         )
         .await
         {
-            Ok(artifact) => engine::record_checked_classic_artifact(
+            Ok(artifact) => engine::record_npm_artifact(
                 &mut candidates,
                 &mut python_metadata,
                 &url,
@@ -2453,8 +2458,7 @@ async fn run_redirect_selected_untracked(
                 &mut skipped,
             ),
             Err(detail) => {
-                unavailable_python_artifacts.insert(url.clone());
-                skipped.push(engine::npm_tarball_unavailable(&dep, &detail));
+                engine::reject_npm_artifact(&mut candidates, &url, &sha512, &detail, &mut skipped)
             }
         }
     }

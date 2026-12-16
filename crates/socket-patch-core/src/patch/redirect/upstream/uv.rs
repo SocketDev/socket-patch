@@ -91,7 +91,7 @@ use super::{by_uuid, read_or_refuse, refuse_all_in, Ctx, FormatResult, HostedPin
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::utils::python_lock::{
     distribution_artifact_tables, distribution_sdist_before_dependencies, paired_metadata_path,
-    preserve_line_endings, table_likes, UvSource,
+    pnpm, preserve_line_endings, table_likes, UvSource,
 };
 use crate::vendor::common::pep508_name;
 
@@ -380,6 +380,12 @@ async fn restore_lock(
     if !version_ok {
         return refuse_hits(result, "unsupported lock version");
     }
+    if pnpm::is_pnpm(&doc) {
+        if restore_pnpm(&mut doc, &hits, ctx, result, rel).await {
+            view.write(rel, preserve_line_endings(&text, doc.to_string()));
+        }
+        return;
+    }
     for hit in &hits {
         let Some(key) = lock_cutoff(&doc, &hit.name) else {
             continue;
@@ -634,6 +640,67 @@ async fn restore_lock(
     result.handled.extend(restored);
 }
 
+/// pnpm pins only the wheel it selected. Its filename is still in the
+/// lock, even in a one-package project with no siblings to learn from.
+/// Rebuilding the full release would change the installed wheel set.
+async fn restore_pnpm(
+    doc: &mut DocumentMut,
+    hits: &[Hit],
+    ctx: &Ctx<'_>,
+    result: &mut FormatResult,
+    rel: &str,
+) -> bool {
+    let wanted = hits
+        .iter()
+        .filter(|h| !result.refused.contains_key(&h.uuid))
+        .map(|h| (h.uuid.clone(), h.name.clone(), h.version.clone()))
+        .collect();
+    let released = fetch_release_files(&wanted, ctx, result).await;
+    let mut changed = false;
+    for hit in hits {
+        let Some(files) = released.get(&(hit.name.clone(), hit.version.clone())) else {
+            continue;
+        };
+        let Some(package) = doc
+            .get("packages")
+            .and_then(Item::as_array_of_tables)
+            .and_then(|packages| packages.get(hit.index))
+        else {
+            result.refuse(&hit.uuid, format!("{rel}: missing pnpm package entry"));
+            continue;
+        };
+        let file = pnpm::wheel(doc, package, &hit.name, &hit.version).and_then(|(name, _)| {
+            let mut matches = files.iter().filter(|f| f.filename == name);
+            match (matches.next(), matches.next()) {
+                (Some(file), None) if file.url.starts_with("https://files.pythonhosted.org/") => {
+                    Ok(file)
+                }
+                _ => Err(format!(
+                    "PyPI has no unique public file for pnpm's locked wheel {name}"
+                )),
+            }
+        });
+        match file {
+            Ok(file) => {
+                if let Err(why) = pnpm::change_requirement(doc, &hit.name, &hit.version, None) {
+                    result.refuse(&hit.uuid, format!("{rel}: {why}"));
+                    continue;
+                }
+                let package = doc
+                    .get_mut("packages")
+                    .and_then(Item::as_array_of_tables_mut)
+                    .and_then(|packages| packages.get_mut(hit.index))
+                    .expect("checked package entry");
+                pnpm::repoint(package, &file.url, &file.sha256);
+                result.handled.insert(hit.uuid.clone());
+                changed = true;
+            }
+            Err(why) => result.refuse(&hit.uuid, format!("{rel}: {why}")),
+        }
+    }
+    changed
+}
+
 /// The hosted entries of the lock; an entry naming another package or
 /// version than its pin refuses it.
 fn lock_hits(
@@ -649,8 +716,14 @@ fn lock_hits(
     let Some(packages) = doc.get(collection).and_then(Item::as_array_of_tables) else {
         return hits;
     };
+    let pnpm = pep751 && pnpm::is_pnpm(doc);
     for (index, package) in packages.iter().enumerate() {
-        let location = if pep751 {
+        let location = if pnpm {
+            artifact_tables(package)
+                .into_iter()
+                .filter_map(|a| a.get("url")?.as_str())
+                .find(|url| pin_of(url, pins, ctx).is_some())
+        } else if pep751 {
             package
                 .get("archive")
                 .and_then(Item::as_table_like)

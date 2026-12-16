@@ -14,7 +14,8 @@
 //!   is a directory symlink into `<cache>/packages/<wheel-stem>/lib/<pkg>`.
 //!   Each cache entry carries a `referrers` file listing the environments
 //!   that use it.
-//! * **pnpm's global virtual store** (`enableGlobalVirtualStore`):
+//! * **pnpm's global virtual store** (`virtualStoreType: global`, previously
+//!   `enableGlobalVirtualStore`):
 //!   `node_modules/<dep>` is a symlink (a junction on Windows) into
 //!   `<store>/v<N>/links/…/node_modules/<dep>`, beside the store's
 //!   `files/` content directory.
@@ -79,6 +80,8 @@ pub enum SharedStoreKind {
     PdmPackageCache,
     /// `<store>/v<N>/links`, pnpm's global virtual store.
     PnpmGlobalVirtualStore,
+    /// A pnpm Cargo source shared by every project using that release.
+    PnpmCrate,
     /// `<cache>/links/<entry>-<hash>`, Bun's global store.
     BunGlobalStore,
     /// A `node_modules` entry linked to first-party source outside every
@@ -104,14 +107,30 @@ impl SharedStore {
     /// the store and how to get a private copy instead.
     pub fn refusal(&self, action: &str) -> String {
         let (what, remedy) = match self.kind {
+            SharedStoreKind::PnpmCrate => {
+                let remedy = if action == ROLL_BACK_ACTION {
+                    "To undo a patch from an older release, stop builds using this store, move \
+                     the crate directory shown here aside as a backup, run `pnpm install \
+                     --frozen-lockfile` from a workspace using this crate and store, then retry rollback"
+                } else {
+                    "Run from the Cargo workspace to patch a project-local copy or use \
+                     --mode vendored --ecosystems cargo"
+                };
+                return format!(
+                    "Refusing to {action} {} directly in pnpm's Cargo store, which is \
+                     {SHARED_STORE_REFUSAL_MARKER}. {remedy}",
+                    self.real_path.ancestors().find(|dir| super::pnpm_cargo::is_slot(dir))
+                        .unwrap_or(&self.real_path).display()
+                );
+            }
             SharedStoreKind::PdmPackageCache => (
                 "PDM's package cache (install.cache with cache_method = symlink)",
                 "run `pdm config install.cache_method hardlink` (or turn \
                  install.cache off) and reinstall the package",
             ),
             SharedStoreKind::PnpmGlobalVirtualStore => (
-                "pnpm's global virtual store (enableGlobalVirtualStore)",
-                "set enableGlobalVirtualStore to false and reinstall",
+                "pnpm's global virtual store",
+                "set virtualStoreType: project in pnpm-workspace.yaml (on older pnpm, set enableGlobalVirtualStore to false) and reinstall",
             ),
             SharedStoreKind::BunGlobalStore => (
                 "Bun's global store (install.globalStore / BUN_INSTALL_GLOBAL_STORE)",
@@ -224,6 +243,13 @@ fn shared_store_of_blocking(
         };
         let parent = dir.parent();
 
+        if super::pnpm_cargo::is_slot(dir) {
+            return Some(SharedStore {
+                kind: SharedStoreKind::PnpmCrate,
+                real_path: real.clone(),
+            });
+        }
+
         // pnpm: <store>/v<N>/links, with the store's `files/` beside it.
         if is_pnpm_global_virtual_store_dir(dir) {
             return Some(SharedStore {
@@ -257,6 +283,16 @@ fn shared_store_of_blocking(
                 real_path: real.clone(),
             });
         }
+    }
+    if pkg_path
+        .parent()
+        .is_some_and(crate::formats::pnpm::cargo::is_directory)
+        && !super::pnpm_cargo::is_private(pkg_path)
+    {
+        return Some(SharedStore {
+            kind: SharedStoreKind::OutsideInstallTree,
+            real_path: real,
+        });
     }
     linked_source_of(scope, pkg_path, real)
 }

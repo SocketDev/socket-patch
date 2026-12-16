@@ -239,10 +239,10 @@ pub(crate) fn check_jar<R: Read + Seek>(
     }
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
     let mut manifest: Option<(usize, String)> = None;
-    let names = jar.member_names(|raw, index| {
+    for (index, raw) in jar.member_names() {
         // A record names its members in UTF-8, and so does the manifest.
         let Ok(entry) = std::str::from_utf8(raw) else {
-            return;
+            continue;
         };
         if entry.eq_ignore_ascii_case(MANIFEST)
             && manifest.as_ref().is_none_or(|(at, _)| index > *at)
@@ -250,10 +250,10 @@ pub(crate) fn check_jar<R: Read + Seek>(
             manifest = Some((index, entry.to_string()));
         }
         let Some((release, name)) = versioned(entry) else {
-            return;
+            continue;
         };
         if listed.contains(entry) {
-            return;
+            continue;
         }
         let overrides: Vec<&Patched<'_>> = patched
             .get(name)
@@ -268,10 +268,6 @@ pub(crate) fn check_jar<R: Read + Seek>(
                 overrides,
             });
         }
-    });
-    // A name that could not be read may be such a copy's.
-    if let Err(e) = names {
-        return unopened(e);
     }
     if candidates.is_empty() {
         return None;

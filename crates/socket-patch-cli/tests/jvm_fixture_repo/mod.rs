@@ -1043,7 +1043,11 @@ mod jvm_fixture_repo_selftests {
         let get = |path: &str| {
             let url = format!("{}/{path}", central.uri());
             central.rt.block_on(async move {
-                let response = reqwest::get(url).await.unwrap();
+                let response = socket_patch_core::utils::test_http_client()
+                    .get(url)
+                    .send()
+                    .await
+                    .unwrap();
                 let status = response.status().as_u16();
                 (status, response.bytes().await.unwrap().to_vec())
             })

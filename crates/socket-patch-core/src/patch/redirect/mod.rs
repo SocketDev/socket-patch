@@ -135,6 +135,10 @@ pub use state::{
 #[serde(rename_all = "camelCase")]
 pub struct Integrity {
     pub sha512: Option<String>,
+    /// Derived locally from the grant-verified npm archive for pnpm
+    /// projects which pin the uncompressed tar.
+    #[serde(skip)]
+    pub pnpm_tar_sha512: Option<String>,
     pub sha256: Option<String>,
     pub sha1: Option<String>,
     pub md5: Option<String>,
@@ -2270,6 +2274,27 @@ fn rewrite_cargo_with(
         .cloned()
         .map(|t| to_lf(cargo_config_key, t))
         .unwrap_or_default();
+    // pnpm accepts crates.io and the workspace's single configured index.
+    // Cargo's per-patch registry pin would break the next frozen install.
+    if crate::formats::pnpm::cargo::managed(&cargo_config)
+        || matches!(cargo_outer, CratesIoSource::Directory(dir) if crate::formats::pnpm::cargo::is_directory(dir))
+        || files
+            .get("pnpm-workspace.yaml")
+            .is_some_and(|text| crate::formats::pnpm::cargo::enabled(text))
+    {
+        for dep in &cargo {
+            result.warnings.push(RewriteWarning {
+                code: "redirect_cargo_pnpm_registry".into(),
+                detail: format!(
+                    "{}@{}: pnpm installs Cargo.lock from a single configured index and cannot \
+                     use a separate patch registry. Use `scan --mode vendored --ecosystems cargo` \
+                     for a local Cargo path patch",
+                    dep.name, dep.version
+                ),
+            });
+        }
+        return;
+    }
     // A `cargo vendor` or `cargo local-registry` project: crates.io is
     // replaced by an on-disk source, so cargo builds every crates.io
     // dependency from it with no network. A Socket registry pin moves the
@@ -7459,12 +7484,14 @@ fn rewrite_uv_lock(
     // lock does not record (read once, as the unwind reads them).
     let project_cutoff = distribution_project_cutoff(&settings);
     for (path, original) in locks {
-        let mut content = original.clone();
-        let mut session = PythonLockSession::new(original);
+        // The requirements pass may have already staged pnpm's direct
+        // inputs and their wheels. Continue with the remaining packages.
+        let mut content = result.files.get(path).unwrap_or(original).clone();
+        let mut session = PythonLockSession::new(&content);
         let pep751 = is_pep751_lock_name(path);
         let pipenv_reads = pipenv_reads_pylock(path, |rel| files.contains_key(rel));
-        // `uv pip` reads uv's settings for PEP 751 locks. Pipenv reads none.
-        let uv_pip_settings = (pep751 && !pipenv_reads).then_some(&settings);
+        // `uv pip` reads uv's settings for PEP 751 locks. Pipenv and pnpm read none.
+        let uv_pip_settings = (pep751 && !pipenv_reads && !session.is_pnpm()).then_some(&settings);
         for &(dep, sha256) in &usable {
             let artifact = ArtifactSource::Url(&dep.artifact_url);
             let planned = session.plan(&dep.name, &dep.version, artifact);
@@ -8847,6 +8874,24 @@ fn plan_gem_redirect(
         original: Some(Value::String(old.to_string())),
         new: Some(Value::String(index_url.to_string())),
     };
+    // The one declaration here is the line an earlier scan added for a
+    // transitive gem, in a manifest that loads another project's, whose
+    // lock locks the gem too (#2715): that project's scan declares the gem
+    // in the loaded manifest, so this line is a second declaration. It is
+    // not refreshed (a rotated grant would give the two different
+    // sources); the detail names the rollback that takes it out.
+    if let [decl] = mine.as_slice() {
+        use crate::formats::gem::loaded_project;
+        if declarations::is_added_line(&gf, decl) == Ok(true) {
+            if let Some(project) = loaded_project::locking(files, name, &dep.version) {
+                let gem = (name, dep.version.as_str());
+                return Err(refuse(
+                    loaded_project::HOSTED_CODE,
+                    project.hosted_added_line_detail(gem, gemfile_name, lock_name),
+                ));
+            }
+        }
+    }
     let wiring = if let Some(m) = block_re.captures(&gf) {
         let url = m
             .get(1)
@@ -8994,6 +9039,24 @@ fn plan_gem_redirect(
             });
         }
         GemWiring::Option
+    } else if let Some(project) =
+        crate::formats::gem::loaded_project::locking(files, name, &dep.version)
+            // A gem this lock lists as a direct dependency is the loaded
+            // project's when that project's manifest declares it. Declared
+            // out of sight anywhere else, it keeps the refusal below.
+            .filter(|project| entry.is_none() || project.declares.contains(name))
+    {
+        // No declaration in this manifest, and the manifest loads another
+        // project's, whose lock locks the gem too (#2715). The scan of that
+        // project gives the gem its patch source in the loaded manifest:
+        // on its declaration there, or on a line it adds. Either is part
+        // of this manifest as well, so a line added here would declare the
+        // gem a second time, and Bundler refuses two declarations that
+        // differ. This lock follows with `bundle install`.
+        return Err(refuse(
+            crate::formats::gem::loaded_project::HOSTED_CODE,
+            project.hosted_detail((name, &dep.version), gemfile_name, lock_name),
+        ));
     } else if entry.is_some() {
         // Not declared where the rewriter can see it, yet bundler resolved
         // it as a DIRECT dependency: the Gemfile declares it out of sight
@@ -22942,6 +23005,50 @@ source = { registry = "https://pypi.org/simple" }
         }
     }
 
+    #[test]
+    fn pnpm_cargo_preserves_native_sources_and_recommends_vendoring() {
+        let mut files = BTreeMap::from([
+            (
+                "Cargo.toml".to_string(),
+                "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nserde='1.0.190'\n"
+                    .to_string(),
+            ),
+            (
+                "pnpm-workspace.yaml".to_string(),
+                "cargo: {enabled: true}\n".to_string(),
+            ),
+            // With no `Cargo.lock` nothing is redirected at all (#2577).
+            (
+                "Cargo.lock".to_string(),
+                "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.190\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"91f70896d6720bc714a4a57d22fc91f1db634680e65c8efe13323f1fa38d53f5\"\n"
+                    .to_string(),
+            ),
+        ]);
+        let overrides = [cargo_sparse_override()];
+        let refused = |files: &BTreeMap<String, String>| {
+            let out = rewrite_registry_redirect(files, &overrides);
+            assert!(out.edits.is_empty() && out.files.is_empty());
+            assert!(out
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_cargo_pnpm_registry"
+                    && w.detail.contains("--mode vendored")));
+        };
+        refused(&files);
+        files.insert(
+            "pnpm-workspace.yaml".into(),
+            "python: {enabled: true}\n".into(),
+        );
+        assert!(!rewrite_registry_redirect(&files, &overrides)
+            .edits
+            .is_empty());
+        files.insert(
+            ".cargo/config.toml".into(),
+            "[[include]]\npath='../.pnpm/crates/config.toml'\noptional=true\n".into(),
+        );
+        refused(&files);
+    }
+
     /// A root package spelled exactly as the folded purl (`lazy-static`
     /// 0.1.0) is not the registry dependency (`lazy_static` 1.4.0) the
     /// patch targets: the lock entry at the patch's version decides.
@@ -28976,6 +29083,188 @@ source = { registry = "https://pypi.org/simple" }
         );
     }
 
+    /// #2715: a nested project's Gemfile loads the root one, and each has
+    /// a lock. The root project's scan gives a gem its patch source in the
+    /// root Gemfile, which is part of the nested one, so the nested
+    /// project adds no line for a gem the root lock locks too: neither for
+    /// a transitive gem (the line would be a second declaration once the
+    /// root has its own), nor for one the root declares.
+    #[test]
+    fn gem_a_loaded_project_locks_gets_no_second_declaration() {
+        use crate::formats::gem::loaded_project::{self, LoadedProject};
+        let root_gemfile = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n\
+                            gem \"sinatra\"\n";
+        let root_lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.8)\n    \
+                         sinatra (4.1.1)\n      rack (>= 3.0.0)\n      tilt (~> 2.0)\n    \
+                         tilt (2.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (~> 3.1)\n  \
+                         sinatra\n\nBUNDLED WITH\n   4.0.17\n";
+        let nested_lock = root_lock
+            .replace(
+                "    tilt (2.10.0)\n",
+                "    rake (13.2.1)\n    tilt (2.10.0)\n",
+            )
+            .replace("  rack (~> 3.1)\n", "  rack (~> 3.1)\n  rake\n");
+        let nested = |gemfile: &str, lock: &str, loaded: &[LoadedProject]| {
+            let mut files = BTreeMap::new();
+            files.insert("Gemfile".to_string(), gemfile.to_string());
+            files.insert("Gemfile.lock".to_string(), lock.to_string());
+            if !loaded.is_empty() {
+                loaded_project::record(&mut files, loaded);
+            }
+            files
+        };
+        let project = |lock: &str, manifest: Option<&str>| {
+            LoadedProject::new("../../Gemfile", "../../Gemfile.lock".into(), lock, manifest)
+        };
+        let loads_root = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\n";
+        let root = project(root_lock, Some(root_gemfile));
+        let left_to_root = |files: &BTreeMap<String, String>, name: &str, version: &str| {
+            let r = rewrite_registry_redirect(files, &[gem_override(name, version)]);
+            assert!(
+                r.files.is_empty() && r.edits.is_empty(),
+                "{name}: files={:?} edits={:?}",
+                r.files,
+                r.edits
+            );
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_loaded_project_owns_gem"],
+                "{name}: {:?}",
+                r.warnings
+            );
+            let detail = r.warnings[0].detail.clone();
+            assert!(
+                detail.starts_with(&format!(
+                    "Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock \
+                     locks {name} too"
+                )),
+                "{detail}"
+            );
+            detail
+        };
+
+        // Transitive in both locks, then declared by the root Gemfile.
+        for (name, version) in [("tilt", "2.10.0"), ("rack", "3.1.8")] {
+            let files = nested(loads_root, &nested_lock, std::slice::from_ref(&root));
+            let detail = left_to_root(&files, name, version);
+            assert!(
+                detail.contains("Run the hosted scan in the project of ../../Gemfile"),
+                "{detail}"
+            );
+        }
+
+        // The root lock locks another version: a line here would
+        // contradict the root's own once that version has a patch, so the
+        // gem is left alone, and the scan of the root is not the way on.
+        let other = root_lock.replace("tilt (2.10.0)", "tilt (2.11.0)");
+        let files = nested(
+            loads_root,
+            &nested_lock,
+            &[project(&other, Some(root_gemfile))],
+        );
+        let detail = left_to_root(&files, "tilt", "2.10.0");
+        assert!(
+            detail.contains("at 2.11.0 where Gemfile.lock locks 2.10.0")
+                && detail.contains("Bring both locks to one version of tilt")
+                && !detail.contains("Run the hosted scan"),
+            "{detail}"
+        );
+
+        // A gem of the nested project alone is wired as ever: one the
+        // nested Gemfile declares, and one only its lock resolves.
+        let files = nested(loads_root, &nested_lock, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("rake", "13.2.1")]);
+        let out = r
+            .files
+            .get("Gemfile")
+            .expect("the nested project's own gem");
+        assert!(
+            out.contains("gem \"rake\", source: \"https://patch.test/gem/tok/uuid/\"\n"),
+            "{out}"
+        );
+        let unlocked = root_lock.replace("    tilt (2.10.0)\n", "");
+        let files = nested(
+            loads_root,
+            &nested_lock,
+            &[project(&unlocked, Some(root_gemfile))],
+        );
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r
+            .files
+            .get("Gemfile")
+            .expect("a gem the root lock does not lock");
+        assert!(out.contains("gem \"tilt\", \"2.10.0\", source:"), "{out}");
+
+        // The line an earlier scan added here for the transitive gem is a
+        // second declaration beside the root's: it is neither refreshed
+        // nor counted, and the detail names the rollback that removes it.
+        let added = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\n\ngem \"tilt\", \"2.10.0\", \
+                     source: \"https://patch.test/gem/old-tok/uuid/\", require: false \
+                     # added by socket-patch (transitive dependency)\n";
+        let pinned = nested_lock.replace("  sinatra\n\n", "  sinatra\n  tilt (= 2.10.0)!\n\n");
+        let files = nested(added, &pinned, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        assert!(
+            r.files.is_empty() && r.edits.is_empty(),
+            "{:?} {:?}",
+            r.files,
+            r.edits
+        );
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_gem_loaded_project_owns_gem"]
+        );
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("Run `socket-patch rollback pkg:gem/tilt@2.10.0` here"),
+            "{}",
+            r.warnings[0].detail
+        );
+        // With no loaded project the same line is refreshed as ever.
+        let files = nested(added, &pinned, &[]);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("the added line's URL");
+        assert!(out.contains("https://patch.test/gem/tok/uuid/"), "{out}");
+
+        // A declaration this Gemfile holds is edited where it stands, also
+        // for a gem the root lock locks.
+        let declares = "eval_gemfile \"../../Gemfile\"\n\ngem \"rake\"\ngem \"tilt\"\n";
+        let declared = nested_lock.replace("  sinatra\n\n", "  sinatra\n  tilt\n\n");
+        let files = nested(declares, &declared, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("the visible declaration");
+        assert!(
+            out.contains("gem \"tilt\", source: \"https://patch.test/gem/tok/uuid/\"\n"),
+            "{out}"
+        );
+
+        // A direct dependency declared out of sight somewhere else (a
+        // loaded file with no lock, a loop), which the root lock only
+        // resolves: the root project does not declare it, so the refusal
+        // and its remedy are the ones for a declaration out of sight. The
+        // same when the root manifest could not be read.
+        let elsewhere = "eval_gemfile \"../../Gemfile\"\neval_gemfile \"Gemfile.common\"\n";
+        for root in [root.clone(), project(root_lock, None)] {
+            let files = nested(elsewhere, &declared, &[root]);
+            let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+            assert!(r.files.is_empty(), "{:?}", r.files);
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_declaration_not_visible"],
+                "{:?}",
+                r.warnings
+            );
+        }
+
+        // No loaded project was read (a loaded file with no lock of its
+        // own): the transitive gem gets its line in this Gemfile.
+        let files = nested(loads_root, &nested_lock, &[]);
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        let out = r.files.get("Gemfile").expect("no loaded project");
+        assert!(out.contains("gem \"tilt\", \"2.10.0\", source:"), "{out}");
+    }
+
     /// #2303: what is left of a hosted pin is told apart from a declaration
     /// out of sight by the lock alone, so only a section of the patch
     /// registry and nothing else reads as one. A section that lists the
@@ -32711,6 +33000,33 @@ snapshots:
             second.edits,
             second.warnings
         );
+    }
+
+    #[test]
+    fn pnpm_registry_revision_preserves_all_sibling_locks() {
+        let ordinary = "lockfileVersion: '9.0'\npackages:\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-ORIGINAL}\n";
+        let overrides = [npm_override(
+            "left-pad",
+            "1.3.0",
+            "https://patch.test/pkg.tgz",
+            "sha512-PATCH",
+        )];
+        for pinned in [
+            ordinary.replace("sha512-ORIGINAL", "sha512-ORIGINAL, revision: 3"),
+            ordinary.replace("{integrity: sha512-ORIGINAL}", "\n      integrity: sha512-ORIGINAL\n      revision: 3"),
+            r#"{"lockfileVersion":"13.0","projects":{".":{}},"packages":{"left-pad@1.3.0":{"integrity":"sha512-ORIGINAL","revision":3}}}"#.into(),
+        ] {
+            let files = BTreeMap::from([
+                ("pnpm-lock.yaml".into(), ordinary.to_owned()),
+                ("app/pnpm-lock.yaml".into(), pinned),
+            ]);
+            let r = rewrite_registry_redirect(&files, &overrides);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+            assert!(r.refused_pnpm_uuids.contains(&overrides[0].patch_uuid));
+            assert!(r.warnings.iter().any(|w| w.code == "redirect_pnpm_unsupported_lock_key"
+                && w.detail.contains("app/pnpm-lock.yaml")
+                && w.detail.contains("revision-specific")), "{:?}", r.warnings);
+        }
     }
 
     /// pnpm lockfileVersion 6 embeds resolved peers in the `packages:` key

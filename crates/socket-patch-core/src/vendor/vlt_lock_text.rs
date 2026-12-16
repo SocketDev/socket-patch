@@ -349,11 +349,41 @@ pub(crate) fn registry_name_version(second: &str) -> Option<(&str, &str)> {
     (is_registry_package_name(name) && is_npm_semver(version)).then_some((name, version))
 }
 
-/// Whether a node with id `dep_id` and slot [1] `slot1` may install
-/// `name@version` from outside every registry and socket-patch's vendored
-/// dirs: a git, remote or user `file:` node of that name. Those ids carry
-/// no version, so any of them counts unless a remote tarball's
-/// `<name>-<version>.tgz` leaf names another version.
+/// A git, remote or user file installation can conflict with any version
+/// of its package unless the remote tarball names a specific release.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum OutsideVersion<'a> {
+    Any,
+    Exact(&'a str),
+}
+
+/// Which versions this node may install outside the registry and
+/// socket-patch's vendored directories. The package name comes from slot [1].
+pub(crate) fn outside_registry_version<'a>(
+    dep_id: &'a DepId,
+    name: &str,
+) -> Option<OutsideVersion<'a>> {
+    match dep_id.kind {
+        DepIdKind::Git => Some(OutsideVersion::Any),
+        DepIdKind::File => {
+            (!dep_id.first.starts_with(".socket/vendor/")).then_some(OutsideVersion::Any)
+        }
+        DepIdKind::Remote => {
+            let path = dep_id.first.split(['?', '#']).next().unwrap_or_default();
+            let leaf = path.rsplit('/').next().unwrap_or_default();
+            let bare = name.rsplit('/').next().unwrap_or(name);
+            let version = leaf
+                .strip_prefix(bare)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .and_then(|rest| rest.strip_suffix(".tgz"))
+                .filter(|v| is_npm_semver(v));
+            Some(version.map_or(OutsideVersion::Any, OutsideVersion::Exact))
+        }
+        DepIdKind::Registry | DepIdKind::Workspace => None,
+    }
+}
+
+/// Whether the node can install `name@version` from an outside source.
 pub(crate) fn installs_outside_registry(
     dep_id: &DepId,
     slot1: &str,
@@ -363,20 +393,10 @@ pub(crate) fn installs_outside_registry(
     if slot1 != name {
         return false;
     }
-    match dep_id.kind {
-        DepIdKind::Git => true,
-        DepIdKind::File => !dep_id.first.starts_with(".socket/vendor/"),
-        DepIdKind::Remote => {
-            let path = dep_id.first.split(['?', '#']).next().unwrap_or_default();
-            let leaf = path.rsplit('/').next().unwrap_or_default();
-            let bare = name.rsplit('/').next().unwrap_or(name);
-            leaf.strip_prefix(bare)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .and_then(|rest| rest.strip_suffix(".tgz"))
-                .filter(|v| is_npm_semver(v))
-                .is_none_or(|v| v == version)
-        }
-        DepIdKind::Registry | DepIdKind::Workspace => false,
+    match outside_registry_version(dep_id, slot1) {
+        Some(OutsideVersion::Any) => true,
+        Some(OutsideVersion::Exact(v)) => v == version,
+        None => false,
     }
 }
 
@@ -653,6 +673,34 @@ impl ParsedLock {
         DepIdEra::for_lockfile_version(self.version)
     }
 }
+
+/// The remedy for a lock whose `nodes` are not laid out one per line (a
+/// formatter re-flowed them). `vlt ci` installs the locked graph and writes
+/// the lock afresh. From 0.0.0-19 a plain `vlt install` over an installed
+/// `node_modules` keeps an unchanged lock byte for byte (#2889). Earlier
+/// releases have no `vlt ci`, hence the second form, which works on all.
+pub(crate) const RESAVE_LOCK_REMEDY: &str =
+    "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)";
+
+/// The remedy for a lock that starts with a byte-order mark. vlt cannot
+/// parse it either: `vlt ci` fails on it, and `vlt install` leaves it in
+/// place or resolves the project again without it.
+pub(crate) const REMOVE_BOM_REMEDY: &str = "save the file without the byte-order mark";
+
+/// The remedy for a lock that is not a JSON object (a merge conflict, a
+/// truncated file), which `vlt ci` refuses. Deleting the lock to have vlt
+/// write a new one is not offered: vlt then resolves the project again, on
+/// some releases writes no lock over an installed `node_modules`, and on
+/// some cannot resolve a vendored `file:` dependency without a lock.
+pub(crate) const RESTORE_LOCK_REMEDY: &str = "restore it from version control";
+
+/// The remedy for a `lockfileVersion` other than `0` or `1`. A greater
+/// integer is a newer vlt's lock. Any other spelling (`1.0`, `"1"`) is an
+/// edit: whether a vlt release reads it, and whether `vlt ci` re-saves it,
+/// differs by release, so the committed lock is the remedy.
+pub(crate) const OTHER_VERSION_REMEDY: &str =
+    "update socket-patch if a newer vlt wrote it, otherwise restore the lock from version \
+     control";
 
 /// What reading a `vlt-lock.json` found. vlt itself cannot read a BOM or a
 /// non-object, and fails on any version but `0` and `1`, so none of those

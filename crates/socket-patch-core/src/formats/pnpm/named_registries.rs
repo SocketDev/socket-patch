@@ -72,10 +72,10 @@ use super::workspace::{
 use crate::patch::path_safety::is_canonical_uuid;
 use crate::utils::line_endings::{eol_eq, terminator};
 
-/// The pnpm-workspace.yaml key of the registry map. pnpm 12 also reads it
-/// as `registries: {<url>: {prefix: …}}`, which pnpm 10 cannot parse, so
-/// that spelling is never written.
+/// pnpm 11 and 12 read the alias-keyed spelling. The v13 lock is
+/// consumed by pnpm 12 and 13, which both read the URL-keyed spelling.
 pub(crate) const NAMED_REGISTRIES: &str = "namedRegistries";
+const REGISTRIES: &str = "registries";
 
 /// The pnpm-workspace.yaml key of the override map.
 pub(crate) const OVERRIDES: &str = "overrides";
@@ -374,11 +374,14 @@ impl Owned {
     }
 }
 
-/// Which of the three maps an entry is in.
+/// Which workspace map an entry is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapKind {
     /// `namedRegistries`: alias → registry address.
     Registry,
+    /// URL-keyed registry declarations. Internally these also present
+    /// an alias → address pair, to keep ownership checks identical.
+    Prefix,
     /// `overrides`: `name@version` → `<alias>:version`.
     Override,
     /// `allowBuilds`: `name@<alias>:<version>` → `true`, the user's
@@ -387,11 +390,17 @@ pub(crate) enum MapKind {
 }
 
 impl MapKind {
-    const ALL: [MapKind; 3] = [MapKind::Registry, MapKind::Override, MapKind::Build];
+    const ALL: [MapKind; 4] = [
+        MapKind::Registry,
+        MapKind::Prefix,
+        MapKind::Override,
+        MapKind::Build,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             MapKind::Registry => NAMED_REGISTRIES,
+            MapKind::Prefix => REGISTRIES,
             MapKind::Override => OVERRIDES,
             MapKind::Build => ALLOW_BUILDS,
         }
@@ -401,6 +410,7 @@ impl MapKind {
     fn ours(self, owned: &Owned, entry: &Entry) -> bool {
         match self {
             MapKind::Registry => owned.alias(&entry.key),
+            MapKind::Prefix => entry.prefix_only && owned.alias(&entry.key),
             MapKind::Override => owned.route(&entry.key, &entry.value).is_some(),
             MapKind::Build => {
                 owned.build(&entry.key).is_some()
@@ -414,6 +424,7 @@ impl MapKind {
     fn line(self, pad: &str, key: &str, value: &str) -> String {
         match self {
             MapKind::Registry => format!("{pad}{key}: {value}"),
+            MapKind::Prefix => format!("{pad}'{}': {{prefix: {key}}}", value.replace('\'', "''")),
             MapKind::Override => format!("{pad}'{key}': '{value}'"),
             MapKind::Build => {
                 let name = key.rfind('@').map_or(key, |at| &key[..at]);
@@ -427,7 +438,7 @@ impl MapKind {
     /// The value as hosted mode spells it after a key that stays.
     fn value(self, value: &str) -> String {
         match self {
-            MapKind::Registry | MapKind::Build => value.to_string(),
+            MapKind::Registry | MapKind::Prefix | MapKind::Build => value.to_string(),
             MapKind::Override => format!("'{value}'"),
         }
     }
@@ -439,6 +450,8 @@ impl MapKind {
 pub(crate) struct Wanted {
     /// Alias → registry address.
     pub(crate) registries: BTreeMap<String, String>,
+    /// Alias → address for URL-keyed registries.
+    pub(crate) prefixes: BTreeMap<String, String>,
     /// `name@version` → `<alias>:version`.
     pub(crate) overrides: BTreeMap<String, String>,
     /// `name@<alias>:<version>` → `true`: the build approvals repeated
@@ -460,6 +473,7 @@ impl Wanted {
     fn map(&self, kind: MapKind) -> &BTreeMap<String, String> {
         match kind {
             MapKind::Registry => &self.registries,
+            MapKind::Prefix => &self.prefixes,
             MapKind::Override => &self.overrides,
             MapKind::Build => &self.builds,
         }
@@ -468,6 +482,7 @@ impl Wanted {
     fn map_mut(&mut self, kind: MapKind) -> &mut BTreeMap<String, String> {
         match kind {
             MapKind::Registry => &mut self.registries,
+            MapKind::Prefix => &mut self.prefixes,
             MapKind::Override => &mut self.overrides,
             MapKind::Build => &mut self.builds,
         }
@@ -512,6 +527,9 @@ pub(crate) enum Plan {
 /// One entry of a map.
 struct Entry {
     line: usize,
+    last: usize,
+    /// Only a sole prefix with no other registry settings can be ours.
+    prefix_only: bool,
     key: String,
     /// The key as the file spells it (quotes included).
     repr: String,
@@ -582,6 +600,15 @@ fn locate(lines: &[String], name: &str) -> Located {
     let Some((_, end)) = block_section_bounds(lines, name) else {
         return Located::Absent;
     };
+    if name == REGISTRIES {
+        return locate_prefixes(lines, header, end)
+            .map(Located::Block)
+            .unwrap_or_else(|| {
+                Located::Unsupported(
+                    "has a registries map that cannot take a URL-keyed prefix".into(),
+                )
+            });
+    }
     let unreadable = || {
         Located::Unsupported(format!(
             "holds a `{name}` line that is not a one-line `key: value` entry"
@@ -610,6 +637,8 @@ fn locate(lines: &[String], name: &str) -> Located {
         }
         entries.push(Entry {
             line: i,
+            last: i,
+            prefix_only: false,
             key: key.to_string(),
             repr: repr.to_string(),
             value: yaml_scalar(value),
@@ -618,6 +647,65 @@ fn locate(lines: &[String], name: &str) -> Located {
         });
     }
     Located::Block(Section {
+        header,
+        end,
+        indent: indent.unwrap_or(ENTRY_INDENT),
+        entries,
+    })
+}
+
+/// pnpm 13 keys registries by URL. Read both a flow declaration and
+/// the expanded form a workspace rewrite can leave behind. Keep each
+/// declaration's lines together and leave all other settings untouched.
+/// pnpm rejects mixing scope → URL entries with URL → declaration entries.
+fn locate_prefixes(lines: &[String], header: usize, end: usize) -> Option<Section> {
+    use serde_json::Value;
+
+    let mut indent = None;
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate().take(end).skip(header + 1) {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let width = line.len() - line.trim_start_matches(' ').len();
+        match width.cmp(indent.get_or_insert(width)) {
+            std::cmp::Ordering::Equal if width > 0 => blocks.push((i, i)),
+            std::cmp::Ordering::Greater => blocks.last_mut()?.1 = i,
+            _ => return None,
+        }
+    }
+    let mut entries = Vec::new();
+    for (line, last) in blocks {
+        let block = lines[line..=last].join("\n");
+        let registry: BTreeMap<String, Value> = serde_saphyr::from_str(&block).ok()?;
+        if registry.len() != 1 {
+            return None;
+        }
+        let (url, declaration) = registry.into_iter().next()?;
+        let options = declaration.as_object()?;
+        let ids = match options.get("prefix") {
+            Some(Value::String(id)) => vec![id.as_str()],
+            Some(Value::Array(ids)) => ids.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+            _ => return None,
+        };
+        let prefix_only = ids.len() == 1 && options.len() == 1 && last <= line + 1;
+        // A declaration without a prefix still occupies its URL and its
+        // complete block must precede any added entries.
+        for key in ids.iter().copied().chain(ids.is_empty().then_some("")) {
+            entries.push(Entry {
+                line,
+                last,
+                prefix_only,
+                key: key.to_string(),
+                repr: String::new(),
+                value: url.clone(),
+                quoted: false,
+                note: String::new(),
+            });
+        }
+    }
+    Some(Section {
         header,
         end,
         indent: indent.unwrap_or(ENTRY_INDENT),
@@ -644,9 +732,25 @@ fn pairs_of(text: &str, kind: MapKind) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The `(alias, address)` entries of the `namedRegistries` map.
-pub(crate) fn declared(text: &str) -> Vec<(String, String)> {
+/// The prefixes pnpm 13 reads. A leftover `namedRegistries` entry from a
+/// previous major cannot prove a v13 lock is still routed.
+pub(crate) fn prefixes(text: &str) -> Vec<(String, String)> {
+    pairs_of(text, MapKind::Prefix)
+        .into_iter()
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
+/// The only declaration pnpm 11.20 through 11.22 can read.
+pub(crate) fn named(text: &str) -> Vec<(String, String)> {
     pairs_of(text, MapKind::Registry)
+}
+
+/// All declared registry names, including a previous major's entries.
+pub(crate) fn declared(text: &str) -> Vec<(String, String)> {
+    let mut pairs = named(text);
+    pairs.extend(prefixes(text));
+    pairs
 }
 
 /// The registries `text` (a pnpm-workspace.yaml) declares in the shape of
@@ -702,11 +806,11 @@ pub(crate) fn routes(text: &str, owned: &Owned) -> Vec<(HostedOverride, String)>
 /// - a registry map or an override map set more than once, on one line
 ///   with entries, or with an entry that is not a one-line `key: value`
 ///   ([`locate`]);
-/// - a `registries` map, pnpm 12's other spelling of the registry map.
+/// - a registry declaration in a shape the prefix reader cannot follow.
 ///
 /// An empty inline mapping or a null (`overrides: {}`, `~`) declares
 /// nothing, and is read as that.
-pub(crate) fn routes_unreadable(text: &str) -> bool {
+pub(crate) fn routes_unreadable(text: &str, prefixes_only: bool) -> bool {
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let values_of = |name: &str| -> Vec<&str> {
         lines
@@ -724,9 +828,11 @@ pub(crate) fn routes_unreadable(text: &str) -> bool {
         _ => false,
     };
     block_insert_point(&lines).is_err()
-        || !values_of("registries").is_empty()
-        || [MapKind::Registry, MapKind::Override]
+        || [MapKind::Registry, MapKind::Prefix, MapKind::Override]
             .into_iter()
+            // An old namedRegistries entry cannot supply a missing
+            // prefix on pnpm 13, even if written in an unfamiliar form.
+            .filter(|kind| !prefixes_only || !matches!(kind, MapKind::Registry))
             .any(|kind| {
                 matches!(locate(&lines, kind.key()), Located::Unsupported(_))
                     && !declares_nothing(kind.key())
@@ -1034,7 +1140,9 @@ fn edit_maps(
         let map = wanted.map(kind);
         match edit_map(lines, eol, kind, map, owned) {
             Ok(edits) => changes.extend(edits),
-            Err(_) if readable_only || (kind == MapKind::Build && map.is_empty()) => {}
+            Err(_)
+                if readable_only
+                    || (matches!(kind, MapKind::Build | MapKind::Prefix) && map.is_empty()) => {}
             Err(why) => return Err(why),
         }
     }
@@ -1111,7 +1219,10 @@ fn edit_map(
                     return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
                 }
             }
-            last_kept = entry.line;
+            if kind == MapKind::Prefix && wanted.values().any(|url| *url == entry.value) {
+                return Err("already configures the patch URL in registries".into());
+            }
+            last_kept = entry.last;
             continue;
         }
         let want = wanted
@@ -1120,11 +1231,11 @@ fn edit_map(
         // A second entry of one key is a duplicate key pnpm refuses.
         let duplicate = !seen.insert(entry.key.as_str());
         if duplicate || want.is_none() {
-            removed.push(entry.line);
+            removed.extend(entry.line..=entry.last);
             changes.push(change(&entry.key, Some(&entry.value), None));
             continue;
         }
-        last_kept = entry.line;
+        last_kept = entry.last;
         // An approval of ours says `true` however the file spells it, and
         // is left as spelled: a rewrite would drop the comment that makes
         // it ours.
@@ -1137,7 +1248,13 @@ fn edit_map(
         } else {
             ""
         };
-        lines[entry.line] = format!("{pad}{}: {}{cr}", entry.repr, kind.value(value));
+        if kind == MapKind::Prefix {
+            lines[entry.line] = format!("{}{cr}", kind.line(&pad, &entry.key, value));
+            removed.extend(entry.line + 1..=entry.last);
+            last_kept = entry.line;
+        } else {
+            lines[entry.line] = format!("{pad}{}: {}{cr}", entry.repr, kind.value(value));
+        }
         changes.push(change(&entry.key, Some(&entry.value), Some(value)));
     }
     let missing: Vec<(&String, &String)> = wanted
@@ -1209,7 +1326,7 @@ pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Un
                 .iter()
                 .any(|pin| pin.name == ours.name && pin.version == ours.version)
         }),
-        MapKind::Registry => routed.iter().any(|pin| pin.alias == entry.key),
+        MapKind::Registry | MapKind::Prefix => routed.iter().any(|pin| pin.alias == entry.key),
         MapKind::Build => owned
             .build(&entry.key)
             .is_some_and(|ours| routed.contains(&ours)),
@@ -1364,6 +1481,25 @@ mod tests {
 
     fn rewritten(text: &str) -> Unwound {
         Unwound::Rewrite(text.to_string(), Vec::new())
+    }
+
+    #[test]
+    fn v13_unwind_preserves_scopes_and_other_prefixes_on_a_registry() {
+        let mut want = wanted(&[("leaf", LEAF)]);
+        want.prefixes = std::mem::take(&mut want.registries);
+        let existing = "registries:\n  'https://registry.test/':\n    scopes: ['@corp']\n    prefix: [work, team]\n";
+        let text = edited(existing, &want);
+        assert!(text.starts_with(existing), "{text}");
+        assert_eq!(unwound(&text, &[]), rewritten(existing));
+        for extra in [
+            "{prefix: socket-11111111, scopes: ['@more']}",
+            "{prefix: [socket-11111111, mine]}",
+        ] {
+            let changed = text.replace("{prefix: socket-11111111}", extra);
+            let (keep, _) = changed.split_once("overrides:").unwrap();
+            assert!(keep.contains(extra), "{changed}");
+            assert_eq!(unwound(&changed, &[]), rewritten(keep));
+        }
     }
 
     #[test]
@@ -1744,8 +1880,13 @@ mod tests {
                 let address = Address::parse(&patch.npm_registry_url).expect("an address");
                 assert_eq!(address.origin, fixtures::ORIGIN, "{case}");
                 let alias = fixtures::alias(&case, &patch);
+                let map = if case.starts_with("v13-") {
+                    MapKind::Prefix
+                } else {
+                    MapKind::Registry
+                };
                 wanted
-                    .registries
+                    .map_mut(map)
                     .insert(alias.clone(), patch.npm_registry_url.clone());
                 wanted.route(&HostedOverride {
                     name: patch.name,

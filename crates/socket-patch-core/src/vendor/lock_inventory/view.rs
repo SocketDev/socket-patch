@@ -39,6 +39,9 @@ pub struct MemoryProject {
     /// the project, so a `nodeLinker` set only there still decides whether
     /// a `.pnp.*` loader is live (#975).
     ancestor_yarnrcs: Vec<Arc<str>>,
+    /// A Cargo root can inherit pnpm's installer from a workspace above
+    /// it. Keep this out of the project's own editable configuration.
+    pub(crate) inherited_pnpm_cargo: bool,
     /// The `uv.toml` and `pyproject.toml` files of the repository
     /// directories above this project, in uv's lookup order (nearest
     /// directory first, `uv.toml` first in each), keyed by their path

@@ -38,14 +38,11 @@
 //! for whatever that record declares: a directory of millions of tiny
 //! records is refused unread.
 //!
-//! The reader does not take the end record from a fixed place. It looks
-//! for one backwards from the end of the file, however much follows it,
-//! finds a zip64 record forwards from where the locator points, and falls
-//! back to an earlier end record when a directory does not parse. So
-//! [`admit`] walks the same way: it finds the last end record the reader
-//! can take, holds it to the limits, and hides everything below that
-//! record's directory from the reader while the archive is opened
-//! ([`Veiled`]). What the reader can then fall back to lies in the
+//! [`admit`] locates the last plausible end record, even in a jar with
+//! trailing data beyond the zip reader's 64 KiB search window. It checks
+//! the limits before opening the archive and shows the reader only the
+//! bytes from that record's directory through its comment ([`Veiled`]).
+//! What the reader can then fall back to lies in the
 //! directory itself, and each such record is held to the limits too. An
 //! end record inside a member's data, as a jar stored inside a fat jar
 //! has, is below the directory: the reader cannot take it, and it is not
@@ -75,6 +72,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
+use crate::utils::zip_entry::le;
 
 /// Entries one jar may hold (see the module docs).
 pub(crate) const MAX_ENTRIES: usize = super::archive_limits::MAX_ENTRIES;
@@ -126,8 +124,6 @@ pub(crate) struct Jar<R> {
     archive_len: u64,
     budget: u64,
     left: u64,
-    /// Member indices by the raw bytes of their names; built on first use.
-    names: Option<std::collections::HashMap<Vec<u8>, usize>>,
 }
 
 impl<'a> Jar<std::io::Cursor<&'a [u8]>> {
@@ -140,13 +136,32 @@ impl<'a> Jar<std::io::Cursor<&'a [u8]>> {
 impl<R: Read + Seek> Jar<R> {
     /// A pass over the archive `reader` holds, `archive_len` bytes long.
     pub(crate) fn open(mut reader: R, archive_len: u64) -> Result<Self, JarError> {
-        let floor = Arc::new(AtomicU64::new(admit(&mut reader, archive_len)?));
-        let veiled = Veiled {
+        let (start, end) = admit(&mut reader, archive_len)?;
+        let floor = Arc::new(AtomicU64::new(start));
+        let mut veiled = Veiled {
             inner: reader,
             floor: Arc::clone(&floor),
+            end: (end < archive_len).then_some(end),
         };
-        let zip = zip::ZipArchive::new(veiled)
-            .map_err(|e| JarError::Unreadable(format!("not a readable zip archive ({e})")))?;
+        let open = |reader| {
+            zip::ZipArchive::new(reader)
+                .map_err(|e| JarError::Unreadable(format!("not a readable zip archive ({e})")))
+        };
+        let checked = check_directory_names(&mut veiled, start, end);
+        let mut zip = open(veiled)?;
+        let directory = zip.central_directory_start();
+        if directory == start {
+            checked?;
+        } else {
+            // A malformed directory can make the reader fall back to an
+            // earlier end record. Check the directory it actually chose.
+            let mut reader = zip.into_inner();
+            check_directory_names(&mut reader, directory, end)?;
+            zip = open(reader)?;
+            if zip.central_directory_start() != directory {
+                return Err(JarError::Unreadable("the jar directory changed".to_owned()));
+            }
+        }
         // The directory is parsed: the members are read from the real bytes.
         floor.store(0, Ordering::Relaxed);
         if zip.len() > MAX_ENTRIES {
@@ -161,8 +176,13 @@ impl<R: Read + Seek> Jar<R> {
             archive_len,
             budget,
             left: budget,
-            names: None,
         })
+    }
+
+    /// Blob recovery uses the same directory and end record as the
+    /// verifier. Its own per-member cap applies during the fallback scan.
+    pub(crate) fn into_archive_for_harvest(self) -> zip::ZipArchive<Veiled<R>> {
+        self.zip
     }
 
     /// The index of the member `name`, matched on the raw bytes of the
@@ -175,65 +195,20 @@ impl<R: Read + Seek> Jar<R> {
         if name.ends_with('/') {
             return None;
         }
-        self.name_index().get(name.as_bytes()).copied()
+        let index = self.zip.index_for_name_raw(name.as_bytes())?;
+        // A member with an unreadable local header has always been absent
+        // for content lookups, even though the directory lists its name.
+        self.zip.by_index_raw(index).ok()?;
+        Some(index)
     }
 
-    /// Entry indices by raw name, read from the central directory on first
-    /// use.
-    fn name_index(&mut self) -> &std::collections::HashMap<Vec<u8>, usize> {
-        if self.names.is_none() {
-            let mut names = std::collections::HashMap::new();
-            for index in 0..self.zip.len() {
-                if let Ok(entry) = self.zip.by_index_raw(index) {
-                    names.insert(entry.name_raw().to_vec(), index);
-                }
-            }
-            self.names = Some(names);
-        }
-        self.names.as_ref().expect("built above")
-    }
-
-    /// Hand `each` the raw name of every member, with its place among the
-    /// names the central directory lists (two entries of one name count
-    /// once), in that order.
-    ///
-    /// The names come from the central directory alone. No local header is
-    /// read and nothing is inflated, so an entry whose own header does not
-    /// parse is listed like any other, and a jar of many thousand entries
-    /// costs no seek per entry. (The lookups by name above go through
-    /// [`Self::name_index`], which does read each entry's header once and
-    /// leaves out an entry it cannot read.)
-    ///
-    /// The zip reader keys its entries by the raw bytes of their names and
-    /// hands a name out decoded. Where the decoded name spells those bytes
-    /// (a name that is valid UTF-8, with or without the UTF-8 flag: nearly
-    /// every name of every jar) the reader's lookup by it lands on the same
-    /// entry, which shows the bytes without reading anything. Only a name
-    /// in another encoding is taken from its entry, and such an entry that
-    /// cannot be read is the `Err`: a name that is not known is not passed
-    /// over.
-    pub(crate) fn member_names(
-        &mut self,
-        mut each: impl FnMut(&[u8], usize),
-    ) -> Result<(), JarError> {
-        for index in 0..self.zip.len() {
-            // A name the reader cannot decode is read raw below.
-            let decoded = self.zip.name_for_index(index).and_then(Result::ok);
-            if let Some(name) = decoded.filter(|name| self.zip.index_for_name(name) == Some(index))
-            {
-                if !name.ends_with('/') {
-                    each(name.as_bytes(), index);
-                }
-                continue;
-            }
-            let entry = self.zip.by_index_raw(index).map_err(|e| {
-                JarError::Unreadable(format!("the name of entry {index} cannot be read ({e})"))
-            })?;
-            if entry.name_raw().last() != Some(&b'/') {
-                each(entry.name_raw(), index);
-            }
-        }
-        Ok(())
+    /// The index and raw name of each member, in central directory order.
+    /// This never seeks to local headers, even for non-UTF-8 names.
+    pub(crate) fn member_names(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.zip
+            .file_names_raw()
+            .enumerate()
+            .filter(|(_, name)| !name.ends_with(b"/"))
     }
 
     fn over_budget(&self) -> JarError {
@@ -558,15 +533,23 @@ impl Md5 {
 pub(crate) struct Veiled<R> {
     inner: R,
     floor: Arc<AtomicU64>,
+    /// Logical EOF just after the archive comment when there is trailing data.
+    end: Option<u64>,
 }
 
 impl<R: Read + Seek> Read for Veiled<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let floor = self.floor.load(Ordering::Relaxed);
-        if floor == 0 {
+        if floor == 0 && self.end.is_none() {
             return self.inner.read(buf);
         }
         let at = self.inner.stream_position()?;
+        let buf = if let Some(end) = self.end {
+            let len = end.saturating_sub(at).min(buf.len() as u64) as usize;
+            &mut buf[..len]
+        } else {
+            buf
+        };
         if at >= floor {
             return self.inner.read(buf);
         }
@@ -579,11 +562,17 @@ impl<R: Read + Seek> Read for Veiled<R> {
 
 impl<R: Seek> Seek for Veiled<R> {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        if let (Some(end), SeekFrom::End(delta)) = (self.end, to) {
+            let at = end
+                .checked_add_signed(delta)
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            return self.inner.seek(SeekFrom::Start(at));
+        }
         self.inner.seek(to)
     }
 }
 
-/// End records [`admit`] passes over before it gives the archive up.
+/// End records [`admit`] may examine in addition to the selected record.
 const MAX_RECORDS_PASSED_OVER: usize = 64;
 
 const END: &[u8; 4] = b"PK\x05\x06";
@@ -591,11 +580,25 @@ const END64: &[u8; 4] = b"PK\x06\x06";
 const LOCATOR: &[u8; 4] = b"PK\x06\x07";
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 
-fn le(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0u64, |n, b| (n << 8) | u64::from(*b))
+/// Check all entries, including duplicates, inside the preflight bounds.
+fn check_directory_names<R: Read + Seek>(
+    reader: &mut R,
+    start: u64,
+    end: u64,
+) -> Result<(), JarError> {
+    let unread = |e| JarError::Unreadable(format!("cannot read the jar directory ({e})"));
+    reader.seek(SeekFrom::Start(start)).map_err(unread)?;
+    crate::utils::zip_entry::check_directory_names(
+        reader.take(end.saturating_sub(start)),
+        MAX_CENTRAL_DIRECTORY_BYTES,
+    )
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::FileTooLarge {
+            JarError::TooLarge(err.to_string())
+        } else {
+            unread(err)
+        }
+    })
 }
 
 /// `bytes` at `at`, when the archive holds them.
@@ -658,24 +661,15 @@ fn scan<R: Read + Seek>(
     Ok(())
 }
 
-/// Decide, before the zip reader parses anything, which end record it can
-/// take from the archive `reader` holds, and hold what that record declares
-/// to [`MAX_ENTRIES`] and [`MAX_CENTRAL_DIRECTORY_BYTES`]. Returns the
-/// offset of that record's central directory: the reader is shown zeros
-/// below it while it opens the archive ([`Veiled`]), so the only end
-/// records it can fall back to are in the directory itself, and those are
-/// held to the limits here as well.
-///
-/// The walk is the reader's own (`zip` 8.6, `find_central_directory`): end
-/// records from the end of the file backwards, whatever follows them; a
-/// zip32 record is taken when a central header is found forwards from the
-/// offset it declares; a record that may be zip64 and has a locator before
-/// it is taken with the first zip64 record, forwards from where the locator
-/// points, that ends where the locator begins. A record the reader would
-/// pass over is passed over here, up to [`MAX_RECORDS_PASSED_OVER`] of
-/// them. An archive with no record it could take is handed over unveiled:
-/// every end record in it was looked at.
-fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
+/// Bound the directory before the zip reader parses it. Return the
+/// directory start and the end of the archive comment for [`Veiled`].
+/// Scan backwards for end records, including any inside the directory
+/// that the reader could fall back to. For zip32 the first central header
+/// at or after the declared offset is a lower bound on the directory.
+/// For zip64 check each candidate ending at its locator, since the reader
+/// can skip an invalid candidate and try the next. If no record is found,
+/// the reader can diagnose the original file.
+fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<(u64, u64), JarError> {
     let unread = |e: std::io::Error| JarError::Unreadable(format!("its end cannot be read ({e})"));
     let within = |entries: u64, directory: u64| {
         if entries > MAX_ENTRIES as u64 {
@@ -694,6 +688,7 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
     };
     // Nothing below `floor` is looked at once a record has been taken.
     let mut floor: Option<u64> = None;
+    let mut archive_end = len;
     let mut passed_over = 0;
     scan(reader, END, (0, len), true, |reader, at| {
         let bottom = floor.unwrap_or(0);
@@ -704,7 +699,8 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
         let Some(end) = read_at::<_, 22>(reader, at, len).map_err(unread)? else {
             return Ok(false);
         };
-        if at + 22 + le(&end[20..22]) > len {
+        let comment_end = at + 22 + le(&end[20..22]);
+        if comment_end > len {
             return Ok(false);
         }
         let (on_disk, total) = (le(&end[8..10]), le(&end[10..12]));
@@ -721,8 +717,7 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
         };
         let mut directory = None;
         match locator {
-            // zip64: the first record, forwards from where the locator
-            // points, that ends where the locator begins.
+            // zip64: every candidate ending where the locator begins.
             Some((locator_at, declared)) if declared < locator_at => {
                 let range = (declared.max(bottom), locator_at);
                 scan(reader, END64, range, false, |reader, x| {
@@ -734,25 +729,32 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
                     }
                     within(le(&record[32..40]), le(&record[40..48]))?;
                     // Prepended bytes move the directory with the record.
-                    directory = le(&record[48..56]).checked_add(x - declared);
-                    Ok(true)
+                    if let Some(start) = le(&record[48..56]).checked_add(x - declared) {
+                        directory = Some(directory.map_or(start, |old: u64| old.min(start)));
+                    }
+                    Ok(false)
                 })?;
             }
             Some(_) => {}
             // An empty archive: nothing of a directory is read.
             None if total == 0 => directory = Some(at),
-            // zip32: the first central header forwards from the offset.
+            // zip 9.9 first tries the directory ending at this record.
+            // With a launcher prepended, the declared offset alone can
+            // land inside a stored member, even inside another jar.
             None if offset < at => {
-                scan(
-                    reader,
-                    CENTRAL,
-                    (offset.max(bottom), at),
-                    false,
-                    |_, header| {
+                let from = offset.max(bottom);
+                if let Some(start) = at.checked_sub(size).filter(|&start| start >= from) {
+                    if read_at::<_, 4>(reader, start, at).map_err(unread)?.as_ref() == Some(CENTRAL)
+                    {
+                        directory = Some(start);
+                    }
+                }
+                if directory.is_none() {
+                    scan(reader, CENTRAL, (from, at), false, |_, header| {
                         directory = Some(header);
                         Ok(true)
-                    },
-                )?;
+                    })?;
+                }
                 if directory.is_some() {
                     within(on_disk.max(total), size)?;
                 }
@@ -760,16 +762,22 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
             None => {}
         }
         match directory {
-            Some(start) if floor.is_none() => floor = Some(start.min(at)),
-            Some(_) => {}
-            // Each record passed over costs a search of the file, here and
-            // in the reader: an archive strewn with them is not a jar.
-            None => {
+            Some(start) if floor.is_none() => {
+                floor = Some(start.min(at));
+                archive_end = comment_end;
+            }
+            // A fallback can cost another scan of the directory or the
+            // zip64 records even when it points to a valid directory.
+            _ => {
                 passed_over += 1;
                 if passed_over > MAX_RECORDS_PASSED_OVER {
+                    let kind = if floor.is_some() {
+                        "alternative end records"
+                    } else {
+                        "end records that lead to no central directory"
+                    };
                     return Err(JarError::Unreadable(format!(
-                        "it holds more than {MAX_RECORDS_PASSED_OVER} end records that lead to \
-                         no central directory"
+                        "it holds more than {MAX_RECORDS_PASSED_OVER} {kind}"
                     )));
                 }
             }
@@ -777,7 +785,7 @@ fn admit<R: Read + Seek>(reader: &mut R, len: u64) -> Result<u64, JarError> {
         Ok(false)
     })?;
     reader.seek(SeekFrom::Start(0)).map_err(unread)?;
-    Ok(floor.unwrap_or(0))
+    Ok((floor.unwrap_or(0), archive_end))
 }
 
 /// The content digests of a jar's members ([`Jar::content_digests`]).
@@ -1102,9 +1110,10 @@ mod tests {
         let mut bytes = testing::rename_raw(bytes, "org/y/LnL.class", LATIN1);
         testing::break_local_header(&mut bytes, "META-INF/versions/9/a/B.class");
         let mut jar = Jar::of_bytes(&bytes).unwrap();
-        let mut names = Vec::new();
-        jar.member_names(|name, index| names.push((name.to_vec(), index)))
-            .unwrap();
+        let names: Vec<_> = jar
+            .member_names()
+            .map(|(i, name)| (name.to_vec(), i))
+            .collect();
         assert_eq!(
             names,
             [
@@ -1280,7 +1289,7 @@ mod tests {
         let refused = |archive: &[u8]| Jar::of_bytes(archive).err().expect("refused").to_string();
         // Millions of 46-byte records fit a download: 200,001 of them here.
         assert_eq!(refused(&testing::declares_entries(entries, 0)), limit);
-        // The reader finds an end record however much follows it.
+        // The preflight finds an end record however much follows it.
         let mut trailed = testing::declares_entries(entries, 0);
         trailed.extend_from_slice(&[0u8; 70_000]);
         assert_eq!(refused(&trailed), limit);
@@ -1292,6 +1301,15 @@ mod tests {
         assert_eq!(refused(&early), limit);
         early.extend_from_slice(&[0u8; 70_000]);
         assert_eq!(refused(&early), limit);
+
+        // The reader can skip an invalid zip64 record and use another
+        // ending at the same locator. Both must pass the preflight.
+        let mut two = testing::declares_entries(entries, 100);
+        let first = entries as usize * 46 - 100;
+        two[first..first + 4].copy_from_slice(END64);
+        two[first + 4..first + 12].copy_from_slice(&(44u64 + 100).to_le_bytes());
+        two[first + 16] = 1; // invalid disk number
+        assert_eq!(refused(&two), limit);
 
         // A directory of a few entries with 65 MiB of names and comments.
         let mut wide = vec![0u8; 65 * 1024 * 1024];
@@ -1320,10 +1338,77 @@ mod tests {
         assert_eq!(Digests::of_bytes(&real).unwrap().len(), 1);
     }
 
-    /// The same for a real archive of 200,001 entries, which the reader
-    /// would parse whole: with bytes after it, the check before the parse
-    /// still refuses it (the count after the parse would too, having paid
-    /// for the parse).
+    #[test]
+    fn the_end_record_limit_counts_repeated_lookups_of_the_same_directory() {
+        let mut bytes = jar(&[("a/B.class", b"class")]);
+        let end = bytes[bytes.len() - 22..].to_vec();
+        assert!(end.starts_with(END));
+        let check = |bytes: &[u8]| admit(&mut std::io::Cursor::new(bytes), bytes.len() as u64);
+
+        // The selected record and every alternative point to the same
+        // directory. Each lookup costs a search even when it succeeds.
+        bytes.extend_from_slice(&end.repeat(MAX_RECORDS_PASSED_OVER));
+        check(&bytes).unwrap();
+        bytes.extend_from_slice(&end);
+        assert_eq!(
+            check(&bytes).unwrap_err().to_string(),
+            "it holds more than 64 alternative end records"
+        );
+    }
+
+    #[test]
+    fn a_launcher_prefix_keeps_nested_jars_below_the_outer_directory() {
+        let nested = jar(&[("inner/A.class", b"class")]);
+        let names: Vec<_> = (0..=MAX_RECORDS_PASSED_OVER)
+            .map(|i| format!("BOOT-INF/lib/lib{i}.jar"))
+            .collect();
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), nested.as_slice()))
+            .collect();
+        let outer = jar(&members);
+        // A launcher is prepended after the archive is written. The
+        // directory offset is relative to the start of the embedded jar.
+        let mut executable = vec![b' '; outer.len()];
+        executable.extend_from_slice(&outer);
+        assert_eq!(
+            Digests::of_bytes(&executable).unwrap(),
+            Digests::of_bytes(&outer).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_unicode_path_alias_cannot_replace_a_header_name() {
+        use crate::utils::zip_entry::{by_exact_name, testing::with_unicode_path};
+
+        for (path, agrees) in [("alias.txt", false), ("note.txt", true)] {
+            let bytes = with_unicode_path(path.as_bytes(), false);
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+            assert_eq!(archive.index_for_name_raw(path.as_bytes()), Some(0));
+            assert_eq!(by_exact_name(&mut archive, path).is_ok(), agrees);
+            assert_eq!(Jar::of_bytes(&bytes).is_ok(), agrees);
+        }
+    }
+
+    #[test]
+    fn an_ignored_unicode_path_keeps_the_header_name() {
+        use crate::utils::zip_entry::testing::with_unicode_path;
+
+        for bytes in [
+            with_unicode_path(b"before.txt", true),
+            with_unicode_path(b"\xff.txt", false),
+        ] {
+            let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(archive.index_for_name_raw(b"note.txt"), Some(0));
+            assert_eq!(
+                Digests::of_bytes(&bytes).unwrap(),
+                Digests::of_bytes(&jar(&[("note.txt", b"notes")])).unwrap()
+            );
+        }
+    }
+
+    /// The preflight refuses a real archive of 200,001 entries before the
+    /// reader parses the directory, even with bytes after the archive.
     #[test]
     fn an_archive_past_the_limit_is_refused_unparsed_with_bytes_after_it() {
         let members: Vec<(String, &[u8])> = (0..=MAX_ENTRIES)

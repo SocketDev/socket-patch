@@ -591,7 +591,7 @@ async fn npm_installs_the_patch_through_artifactory() {
     let (root, repo) = private.root_and_repo();
     let path = mirrored.strip_prefix(&private.base).unwrap();
     let storage = format!("{root}/api/storage/{repo}-cache{path}");
-    let info = reqwest::Client::new()
+    let info = socket_patch_core::utils::test_http_client()
         .get(&storage)
         .basic_auth(&private.user, Some(&private.password))
         .send()

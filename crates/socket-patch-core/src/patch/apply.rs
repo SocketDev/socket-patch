@@ -238,6 +238,20 @@ pub struct ApplyResult {
 }
 
 impl ApplyResult {
+    fn new(package_key: &str, pkg_path: &Path) -> Self {
+        Self {
+            package_key: package_key.to_string(),
+            package_path: pkg_path.display().to_string(),
+            success: false,
+            files_verified: Vec::new(),
+            files_patched: Vec::new(),
+            applied_via: HashMap::new(),
+            error: None,
+            sidecar: None,
+            cause: None,
+        }
+    }
+
     /// Why this package failed; `None` when it did not. A failure that set
     /// no cause is [`ApplyFailureCause::Unclassified`]: it is never guessed
     /// from `files_verified`, which a later step (a rebuild, a `--force`
@@ -2132,8 +2146,41 @@ pub async fn apply_package_patch(
     // of the chain, and every caller up to the command would otherwise
     // hold room for it in its own poll frame (see `boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        boxed(|| apply_package_patch_at(scope, package_key, &path, files, sources, dry_run, policy))
-            .await
+        let stage = if super::pnpm_cargo::is_entry(package_key, &path) {
+            match super::pnpm_cargo::Stage::prepare(package_key, &path, dry_run).await {
+                Ok(stage) => stage,
+                Err(e) => {
+                    let mut refused = ApplyResult::new(package_key, &path);
+                    refused.fail(
+                        ApplyFailureCause::SharedStore,
+                        format!("Cannot prepare a private copy of pnpm's Cargo source: {e}"),
+                    );
+                    return refused;
+                }
+            }
+        } else {
+            None
+        };
+        let target = stage.as_ref().map_or(&path, |s| &s.source);
+        let mut result = boxed(|| {
+            apply_package_patch_at(scope, package_key, target, files, sources, dry_run, policy)
+        })
+        .await;
+        if let Some(stage) = stage {
+            result.package_path = path.display().to_string();
+            if result.success {
+                if let Err(e) = stage.publish().await {
+                    result.files_patched.clear();
+                    result.applied_via.clear();
+                    result.sidecar = None;
+                    result.fail(
+                        ApplyFailureCause::WriteFailed,
+                        format!("Cannot link the private copy of pnpm's Cargo source: {e}"),
+                    );
+                }
+            }
+        }
+        result
     })
     .await
 }
@@ -2393,17 +2440,7 @@ async fn apply_package_patch_at(
     dry_run: bool,
     policy: MismatchPolicy,
 ) -> ApplyResult {
-    let mut result = ApplyResult {
-        package_key: package_key.to_string(),
-        package_path: pkg_path.display().to_string(),
-        success: false,
-        files_verified: Vec::new(),
-        files_patched: Vec::new(),
-        applied_via: HashMap::new(),
-        error: None,
-        sidecar: None,
-        cause: None,
-    };
+    let mut result = ApplyResult::new(package_key, pkg_path);
 
     // A package dir that resolves into a store other projects link to
     // (PDM's symlink cache, pnpm's global virtual store) is not ours to
@@ -2417,8 +2454,16 @@ async fn apply_package_patch_at(
     )
     .await
     {
-        result.fail(ApplyFailureCause::SharedStore, store.refusal("patch"));
-        return result;
+        // A pnpm crate dry run validated the link and Cargo.lock in
+        // Stage::prepare. It verifies the shared bytes without copying
+        // or writing them. A wet run reaches here only on the copy.
+        let preview = dry_run
+            && store.kind == super::shared_store::SharedStoreKind::PnpmCrate
+            && super::pnpm_cargo::is_entry(package_key, pkg_path);
+        if !preview {
+            result.fail(ApplyFailureCause::SharedStore, store.refusal("patch"));
+            return result;
+        }
     }
 
     // A record with a file mode this release cannot read is not one it can
@@ -4973,9 +5018,7 @@ mod tests {
     async fn test_apply_retry_resyncs_already_patched_checksum_entries() {
         fn plain_sha256(b: &[u8]) -> String {
             use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b);
-            format!("{:x}", h.finalize())
+            hex::encode(Sha256::digest(b))
         }
 
         let pkg_dir = tempfile::tempdir().unwrap();
