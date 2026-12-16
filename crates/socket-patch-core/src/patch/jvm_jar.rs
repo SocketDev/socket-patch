@@ -620,7 +620,9 @@ async fn swap_copies(
         use sha2::Digest as _;
         let service = Digests::of_bytes(&jar).map(|members| {
             // After the bounded pass: this inflates only what that one did.
-            crate::vendor::common::zip_bytes_match_after_hashes(&jar, &files).then_some(members)
+            crate::vendor::common::ZipKind::Jar
+                .matches_after_hashes(&jar, &files)
+                .then_some(members)
         });
         // Per copy: everything the patch does not touch must be upstream's.
         let mut read: HashMap<[u8; 32], Result<Difference, JarError>> = HashMap::new();
