@@ -516,7 +516,9 @@ pub fn is_crates_io_index(path: &Path) -> bool {
 /// For a project behind a mirror such a copy counts, since it may be the
 /// one the build reads and leaving it out is a false success. Anywhere
 /// else it does not: the project builds no such copy, and it may be
-/// another project's.
+/// another project's. Nor does a link under the crate's name, which cargo
+/// never unpacked, or a copy with no archive under a lock that takes the
+/// release from another registry alone.
 pub struct CratesIoMirror {
     /// The checksum `Cargo.lock` pins for each crates.io package, by
     /// folded name and version.
@@ -594,25 +596,19 @@ impl CratesIoMirror {
     /// that refuses over each copy it is handed: the copy as a lookup
     /// finds it, else where the purl spells it.
     ///
-    /// A crate directory the lookup finds counts as it does for the
-    /// commands that patch it, so the caller judges every copy they
-    /// reach. Anything else under the crate's name (a link, a directory
-    /// that cannot be read as the crate) still has its archive, and
-    /// counts only when that proves it: what cargo never unpacked there
-    /// is not the build's, and must not fail the caller.
+    /// A copy the lookup finds counts as it does for the commands that
+    /// patch it, so the caller judges every copy they reach. A directory
+    /// that cannot be read as the crate still has its archive, and counts
+    /// only when that proves it: it is nothing those commands write, and
+    /// must not fail the caller.
     pub async fn holds_crates_io_crate(&self, purl: &str, index: &Path) -> bool {
         let found = CargoCrawler::new()
             .find_by_purls(index, &[purl.to_string()])
             .await
             .ok()
             .and_then(|mut found| found.remove(purl));
-        let (copy, unpacked) = match found {
-            Some(package) => {
-                let unpacked = tokio::fs::symlink_metadata(&package.path)
-                    .await
-                    .is_ok_and(|meta| meta.is_dir());
-                (package.path, unpacked)
-            }
+        let (copy, readable) = match found {
+            Some(package) => (package.path, true),
             None => {
                 let Some((name, version)) = crate::utils::purl::parse_cargo_purl(purl) else {
                     return false;
@@ -623,7 +619,7 @@ impl CratesIoMirror {
                 (index.join(format!("{name}-{version}")), false)
             }
         };
-        self.identifies(purl, &copy, self.unproven && unpacked)
+        self.identifies(purl, &copy, self.unproven && readable)
             .await
     }
 }
@@ -688,6 +684,10 @@ fn unpacked_crates_io_archive(
     else {
         return false;
     };
+    // Without proof a copy counts only as a crate directory of its own.
+    // A link under the crate's name is nothing cargo unpacked there, and
+    // a write through it lands outside the cache.
+    let unproven = unproven && std::fs::symlink_metadata(copy).is_ok_and(|meta| meta.is_dir());
     let cache = registry.join("cache");
     let mut archive = crate_dir.to_os_string();
     archive.push(".crate");
@@ -2466,9 +2466,9 @@ version = "fake"
             let behind = crawler.crates_io_mirror(&local(root)).await.unwrap();
             assert!(behind.unpacked_crates_io_crate(serde, &mirror).await);
             // A copy the build may read counts until its archive says
-            // otherwise, for a caller that refuses over a copy as well
-            // when it is a crate directory there. A link under the
-            // crate's name is nothing cargo unpacked: it needs proof.
+            // otherwise, for a caller that refuses over a copy as well.
+            // A link under the crate's name is nothing cargo unpacked:
+            // it needs proof, for every caller.
             let unpinned = "pkg:cargo/serde@1.0.201";
             assert!(behind.unpacked_crates_io_crate(unpinned, &mirror).await);
             let index = mirror.parent().unwrap();
@@ -2482,12 +2482,15 @@ version = "fake"
                     .path()
                     .join("registry/src/linked.example-0000000000000000");
                 mkdir(&linked);
-                std::os::unix::fs::symlink(&bare, linked.join("serde-1.0.200")).unwrap();
+                let link = linked.join("serde-1.0.200");
+                std::os::unix::fs::symlink(&bare, &link).unwrap();
+                assert!(!behind.unpacked_crates_io_crate(serde, &link).await);
                 assert!(!behind.holds_crates_io_crate(serde, &linked).await);
                 let archive = home
                     .path()
                     .join("registry/cache/linked.example-0000000000000000");
                 write(&archive.join("serde-1.0.200.crate"), ARCHIVE);
+                assert!(behind.unpacked_crates_io_crate(serde, &link).await);
                 assert!(behind.holds_crates_io_crate(serde, &linked).await);
             }
             // A global run asks for no project: its build reads nothing,

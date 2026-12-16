@@ -1250,6 +1250,74 @@ async fn rollback_behind_a_mirror_never_writes_a_hosted_pins_copy_whose_archive_
     );
 }
 
+/// A link under the crate's name in another registry's directory is
+/// nothing cargo unpacked there, and it has no archive. Behind a mirror a
+/// copy without an archive counts only when it is a crate directory, so
+/// agent mode never writes through such a link, as it never did beside a
+/// crates.io copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_behind_a_mirror_never_follows_a_link_with_no_archive() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    let outside = fake_registry_crate(&root.join("elsewhere"), "cfg-if", "1.0.0", MIRROR_ORIG);
+    let other = root.join(".cargo/registry/src/other.example-0000000000000000");
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&outside, other.join("cfg-if-1.0.0")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&outside),
+        MIRROR_ORIG,
+        "apply (exit {:?}) wrote through a link in another registry's directory\n{stdout}",
+        out.status.code()
+    );
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_PATCHED,
+            "apply left {} unpatched\n{stdout}",
+            copy.display()
+        );
+    }
+
+    // The same for the undo: a link that holds the patched bytes is not
+    // a copy the record's patch went to.
+    std::fs::write(outside.join("src/lib.rs"), MIRROR_PATCHED).unwrap();
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&outside),
+        MIRROR_PATCHED,
+        "rollback (exit {:?}) wrote through a link in another registry's directory\n{stdout}",
+        out.status.code()
+    );
+    assert!(out.status.success(), "rollback must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_ORIG,
+            "rollback left {} patched\n{stdout}",
+            copy.display()
+        );
+    }
+}
+
 /// A local registry (`cargo local-registry`) keeps its archives in its own
 /// directory and cargo unpacks them under `registry/src/-<hash>`. That
 /// copy is the one the project builds, with or without a crates.io copy
