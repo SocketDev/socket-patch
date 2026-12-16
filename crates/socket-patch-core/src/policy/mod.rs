@@ -25,7 +25,7 @@ use crate::api::types::PatchSearchResult;
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::crawlers::Ecosystem;
 use crate::utils::purl::fold_cargo_name;
-use crate::utils::purl_key::PurlKey;
+use crate::utils::purl_key::{pypi_same_release, PurlKey};
 
 use self::filter::SelectionFilter;
 use self::paths::{PathHit, PathMatcher};
@@ -863,6 +863,9 @@ impl Offers {
 /// form, so `typing_extensions` and `typing.extensions` name the project
 /// whose purl is `pkg:pypi/typing-extensions`. Cargo names compare the
 /// way crates.io folds them, so `lazy_static` names `pkg:cargo/lazy-static`.
+/// A versioned PyPI spec matches its release under every PEP 440 spelling
+/// (`@1.16` names `pkg:pypi/six@1.16.0`), as a versioned Composer spec
+/// matches the padded spellings of its release.
 pub fn package_spec_matches(spec: &str, purl: &str) -> bool {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -900,6 +903,13 @@ pub fn package_spec_matches(spec: &str, purl: &str) -> bool {
             // A versioned Composer spec names a release, including its
             // pretty/padded spellings; dev branch names retain case.
             spec_key == key
+        } else if eco == "pypi" {
+            // A versioned PyPI spec names a release under every PEP 440
+            // spelling of it (`@1.16`, `@1.16.0`): a requirements file
+            // keeps the pin as written, and the stale rule and the hosted
+            // requirements rewrite read both as one release. A version
+            // PEP 440 cannot read is compared as text.
+            spec_folded == folded || pypi_same_release(spec_key.as_str(), key.as_str())
         } else {
             spec_folded == folded
         };
