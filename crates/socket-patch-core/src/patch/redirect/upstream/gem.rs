@@ -876,13 +876,24 @@ const LOADED_FILES: usize = 32;
 /// ([`crate::formats::gem::loaded_project`]): a file above the project is
 /// read only inside the repository, and one that is missing or cannot be
 /// read is left out. None of them is ever written.
+///
+/// A project's manifest in one of `unwound_roots` ([`Ctx::unwound_roots`])
+/// is left out too
+/// (the files it loads are still followed): the run has previewed that
+/// project's own unwind, which takes its patch sources out.
 async fn loaded_manifests(
     view: &mut View<'_>,
     manifest_rel: &str,
     manifest: &str,
+    unwound_roots: &[std::path::PathBuf],
 ) -> Vec<(String, String)> {
     use crate::formats::gem::loaded_project::{loaded_path, manifest_dir};
     use crate::formats::gem::manifest::eval_gemfile_paths;
+    use crate::utils::repo_root::{upward_bound, ReadScope};
+    // Outside a checkout no file above the project is read, and a path
+    // that names one outright (`eval_gemfile "/srv/shared/Gemfile"`) is
+    // none the view would refuse.
+    let checkout = upward_bound(ReadScope::Workspace, view.root()).is_some();
     let mut seen: BTreeSet<String> = BTreeSet::from([manifest_rel.to_string()]);
     let mut queue = std::collections::VecDeque::from([(String::new(), manifest.to_string())]);
     let mut out = Vec::new();
@@ -894,13 +905,56 @@ async fn loaded_manifests(
             if seen.len() > LOADED_FILES || !seen.insert(rel.clone()) {
                 continue;
             }
+            if !checkout && crate::utils::relpath::is_anchored(&rel) {
+                continue;
+            }
             if let Ok(Some(text)) = view.read(&rel).await {
                 queue.push_back((manifest_dir(&rel), text.clone()));
-                out.push((rel, text));
+                let unwound = !unwound_roots.is_empty()
+                    && loaded_project_root(view.root(), &rel)
+                        .is_some_and(|dir| unwound_roots.iter().any(|root| same_dir(root, &dir)));
+                if !unwound {
+                    out.push((rel, text));
+                }
             }
         }
     }
     out
+}
+
+/// The directory of the project whose manifest is the loaded file `rel`
+/// of the project at `root`. `None` for a loaded file that is no
+/// project's manifest (a shared `Gemfile.common`).
+fn loaded_project_root(root: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    crate::formats::gem::loaded_project::project_lock(rel)?;
+    Some(root.join(rel).parent()?.to_path_buf())
+}
+
+/// Whether `a` and `b` name one directory, whatever their spelling.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// [`super::gem_loaded_project_roots`].
+pub(super) async fn loaded_project_roots(view: &mut View<'_>) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for lock_rel in BUNDLER_LOCKS {
+        let manifest_rel = bundler_manifest_for(lock_rel);
+        let Ok(Some(manifest)) = view.read(manifest_rel).await else {
+            continue;
+        };
+        for (rel, _) in loaded_manifests(view, manifest_rel, &manifest, &[]).await {
+            if let Some(dir) = loaded_project_root(view.root(), &rel) {
+                if !roots.contains(&dir) {
+                    roots.push(dir);
+                }
+            }
+        }
+    }
+    roots
 }
 
 /// Why `gem` is left as it is in this pair, when it is another file's to
@@ -976,7 +1030,7 @@ pub(crate) async fn restore(
         let mut manifest = manifest_raw.clone();
         let globals = manifest.as_deref().map(global_sources).unwrap_or_default();
         let loaded = match manifest.as_deref() {
-            Some(text) => loaded_manifests(view, manifest_rel, text).await,
+            Some(text) => loaded_manifests(view, manifest_rel, text, ctx.unwound_roots).await,
             None => Vec::new(),
         };
         let handled_before = result.handled.clone();
@@ -1689,6 +1743,7 @@ mod tests {
             client,
             origins: &[],
             bun_lockb: false,
+            unwound_roots: &[],
         }
     }
 
@@ -4105,6 +4160,45 @@ mod tests {
             ),
             "puma is back upstream and the rails section is as it was"
         );
+
+        // A dry run over both projects previews the root first and
+        // writes nothing: the nested preview reads the root Gemfile as
+        // the root's rollback leaves it, and predicts the wet run.
+        let (_tmp, nested) = stage(LOADS_ROOT, &root_pair, true);
+        let before = nested_files(&nested);
+        let preview = RestoreOptions {
+            dry_run: true,
+            offline: true,
+            unwound_roots: vec![nested.join("../..")],
+            ..RestoreOptions::default()
+        };
+        let outcome = restore_upstream_with(&nested, &pins, &preview, async |_| {}).await;
+        assert_eq!(outcome.pins[0].status, PinStatus::Restored);
+        assert_eq!(outcome.reverted_files, ["Gemfile.lock"]);
+        assert_eq!(nested_files(&nested), before, "a preview writes nothing");
+        // The projects the nested one loads, for the order of such a run.
+        let repo = nested.join("../..").canonicalize().unwrap();
+        let loaded: Vec<_> = super::super::gem_loaded_project_roots(&nested)
+            .await
+            .iter()
+            .map(|dir| dir.canonicalize().unwrap())
+            .collect();
+        assert_eq!(loaded, [repo.clone()]);
+        assert!(super::super::gem_loaded_project_roots(&repo)
+            .await
+            .is_empty());
+
+        // A path that names the root Gemfile outright is followed in a
+        // checkout and, like a relative one, not read outside one.
+        for (checkout, left_alone) in [(true, true), (false, false)] {
+            let (_tmp, nested) = stage("", &root_pair, checkout);
+            let named = nested.join("../../Gemfile").canonicalize().unwrap();
+            let gemfile = format!("eval_gemfile \"{}\"\n", named.display());
+            std::fs::write(nested.join("Gemfile"), gemfile).unwrap();
+            let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
+            let refused = matches!(outcome.pins[0].status, PinStatus::Refused(_));
+            assert_eq!(refused, left_alone, "checkout {checkout}: {outcome:?}");
+        }
 
         // Once the root project's rollback took the source out of the
         // root Gemfile, the nested lock is this run's to restore. So is

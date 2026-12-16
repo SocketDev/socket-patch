@@ -15848,6 +15848,7 @@ mod tests {
             offline: true,
             patch_server_origins: Vec::new(),
             bun_lockb: true,
+            unwound_roots: Vec::new(),
         };
         let refusal = gem_vendor_target_preflight(&dir, "pkg:gem/rails@7.0.0", &pin, &opts).await;
         (refusal, dir)

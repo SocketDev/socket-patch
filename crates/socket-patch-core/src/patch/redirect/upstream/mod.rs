@@ -536,6 +536,13 @@ pub struct RestoreOptions {
     /// vendor takeover — which re-records the rebuilt record as its own
     /// pre-vendor original — opts in; `rollback` keeps refusing.
     pub bun_lockb: bool,
+    /// The project directories whose own unwind the same run has already
+    /// previewed without a failure (a dry run over several project
+    /// directories). The preview writes nothing, so a manifest one of
+    /// them owns still names the patch sources its unwind takes out: the
+    /// gem restore reads such a manifest as already unwound (see
+    /// `gem::restore`, a nested project that loads the root `Gemfile`).
+    pub unwound_roots: Vec<std::path::PathBuf>,
 }
 
 /// What happened to one pin.
@@ -901,6 +908,8 @@ pub(crate) struct Ctx<'a> {
     pub origins: &'a [String],
     /// [`RestoreOptions::bun_lockb`].
     pub bun_lockb: bool,
+    /// [`RestoreOptions::unwound_roots`].
+    pub unwound_roots: &'a [std::path::PathBuf],
 }
 
 impl Ctx<'_> {
@@ -1016,6 +1025,16 @@ pub use gem::GemUpstream;
 /// [`RestoreOutcome::staged_text`]: the restored lock is read from it when
 /// it is there (a dry run's lock is not on disk), else from disk. `offline`
 /// skips the rubygems.org lookup a lock without `CHECKSUMS` needs.
+/// The directories of the Bundler projects whose manifest the project at
+/// `root` loads with `eval_gemfile`, as the gem restore reads them (a
+/// loaded `Gemfile` or `gems.rb`, followed through the files it loads; a
+/// file above `root` only inside the repository). A run over several
+/// project directories unwinds those before `root`: the restore leaves a
+/// gem alone while a loaded manifest still names its patch source.
+pub async fn gem_loaded_project_roots(root: &Path) -> Vec<std::path::PathBuf> {
+    gem::loaded_project_roots(&mut View::new(root)).await
+}
+
 pub async fn gem_upstream(
     root: &Path,
     staged: &BTreeMap<String, Option<String>>,
@@ -1072,6 +1091,7 @@ pub async fn restore_upstream_with(
         client: &client,
         origins: &opts.patch_server_origins,
         bun_lockb: opts.bun_lockb,
+        unwound_roots: &opts.unwound_roots,
     };
 
     // Pins refused so far (uuid → reason). Each pass restores the pins not

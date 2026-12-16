@@ -9019,10 +9019,32 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
     }
 
     // The way on the refusal names: the rollback in the root project, then
-    // `bundle install` in the nested one. Both pairs are the pre-scan ones
-    // again and both frozen installs pass.
-    let (code, stdout, stderr) = unwind(&mono, "rollback", None);
+    // `bundle install` in the nested one. A bare rollback from the root
+    // of the checkout runs in both projects, the root first. Its preview
+    // writes nothing, and says what the run then does: no failure in the
+    // nested project, whose preview reads the root Gemfile as the root's
+    // rollback leaves it.
+    let root_rollback = |dry_run: bool| {
+        let mut argv = vec!["rollback", "--yes"];
+        if dry_run {
+            argv.push("--dry-run");
+        }
+        argv.extend(["--cwd", mono.to_str().expect("utf8 tmp path")]);
+        argv.extend(["--api-url", &api, "--org", ORG, "--api-token", "fake"]);
+        argv.extend(["--patch-server-url", &api]);
+        run_socket_env(&mono, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)])
+    };
+    let (code, stdout, stderr) = root_rollback(true);
+    assert_eq!(code, 0, "root rollback preview: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains(&format!("Would restore {tiny_purl}")) && stdout.contains(NESTED),
+        "the preview covers both projects: {stdout}\n{stderr}"
+    );
+    assert!(!stderr.contains("Cannot restore"), "{stdout}\n{stderr}");
+    assert_eq!(pairs(), scanned, "the preview writes nothing: {stdout}");
+    let (code, stdout, stderr) = root_rollback(false);
     assert_eq!(code, 0, "root rollback: {stdout}\n{stderr}");
+    assert!(!stderr.contains("Cannot restore"), "{stdout}\n{stderr}");
     assert_eq!(
         std::fs::read(mono.join("Gemfile")).unwrap(),
         fx.pristine_gemfile,
@@ -9032,6 +9054,11 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         std::fs::read(mono.join("Gemfile.lock")).unwrap(),
         fx.pristine_lock,
         "{stdout}"
+    );
+    let nested_lock = std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap();
+    assert!(
+        !nested_lock.contains(&vuln_url) && !nested_lock.contains(&tiny_url),
+        "the nested lock is restored once the root Gemfile is: {stdout}\n{nested_lock}"
     );
     let update = bundle_env(&nested, &["install"], &[]);
     assert!(update.status.success(), "{}", text(&update));

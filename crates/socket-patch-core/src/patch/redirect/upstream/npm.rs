@@ -3322,6 +3322,7 @@ mod tests {
             client: &client,
             origins: &[],
             bun_lockb: false,
+            unwound_roots: &[],
         };
         let wanted: std::collections::BTreeSet<(String, String, String)> = (0..40)
             .map(|i| (format!("uuid-{i}"), format!("pkg{i}"), "1.0.0".to_string()))

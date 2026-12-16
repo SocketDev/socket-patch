@@ -2069,6 +2069,7 @@ pub(crate) async fn gem_takeover_refusals_for<'a>(
         offline,
         patch_server_origins,
         bun_lockb: true,
+        unwound_roots: Vec::new(),
     };
     for purl in purls.filter(|p| p.starts_with("pkg:gem/")) {
         let Some(pin) = pins.iter().find(|pin| PurlKey::same(&pin.purl, purl)) else {
@@ -2691,6 +2692,7 @@ async fn run_eject(
             offline: common.offline,
             patch_server_origins: origins.clone(),
             bun_lockb: true,
+            unwound_roots: Vec::new(),
         },
     )
     .await;
@@ -2913,6 +2915,7 @@ async fn run_eject(
             offline: common.offline,
             patch_server_origins: origins,
             bun_lockb: true,
+            unwound_roots: Vec::new(),
         },
     )
     .await;
@@ -4890,6 +4893,7 @@ pub(crate) async fn vendor_records_reusing(
                     offline: common.offline,
                     patch_server_origins: origins.clone(),
                     bun_lockb: true,
+                    unwound_roots: Vec::new(),
                 };
                 // The refusal the berry backend would raise after the
                 // restore, raised HERE instead — the same `failed` event,

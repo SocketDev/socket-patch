@@ -5941,9 +5941,14 @@ here, and commit Gemfile.lock
 ```
 
 A gem the nested `Gemfile` wires itself is restored in the nested pair as in
-any project, in the same run. A rollback from the root of the checkout takes
-the source out of the root `Gemfile` first and names the nested lock
-(`redirect_gem_other_lock_out_of_date`), as described above.
+any project, in the same run.
+
+A bare rollback from the root of the checkout covers both projects. It takes
+the source out of the root `Gemfile` first, names the nested lock
+(`redirect_gem_other_lock_out_of_date`) and then restores the nested lock too;
+run the `bundle install` it names to finish. Such a run always rolls back a
+project before the ones that load its manifest, wherever they sit in the
+checkout, and `--dry-run` previews the same outcome without writing anything.
 
 The rule reads the loaded files as the scan does: literal `eval_gemfile` paths,
 followed through the files they load, and a file above the nested project only
