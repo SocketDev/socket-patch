@@ -376,6 +376,15 @@ drifted, neither file is written. A relock that only re-serializes an array
 around socket-patch's unchanged element is not drift: `uv add --dev x` rewrites
 the dev group's `requires-dev` line, and `uv add y` sorts `[manifest] overrides`
 into its multi-line form. Revert restores or removes just that element.
+A formatter that respells the `pyproject.toml` lines without changing what uv
+reads is not drift either: pyproject-fmt folds `[tool.uv.sources]` into
+`sources.<pkg> = { … }` under `[tool.uv]` and spaces an array's brackets, and
+the entry may be requoted, commented or split into a
+`[tool.uv.sources.<pkg>]` sub-table. Revert removes the entry while it holds
+only the `path` to this patch's wheel, and its `override-dependencies`
+element while the array holds what vendoring left in it, in any layout or
+order; every other line keeps its bytes. An entry that gained a key, an
+edited requirement, or an array the user added to is drift.
 A path source records no specifier, so changing the vendored package's own
 declaration (`uv add "six>=1.16"`) leaves uv.lock unchanged. Revert then
 restores the `requires-dist`, `requires-dev` and `[manifest] constraints`
