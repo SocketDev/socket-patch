@@ -171,7 +171,7 @@ fn parse_hosted_lock<'a>(
     if !one_node_per_line && parsed.nodes().is_some_and(|n| !n.is_empty()) {
         return Err(lock_unsupported(
             "nodes section is not in vlt's canonical layout",
-            &format!("{RESAVE_LOCK_REMEDY}, or update socket-patch"),
+            RESAVE_LOCK_REMEDY,
         ));
     }
     let entries = nodes.map(SectionSpan::entry_lines).unwrap_or_default();
@@ -1896,7 +1896,9 @@ mod tests {
             ),
         ] {
             let detail = refused(lock);
-            assert!(detail.contains(remedy), "{lock}: {detail}");
+            // The remedy closes the detail: no alternative follows it that
+            // would leave the refusal in place.
+            assert!(detail.ends_with(remedy), "{lock}: {detail}");
             // No vlt command re-saves a lock vlt cannot read as written.
             if !detail.contains("canonical layout") {
                 assert!(!detail.contains("`vlt "), "{lock}: {detail}");
