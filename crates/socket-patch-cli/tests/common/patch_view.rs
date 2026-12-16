@@ -11,7 +11,7 @@
 /// non-2xx status with its body, or a body that is not JSON).
 pub async fn record(proxy: &str, uuid: &str) -> Result<serde_json::Value, String> {
     let url = format!("{proxy}/patch/view/{uuid}");
-    let resp = reqwest::Client::new()
+    let resp = socket_patch_core::utils::test_http_client()
         .get(&url)
         .header("Accept", "application/json")
         .send()

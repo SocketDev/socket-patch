@@ -1809,7 +1809,7 @@ mod migration_tests {
             serde_json::from_slice(&std::fs::read(checksum).unwrap()).unwrap();
         assert_eq!(
             checks["files"]["src/lib.rs"],
-            format!("{:x}", Sha256::digest(b"original"))
+            hex::encode(Sha256::digest(b"original"))
         );
         assert_eq!(checks["files"]["other"], "untouched");
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
