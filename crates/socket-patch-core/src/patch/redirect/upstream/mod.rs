@@ -536,11 +536,13 @@ pub struct RestoreOptions {
     /// vendor takeover — which re-records the rebuilt record as its own
     /// pre-vendor original — opts in; `rollback` keeps refusing.
     pub bun_lockb: bool,
-    /// The project directories whose own unwind the same run has already
-    /// previewed without a failure (a dry run over several project
-    /// directories). The preview writes nothing, so a manifest one of
-    /// them owns still names the patch sources its unwind takes out: the
-    /// gem restore reads such a manifest as already unwound (see
+    /// The project directories whose own unwind of these pins the same
+    /// run makes too, and whose files do not show it: a dry run over
+    /// several project directories has previewed them without a failure
+    /// and written nothing, and a scan sweeps a withdrawn patch out of
+    /// every directory it covers, in an order of its own. A manifest one
+    /// of them owns still names the patch sources that unwind takes out:
+    /// the gem restore reads such a manifest as already unwound (see
     /// `gem::restore`, a nested project that loads the root `Gemfile`).
     pub unwound_roots: Vec<std::path::PathBuf>,
 }

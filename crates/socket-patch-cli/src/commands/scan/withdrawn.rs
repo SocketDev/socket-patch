@@ -264,11 +264,21 @@ fn with_stale(mut gone: Vec<Gone>, stale: &[HostedPin]) -> Vec<Gone> {
 /// which are asked about nowhere: the entries of a Bazel workspace's block
 /// that the build stops at. A wet restore runs under the apply lock,
 /// released before the hosted rewrite takes it again.
+///
+/// `scanned_dirs` are the project directories the same scan covers. A
+/// withdrawn patch is withdrawn in each of them, and each one's own sweep
+/// takes it out of its manifest, before this sweep or after it. So a gem
+/// whose patch source is in a manifest one of them owns (a nested Bundler
+/// project that loads the root `Gemfile`) is restored here too, where the
+/// unwind otherwise leaves it to that project (#2907): the scan's order is
+/// the patch budget's, and a pin left here would stay on a patch the
+/// server no longer serves until the next scan.
 pub(super) async fn sweep(
     common: &GlobalArgs,
     api_client: &ApiClient,
     pins: &[HostedPin],
     stale: &[HostedPin],
+    scanned_dirs: &[std::path::PathBuf],
 ) -> WithdrawnSweep {
     let mut out = WithdrawnSweep::default();
     let gone = withdrawn(common, api_client, pins, &mut out).await;
@@ -321,8 +331,13 @@ pub(super) async fn sweep(
     let to_restore: Vec<HostedPin> = gone.iter().map(|(pin, ..)| pin.clone()).collect();
     // The scan's own client, for a patch record the gem leg may need.
     let run_client = crate::args::RunApiClient::new_with(Some(api_client.clone()));
-    let leg =
-        crate::commands::hosted_unwind::run_hosted_leg(common, &to_restore, &run_client).await;
+    let leg = crate::commands::hosted_unwind::run_hosted_leg_after(
+        common,
+        &to_restore,
+        &run_client,
+        scanned_dirs,
+    )
+    .await;
     out.half_restored = leg.half_applied().map(str::to_string);
 
     let action = if common.dry_run {

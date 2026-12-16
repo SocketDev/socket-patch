@@ -3273,7 +3273,7 @@ async fn scan_project(
         // any more, whatever the project holds: such an entry is taken
         // out here too (`withdrawn::sweep`, which asks nothing for it).
         let stale_sweep = if hosted && policy.writes_allowed() {
-            Some(withdrawn::sweep(&args.common, &api_client, &[], &stale_hub_pins).await)
+            Some(withdrawn::sweep(&args.common, &api_client, &[], &stale_hub_pins, &[]).await)
         } else {
             None
         };
@@ -3779,7 +3779,8 @@ async fn scan_project(
     // was withdrawn has no search results at all.
     let withdrawn_sweep = if hosted && !args.common.is_global() && policy.writes_allowed() {
         let pins = withdrawn::pins_in_scope(&hosted_pin_list, all_purls);
-        Some(withdrawn::sweep(&args.common, &api_client, &pins, &stale_hub_pins).await)
+        let scanned = invocation.scanned_dirs.get().map_or(&[][..], Vec::as_slice);
+        Some(withdrawn::sweep(&args.common, &api_client, &pins, &stale_hub_pins, scanned).await)
     } else {
         None
     };

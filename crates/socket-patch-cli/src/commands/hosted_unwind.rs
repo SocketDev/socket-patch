@@ -278,9 +278,10 @@ pub(crate) async fn run_hosted_leg(
     run_hosted_leg_after(common, pins, api, &[]).await
 }
 
-/// [`run_hosted_leg`] for one project directory of a preview over
-/// several: `unwound_roots` are the directories the run has already
-/// previewed without a failure (core `RestoreOptions::unwound_roots`).
+/// [`run_hosted_leg`] for one project directory of a run over several:
+/// `unwound_roots` are the directories whose own unwind of these pins the
+/// run makes too and whose files do not show it (core
+/// `RestoreOptions::unwound_roots`).
 pub(crate) async fn run_hosted_leg_after(
     common: &GlobalArgs,
     pins: &[HostedPin],

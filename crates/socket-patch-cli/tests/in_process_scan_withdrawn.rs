@@ -862,3 +862,88 @@ async fn a_pending_build_answer_is_asked_again() {
         vec![vec![UUID.to_string()], vec![UUID.to_string()]],
     );
 }
+
+/// #2907: a scan over two Bundler projects, where `services/api` loads
+/// the `Gemfile` of `services/shared` with `eval_gemfile` and its lock
+/// follows the patch source that Gemfile gives rack. The patch is
+/// withdrawn. The scan sweeps `services/api` first (its order is the
+/// patch budget's), where the unwind on its own leaves a gem a loaded
+/// manifest still wires to that manifest's project. The sweep of
+/// `services/shared` takes the source out in the same run, so the api
+/// lock is restored too: left alone, it would stay on a patch the server
+/// no longer serves. A preview says the same and writes nothing.
+#[tokio::test]
+#[serial]
+async fn a_withdrawn_gem_is_restored_in_a_project_that_loads_its_gemfile() {
+    const GEM_UUID: &str = "44444444-4444-4444-8444-444444444444";
+    let index = format!(
+        "https://patch.test/patch-registry/gem/22222222-2222-4222-8222-222222222222/{GEM_UUID}/"
+    );
+    let lock_of = |hosted: bool| {
+        let (rack, pin) = if hosted {
+            (
+                format!("GEM\n  remote: {index}\n  specs:\n    rack (3.1.8)\n\n"),
+                "rack (= 3.1.8)!",
+            )
+        } else {
+            (String::new(), "rack (= 3.1.8)")
+        };
+        let upstream = if hosted { "" } else { "    rack (3.1.8)\n" };
+        format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n{upstream}\n{rack}PLATFORMS\n  \
+             ruby\n\nDEPENDENCIES\n  {pin}\n\nBUNDLED WITH\n   2.5.23\n"
+        )
+    };
+    let shared_gemfile = |hosted: bool| {
+        let source = if hosted {
+            format!(", source: \"{index}\"")
+        } else {
+            String::new()
+        };
+        format!("source \"https://rubygems.org\"\n\ngem \"rack\", \"3.1.8\"{source}\n")
+    };
+    const LOADS_SHARED: &str = "eval_gemfile \"../shared/Gemfile\"\n";
+
+    for dry_run in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .output()
+            .expect("failed to run git init");
+        assert!(init.status.success());
+        let (api, shared) = (repo.join("services/api"), repo.join("services/shared"));
+        for dir in [&api, &shared] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("Gemfile.lock"), lock_of(true)).unwrap();
+        }
+        std::fs::write(api.join("Gemfile"), LOADS_SHARED).unwrap();
+        std::fs::write(shared.join("Gemfile"), shared_gemfile(true)).unwrap();
+        let read = |dir: &Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+
+        let server = MockServer::start().await;
+        mock_search(&server, &[]).await;
+        mock_references(
+            &server,
+            serde_json::json!({ GEM_UUID: { "status": "withdrawn" } }),
+        )
+        .await;
+        assert_eq!(scan_with(repo, &server, dry_run, false).await, 0);
+
+        assert_eq!(read(&api, "Gemfile"), LOADS_SHARED, "dry_run {dry_run}");
+        assert_eq!(
+            read(&shared, "Gemfile"),
+            shared_gemfile(dry_run),
+            "dry_run {dry_run}"
+        );
+        for dir in [&api, &shared] {
+            assert_eq!(
+                read(dir, "Gemfile.lock"),
+                lock_of(dry_run),
+                "dry_run {dry_run}: {}",
+                dir.display()
+            );
+        }
+    }
+}
