@@ -5977,6 +5977,9 @@ app setting disables it even if the environment or global config enables it.
 A single unconditional `force_ruby_platform: true` in the active manifest or a literal
 `eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
 do not force the ruby platform. Conflicting declarations leave the choice uncertain.
+`vex` and `apply --check` follow the same rule. Where Bundler loads the ruby gem and it is
+installed, a precompiled copy of that version left in the gem home by an earlier install is
+not checked, so it does not withhold the gem's statement. `bundle clean` removes such a copy.
 
 The scan may be unable to determine which gem Bundler loads if an argument is
 incomplete, options are computed or the manifest evaluates additional Ruby code.

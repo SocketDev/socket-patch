@@ -1883,8 +1883,94 @@ pub(crate) async fn find_manifest_package_copies_judged(
         )
         .await;
     }
+    // Nor is a precompiled build beside the ruby gem, once the project
+    // forces the ruby platform: Bundler loads the ruby gem (#2892).
+    if !common.is_global() {
+        drop_prebuilds_of_ruby_platform_gems(&mut copies, &crawler_options.cwd, vendored_gems)
+            .await;
+    }
     copies.retain(|_, paths| !paths.is_empty());
     (copies, live)
+}
+
+/// Drop the precompiled copies (`<name>-<version>-<platform>`) of each gem
+/// for which Bundler loads the ruby gem of the project at `cwd`, for a
+/// read-only check of what the project runs. All of these must hold:
+///
+/// - the lock names the gem as its ruby gem alone
+///   ([`ruby_gem_alone`](crate::commands::gem_refresh::ruby_gem_alone)). A
+///   lock that names a platform build says which copies are the project's;
+/// - Bundler cannot pick a prebuild for that entry: its
+///   `force_ruby_platform` setting is on, the lock names a specific
+///   platform, or the active manifest declares the gem with one
+///   unconditional `force_ruby_platform: true`
+///   ([`bundler_ruby_platforms`](socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms)).
+///   An unclear choice keeps every copy;
+/// - the ruby gem is installed. With a prebuild alone nothing shows what
+///   the project loads, and dropping it would leave the gem looking "not
+///   installed", which a hosted pin then attests unchecked.
+///
+/// This is the rule the hosted scan patches by
+/// ([`held_platform_builds`](crate::commands::gem_refresh::held_platform_builds)):
+/// it leaves such a prebuild alone, where `bundle install` kept it from
+/// before the project moved to the ruby platform. Counting it here would
+/// withhold a gem the scan patched in the only copy Bundler loads (#2892).
+/// The gems of `disclosed` (the ones `vex` attests as vendored) keep every
+/// copy, for the caller to disclose. Rollback and remove, which resolve
+/// without this, still restore a prebuild an earlier release patched.
+async fn drop_prebuilds_of_ruby_platform_gems(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    cwd: &Path,
+    disclosed: &HashSet<PurlKey>,
+) {
+    use socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms;
+    use socket_patch_core::formats::gem::GemBuild;
+    use socket_patch_core::vendor::lock_inventory::{gem_locked_builds_in, ProjectView};
+
+    let is_ruby_copy = |path: &Path, ruby: &GemBuild| {
+        path.file_name().and_then(|leaf| leaf.to_str()) == Some(ruby.leaf.as_str())
+    };
+    // The gems installed as the ruby gem and as some other build.
+    let mut candidates: Vec<(String, String, GemBuild)> = copies
+        .iter()
+        .filter(|(purl, _)| !disclosed.contains(&PurlKey::new(purl)))
+        .filter_map(|(purl, paths)| {
+            let ruby = GemBuild::ruby(purl)?;
+            let (_, name, _) = socket_patch_core::utils::purl::purl_parts(purl)?;
+            let (ruby_copies, prebuilds): (Vec<_>, Vec<_>) =
+                paths.iter().partition(|path| is_ruby_copy(path, &ruby));
+            (!ruby_copies.is_empty() && !prebuilds.is_empty()).then(|| (purl.clone(), name, ruby))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let bases: Vec<String> = candidates
+        .iter()
+        .map(|(purl, _, _)| strip_purl_qualifiers(purl).to_string())
+        .collect();
+    let named = gem_locked_builds_in(&ProjectView::Disk(cwd), &bases).await;
+    let alone: Vec<bool> = named
+        .iter()
+        .map(|builds| crate::commands::gem_refresh::ruby_gem_alone(builds))
+        .collect();
+    if !alone.contains(&true) {
+        return;
+    }
+    // `None`: no gem of this lock gets a prebuild.
+    let platforms = bundler_ruby_platforms(cwd).await;
+    for ((purl, name, ruby), alone) in candidates.into_iter().zip(alone) {
+        let forced = platforms
+            .as_ref()
+            .is_none_or(|platforms| platforms.forces_ruby(&name) == Some(true));
+        if !alone || !forced {
+            continue;
+        }
+        if let Some(paths) = copies.get_mut(&purl) {
+            paths.retain(|path| is_ruby_copy(path, &ruby));
+        }
+    }
 }
 
 // ── JVM copies ──────────────────────────────────────────────────────────

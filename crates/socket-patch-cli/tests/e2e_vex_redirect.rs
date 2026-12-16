@@ -3291,9 +3291,11 @@ fn gem_hosted_ref_is_attested_beside_a_leftover_platform_dir_with_no_gemspec() {
 /// `rails-7.0.0-x86_64-linux/` of an earlier install alone. That copy is
 /// a complete install (its gemspec is there), but Bundler never loads it,
 /// so `vex` attests the gem under each way of forcing the platform: the
-/// app config, the environment, and the gem's own Gemfile line. Where
-/// nothing forces it, or the Gemfile leaves the choice unclear, Bundler
-/// may load the prebuild and `vex` refuses.
+/// app config, the environment, and the gem's own Gemfile line. A lock
+/// that lists a specific platform has Bundler take the exact build it
+/// names, the ruby gem, as well. Where nothing forces it, or the Gemfile
+/// leaves the choice unclear, Bundler may load the prebuild and `vex`
+/// refuses.
 #[test]
 fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_loads() {
     const U: &str = "77777777-7777-7777-7777-777777777777";
@@ -3315,26 +3317,53 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         declared,
         "gem \"rails\", \"7.0.0\", force_ruby_platform: ENV[\"MUSL\"] == \"1\", ",
     );
-    let yes = Path::new("true");
-    // (what forces the platform, app config, Gemfile, environment, attested)
-    let cases: [(&str, &str, &str, &[(&str, &Path)], bool); 5] = [
-        ("the app config", &forced_config, &gemfile, &[], true),
+    let lock = redirect_fixture("gem/bundler/basic/expected/Gemfile.lock");
+    assert!(lock.contains("PLATFORMS\n  ruby\n"), "{lock}");
+    let platform_lock = lock.replace("PLATFORMS\n  ruby\n", "PLATFORMS\n  x86_64-linux\n");
+    let env: &[(&str, &Path)] = &[("BUNDLE_FORCE_RUBY_PLATFORM", Path::new("true"))];
+    // (what rules the prebuild out, app config, Gemfile, lock, environment,
+    // attested)
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a Path)],
+        bool,
+    );
+    let cases: [Case; 6] = [
+        ("the app config", &forced_config, &gemfile, &lock, &[], true),
+        ("the environment", config, &gemfile, &lock, env, true),
         (
-            "the environment",
+            "the Gemfile line",
             config,
-            &gemfile,
-            &[("BUNDLE_FORCE_RUBY_PLATFORM", yes)],
+            &forced_gemfile,
+            &lock,
+            &[],
             true,
         ),
-        ("the Gemfile line", config, &forced_gemfile, &[], true),
-        ("nothing", config, &gemfile, &[], false),
-        ("an unclear Gemfile line", config, &unclear_gemfile, &[], false),
+        (
+            "the lock's platform",
+            config,
+            &gemfile,
+            &platform_lock,
+            &[],
+            true,
+        ),
+        ("nothing", config, &gemfile, &lock, &[], false),
+        (
+            "an unclear Gemfile line",
+            config,
+            &unclear_gemfile,
+            &lock,
+            &[],
+            false,
+        ),
     ];
-    for (what, config, gemfile, envs, attested) in cases {
+    for (what, config, gemfile, lock, envs, attested) in cases {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("app");
         put(&cwd, "Gemfile", gemfile.as_bytes());
-        let lock = redirect_fixture("gem/bundler/basic/expected/Gemfile.lock");
         put(&cwd, "Gemfile.lock", lock.as_bytes());
         put(&cwd, ".bundle/config", config.as_bytes());
         let (_rt, server) = serve_patch_views(vec![(
@@ -3356,13 +3385,13 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
 
         let (code, env) = vex_json_env(&cwd, &args, envs);
         if attested {
-            assert_attested(&cwd, code, &env, U, &format!("forced by {what}"));
+            assert_attested(&cwd, code, &env, U, &format!("ruled out by {what}"));
         } else {
-            assert_eq!(code, Some(1), "forced by {what}: {env}");
+            assert_eq!(code, Some(1), "ruled out by {what}: {env}");
             let reason = skipped_reason(&env, purl);
             assert!(
                 reason == "not_applied" || reason == "hash_mismatch",
-                "forced by {what}: the prebuild was read and failed, got {reason}: {env}"
+                "ruled out by {what}: the prebuild was read and failed, got {reason}: {env}"
             );
         }
         // Read-only: the prebuild is not touched.
@@ -3373,11 +3402,15 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         put(&home, ruby, pristine);
         put(&home, prebuild, patched);
         let (code, env) = vex_json_env(&cwd, &args, envs);
-        assert_eq!(code, Some(1), "unpatched ruby gem, forced by {what}: {env}");
+        assert_eq!(
+            code,
+            Some(1),
+            "unpatched ruby gem, ruled out by {what}: {env}"
+        );
         let reason = skipped_reason(&env, purl);
         assert!(
             reason == "not_applied" || reason == "hash_mismatch",
-            "forced by {what}: the ruby gem was read and failed, got {reason}: {env}"
+            "ruled out by {what}: the ruby gem was read and failed, got {reason}: {env}"
         );
 
         // A prebuild alone is not ruled out: with no ruby gem installed
@@ -3387,11 +3420,11 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         std::fs::remove_file(home.join("specifications/rails-7.0.0.gemspec")).unwrap();
         put(&home, prebuild, pristine);
         let (code, env) = vex_json_env(&cwd, &args, envs);
-        assert_eq!(code, Some(1), "prebuild alone, forced by {what}: {env}");
+        assert_eq!(code, Some(1), "prebuild alone, ruled out by {what}: {env}");
         let reason = skipped_reason(&env, purl);
         assert!(
             reason == "not_applied" || reason == "hash_mismatch",
-            "forced by {what}: the lone prebuild was read and failed, got {reason}: {env}"
+            "ruled out by {what}: the lone prebuild was read and failed, got {reason}: {env}"
         );
     }
 }

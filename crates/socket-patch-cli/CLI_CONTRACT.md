@@ -1936,7 +1936,15 @@ the model is **not uniform** today:
   stays a copy when no copy of the version in its home has a gemspec (so a gem never loses its
   last copy in a home this way), when its own gemspec cannot be probed, and when a standalone
   bundle's `bundler/setup.rb` names it. `apply` and `rollback` write and restore it like any
-  other dir. PyPI follows the every-copy rule too: when the crawler resolves
+  other dir. `vex` and `apply --check` also leave out a precompiled build beside the installed
+  `ruby` platform build when Bundler loads the `ruby` one for the project: the lock names the gem
+  as its ruby gem alone, and either Bundler's `force_ruby_platform` setting is on, `PLATFORMS`
+  lists a specific platform, or the active manifest declares the gem with one unconditional
+  `force_ruby_platform: true`. This is the rule a hosted scan patches by, so the build it leaves
+  alone (the one `bundle install` kept from before the project moved to the ruby platform) no
+  longer withholds the `vex` statement (#2892); `bundle clean` removes it. The build stays a
+  copy when the choice is unclear (a computed or conditional option), when the lock names a
+  platform build of the gem, and when no `ruby` platform build is installed. PyPI follows the every-copy rule too: when the crawler resolves
   one release in several site-packages dirs (a Pipenv WORKON_HOME venv beside an auto-detected
   `./.venv`, or the user site beside a system dir in global scope), agent `apply` patches **every**
   copy, one summary event per copy, because any of them may be the one the interpreter imports.
