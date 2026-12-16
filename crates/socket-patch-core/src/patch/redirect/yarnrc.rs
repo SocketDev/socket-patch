@@ -354,13 +354,16 @@ impl RcLayout {
             crate::utils::repo_root::ReadScope::Workspace,
             project,
         );
+        // The real parents: the lexical parent of a `project` that ends in
+        // `..` (`--cwd ..`) is the folder the run started in, which is
+        // below it (#2859). The filesystem root is left out by the folder
+        // a level names, since its spelling can end in `..` too.
         out.extend(
-            project
-                .ancestors()
+            crate::utils::relpath::ancestors_keeping_spelling(project)
                 .skip(1)
-                .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
-                .filter(|dir| dir.parent().is_some())
-                .map(|dir| dir.join(&local)),
+                .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
+                .filter(|(folded, _)| folded.parent().is_some())
+                .map(|(_, dir)| dir.join(&local)),
         );
         out
     }
@@ -708,11 +711,9 @@ pub const MEMBER_SEARCH_DIR_BUDGET: usize = 20_000;
 /// [`resolve_outer_yarn_mirror`] for this process, reading regular files
 /// only, with [`OuterYarnMirror::member`] from the project's yarn classic
 /// workspace members. A relative `project` is taken against the process
-/// cwd, as yarn run there would (its ancestors must be walkable), with
-/// `..` folded: under `--cwd ..` the folder the run started in is below
-/// the project, not above it.
+/// cwd, as yarn run there would (its ancestors must be walkable).
 pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror {
-    let project = crate::utils::relpath::absolute_lexically(project);
+    let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
     let env = NpmConfigEnv::from_process();
     let root_user = process_is_root_user();
     let read = |path: &Path| crate::utils::fs::read_regular_to_string_sync(path).ok();

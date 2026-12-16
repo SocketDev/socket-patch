@@ -387,17 +387,16 @@ fn in_yarn_pnpm_store(
     node_modules: &Path,
     real: &Path,
 ) -> bool {
-    // Absolute first: a relative `node_modules` has no ancestor above the
-    // working directory, and the parent of a bare name is the empty path.
-    let node_modules = crate::utils::relpath::absolute_lexically(node_modules);
-    let Some(project) = node_modules
-        .ancestors()
+    // The real parents: a relative `node_modules` has no ancestor above
+    // the working directory, and the parent of a bare name is the empty
+    // path (#2859).
+    let Some(project) = crate::utils::relpath::real_ancestors(node_modules)
         .skip(1)
         .find(|dir| dir.join("yarn.lock").is_file())
     else {
         return false;
     };
-    let Some(store) = crate::crawlers::pkg_managers::active_yarn_pnpm_store(scope, project) else {
+    let Some(store) = crate::crawlers::pkg_managers::active_yarn_pnpm_store(scope, &project) else {
         return false;
     };
     let (Ok(store), Ok(project)) = (std::fs::canonicalize(store), std::fs::canonicalize(project))

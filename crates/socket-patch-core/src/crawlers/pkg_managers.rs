@@ -255,7 +255,8 @@ impl YarnEnv {
     /// at or above the project that sets it, else the home rc file's,
     /// else `.env.yarn`), a later file winning.
     pub(crate) fn with_env_files(mut self, project_root: &Path, env_list: Option<&str>) -> Self {
-        let start = crate::utils::relpath::absolute_lexically(project_root);
+        let start =
+            std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         self.env_files = EnvFiles {
             run: Some((start, env_list.map(str::to_string))),
             vars: Default::default(),
@@ -286,13 +287,20 @@ impl YarnEnv {
                     .then(|| crate::utils::fs::read_regular_to_string_sync(path).ok())
                     .flatten()
             };
-            let mut rcs: Vec<(PathBuf, String)> = start
-                .ancestors()
-                .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
-                .filter_map(|dir| Some((dir.to_path_buf(), read(&dir.join(&self.rc_filename))?)))
-                .collect();
+            // The real parents (#2859), each with the folder it names, so
+            // the home folder is known however `start` reaches it.
+            let mut home_read = false;
+            let mut rcs: Vec<(PathBuf, String)> =
+                crate::utils::relpath::ancestors_keeping_spelling(start)
+                    .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
+                    .filter_map(|(folded, dir)| {
+                        let rc = read(&dir.join(&self.rc_filename))?;
+                        home_read |= self.home.as_deref() == Some(folded.as_path());
+                        Some((dir, rc))
+                    })
+                    .collect();
             if let Some(home) = &self.home {
-                if !rcs.iter().any(|(dir, _)| dir == home) {
+                if !home_read {
                     if let Some(rc) = read(&home.join(&self.rc_filename)) {
                         rcs.push((home.clone(), rc));
                     }
@@ -461,10 +469,11 @@ pub(crate) fn yarn_node_linker_in(project_root: &Path, env: &YarnEnv) -> Option<
     if let Some(linker) = &env.node_linker {
         return Some(env.resolve_linker(linker));
     }
-    let start = crate::utils::relpath::absolute_lexically(project_root);
+    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let bound = crate::utils::repo_root::upward_bound(env.scope, &start);
-    start
-        .ancestors()
+    // The real parents: the lexical parent of a start that ends in `..`
+    // (`--cwd ..`) is the working directory, which is below it (#2859).
+    crate::utils::relpath::real_ancestors(&start)
         .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
         .find_map(|dir| {
             let rc =
@@ -497,7 +506,7 @@ pub(crate) fn yarn_pnpm_store_folder_in(project_root: &Path, env: &YarnEnv) -> O
             .ok()
             .filter(|v| !v.is_empty())
     };
-    let start = crate::utils::relpath::absolute_lexically(project_root);
+    let start = std::path::absolute(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     if let Some(raw) = &env.pnpm_store_folder {
         return Some(start.join(expand(raw)?));
     }
@@ -510,21 +519,21 @@ pub(crate) fn yarn_pnpm_store_folder_in(project_root: &Path, env: &YarnEnv) -> O
     // An rc file above the repository root is never read: the store it
     // may name is unknown, so none is admitted.
     let bound = crate::utils::repo_root::upward_bound(env.scope, &start);
+    // The real parents inside the bound, as in [`yarn_node_linker_in`].
+    let readable = || {
+        crate::utils::relpath::real_ancestors(&start)
+            .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
+    };
     if bound
         .as_ref()
         .and_then(|b| b.marker_above(&[env.rc_filename.as_str()]))
         .is_some()
-        && !start
-            .ancestors()
-            .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
-            .any(|dir| from_rc(dir).is_some())
+        && !readable().any(|dir| from_rc(&dir).is_some())
     {
         return None;
     }
-    let found = start
-        .ancestors()
-        .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
-        .find_map(from_rc)
+    let found = readable()
+        .find_map(|dir| from_rc(&dir))
         .or_else(|| env.home.as_deref().and_then(from_rc));
     match found {
         Some(store) => store,
@@ -1156,9 +1165,11 @@ mod tests {
         let spelled = nested.join("..");
 
         assert_eq!(yarn_node_linker_in(&spelled, &bare_env(None)), None);
+        // The default store, under the start as the OS makes it absolute.
+        let given = std::path::absolute(&spelled).unwrap();
         assert_eq!(
             yarn_pnpm_store_folder_in(&spelled, &bare_env(None)),
-            Some(app.join("node_modules").join(".store"))
+            Some(given.join("node_modules").join(".store"))
         );
         // The project's own rc file reads no variable the nested folder's
         // env file injects.

@@ -823,19 +823,22 @@ enum ConfigRepo {
 /// either), and none when both do.
 fn maven_config_repo_local(project: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> ConfigRepo {
     const FLAG: &str = "-Dmaven.repo.local=";
-    // Folded: the lexical parent of a path that ends in `..` (`--cwd ..`)
-    // is the working directory, which is below the project (#2859).
-    let project = crate::utils::relpath::absolute_lexically(project);
-    if !project.is_absolute() {
+    let Ok(project) = std::path::absolute(project) else {
         return ConfigRepo::Unset;
-    }
+    };
     if !layout::has_build(&project, BuildTool::Maven)
         || layout::has_build(&project, BuildTool::Gradle)
         || layout::is_scala_tool_build(&project)
     {
         return ConfigRepo::Unset;
     }
-    let Some(root) = project.ancestors().find(|dir| dir.join(".mvn").is_dir()) else {
+    // The real parents: the lexical parent of a path that ends in `..`
+    // (`--cwd ..`) is the working directory, which is below the project
+    // (#2859). `project` keeps its spelling, so the repository a relative
+    // value names stays under `--cwd` as given.
+    let Some(root) =
+        crate::utils::relpath::real_ancestors(&project).find(|dir| dir.join(".mvn").is_dir())
+    else {
         return ConfigRepo::Unset;
     };
     let read = |rel: &str| {

@@ -158,16 +158,18 @@ pub(crate) async fn inherited_source_keys_traced(
         )],
         ..NugetConfig::default()
     }));
-    // The real parents: the default `--cwd .` has one lexical parent, the
-    // empty path, which names the project's own config and never a
-    // parent's (#2859).
-    let project_root = &crate::utils::relpath::absolute_lexically(project_root);
     let bound = crate::utils::repo_root::ReadBoundary::upward(
         crate::utils::repo_root::ReadScope::Workspace,
         project_root,
     );
     let mut outside = None;
-    let mut ancestors: Vec<&std::path::Path> = project_root.ancestors().skip(1).collect();
+    // The real parents: the default `--cwd .` has one lexical parent, the
+    // empty path, which names the project's own config and never a
+    // parent's (#2859).
+    let mut ancestors: Vec<std::path::PathBuf> =
+        crate::utils::relpath::real_ancestors(project_root)
+            .skip(1)
+            .collect();
     ancestors.reverse();
     for dir in ancestors {
         for name in CONFIG_NAMES {
@@ -214,7 +216,10 @@ pub(crate) struct SettingsChain(Vec<(std::path::PathBuf, crate::formats::nuget::
 
 /// [`SettingsChain`] for `start`. A relative `start` (the default `--cwd`
 /// is `.`) is made absolute first, so its parents' configs are read, and
-/// folded, so a `..` in it never makes a directory below it a parent. A file
+/// its real parents are walked
+/// ([`crate::utils::relpath::real_ancestors`]), so a `..` in it never
+/// makes a directory below it a parent. Each directory keeps `start`'s
+/// spelling, and so does a folder a relative value names. A file
 /// that cannot be read or parsed is skipped, as in
 /// [`inherited_source_keys_traced`]. `None` reads the user config alone
 /// (global mode: no project directory takes part).
@@ -224,16 +229,18 @@ pub(crate) async fn settings_chain(start: Option<&std::path::Path>) -> SettingsC
         let text = crate::utils::fs::read_regular_to_string(path).await.ok()?;
         parse_config(crate::formats::text::strip_bom(&text))
     }
-    let start = start.map(crate::utils::relpath::absolute_lexically);
     let mut chain = Vec::new();
-    for dir in start.iter().flat_map(|s| s.ancestors()) {
+    for dir in start
+        .into_iter()
+        .flat_map(crate::utils::relpath::real_ancestors)
+    {
         for name in CONFIG_NAMES {
             let path = dir.join(name);
             if !crate::utils::fs::file_exists(&path).await {
                 continue;
             }
             if let Some(cfg) = read(&path).await {
-                chain.push((dir.to_path_buf(), cfg));
+                chain.push((dir.clone(), cfg));
             }
             break;
         }
@@ -344,6 +351,21 @@ mod settings_tests {
         assert_eq!(
             chain.folder("globalPackagesFolder"),
             Some(nested.join("pkgs"))
+        );
+        // The start's own config is read through `..`, and the folder a
+        // relative value names stays under the start as the OS makes it
+        // absolute: the crawl of that start skips the folder by that
+        // spelling.
+        std::fs::write(
+            dir.path().join("nuget.config"),
+            r#"<configuration><config><add key="globalPackagesFolder" value="own" /></config></configuration>"#,
+        )
+        .unwrap();
+        let start = nested.join("..");
+        let chain = super::settings_chain(Some(&start)).await;
+        assert_eq!(
+            chain.folder("globalPackagesFolder"),
+            Some(std::path::absolute(&start).unwrap().join("own"))
         );
     }
 

@@ -955,24 +955,25 @@ pub fn build_roots(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> Vec
     }
     let mut roots = vec![cwd.to_path_buf()];
     if !has_settings(cwd) {
-        // Walk the real parents: the default `--cwd .` has no lexical
-        // parent, and the lexical parent of `..` is the working directory,
-        // which is below the project (#2859). Each is probed by its
-        // absolute path (the working directory is the empty path as `sub`
-        // spells it, which the repository bound cannot place), and the
-        // root found is spelled in `cwd`'s terms.
-        let folded = crate::utils::relpath::normalize_lexically_keeping_escapes(cwd);
+        // The real parents, each spelled in `cwd`'s terms: the default
+        // `--cwd .` has no lexical parent, and the lexical parent of `..`
+        // is the working directory, which is below the project (#2859).
+        // The parent of a bare `sub` is the empty path, which names the
+        // working directory to a join and nothing to the repository
+        // bound, so it is spelled `.`.
+        //
         // Settings above the repository root are never read: that build
         // reads as absent (the crawler is a reader).
-        if let Some((_, up)) = crate::utils::relpath::ancestors_keeping_spelling(&folded)
+        if let Some(up) = crate::utils::relpath::ancestors_keeping_spelling(cwd)
             .skip(1)
-            .find(|(absolute, _)| has_settings(absolute))
-            .filter(|(absolute, _)| crate::utils::repo_root::upward_readable(scope, cwd, absolute))
-        {
-            roots.push(match up.as_os_str().is_empty() {
+            .map(|(_, up)| match up.as_os_str().is_empty() {
                 true => PathBuf::from("."),
                 false => up,
-            });
+            })
+            .find(|up| has_settings(up))
+            .filter(|up| crate::utils::repo_root::upward_readable(scope, cwd, up))
+        {
+            roots.push(up);
         }
     }
     roots
