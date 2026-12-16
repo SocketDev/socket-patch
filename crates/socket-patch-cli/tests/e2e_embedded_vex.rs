@@ -1096,3 +1096,277 @@ fn vendor_human_vex_failure_prints_error() {
         "--silent must NOT suppress the VEX failure message; got {silent_stderr:?}"
     );
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// A host command that fails before its VEX step (#2315)
+// ──────────────────────────────────────────────────────────────────────
+
+/// An OpenVEX document a previous run left at the `--vex` path.
+const PREVIOUS_DOC: &str = r#"{"@context":"https://openvex.dev/ns/v0.2.0","@id":"urn:uuid:previous","author":"Socket","timestamp":"2020-01-01T00:00:00Z","version":1,"statements":[]}"#;
+
+/// The day after a run applied the patch and attested it: the document
+/// that run wrote is at the returned path, and the installed file is one
+/// the patch was not made for, so the next `apply` fails.
+fn attested_then_reinstalled(cwd: &Path) -> std::path::PathBuf {
+    seed_offline_apply(cwd);
+    let vex_path = cwd.join("apply.vex.json");
+    let day1 = cli()
+        .args(["apply", "--cwd", cwd.to_str().unwrap(), "--offline"])
+        .args(["--json", "--vex", vex_path.to_str().unwrap()])
+        .args(["--vex-product", "pkg:npm/my-app@1.0.0"])
+        .output()
+        .expect("invoke apply");
+    assert!(day1.status.success(), "day 1 applies and attests");
+    let doc: Value = serde_json::from_slice(&std::fs::read(&vex_path).unwrap()).unwrap();
+    assert_eq!(doc["statements"][0]["status"], "not_affected");
+    std::fs::write(
+        cwd.join("node_modules/vuln-pkg/index.js"),
+        b"another build\n",
+    )
+    .unwrap();
+    vex_path
+}
+
+/// `apply --vex <path> <extra>` over `cwd`, offline.
+fn apply_with_vex(cwd: &Path, vex_path: &Path, extra: &[&str]) -> std::process::Output {
+    cli()
+        .args(["apply", "--cwd", cwd.to_str().unwrap(), "--offline"])
+        .args(["--vex", vex_path.to_str().unwrap()])
+        .args(["--vex-product", "pkg:npm/my-app@1.0.0"])
+        .args(extra)
+        .output()
+        .expect("invoke apply")
+}
+
+/// The codes of the envelope's run-level `warnings[]`.
+fn warning_codes(envelope: &Value) -> Vec<&str> {
+    envelope["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(|warning| warning["code"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `apply_vex_failure_removes_stale_openvex_doc` with the failure in the
+/// apply itself: the document says `not_affected` for a package this run
+/// reports as not patched, so it must not stay at the path.
+#[test]
+fn failed_apply_removes_the_previous_vex_document() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let vex_path = attested_then_reinstalled(cwd);
+
+    let day2 = apply_with_vex(cwd, &vex_path, &["--json"]);
+    assert_eq!(day2.status.code(), Some(1), "the apply fails");
+    assert!(
+        !vex_path.exists(),
+        "a failed apply left the previous run's attestation at --vex: {}",
+        std::fs::read_to_string(&vex_path).unwrap_or_default()
+    );
+    let envelope: Value = serde_json::from_slice(&day2.stdout).expect("apply envelope JSON");
+    assert_eq!(envelope["vex"], Value::Null, "{envelope}");
+    assert_eq!(
+        warning_codes(&envelope),
+        ["vex_stale_doc_removed"],
+        "{envelope}"
+    );
+}
+
+/// Human mode says the document went, on stderr; `--silent` removes it
+/// without the line.
+#[test]
+fn failed_apply_says_it_removed_the_previous_vex_document() {
+    for (extra, said) in [(&[][..], true), (&["--silent"][..], false)] {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let cwd = tmp.path();
+        let vex_path = attested_then_reinstalled(cwd);
+
+        let day2 = apply_with_vex(cwd, &vex_path, extra);
+        assert_eq!(day2.status.code(), Some(1), "the apply fails");
+        assert!(!vex_path.exists(), "{extra:?}: the document stayed");
+        let stderr = String::from_utf8_lossy(&day2.stderr);
+        assert_eq!(
+            stderr.contains("Removed the previous VEX document at"),
+            said,
+            "{extra:?}: {stderr}"
+        );
+    }
+}
+
+/// A failure before the patches are even read (a manifest that does not
+/// parse) removes the document too.
+#[test]
+fn apply_over_an_unreadable_manifest_removes_the_previous_vex_document() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let vex_path = attested_then_reinstalled(cwd);
+    std::fs::write(cwd.join(".socket/manifest.json"), "not json {").unwrap();
+
+    let day2 = apply_with_vex(cwd, &vex_path, &[]);
+    assert_eq!(day2.status.code(), Some(1), "the apply fails");
+    assert!(!vex_path.exists(), "the document stayed");
+    let stderr = String::from_utf8_lossy(&day2.stderr);
+    assert!(
+        stderr.contains("Removed the previous VEX document at"),
+        "{stderr}"
+    );
+}
+
+/// Only a recognizable OpenVEX document is removed: a mistyped `--vex`
+/// naming another file leaves that file as it was.
+#[test]
+fn failed_apply_keeps_a_file_that_is_not_openvex() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    attested_then_reinstalled(cwd);
+    let precious = cwd.join("precious.json");
+    let original = br#"{"name":"not an OpenVEX document"}"#.to_vec();
+    std::fs::write(&precious, &original).unwrap();
+
+    let day2 = apply_with_vex(cwd, &precious, &["--json"]);
+    assert_eq!(day2.status.code(), Some(1), "the apply fails");
+    assert_eq!(std::fs::read(&precious).unwrap(), original);
+    let envelope: Value = serde_json::from_slice(&day2.stdout).expect("apply envelope JSON");
+    assert!(warning_codes(&envelope).is_empty(), "{envelope}");
+}
+
+/// A dry run and `apply --check` change nothing, the document included,
+/// whatever they report.
+#[test]
+fn failed_apply_preview_keeps_the_previous_vex_document() {
+    for preview in ["--dry-run", "--check"] {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let cwd = tmp.path();
+        let vex_path = attested_then_reinstalled(cwd);
+        let day1 = std::fs::read(&vex_path).unwrap();
+
+        let out = apply_with_vex(cwd, &vex_path, &[preview]);
+        assert_ne!(out.status.code(), Some(0), "{preview}: the patch fits");
+        assert_eq!(
+            std::fs::read(&vex_path).ok(),
+            Some(day1),
+            "{preview} touched the document"
+        );
+    }
+}
+
+/// An npm project with one installed package and the previous run's
+/// document; the patch API of the returned arguments refuses connections.
+fn project_with_unreachable_api(cwd: &Path) -> (std::path::PathBuf, [&'static str; 6]) {
+    let pkg = cwd.join("node_modules").join("vuln-pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"vuln-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join("package.json"),
+        r#"{"name":"my-app","version":"1.0.0","dependencies":{"vuln-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let vex_path = cwd.join("scan.vex.json");
+    std::fs::write(&vex_path, PREVIOUS_DOC).unwrap();
+    let api = [
+        "--api-url",
+        "http://127.0.0.1:1",
+        "--api-token",
+        "token",
+        "--org",
+        "org",
+    ];
+    (vex_path, api)
+}
+
+/// A scan whose patch lookup fails never reaches its VEX step, in any
+/// mode: the previous document goes, and human mode says so.
+#[test]
+fn failed_scan_removes_the_previous_vex_document() {
+    for mode in ["agent", "hosted", "vendored"] {
+        for json in [false, true] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let cwd = tmp.path();
+            let (vex_path, api) = project_with_unreachable_api(cwd);
+
+            let out = cli()
+                .args(["scan", "--cwd", cwd.to_str().unwrap(), "--yes"])
+                .args(["--mode", mode])
+                .args(api)
+                .args(["--vex", vex_path.to_str().unwrap()])
+                .args(["--vex-product", "pkg:npm/my-app@1.0.0"])
+                .args(json.then_some("--json"))
+                .output()
+                .expect("invoke scan");
+            assert_eq!(out.status.code(), Some(1), "{mode}: the lookup fails");
+            assert!(
+                !vex_path.exists(),
+                "{mode} (json: {json}): the document stayed"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                stderr.contains("Removed the previous VEX document at"),
+                !json,
+                "{mode} (json: {json}): {stderr}"
+            );
+        }
+    }
+}
+
+/// A scan dry run that fails leaves the document.
+#[test]
+fn failed_scan_dry_run_keeps_the_previous_vex_document() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let (vex_path, api) = project_with_unreachable_api(cwd);
+
+    let out = cli()
+        .args(["scan", "--cwd", cwd.to_str().unwrap(), "--dry-run"])
+        .args(api)
+        .args(["--vex", vex_path.to_str().unwrap()])
+        .output()
+        .expect("invoke scan");
+    assert_eq!(out.status.code(), Some(1), "the lookup fails");
+    assert_eq!(std::fs::read_to_string(&vex_path).unwrap(), PREVIOUS_DOC);
+}
+
+/// `vendor --vex` over a manifest that does not parse fails before its
+/// VEX step: the previous document goes. The forms of `vendor` that never
+/// write one (`--dry-run`, `--check`, `--revert`) leave it.
+#[test]
+fn failed_vendor_removes_the_previous_vex_document() {
+    for (form, removed) in [
+        (&[][..], true),
+        (&["--json"][..], true),
+        (&["--dry-run"][..], false),
+        (&["--check"][..], false),
+        // A revert reads no manifest; this one is refused for its scope.
+        (&["--revert", "--global"][..], false),
+    ] {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let cwd = tmp.path();
+        std::fs::create_dir_all(cwd.join(".socket")).unwrap();
+        std::fs::write(cwd.join(".socket/manifest.json"), "not json {").unwrap();
+        let vex_path = cwd.join("vendor.vex.json");
+        std::fs::write(&vex_path, PREVIOUS_DOC).unwrap();
+
+        let out = cli()
+            .args(["vendor", "--cwd", cwd.to_str().unwrap(), "--offline"])
+            .args(["--vex", vex_path.to_str().unwrap()])
+            .args(["--vex-product", "pkg:npm/my-app@1.0.0"])
+            .args(form)
+            .output()
+            .expect("invoke vendor");
+        assert_ne!(out.status.code(), Some(0), "{form:?}: the run fails");
+        assert_eq!(!vex_path.exists(), removed, "{form:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.contains("Removed the previous VEX document at"),
+            removed && form.is_empty(),
+            "{form:?}: {stderr}"
+        );
+    }
+}
