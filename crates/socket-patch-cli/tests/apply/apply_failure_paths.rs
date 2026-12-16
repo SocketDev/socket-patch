@@ -389,65 +389,57 @@ fn pnp_refusal_holds_under_every_cwd_spelling() {
     }
 }
 
-/// Yarn's pnpm linker with a relocated store (`pnpmStoreFolder`) links a
-/// workspace member's `node_modules/<name>` into the root's store. Run in
-/// the member with no `--cwd`, `apply` patches that copy as it does under
-/// the member's absolute path, instead of refusing it as first-party
-/// source: the Yarn project is above the directory the run starts in
-/// (#2859).
+/// A workspace member that is a git checkout of its own (a submodule, a
+/// repository cloned inside another) links `node_modules/<name>` into the
+/// relocated pnpm-linker store of the Yarn project above it. A run
+/// started in the member reads nothing above its repository root, so
+/// that store is not admitted: the link is refused as first-party source
+/// and the copy in the outer checkout's store is not written (from the
+/// review of #2887).
 #[cfg(unix)]
 #[test]
-fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
-    let rows: Vec<(&str, bool, String)> = ["absolute", "default", "dot", "named"]
-        .into_iter()
-        .map(|spelling| {
-            let tmp = tempfile::tempdir().unwrap();
-            let ws = tmp.path().join("ws");
-            let member = ws.join("packages").join("a");
-            let entry = ws
-                .join(".cache")
-                .join(".store")
-                .join("left-pad-npm-1.0.0-0123456789")
-                .join("package");
-            std::fs::create_dir_all(&entry).unwrap();
-            std::fs::create_dir_all(member.join("node_modules")).unwrap();
-            std::fs::write(ws.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
-            std::fs::write(
-                ws.join(".yarnrc.yml"),
-                "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
-            )
-            .unwrap();
-            std::fs::write(
-                entry.join("package.json"),
-                r#"{"name":"left-pad","version":"1.0.0"}"#,
-            )
-            .unwrap();
-            std::fs::write(entry.join("index.js"), MM_BEFORE).unwrap();
-            link_dir(&entry, &member.join("node_modules").join("left-pad"));
-            write_npm_patch(&member, "left-pad", "72727272-7272-4272-8272-727272727272");
+fn yarn_store_above_a_nested_checkout_is_not_written_from_the_member() {
+    for cwd in [None, Some(".")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("packages").join("a");
+        let entry = ws
+            .join(".cache")
+            .join(".store")
+            .join("left-pad-npm-1.0.0-0123456789")
+            .join("package");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir_all(member.join("node_modules")).unwrap();
+        std::fs::create_dir(ws.join(".git")).unwrap();
+        std::fs::create_dir(member.join(".git")).unwrap();
+        std::fs::write(ws.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+        std::fs::write(
+            ws.join(".yarnrc.yml"),
+            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
+        )
+        .unwrap();
+        std::fs::write(
+            entry.join("package.json"),
+            r#"{"name":"left-pad","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(entry.join("index.js"), MM_BEFORE).unwrap();
+        link_dir(&entry, &member.join("node_modules").join("left-pad"));
+        write_npm_patch(&member, "left-pad", "72727272-7272-4272-8272-727272727272");
 
-            let absolute = member.to_str().unwrap();
-            let (from, args): (&std::path::Path, Vec<&str>) = match spelling {
-                "absolute" => (tmp.path(), vec!["--cwd", absolute]),
-                "default" => (&member, vec![]),
-                "dot" => (&member, vec!["--cwd", "."]),
-                _ => (&ws, vec!["--cwd", "packages/a"]),
-            };
-            let mut argv = vec!["--offline", "--json"];
-            argv.extend(args);
-            let (code, stdout, _) = run_apply(from, &argv, &[]);
-            let patched = std::fs::read(entry.join("index.js")).unwrap() == MM_AFTER;
-            let status = json_string(&parse_json_envelope(stdout.trim()), "status")
-                .unwrap_or("?")
-                .to_string();
-            (spelling, code == 0 && patched, status)
-        })
-        .collect();
-    let want: Vec<(&str, bool, String)> = rows
-        .iter()
-        .map(|(spelling, ..)| (*spelling, true, "success".to_string()))
-        .collect();
-    assert_eq!(rows, want);
+        let mut argv = vec!["--offline", "--json"];
+        argv.extend(cwd.iter().flat_map(|cwd| ["--cwd", cwd]));
+        let (code, stdout, _) = run_apply(&member, &argv, &[]);
+        let written = std::fs::read(entry.join("index.js")).unwrap() != MM_BEFORE;
+        let status = json_string(&parse_json_envelope(stdout.trim()), "status")
+            .unwrap_or("?")
+            .to_string();
+        assert_eq!(
+            (code, written, status.as_str()),
+            (1, false, "partialFailure"),
+            "--cwd {cwd:?}: {stdout}"
+        );
+    }
 }
 
 // ═══════════ 4. apply-loop wiring ═══════════

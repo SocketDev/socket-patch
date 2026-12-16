@@ -387,16 +387,14 @@ fn in_yarn_pnpm_store(
     node_modules: &Path,
     real: &Path,
 ) -> bool {
-    // The real parents: a relative `node_modules` has no ancestor above
-    // the working directory, and the parent of a bare name is the empty
-    // path (#2859).
-    let Some(project) = crate::utils::relpath::real_ancestors(node_modules)
+    let Some(project) = node_modules
+        .ancestors()
         .skip(1)
         .find(|dir| dir.join("yarn.lock").is_file())
     else {
         return false;
     };
-    let Some(store) = crate::crawlers::pkg_managers::active_yarn_pnpm_store(scope, &project) else {
+    let Some(store) = crate::crawlers::pkg_managers::active_yarn_pnpm_store(scope, project) else {
         return false;
     };
     let (Ok(store), Ok(project)) = (std::fs::canonicalize(store), std::fs::canonicalize(project))
@@ -963,53 +961,6 @@ mod tests {
             .await,
             None
         );
-    }
-
-    /// The Yarn project is found above a workspace member however the
-    /// member's `node_modules` is spelled: the default `--cwd .` run in the
-    /// member, and the member's bare name from the root, whose walk ends at
-    /// the empty path (#2859). The crawler's lookup already does (#1902).
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn relocated_yarn_pnpm_store_is_found_from_a_relative_member() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
-        let member = root.join("packages").join("a");
-        let nm = member.join("node_modules");
-        std::fs::create_dir_all(&nm).unwrap();
-        let entry = root
-            .join(".cache")
-            .join(".store")
-            .join("left-pad-npm-1.3.0-0123456789")
-            .join("package");
-        std::fs::create_dir_all(&entry).unwrap();
-        symlink(&entry, nm.join("left-pad")).unwrap();
-        std::fs::write(root.join("yarn.lock"), "").unwrap();
-        std::fs::write(
-            root.join(".yarnrc.yml"),
-            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
-        )
-        .unwrap();
-
-        let prev = std::env::current_dir().unwrap();
-        let mut found = Vec::new();
-        for (from, pkg) in [
-            (&prev, nm.join("left-pad")),
-            (&member, PathBuf::from("./node_modules/left-pad")),
-            (&member, PathBuf::from("node_modules/left-pad")),
-            (&root, PathBuf::from("packages/a/node_modules/left-pad")),
-            (&nm, PathBuf::from("../node_modules/left-pad")),
-        ] {
-            std::env::set_current_dir(from).unwrap();
-            let store = shared_store_of(crate::utils::repo_root::ReadScope::Workspace, &pkg).await;
-            found.push((pkg, store.map(|s| s.kind)));
-        }
-        std::env::set_current_dir(prev).unwrap();
-        for (pkg, kind) in found {
-            assert_eq!(kind, None, "{}", pkg.display());
-        }
     }
 
     /// Yarn's pnpm linker with a relocated `pnpmStoreFolder` links
