@@ -3195,6 +3195,7 @@ fn edit_lock_overrides<L: EditLines>(
     dialect: PnpmDialect,
 ) -> Result<bool, String> {
     if let Some((start, end)) = lines.bounds("overrides") {
+        let end = overrides_end(lines.read(), start, end);
         return Ok(update_override_block(
             lines,
             (start, end, 2),
@@ -4202,12 +4203,19 @@ fn revert_lock_record(
     }
 }
 
-fn split_leading_section(lines: &[String], start: usize, end: usize) -> bool {
-    let [blank, comment, rest @ ..] = &lines[start + 2..end] else {
-        return false;
+/// Older legacy and Rush writers could put `overrides:` inside settings
+/// or catalogs just before a column-zero comment. Treat the continuation
+/// as part of the earlier section on both insert and removal, even after
+/// adding more overrides. Keep genuine user entries below comments.
+fn overrides_end(lines: &[String], start: usize, end: usize) -> usize {
+    let Some(blank) = (start + 1..end).find(|&i| lines[i].is_empty()) else {
+        return end;
     };
-    if !blank.is_empty() || !comment.starts_with('#') {
-        return false;
+    let [comment, rest @ ..] = &lines[blank + 1..end] else {
+        return end;
+    };
+    if blank == start + 1 || !comment.starts_with('#') {
+        return end;
     }
     let header = lines[..start]
         .iter()
@@ -4223,7 +4231,7 @@ fn split_leading_section(lines: &[String], start: usize, end: usize) -> bool {
             continue;
         }
         let Some((name, _, value)) = parse_key_line(line, 2) else {
-            return false;
+            return end;
         };
         match header {
             Some("settings:")
@@ -4236,11 +4244,15 @@ fn split_leading_section(lines: &[String], start: usize, end: usize) -> bool {
                     _ => false,
                 } => {}
             Some("catalogs:") if value.is_empty() => {}
-            _ => return false,
+            _ => return end,
         }
         continuation = true;
     }
-    continuation
+    if continuation {
+        blank
+    } else {
+        end
+    }
 }
 
 pub(super) fn revert_overrides_line(
@@ -4264,6 +4276,7 @@ pub(super) fn revert_overrides_line(
         )));
         return;
     };
+    let end = overrides_end(lines, start, end);
     // First pass: locate our line + count the other entries (the section is
     // pruned only when ours was the last one).
     let mut ours_at = None;
@@ -4306,14 +4319,9 @@ pub(super) fn revert_overrides_line(
         *dirty = true;
         return;
     }
-    // Older legacy and Rush writers could insert the entire section
-    // inside settings or catalogs, just before a column-zero comment.
-    // The continuation belongs to that earlier section. An arbitrary
-    // commented override below a blank line must keep its header.
-    let split = idx == start + 1 && split_leading_section(lines, start, end);
     lines.remove(idx);
     *dirty = true;
-    if others == 0 || split {
+    if others == 0 {
         // Ours was the last entry: drop the section header (and its blank
         // separator) too — pnpm never emits an empty overrides section.
         lines.remove(start);
@@ -7409,6 +7417,27 @@ snapshots:
             rec_mut(&mut entry, kind).key = Some("# pinned|left-pad".to_string());
         }
         let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_originals_recorded_under_a_keyed_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad:", "  # pinned: keep\n      left-pad:");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        for kind in [KIND_LOCK_SNAPSHOT_REF, KIND_LOCK_IMPORTER_DEP] {
+            rec_mut(&mut previous, kind).key = Some("# pinned|left-pad".to_string());
+        }
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
         assert!(
             outcome.success && outcome.warnings.is_empty(),
             "{outcome:?}"

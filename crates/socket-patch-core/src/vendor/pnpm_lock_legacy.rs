@@ -1202,6 +1202,44 @@ mod tests {
         assert_eq!(fx.read(PNPM_LOCK).await, before);
     }
 
+    #[test]
+    fn later_overrides_do_not_swallow_a_settings_continuation() {
+        use super::super::pnpm_lock::edit_legacy_overrides;
+        let before = T8_BEFORE_LOCK.replace("  excludeLinks", "# settings note\n  excludeLinks");
+        let old = before.replace(
+            "# settings note",
+            "overrides:\n  a@1: file:a.tgz\n\n# settings note",
+        );
+        let mut lines = split_lines(&old);
+        let mut records = vec![super::super::pnpm_lock::overrides_record(
+            "a@1",
+            "file:a.tgz",
+            WiringAction::Added,
+            None,
+        )];
+        for (key, spec) in [("b@1", "file:b.tgz"), ("c@1", "file:c.tgz")] {
+            assert!(edit_legacy_overrides(&mut lines, key, spec, &mut records).unwrap());
+        }
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let mut live = lines.clone();
+            let mut warnings = Vec::new();
+            for i in order {
+                let rec = &records[i];
+                let mut dirty = false;
+                revert_overrides_line(
+                    &mut live,
+                    rec,
+                    rec.key.as_deref().unwrap(),
+                    "unused",
+                    &mut dirty,
+                    &mut warnings,
+                );
+                assert!(dirty && warnings.is_empty(), "{warnings:?}");
+            }
+            assert_eq!(live.join("\n"), before);
+        }
+    }
+
     #[tokio::test]
     async fn legacy_override_keeps_genuine_user_entries_below_a_comment() {
         let (fx, entry) = vendored(T8_BEFORE_LOCK).await;

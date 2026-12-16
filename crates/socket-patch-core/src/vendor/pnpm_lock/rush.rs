@@ -792,7 +792,7 @@ fn lock_overrides(lines: &[String]) -> Vec<(usize, String, String)> {
     let Some((start, end)) = section_bounds(lines, "overrides") else {
         return Vec::new();
     };
-    (start + 1..end)
+    (start + 1..super::overrides_end(lines, start, end))
         .filter_map(|i| {
             let (key, _, rest) = parse_key_line(&lines[i], 2)?;
             Some((i, key.to_string(), rest.to_string()))

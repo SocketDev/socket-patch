@@ -154,6 +154,12 @@ pub(super) fn next_block_ref(
     end: usize,
 ) -> Option<YamlBlock<&str>> {
     while i < end {
+        // A commented-out key has no body of its own. In particular,
+        // avoid rescanning the rest of a run of commented-out entries.
+        if lines[i].as_ref().starts_with("  #") {
+            i += 1;
+            continue;
+        }
         if let Some((key, repr, rest)) = parse_key_line(lines[i].as_ref(), 2) {
             let mut j = i + 1;
             // A comment between fields does not end the block. Leave
@@ -385,6 +391,14 @@ mod tests {
             parse_key_line("  'a:b': {}", 2),
             Some(("a:b", "'a:b'", "{}"))
         );
+    }
+
+    #[test]
+    fn keyed_comments_are_not_block_headers() {
+        let lines = split_lines("packages:\n  # a: {}\n  # b: {}\n  '#c': {}\n");
+        let block = next_block(&lines, 1, lines.len()).unwrap();
+        assert_eq!(block.key, "#c");
+        assert_eq!(block.header, 3);
     }
 
     #[test]
