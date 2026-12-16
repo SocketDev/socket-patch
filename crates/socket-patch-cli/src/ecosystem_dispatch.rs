@@ -784,7 +784,9 @@ async fn dispatch_find(
         // Every root's copy; `select_cargo_copies` keeps the crate's own.
         on_match = merge_variant_copies,
     );
-    select_cargo_copies(&mut out, options).await;
+    // On the heap: the config and archive reads are not this future's to
+    // carry (`boxed` would cost it `Send`).
+    Box::pin(select_cargo_copies(&mut out, options)).await;
 
     scan_ecosystem!(
         out = out,
