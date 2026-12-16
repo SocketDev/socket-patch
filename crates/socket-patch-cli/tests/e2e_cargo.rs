@@ -957,6 +957,120 @@ async fn rollback_behind_a_mirror_never_strands_the_copy_the_project_builds() {
     );
 }
 
+/// `rollback <purl> <extra>` in `proj`, then: the record is still there,
+/// or the mirror's copy is back on its original file. Returns whether the
+/// record is still there.
+async fn assert_rollback_never_strands(
+    root: &Path,
+    proj: &Path,
+    mirror: &Path,
+    extra: &[&str],
+) -> bool {
+    let server = start_proxy().await;
+    let mut args = vec!["rollback", MIRROR_PURL, "--json", "--offline", "--cwd"];
+    args.push(proj.to_str().unwrap());
+    args.extend(extra);
+    let out = run(&args, root, &server.uri()).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let record_kept = std::fs::read_to_string(proj.join(".socket/manifest.json"))
+        .unwrap()
+        .contains(MIRROR_PURL);
+    assert!(
+        record_kept || lib_of(mirror) == MIRROR_ORIG,
+        "rollback {extra:?} (exit {:?}) dropped the record and left the mirror's copy patched\n{stdout}",
+        out.status.code()
+    );
+    record_kept
+}
+
+/// `apply` patched the mirror's copy and the crates.io one, and the
+/// project dropped the mirror from its cargo config before the undo. The
+/// lock still pins the archive, and the undo still finds every copy that
+/// `apply` reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_finds_the_mirrors_copy_after_the_mirror_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_PATCHED);
+    std::fs::remove_file(proj.join(".cargo/config.toml")).unwrap();
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
+}
+
+/// The same after `cargo vendor`: the project crawl reads `vendor/`, the
+/// undo keeps the record over the cache copies and names `rollback -g`,
+/// and that global lookup has no lock to ask. The crates.io archive in the
+/// cache still says which copies are the crate's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_finds_the_mirrors_copy_after_cargo_vendor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_PATCHED);
+    fake_registry_crate(&proj.join("vendor"), "cfg-if", "1.0.0", MIRROR_ORIG);
+    std::fs::rename(proj.join("vendor/cfg-if-1.0.0"), proj.join("vendor/cfg-if")).unwrap();
+    std::fs::write(
+        proj.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+    assert!(
+        assert_rollback_never_strands(root, &proj, &mirror, &[]).await,
+        "the project's own undo keeps the record of the patched cache copies"
+    );
+    assert_rollback_never_strands(root, &proj, &mirror, &["--global"]).await;
+    assert_eq!(
+        lib_of(&crates_io),
+        MIRROR_ORIG,
+        "rollback -g left the crates.io copy patched"
+    );
+}
+
+/// An archive that is there and cannot be read says nothing about the
+/// copy beside it. The copy still counts: the check fails while it is
+/// unpatched, and an undo does not drop its record over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mirrors_unreadable_archive_never_hides_its_copy() {
+    // A directory where the archive should be reads as an error for every
+    // user, root included.
+    let unreadable = |root: &Path| {
+        let archive = root
+            .join(".cargo/registry/cache")
+            .join(MIRROR_DIR)
+            .join("cfg-if-1.0.0.crate");
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+    };
+
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, _mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_PATCHED);
+    unreadable(root);
+    let out = run(
+        &[
+            "apply",
+            "--check",
+            "--json",
+            "--offline",
+            "--cwd",
+            proj.to_str().unwrap(),
+        ],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "apply --check passed while the mirror's copy is unpatched\n{stdout}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_ORIG);
+    unreadable(root);
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
+}
+
 /// The same undo once `cargo update` moved the lock off the release
 /// (#1278's state): the lock no longer says which archive the crate's is,
 /// and the crates.io archive in the cache still does. `scan --sync` must
