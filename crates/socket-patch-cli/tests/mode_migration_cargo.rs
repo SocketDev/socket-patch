@@ -2589,7 +2589,10 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
 ///   without writing to the mirror.
 /// * Behind a registry mirror, agent mode patches the mirror's copy of the
 ///   crate beside any crates.io copy (#2909). A pristine crates.io copy
-///   does not make that copy's patch go away: the entry stays here too.
+///   does not make that copy's patch go away: the entry stays here too,
+///   also once the project's cargo config no longer names the mirror.
+/// * A linked crate directory in a registry that is neither crates.io nor
+///   such a mirror is none of the record's: the undo goes ahead.
 #[tokio::test(flavor = "multi_thread")]
 async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
     for case in [
@@ -2598,6 +2601,8 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         "unreadable manifest",
         "mirror",
         "mirror beside crates.io",
+        "mirror beside crates.io, since dropped",
+        "linked copy elsewhere",
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
@@ -2614,7 +2619,25 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         std::fs::write(&sentinel, "not a blob").unwrap();
         let mut expect_copy = patched.clone();
         match case {
-            "mirror beside crates.io" => {
+            "linked copy elsewhere" => {
+                // The crates.io copy is as cargo unpacks it, and another
+                // registry's directory holds a link under the crate's name.
+                std::fs::write(&lib, &orig).unwrap();
+                expect_copy = orig.clone();
+                let other = cargo_home.join("registry/src/other.example-0000000000000000");
+                std::fs::create_dir_all(&other).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&crate_dir, other.join(crate_dir.file_name().unwrap()))
+                    .unwrap();
+                std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+                std::fs::write(
+                    proj.join(".cargo/config.toml"),
+                    "[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+                     registry = \"sparse+http://127.0.0.1:9/mirror/\"\n",
+                )
+                .unwrap();
+            }
+            "mirror beside crates.io" | "mirror beside crates.io, since dropped" => {
                 // The mirror's copy, beside the archive cargo unpacked it
                 // from (crates.io's own bytes), holds the patch. The
                 // crates.io copy is as cargo unpacks it.
@@ -2635,14 +2658,16 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                     registry.join("cache").join(mirror).join(&archive),
                 )
                 .unwrap();
-                std::fs::create_dir_all(proj.join(".cargo")).unwrap();
-                let config = proj.join(".cargo/config.toml");
-                let mut text = std::fs::read_to_string(&config).unwrap_or_default();
-                text.push_str(
-                    "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
-                     registry = \"sparse+http://127.0.0.1:9/mirror/\"\n",
-                );
-                std::fs::write(&config, text).unwrap();
+                if case == "mirror beside crates.io" {
+                    std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+                    let config = proj.join(".cargo/config.toml");
+                    let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+                    text.push_str(
+                        "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+                         registry = \"sparse+http://127.0.0.1:9/mirror/\"\n",
+                    );
+                    std::fs::write(&config, text).unwrap();
+                }
                 lib = copy.join("src/lib.rs");
             }
             "mirror" => {
@@ -2668,7 +2693,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         }
         let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert"], &cargo_home);
         let out = format!("{stdout}\n{stderr}");
-        if case == "other bytes" {
+        if matches!(case, "other bytes" | "linked copy elsewhere") {
             assert_eq!(code, 0, "{case}: the undo goes ahead: {out}");
             assert!(!vendor_ledger_claims(&proj, &purl), "{case}: unvendored");
             assert!(

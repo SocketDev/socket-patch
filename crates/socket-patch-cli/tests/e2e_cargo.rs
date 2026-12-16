@@ -1024,6 +1024,24 @@ async fn rollback_finds_the_mirrors_copy_after_cargo_vendor() {
     );
 }
 
+/// A local registry's copy has no archive in the cache, and its registry
+/// is named only by the cargo config. Once the config drops it, the undo
+/// still takes the copy for one `apply` may have reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_finds_a_local_registrys_copy_after_the_registry_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (proj, src) = replaced_project(root, "");
+    let local = fake_registry_crate(
+        &src.join("-340bac2c30504f9e"),
+        "cfg-if",
+        "1.0.0",
+        MIRROR_PATCHED,
+    );
+    fake_registry_crate(&src.join(CRATES_IO_DIR), "cfg-if", "1.0.0", MIRROR_PATCHED);
+    assert_rollback_never_strands(root, &proj, &local, &[]).await;
+}
+
 /// An archive that is there and cannot be read says nothing about the
 /// copy beside it. The copy still counts: the check fails while it is
 /// unpatched, and an undo does not drop its record over it.
