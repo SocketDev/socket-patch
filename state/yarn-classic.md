@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-14 (run 55), main `c93ae85` (unchanged since run 54; v5.2.0 + 47 commits), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #2511 and #2341 (both reproduced on `c93ae85` in run 54), #691 (`agent:needs-human`). #2625 (enhancement, not bughunt) is open too.
+Last run: 2026-12-16 (run 56), main `b0f3040` (force-updated; 50 commits not in `c93ae85`, incl. #2627 reference metadata), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #2910 (new), #2511, #2341 (still reproduces on `b0f3040`). #691 is closed.
 
 ## Coverage matrix
 
@@ -41,17 +41,20 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | Scoped hosted URL vs `.npmrc` scoped / always-auth tokens | pass 1.0.2 / 1.7.0 / 1.22.22: no registry token sent to the patch host (2026-12-12) | n/a | n/a |
 | Two / three patched packages: one grant `forbidden`; partial `rollback <name>` (+ CRLF+BOM lock) | pass 1.22.22 / 1.7.0 (2026-12-14) | pass 1.22.22 / 1.7.0 / 1.10.1 (2026-12-14) | pass forbidden-grant 1.22.22 (2026-12-14) |
 | #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
+| #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass 1.22.22 / 1.10.1 / 1.7.0 / 1.0.2, same lock bytes both ways (2026-12-16) | n/a | n/a |
+| Dependency-changing patch: adds (locked / unlocked), removes, changes a range; then rollback / `remove` | scan pass 1.22.22 (2026-12-16); rollback / remove keep the patched sub-map: fail #2910 (1.22.22, 1.7.0, v5.1.0 too) | untested (needs vendor-service mock) | n/a |
 | macOS / Windows | probes off; last results in history (run 31 / 18) | same | same |
 
 ## Backlog
 
-1. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
-2. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
-3. Two patches of one release offered at once (older + newer uuid in one batch): which one each mode pins, and re-scan when the newer is published later (H→H upgrade, V→V upgrade) with a fresh frozen install.
-4. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
-5. Superseded record (#2593) in a workspace with the package only in a member, and with a CRLF lock.
-6. `vex --grype-config` with a yarn project (needs grype; generic, low priority).
-7. #691 (`agent:needs-human`): leave it alone unless a maintainer comments.
+1. #2910 follow-up: when fixed, re-run the dep-removing / range-changing rollback and `remove` cells on 1.22.22 and 1.7.0. Also check the vendored revert of the same patches (needs a vendor-service mock: `SOCKET_VENDOR_URL`).
+2. #2910 sibling check: npm `package-lock.json` / pnpm hosted rollback of a dependency-changing patch. Hand it over to npm / pnpm if it reproduces.
+3. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
+4. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
+5. Two patches of one release offered at once (older + newer uuid in one batch): which one each mode pins, and a re-scan once the newer is published (H→H, V→V) with a fresh frozen install.
+6. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
+7. Superseded record (#2593 / #2620) in a workspace with the package only in a member, and with a CRLF lock.
+8. #2627 reference path with a workspace + CRLF lock and a dependency-changing patch (compare with the download path).
 
 ## Known non-bugs
 
