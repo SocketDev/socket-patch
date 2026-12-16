@@ -807,6 +807,9 @@ fn edit_pkg_dep_refs(
     while let Some(block) = next_block(lines, i, end) {
         let mut in_dep_map = false;
         for line in lines[block.header + 1..block.end].iter_mut() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
             if let Some((field, _repr, rest)) = parse_key_line(line, 4) {
                 in_dep_map =
                     rest.is_empty() && matches!(field, "dependencies" | "optionalDependencies");
@@ -1233,20 +1236,48 @@ mod tests {
     async fn legacy_old_fragment_survives_a_second_patch() {
         for (before, sibling) in [(T7_BEFORE_LOCK, "/z/2.0.0"), (T8_BEFORE_LOCK, "/z@2.0.0")] {
             let before = before.replace("  file:consumer:\n", &format!("  {sibling}:\n"));
-            let (mut fx, prev) = vendored(&before).await;
-            let tail = "  # end note: keep\n    extra: true\n";
-            std::fs::write(
-                fx.root().join(PNPM_LOCK),
-                format!("{}{tail}", fx.read(PNPM_LOCK).await),
-            )
-            .unwrap();
-            fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
-            let (_, entry, _) = expect_done(fx.vendor(false).await);
-            let mut merged = entry.unwrap();
-            super::super::state::carry_forward_wiring(&prev, &mut merged);
-            let result = revert_pnpm_legacy(&merged, fx.root(), false).await;
-            assert!(result.success && result.warnings.is_empty(), "{result:?}");
-            assert_eq!(fx.read(PNPM_LOCK).await, format!("{before}{tail}"));
+            // A field name can already occur in the recorded package.
+            for tail in [
+                "  # end note: keep\n    extra: true\n",
+                "  # end note\n    dev: false\n",
+            ] {
+                let (mut fx, prev) = vendored(&before).await;
+                std::fs::write(
+                    fx.root().join(PNPM_LOCK),
+                    format!("{}{tail}", fx.read(PNPM_LOCK).await),
+                )
+                .unwrap();
+                fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+                let (_, entry, _) = expect_done(fx.vendor(false).await);
+                let mut merged = entry.unwrap();
+                super::super::state::carry_forward_wiring(&prev, &mut merged);
+                let result = revert_pnpm_legacy(&merged, fx.root(), false).await;
+                assert!(result.success && result.warnings.is_empty(), "{result:?}");
+                assert_eq!(fx.read(PNPM_LOCK).await, format!("{before}{tail}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_comment_in_a_dependency_map_does_not_hide_the_reference() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let marker = "    dependencies:\n      left-pad: 1.3.0";
+            let before = before.replace(
+                marker,
+                "    dependencies:\n    # pinned: see notes\n      left-pad: 1.3.0",
+            );
+            assert!(before.contains("# pinned"));
+            let (fx, entry) = vendored(&before).await;
+            assert!(fx
+                .read(PNPM_LOCK)
+                .await
+                .contains("# pinned: see notes\n      left-pad: file:"));
+            let outcome = revert_pnpm_legacy(&entry, fx.root(), false).await;
+            assert!(
+                outcome.success && outcome.warnings.is_empty(),
+                "{outcome:?}"
+            );
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
         }
     }
 

@@ -4806,6 +4806,9 @@ fn dep_map_refs(block: &[String]) -> Vec<(usize, &str, &str, &str)> {
     let mut refs = Vec::new();
     let mut in_dep_map = false;
     for (i, line) in block.iter().enumerate().skip(1) {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         if let Some((field, _repr, rest)) = parse_key_line(line, 4) {
             in_dep_map = workspace::strip_comment(rest).trim().is_empty()
                 && matches!(field, "dependencies" | "optionalDependencies");
@@ -4875,31 +4878,52 @@ pub(super) fn keep_comments_in_entry(lines: &mut [String]) {
 /// A comment above a field the original includes was added later:
 /// cutting there would duplicate the field on revert.
 fn owned_fragment<'a>(original: &[String], saved: &'a [String]) -> &'a [String] {
-    let Some(at) = saved.iter().position(|line| low_comment(line)) else {
+    if !saved.iter().any(|line| low_comment(line)) {
+        return saved;
+    }
+
+    // A ref can change value, and the same name can occur in different
+    // maps. Match the whole path and spend each original key only once.
+    fn fields(lines: &[String]) -> impl Iterator<Item = (usize, Vec<(usize, &str)>)> {
+        let mut path: Vec<(usize, &str)> = Vec::new();
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(move |(at, line)| {
+                let depth = indent_of(line);
+                let text = line.trim_start();
+                if depth < 4 || text.is_empty() || text.starts_with('#') {
+                    return None;
+                }
+                let name = parse_key_line(line, depth).map_or(text, |(key, _, _)| key);
+                while path.last().is_some_and(|(d, _)| *d >= depth) {
+                    path.pop();
+                }
+                path.push((depth, name));
+                Some((at, path.clone()))
+            })
+    }
+    let mut expected: HashSet<_> = fields(original).map(|(_, path)| path).collect();
+    // Replacing the resolution writes version, and in legacy locks, name.
+    if expected.contains(&[(4, "resolution")][..]) {
+        expected.insert(vec![(4, "version")]);
+        if saved
+            .first()
+            .and_then(|line| parse_key_line(line, 2))
+            .is_some_and(|(key, _, _)| key.starts_with("file:"))
+        {
+            expected.insert(vec![(4, "name")]);
+        }
+    }
+    let last = fields(saved)
+        .filter_map(|(at, path)| expected.remove(&path).then_some(at))
+        .last()
+        .unwrap_or(0);
+    let Some(offset) = saved[last + 1..].iter().position(|line| low_comment(line)) else {
         return saved;
     };
-    if original.iter().any(|line| low_comment(line)) {
-        return saved;
-    }
-    // Nested keys (for example under dependencies) can have their
-    // values rewritten by another patch. Match by indent and name.
-    fn field(line: &str) -> Option<(usize, &str)> {
-        let depth = indent_of(line);
-        if depth < 4 || line.trim_start().starts_with('#') || line.trim().is_empty() {
-            return None;
-        }
-        let name = parse_key_line(line, depth).map_or(line.trim_start(), |(key, _, _)| key);
-        Some((depth, name))
-    }
-    let original_fields: std::collections::HashSet<_> =
-        original.iter().filter_map(|line| field(line)).collect();
-    if saved[at..]
-        .iter()
-        .filter_map(|line| field(line))
-        .any(|key| matches!(key, (4, "resolution" | "version")) || original_fields.contains(&key))
-    {
-        return saved;
-    }
+    let at = last + 1 + offset;
     let prefix = &saved[..at];
     // The blank inserted by an older rekey belongs to the comment.
     if prefix.last().is_some_and(String::is_empty) {
@@ -4910,8 +4934,8 @@ fn owned_fragment<'a>(original: &[String], saved: &'a [String]) -> &'a [String] 
 }
 
 /// A comment less indented than a field stopped the old block reader.
-/// Match the entire saved fragment, allowing only refs moved by another
-/// package, so a reflowed current entry still reverts as a whole.
+/// Prefer its recorded boundary. If pnpm reflowed the entry, look for
+/// the last field we wrote before taking a comment as the boundary.
 fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
     let tail = live.get(saved.len()..).unwrap_or_default();
     let after_blank = usize::from(tail.first().is_some_and(String::is_empty));
@@ -4919,8 +4943,10 @@ fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
         && same_modulo_dep_refs(&live[..saved.len()], saved)
     {
         &live[..saved.len()]
-    } else {
+    } else if live == saved {
         live
+    } else {
+        owned_fragment(saved, live)
     }
 }
 
@@ -7286,6 +7312,66 @@ snapshots:
         assert!(outcome.success, "{outcome:?}");
         assert!(outcome.warnings.is_empty(), "{outcome:?}");
         assert_eq!(fx.read(PNPM_LOCK).await, with_tails(&before));
+    }
+
+    #[tokio::test]
+    async fn a_reflowed_resolution_does_not_consume_an_unrecorded_tail() {
+        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let with_tail = |lock: &str| {
+            lock.replace(
+                "\n\nsnapshots:",
+                "\n  # keep\n    engines: {node: '>=4'}\n\nsnapshots:",
+            )
+        };
+        let current = with_tail(&fx.read(PNPM_LOCK).await);
+        let start = current.find("  left-pad@file:").unwrap();
+        let line = current[start..].lines().nth(1).unwrap();
+        let map = line
+            .strip_prefix("    resolution: {")
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap();
+        let reflow = format!("    resolution:\n      {}", map.replace(", ", "\n      "));
+        std::fs::write(
+            fx.root().join(PNPM_LOCK),
+            current.replacen(line, &reflow, 1),
+        )
+        .unwrap();
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tail(P1_BEFORE_LOCK));
+    }
+
+    #[tokio::test]
+    async fn the_same_nested_name_in_another_map_is_outside_the_original() {
+        let before = P1_BEFORE_LOCK.replace(
+            "\n\nsnapshots:",
+            "\n    peerDependencies:\n      react: '*'\n\nsnapshots:",
+        );
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let with_tail = |s: &str| {
+            s.replace("\n\nsnapshots:", "\n  # note\n    peerDependenciesMeta:\n      react:\n        optional: true\n\nsnapshots:")
+        };
+        std::fs::write(
+            fx.root().join(PNPM_LOCK),
+            with_tail(&fx.read(PNPM_LOCK).await),
+        )
+        .unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tail(&before));
     }
 
     #[tokio::test]
