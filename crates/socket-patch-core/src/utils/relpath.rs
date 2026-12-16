@@ -215,26 +215,48 @@ fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
 /// (`./packages/a`, `./packages`, `.`), then spells each level above the
 /// working directory with `..` (`./..`, `./../..`). So one directory
 /// gets one spelling whichever descendant the walk starts from. An
-/// absolute `dir` walks its own lexical ancestors.
+/// absolute `dir` walks its own lexical ancestors while it ends in a
+/// name, and climbs the same way from a `..` (`/a/b/..`, then
+/// `/a/b/../..`): the lexical parent of a path that ends in `..` is the
+/// directory it climbed out of, which is below it.
+///
+/// The spelling is the one to read through: the OS resolves it, so a
+/// `..` after a symlinked level climbs from the link's target, where the
+/// folded absolute path names the link's own parent.
 pub(crate) fn ancestors_keeping_spelling(dir: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-    let relative = !dir.is_absolute();
-    let abs = if relative {
-        absolute_lexically(dir)
-    } else {
-        dir.to_path_buf()
-    };
-    let abs_levels =
-        std::iter::successors(Some(abs), |p: &PathBuf| p.parent().map(Path::to_path_buf));
-    let spelled = std::iter::successors(Some(dir.to_path_buf()), move |p: &PathBuf| {
-        if !relative {
-            return p.parent().map(Path::to_path_buf);
-        }
+    let abs_levels = std::iter::successors(Some(absolute_lexically(dir)), |p: &PathBuf| {
+        p.parent().map(Path::to_path_buf)
+    });
+    let spelled = std::iter::successors(Some(dir.to_path_buf()), |p: &PathBuf| {
         match p.components().next_back() {
             Some(Component::Normal(_)) => p.parent().map(Path::to_path_buf),
+            // A filesystem root has no parent.
+            Some(Component::RootDir) => None,
             _ => Some(p.join("..")),
         }
     });
     abs_levels.zip(spelled)
+}
+
+/// The directories at and above `dir`, nearest first, for an upward walk
+/// that reads what it finds: `dir` made absolute with its spelling kept
+/// ([`std::path::absolute`]; the empty path is the working directory),
+/// then each real parent spelled from it
+/// ([`ancestors_keeping_spelling`]). The default `--cwd .` has no lexical
+/// parent, that of a bare name is the empty path, and that of `..` is the
+/// working directory, which is below it (#2859).
+///
+/// Nothing is folded, so a path joined onto a level stays under `dir` as
+/// given, where a caller that strips that prefix (path scoping, a walk
+/// that skips a named folder) still finds it.
+pub(crate) fn real_ancestors(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let start = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    ancestors_keeping_spelling(&start).map(|(_, spelled)| spelled)
 }
 
 #[cfg(test)]
@@ -275,6 +297,26 @@ mod tests {
         let abs: Vec<_> = ancestors_keeping_spelling(&cwd).collect();
         assert_eq!(abs.len(), cwd.ancestors().count());
         assert!(abs.iter().all(|(a, s)| a == s));
+    }
+
+    /// #2859: an absolute start that holds `..` climbs from the directory
+    /// it names. The lexical parent of `/a/b/..` is `/a/b`, which is below
+    /// it, so a walk over lexical ancestors read a nested folder's files
+    /// as a parent's.
+    #[test]
+    fn ancestors_keeping_spelling_climbs_from_a_parent_segment() {
+        let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+        let a = root.join("a");
+        let dir = a.join("b").join("..").join("c");
+        let levels: Vec<_> = ancestors_keeping_spelling(&dir).collect();
+        assert_eq!(
+            levels,
+            vec![
+                (a.join("c"), dir.clone()),
+                (a.clone(), a.join("b").join("..")),
+                (root, a.join("b").join("..").join("..")),
+            ]
+        );
     }
 
     use super::*;
