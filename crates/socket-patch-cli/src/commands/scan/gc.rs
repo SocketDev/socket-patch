@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::args::GlobalArgs;
-use crate::commands::lock_cli::{acquire_with_status, lock_failure};
+use crate::commands::lock_cli::{acquire_with_status, lock_skip_reason};
 use crate::commands::vendor::{run_vendor_gc, VendorGcSummary};
 use crate::commands::vendored_backend::KeepCause;
 use crate::json_envelope::{Envelope, GcReport, PatchAction, PatchEvent};
@@ -449,7 +449,7 @@ fn lock(common: &GlobalArgs, socket_dir: &Path) -> Result<LockGuard, Box<GcSumma
     let timeout = Duration::from_secs(common.lock_timeout.unwrap_or(0));
     acquire_with_status(socket_dir, timeout, common.dry_run).map_err(|e| {
         Box::new(GcSummary {
-            skipped: Some(lock_failure(&e, timeout)),
+            skipped: Some(lock_skip_reason(&e, timeout)),
             ..Default::default()
         })
     })
