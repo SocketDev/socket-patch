@@ -203,6 +203,7 @@ fn served(field: &Option<String>) -> Option<&str> {
 fn check_integrity(integrity: &Integrity, ecosystem: &str) -> Result<(), Flaw> {
     let Integrity {
         sha512,
+        pnpm_tar_sha512,
         sha256,
         sha1,
         md5,
@@ -212,6 +213,9 @@ fn check_integrity(integrity: &Integrity, ecosystem: &str) -> Result<(), Flaw> {
     } = integrity;
     if served(sha512).is_some_and(|s| !is_sha512_sri(s)) {
         return Err(bad("sha512", "one `sha512-<base64>` token"));
+    }
+    if served(pnpm_tar_sha512).is_some_and(|s| !is_sha512_sri(s)) {
+        return Err(bad("pnpm tar digest", "one SHA-512 SRI token"));
     }
     match (served(sha256), ecosystem) {
         (Some(s), "maven") if !is_digest_token(s) => return Err(bad("sha256", "a sha256 digest")),

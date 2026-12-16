@@ -9,8 +9,8 @@
 //! a small blocking pool, as the download lands — so when the loop reaches
 //! the package its tree is already on disk and the backend only renames it
 //! into place ([`PrestagedTree::claim_into`]). The single-file backends
-//! (maven, nuget) and pypi's wheel get the one pure step they run on the
-//! archive bytes instead: the afterHash check of the patched members.
+//! (Maven and NuGet) check the patched members' afterHashes here.
+//! PyPI checks them as part of its own distribution read.
 //!
 //! Nothing observable may change, so every decision stays the backend's:
 //!
@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::common::ZipKind;
 use crate::manifest::schema::PatchFileInfo;
 
 /// Archives extracted at once, off the runtime's workers: enough to keep a
@@ -79,9 +80,9 @@ enum Recipe {
         socket_dir: PathBuf,
         extract: Extractor,
     },
-    /// Check the archive's zip members against `files`' afterHashes (the
-    /// backend's `zip_bytes_match_after_hashes`).
+    /// Check the archive with the backend's member lookup rules.
     VerifyZip {
+        kind: ZipKind,
         files: HashMap<String, PatchFileInfo>,
     },
 }
@@ -99,7 +100,16 @@ impl PartialEq for PrestageRecipe {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Recipe::Extract { dir: a, .. }, Recipe::Extract { dir: b, .. }) => a == b,
-            (Recipe::VerifyZip { files: a }, Recipe::VerifyZip { files: b }) => a == b,
+            (
+                Recipe::VerifyZip {
+                    kind: left,
+                    files: a,
+                },
+                Recipe::VerifyZip {
+                    kind: right,
+                    files: b,
+                },
+            ) => left == right && a == b,
             _ => false,
         }
     }
@@ -128,8 +138,9 @@ impl PrestageRecipe {
     }
 
     /// Check the archive's zip members against `files`' afterHashes.
-    pub(crate) fn verify_zip(files: &HashMap<String, PatchFileInfo>) -> Self {
+    pub(crate) fn verify_zip(kind: ZipKind, files: &HashMap<String, PatchFileInfo>) -> Self {
         Self(Recipe::VerifyZip {
+            kind,
             files: files.clone(),
         })
     }
@@ -140,19 +151,21 @@ impl PrestageRecipe {
 pub(crate) struct Prestaged {
     /// The extracted tree, for the backend to claim.
     pub tree: Option<Arc<PrestagedTree>>,
-    /// `zip_bytes_match_after_hashes(bytes, files)`, with the `files` it
-    /// was computed against.
-    pub zip_after_hashes: Option<(HashMap<String, PatchFileInfo>, bool)>,
+    /// A verdict belongs to a specific archive kind and patch record.
+    pub zip_after_hashes: Option<(ZipKind, HashMap<String, PatchFileInfo>, bool)>,
 }
 
 impl Prestaged {
-    /// The afterHash verdict for `files`, when it was computed for exactly
-    /// those files.
-    pub(crate) fn zip_verdict(&self, files: &HashMap<String, PatchFileInfo>) -> Option<bool> {
+    /// Reuse a check only under the same archive and member rules.
+    pub(crate) fn zip_verdict(
+        &self,
+        kind: ZipKind,
+        files: &HashMap<String, PatchFileInfo>,
+    ) -> Option<bool> {
         self.zip_after_hashes
             .as_ref()
-            .filter(|(computed_for, _)| computed_for == files)
-            .map(|(_, verdict)| *verdict)
+            .filter(|(format, computed_for, _)| *format == kind && computed_for == files)
+            .map(|(_, _, verdict)| *verdict)
     }
 }
 
@@ -287,13 +300,13 @@ pub(crate) async fn run(recipe: &PrestageRecipe, bytes: Vec<u8>) -> (Vec<u8>, Pr
                     }
                 }
             }
-            Recipe::VerifyZip { files } => {
+            Recipe::VerifyZip { kind, files } => {
                 let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::common::zip_bytes_match_after_hashes(&job, &files)
+                    kind.matches_after_hashes(&job, &files)
                 }));
                 Prestaged {
                     tree: None,
-                    zip_after_hashes: verdict.ok().map(|verdict| (files, verdict)),
+                    zip_after_hashes: verdict.ok().map(|verdict| (kind, files, verdict)),
                 }
             }
         };
@@ -346,7 +359,7 @@ pub async fn settle() {
 
 /// The backends whose copy dirs get pre-staged siblings, and how deep
 /// below the uuid dir a copy dir can sit: cargo and gem copies are direct
-/// children (`<name>-<version>`); composer (`<vendor>/<name>@<version>`)
+/// children (`<name>-<version>`, with a separate sweep inside Cargo's optional `.pnpm`); composer (`<vendor>/<name>@<version>`)
 /// and golang (`<module path>@<version>`) copies end in an `@` leaf under
 /// any number of plain path levels.
 const PRESTAGED_ECOSYSTEMS: [(&str, bool); 4] = [
@@ -386,6 +399,12 @@ pub async fn sweep_stale(project_root: &Path) -> usize {
             }
             for uuid_dir in plain_subdirs(&vendor_dir.join(eco)) {
                 let depth = if nested { SWEEP_MAX_DEPTH } else { 1 };
+                if eco == "cargo" {
+                    let pnpm = uuid_dir.join(".pnpm");
+                    if std::fs::symlink_metadata(&pnpm).is_ok_and(|m| m.is_dir()) {
+                        removed += sweep_level(&pnpm, 1, &socket_dir);
+                    }
+                }
                 removed += sweep_level(&uuid_dir, depth, &socket_dir);
             }
         }
@@ -464,6 +483,7 @@ mod sweep_tests {
         let u = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let stale = [
             format!("cargo/{u}/foo-1.0.0.socket-prestage"),
+            format!("cargo/{u}/.pnpm/also-1.0.0.socket-prestage"),
             format!("gem/{u}/bar-2.0.0.socket-prestage"),
             format!("composer/{u}/psr/log@3.0.2.socket-prestage"),
             format!("golang/{u}/github.com/a/b@v1.0.0.socket-prestage"),
@@ -474,6 +494,7 @@ mod sweep_tests {
         }
         let kept = [
             format!("cargo/{u}/live-1.0.0/src/x.socket-prestage"),
+            format!("cargo/{u}/.pnpm/live-1.0.0/src/x.socket-prestage"),
             format!("cargo/{u}/live-1.0.0.socket-stage"),
             format!("composer/{u}/psr/cache@1.0.0/deep.socket-prestage"),
             format!("golang/{u}/github.com/a/c@v1.0.0"),
@@ -622,14 +643,23 @@ mod tests {
                 mode: None,
             },
         )]);
-        let (_, prestaged) = run(&PrestageRecipe::verify_zip(&files), b"not a zip".to_vec()).await;
+        let (_, prestaged) = run(
+            &PrestageRecipe::verify_zip(ZipKind::Nupkg, &files),
+            b"not a zip".to_vec(),
+        )
+        .await;
         assert_eq!(
-            prestaged.zip_verdict(&files),
+            prestaged.zip_verdict(ZipKind::Nupkg, &files),
             Some(super::super::common::zip_bytes_match_after_hashes(
                 b"not a zip",
                 &files
             ))
         );
-        assert_eq!(prestaged.zip_verdict(&HashMap::new()), None);
+        assert_eq!(prestaged.zip_verdict(ZipKind::Nupkg, &HashMap::new()), None);
+        assert_eq!(prestaged.zip_verdict(ZipKind::Jar, &files), None);
+        assert_ne!(
+            PrestageRecipe::verify_zip(ZipKind::Jar, &files),
+            PrestageRecipe::verify_zip(ZipKind::Nupkg, &files)
+        );
     }
 }

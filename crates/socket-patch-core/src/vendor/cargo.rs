@@ -1,7 +1,8 @@
 //! The cargo vendor backend: committable `[patch.crates-io]` vendoring.
 //!
 //! Materialises a patched copy of the crate under
-//! `.socket/vendor/cargo/<patch-uuid>/<name>-<version>/`, points cargo at it
+//! `.socket/vendor/cargo/<patch-uuid>/<name>-<version>/` (with a `.pnpm`
+//! subdirectory below the UUID in pnpm Cargo workspaces), points cargo at it
 //! with a `[patch.crates-io]` path entry in the workspace-root `Cargo.toml`
 //! ([`super::cargo_manifest`]), and surgically detaches the crate's
 //! `Cargo.lock` entry from the registry ([`super::cargo_lock`]) — without the
@@ -243,6 +244,56 @@ async fn hosted_redirect_residue(project_root: &Path, name: &str, version: &str)
         }
     }
     None
+}
+
+/// Every pnpm release with Cargo support skips .pnpm in its manifest
+/// walk. Without that boundary it can install the crate as another project
+/// and overwrite part of the verified tree during a frozen install.
+async fn copy_location(root: &Path, base: &str, leaf: &str) -> Result<String, VendorOutcome> {
+    let project = root.to_path_buf();
+    let parent = project.join(base).join(".pnpm");
+    let nested = format!("{base}/.pnpm/{leaf}");
+    let ordinary = format!("{base}/{leaf}");
+    crate::utils::fs::run_blocking(move || {
+        let enabled = crate::utils::pnpm_workspace::cargo_may_be_enabled_at(&project);
+        // Keep the established path when pnpm is disabled after vendoring.
+        if !enabled && !parent.exists() {
+            return Ok(ordinary);
+        }
+        crate::utils::containment::ensure_unlinked(
+            &project,
+            &project.join(&nested),
+            "vendor a pnpm crate",
+        )
+        .map_err(|e| ("vendor_path_unsafe", e.to_string()))?;
+        if project.join(&nested).is_dir() {
+            return Ok(nested);
+        }
+        if !enabled {
+            return Ok(ordinary);
+        }
+        if project.join(&ordinary).exists() {
+            // Do not orphan an already wired copy or let a failed installation
+            // remove the directory on which the existing Cargo patch depends.
+            let detail = format!(
+                "pnpm would install {ordinary} as another Cargo project. Roll back that \
+                 vendored patch before vendoring it under .pnpm"
+            );
+            return Err(("vendor_pnpm_cargo_workspace", detail));
+        }
+        Ok(nested)
+    })
+    .await
+    .map_err(|(code, detail)| refused(code, detail))
+}
+
+/// A checkout may ignore pnpm's own .pnpm directories. Keep the
+/// committed crate visible and byte-stable under the patch UUID.
+pub(super) async fn pnpm_metadata(uuid_dir: &Path, copy_dir: &Path) -> std::io::Result<bool> {
+    if copy_dir.parent() == Some(uuid_dir.join(".pnpm").as_path()) {
+        return super::npm_dir::write_uuid_metadata(uuid_dir, "!*\n").await;
+    }
+    Ok(false)
 }
 
 /// Download the prebuilt `.crate`, integrity-verify it, and extract it into
@@ -538,9 +589,16 @@ async fn cargo_prelude(
         return Err(refused("user_authored_patch_entry", detail));
     }
 
-    let copy_rel = format!("{base_rel}/{name}-{version}");
+    let copy_rel = copy_location(project_root, &base_rel, &format!("{name}-{version}")).await?;
     let uuid_dir = project_root.join(&base_rel);
     let copy_dir = project_root.join(&copy_rel);
+    if copy_dir.parent() == Some(uuid_dir.join(".pnpm").as_path()) {
+        if let Some((code, detail)) =
+            super::npm_dir::ignored_root_refusal(project_root, &base_rel).await
+        {
+            return Err(refused(code, detail));
+        }
+    }
 
     // The Socket-owned wiring already in place for THIS crate@version: the
     // manifest entry (v5) and any legacy project-config entries (pre-v5),
@@ -961,6 +1019,18 @@ pub async fn vendor_cargo_crate<'a>(
             }
             result
         };
+        match pnpm_metadata(&uuid_dir, &copy_dir).await {
+            Err(e) => return refused("vendor_pnpm_cargo_workspace", e.to_string()),
+            Ok(true) if !rebuilt => {
+                if let Some(rel) = vendor_uuid_dir_rel("cargo", &record.uuid) {
+                    warnings.push(VendorWarning::new(
+                        super::GIT_METADATA_WRITTEN,
+                        super::git_metadata_written_detail(&rel, &format!("{name}@{version}")),
+                    ));
+                }
+            }
+            Ok(_) => {}
+        }
         let mut result = result;
         let tagged = match tag_vendored_copy(
             project_root,
@@ -1070,6 +1140,13 @@ pub async fn vendor_cargo_crate<'a>(
         Err(outcome) => return *outcome,
     };
 
+    if let Err(e) = pnpm_metadata(&uuid_dir, &copy_dir).await {
+        if !prior_points_here {
+            let _ = remove_tree(&uuid_dir).await;
+            prune_empty_vendor_levels(&uuid_dir).await;
+        }
+        return refused("vendor_pnpm_cargo_workspace", e.to_string());
+    }
     let file_inventory =
         inventory_or_warn(&copy_dir, &format!("{name}@{version}"), &mut warnings).await;
 
@@ -1665,12 +1742,16 @@ async fn socket_copy_present(project_root: &Path, name: &str, version: &str) -> 
             .file_name()
             .to_str()
             .is_some_and(|u| vendor_uuid_dir_rel("cargo", u).is_some());
-        if canonical
-            && tokio::fs::metadata(uuid.path().join(&leaf))
-                .await
-                .is_ok_and(|m| m.is_dir())
-        {
-            return true;
+        if canonical && uuid.file_type().await.is_ok_and(|t| t.is_dir()) {
+            let pnpm = uuid.path().join(".pnpm");
+            if uuid.path().join(&leaf).is_dir()
+                || (tokio::fs::symlink_metadata(&pnpm)
+                    .await
+                    .is_ok_and(|t| t.is_dir())
+                    && pnpm.join(&leaf).is_dir())
+            {
+                return true;
+            }
         }
     }
     false
@@ -1959,7 +2040,18 @@ pub async fn migrate_legacy_wiring(
     let Some(base_rel) = vendor_uuid_dir_rel("cargo", &entry.uuid) else {
         return Ok(None);
     };
-    let copy_rel = format!("{base_rel}/{name}-{version}");
+    let nested = format!("{base_rel}/.pnpm/{name}-{version}");
+    let copy_rel = if entry.artifact.path == nested {
+        crate::utils::containment::ensure_unlinked(
+            project_root,
+            &project_root.join(&nested),
+            "repair a pnpm crate",
+        )
+        .map_err(|e| e.to_string())?;
+        nested
+    } else {
+        format!("{base_rel}/{name}-{version}")
+    };
     let copy_dir = project_root.join(&copy_rel);
     let copy_present = tokio::fs::metadata(&copy_dir)
         .await
@@ -2307,6 +2399,21 @@ async fn revert_with_source(
         };
     }
 
+    // Rollback can have restored an agent copy before removing this
+    // vendored override. Only now does Cargo.lock name the store's exact
+    // registry checksum again. Keep edited copies and missing slots local.
+    if !dry_run
+        && entry
+            .artifact
+            .path
+            .starts_with(&format!("{base_rel}/.pnpm/"))
+    {
+        let link = project_root
+            .join(crate::formats::pnpm::cargo::DIRECTORY)
+            .join(format!("{name}-{version}"));
+        crate::patch::pnpm_cargo::relink_if_pristine(&entry.base_purl, &link).await;
+    }
+
     // `--preserve-state` (`keep_artifact`): the artifact dir stays behind
     // (and the caller keeps the ledger entry), so only the deletion is
     // skipped.
@@ -2330,6 +2437,51 @@ async fn revert_with_source(
 mod tests {
     use super::*;
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
+
+    #[tokio::test]
+    async fn pnpm_cargo_copy_uses_the_nearest_workspace_and_stays_inside_the_uuid_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let project = repo.join("rust");
+        let base = ".socket/vendor/cargo/11111111-2222-4333-8444-555555555555";
+        let dir = project.join(base);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ordinary = format!("{base}/foo-1.0.0");
+        let nested = format!("{base}/.pnpm/foo-1.0.0");
+        let locate = || copy_location(&project, base, "foo-1.0.0");
+        assert_eq!(locate().await.unwrap(), ordinary);
+        std::fs::write(repo.join("pnpm-workspace.yaml"), "cargo: {enabled: true}\n").unwrap();
+        assert_eq!(locate().await.unwrap(), nested);
+        assert!(cargo_manifest::is_socket_copy_of(&nested, "foo", "1.0.0"));
+        assert!(!cargo_manifest::is_socket_copy_of(
+            &nested.replace(".pnpm", "other"),
+            "foo",
+            "1.0.0"
+        ));
+        assert!(!dir.join(".pnpm").exists());
+        std::fs::create_dir(dir.join("foo-1.0.0")).unwrap();
+        assert!(locate().await.is_err());
+        std::fs::remove_dir(dir.join("foo-1.0.0")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join("elsewhere"), dir.join(".pnpm")).unwrap();
+            assert!(locate().await.is_err());
+            assert!(!repo.join("elsewhere").exists());
+            std::fs::remove_file(dir.join(".pnpm")).unwrap();
+        }
+        std::fs::write(
+            project.join("pnpm-workspace.yaml"),
+            "cargo: {enabled: false}\n",
+        )
+        .unwrap();
+        assert_eq!(locate().await.unwrap(), ordinary);
+        std::fs::create_dir_all(project.join(&nested)).unwrap();
+        assert_eq!(locate().await.unwrap(), nested);
+        assert!(socket_copy_present(&project, "foo", "1.0.0").await);
+        assert!(pnpm_metadata(&dir, &project.join(&nested)).await.unwrap());
+        assert!(!pnpm_metadata(&dir, &project.join(&nested)).await.unwrap());
+    }
 
     /// A user `[patch]` path outside the repository root is never read:
     /// its version is unknown, so the caller refuses.

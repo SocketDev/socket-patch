@@ -7,6 +7,8 @@ use crate::formats::cargo::manifest::package_name_version;
 use crate::formats::cargo::source_replacement::{
     self, config_layer_paths, ConfigLayer, CratesIoSource,
 };
+use crate::formats::cargo::CargoLock;
+use crate::formats::pnpm::cargo as pnpm;
 use crate::patch::path_safety;
 use crate::utils::fs::{is_dir, is_dir_sync, run_blocking};
 use crate::utils::purl::{cargo_names_match, fold_cargo_name};
@@ -72,7 +74,9 @@ impl CargoCrawler {
             )
         };
         if let Some(pkg) = found {
-            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink() {
+            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink()
+                && !crate::patch::pnpm_cargo::verified_recorded_link(purl, &pkg.path).await?
+            {
                 return Err(reject_link(&pkg.path));
             }
             return Ok(Some(pkg.path));
@@ -128,11 +132,12 @@ impl CargoCrawler {
     /// The directory a local Cargo project in `cwd` builds its crates.io
     /// dependencies from, when a cargo config replaces crates.io with a
     /// directory source (`cargo vendor`): the crawl then searches only that
-    /// directory, never the shared registry cache. The directory need not
+    /// directory, never the shared registry cache. This includes pnpm's
+    /// generated Cargo directory source. The directory need not
     /// exist.
     pub async fn directory_source(&self, cwd: &Path) -> Option<PathBuf> {
         // A local project's question (a global crawl has no project).
-        match crates_io_source(crate::utils::repo_root::ReadScope::Workspace, cwd).await {
+        match crates_io_source(crate::utils::repo_root::ReadScope::Workspace, cwd).await? {
             CratesIoSource::Directory(dir) => Some(dir),
             CratesIoSource::Registry
             | CratesIoSource::LocalRegistry(_)
@@ -140,8 +145,21 @@ impl CargoCrawler {
         }
     }
 
+    /// Whether a cargo config replaces crates.io for the project in `cwd`
+    /// with another registry (a mirror, a local registry), or may (the
+    /// source cannot be resolved): its crates.io crates then unpack under
+    /// that source's directory of the registry cache, not under a
+    /// crates.io index's.
+    pub async fn crates_io_is_mirrored(&self, cwd: &Path) -> bool {
+        // A source that cannot be resolved may be one: say so.
+        !matches!(
+            crates_io_source(crate::utils::repo_root::ReadScope::Workspace, cwd).await,
+            Some(CratesIoSource::Registry | CratesIoSource::Directory(_))
+        )
+    }
+
     /// The crates a local Cargo project's build takes from the shared
-    /// registry cache: one per registry-sourced `Cargo.lock` entry
+    /// registry cache or pnpm's links: one per registry-sourced `Cargo.lock` entry
     /// ([`registry_lock_scope`]), the crates [`Self::crawl_all`] looks up there.
     /// `None` when the cache is not scoped to a lock (a global run, a
     /// `cargo vendor` directory source, no readable `Cargo.lock`).
@@ -155,9 +173,9 @@ impl CargoCrawler {
         &self,
         options: &CrawlerOptions,
     ) -> Option<LockedRegistryCrates> {
-        let project_registry = source_roots(options).await.1;
+        let (src_paths, project_registry) = source_roots(options).await;
         Some(LockedRegistryCrates(
-            registry_lock_scope(options, project_registry)
+            registry_lock_scope(options, project_registry, &src_paths)
                 .await
                 .0?
                 .into_iter()
@@ -194,7 +212,7 @@ impl CargoCrawler {
         options: &CrawlerOptions,
     ) -> (Vec<CrawledPackage>, Option<LocklessCargo>) {
         let (src_paths, project_registry) = source_roots(options).await;
-        let (scope, lockless) = registry_lock_scope(options, project_registry).await;
+        let (scope, lockless) = registry_lock_scope(options, project_registry, &src_paths).await;
         let lockless = match lockless {
             Some(why) => lockless_project(&options.cwd, why).await,
             None => None,
@@ -422,6 +440,7 @@ impl CargoCrawler {
             cwd,
             Self::cargo_home().as_deref(),
         )
+        .unwrap_or_else(|| CratesIoSource::Directory(cwd.join(pnpm::DIRECTORY)))
     }
 }
 
@@ -490,10 +509,16 @@ async fn source_roots(options: &CrawlerOptions) -> (Vec<PathBuf>, bool) {
     // registry cache, even when an unwired `vendor/` sits beside the
     // manifest (#338). A replacement directory that is missing yields
     // nothing: cargo can't build from the cache either.
-    match crates_io_source(options.read_scope(), &options.cwd).await {
+    let Some(source) = crates_io_source(options.read_scope(), &options.cwd).await else {
+        return (Vec::new(), false);
+    };
+    match source {
         CratesIoSource::Directory(dir) => {
             if is_dir(&dir).await {
-                (vec![dir], false)
+                // pnpm can leave links from an earlier install. Only
+                // Cargo.lock knows which ones still belong to this build.
+                let locked = pnpm::is_directory(&dir);
+                (vec![dir], locked)
             } else {
                 (Vec::new(), false)
             }
@@ -520,18 +545,39 @@ fn resolve_for(
     scope: crate::utils::repo_root::ReadScope,
     cwd: &Path,
     cargo_home: Option<&Path>,
-) -> CratesIoSource {
+) -> Option<CratesIoSource> {
     let given = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let folded = fold_parent_dirs(&given);
     let files = config_layer_paths(scope, &folded, cargo_home, |p| p.is_file());
-    let texts: Vec<(PathBuf, String)> = files
-        .into_iter()
-        .filter_map(|(file, base)| {
-            crate::utils::fs::read_regular_to_string_sync(&file)
-                .ok()
-                .map(|t| (base, t))
-        })
-        .collect();
+    let mut texts = Vec::new();
+    for (file, base) in files {
+        let Ok(text) = crate::utils::fs::read_regular_to_string_sync(&file) else {
+            continue;
+        };
+        let includes = pnpm::includes_sources(&text);
+        texts.push((base.clone(), text));
+        if includes {
+            // An optional pnpm include may be absent before installation.
+            // Do not follow an arbitrary directory from a modified include
+            // or fall through to an unrelated global registry in its absence.
+            let path = base.join(pnpm::CONFIG);
+            crate::utils::containment::ensure_unlinked(&base, &path, "read pnpm crate sources")
+                .ok()?;
+            let included = crate::utils::fs::read_regular_to_string_sync(&path).ok()?;
+            let parent = base.join(".pnpm");
+            let layer = ConfigLayer {
+                base: &parent,
+                text: &included,
+            };
+            if source_replacement::crates_io_source(&[layer])
+                != CratesIoSource::Directory(base.join(pnpm::DIRECTORY))
+            {
+                return None;
+            }
+            // The including config takes precedence.
+            texts.push((parent, included));
+        }
+    }
     let layers: Vec<ConfigLayer<'_>> = texts
         .iter()
         .map(|(base, text)| ConfigLayer { base, text })
@@ -541,9 +587,17 @@ fn resolve_for(
         Err(_) => dir,
     };
     match source_replacement::crates_io_source(&layers) {
-        CratesIoSource::Directory(dir) => CratesIoSource::Directory(under_given(dir)),
-        CratesIoSource::LocalRegistry(dir) => CratesIoSource::LocalRegistry(under_given(dir)),
-        other => other,
+        CratesIoSource::Directory(dir) => {
+            if pnpm::is_directory(&dir) {
+                let root = dir.ancestors().nth(3)?;
+                crate::utils::containment::ensure_unlinked(root, &dir, "read pnpm crates").ok()?;
+            }
+            Some(CratesIoSource::Directory(under_given(dir)))
+        }
+        // A clean pnpm workspace can have no Cargo config at all yet.
+        _ if crate::utils::pnpm_workspace::cargo_may_be_enabled_at(&folded) => None,
+        CratesIoSource::LocalRegistry(dir) => Some(CratesIoSource::LocalRegistry(under_given(dir))),
+        other => Some(other),
     }
 }
 
@@ -564,7 +618,10 @@ fn fold_parent_dirs(path: &Path) -> PathBuf {
 
 /// Where cargo takes crates.io packages from for a build in `cwd`
 /// ([`resolve_for`]), off the runtime.
-async fn crates_io_source(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> CratesIoSource {
+async fn crates_io_source(
+    scope: crate::utils::repo_root::ReadScope,
+    cwd: &Path,
+) -> Option<CratesIoSource> {
     let cwd = cwd.to_path_buf();
     let cargo_home = CargoCrawler::cargo_home();
     run_blocking(move || resolve_for(scope, &cwd, cargo_home.as_deref())).await
@@ -594,10 +651,27 @@ async fn lockless_project(root: &Path, why: LocklessCargo) -> Option<LocklessCar
 async fn registry_lock_scope(
     options: &CrawlerOptions,
     project_registry: bool,
+    roots: &[PathBuf],
 ) -> (Option<Vec<(String, String)>>, Option<LocklessCargo>) {
     use crate::vendor::cargo_lock::{project_packages, LockEditError};
     if !project_registry {
         return (None, None);
+    }
+    if let Some(dir) = roots.iter().find(|p| pnpm::is_directory(p)) {
+        // Cargo members inherit the generated source and its workspace
+        // lock. Authorize the same (root, lock) pair the patcher checks.
+        let Some(root) = dir.ancestors().nth(3) else {
+            return (Some(Vec::new()), None);
+        };
+        if !crate::utils::repo_root::upward_readable(
+            options.read_scope(),
+            &options.cwd,
+            &root.join("Cargo.lock"),
+        ) {
+            return (Some(Vec::new()), None);
+        }
+        // An absent or malformed lock cannot authorize stale links.
+        return (Some(pnpm_lock_scope(root).await.unwrap_or_default()), None);
     }
     let packages = match project_packages(&options.cwd).await {
         Ok(Some(packages)) => packages,
@@ -612,6 +686,34 @@ async fn registry_lock_scope(
         .map(|p| (p.name.clone(), p.version.clone()))
         .collect();
     (Some(scope), None)
+}
+
+/// The `(name, version)` of every crates.io `[[package]]` with a checksum
+/// in `<root>/Cargo.lock` that no `[replace]` swaps out, in lock order: the
+/// crates a pnpm-generated Cargo source may link. `None` when there is no
+/// readable lock or it is not TOML.
+async fn pnpm_lock_scope(root: &Path) -> Option<Vec<(String, String)>> {
+    let text = crate::utils::fs::read_regular_to_string(&root.join("Cargo.lock"))
+        .await
+        .ok()?;
+    let lock = CargoLock::parse(&text).ok()?;
+    Some(
+        lock.packages()
+            .iter()
+            // A `[replace]`d entry keeps its registry `source`, but cargo
+            // builds the replacement it names, never this registry copy.
+            .filter(|p| p.is_from_registry() && p.replace.is_none())
+            .filter(|p| {
+                p.source
+                    .as_deref()
+                    .is_some_and(crate::formats::cargo::is_crates_io_source)
+                    && p.checksum
+                        .as_deref()
+                        .is_some_and(crate::utils::digest::is_hex64_lower)
+            })
+            .map(|p| (p.name.clone(), p.version.clone()))
+            .collect(),
+    )
 }
 
 /// Look up each `locked` crate in registry index directory `src_path`
@@ -722,6 +824,99 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn pnpm_cargo_scopes_the_generated_source_to_current_crates_io_pins() {
+        use std::fs::{create_dir_all, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let options = CrawlerOptions {
+            cwd: root.clone(),
+            global: false,
+            global_prefix: None,
+        };
+        let crawler = CargoCrawler::new();
+        write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        write(root.join("pnpm-workspace.yaml"), "cargo: {enabled: true}\n").unwrap();
+        let source = root.join(pnpm::DIRECTORY);
+        create_dir_all(root.join(".cargo")).unwrap();
+        for name in ["kept", "stale", "other"] {
+            let dir = source.join(format!("{name}-1.0.0"));
+            create_dir_all(&dir).unwrap();
+            write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = '{name}'\nversion = '1.0.0'\n"),
+            )
+            .unwrap();
+        }
+        let generated = "[source.crates-io]\nreplace-with='pnpm-crates-io'\n[source.pnpm-crates-io]\ndirectory='crates/crates-io'\n";
+        let config = root.join(".cargo/config.toml");
+        let include = root.join(pnpm::CONFIG);
+        // Before install, with a missing optional include, or a tampered
+        // one, never return a global registry or an arbitrary directory.
+        assert_eq!(resolve_for(options.read_scope(), &root, None), None);
+        write(
+            &config,
+            "[[include]]\npath='../.pnpm/crates/config.toml'\noptional=true\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_for(options.read_scope(), &root, None), None);
+        write(
+            &include,
+            generated.replace("crates/crates-io", "../unrelated"),
+        )
+        .unwrap();
+        assert_eq!(resolve_for(options.read_scope(), &root, None), None);
+        write(&include, generated).unwrap();
+        assert_eq!(crawler.directory_source(&root).await, Some(source));
+        assert!(crawler.crawl_all(&options).await.is_empty());
+        let pin = |name: &str, registry: &str| {
+            format!("[[package]]\nname='{name}'\nversion='1.0.0'\nsource='registry+{registry}'\nchecksum='{}'\n", "1".repeat(64))
+        };
+        write(
+            root.join("Cargo.lock"),
+            format!(
+                "version=4\n{}{}",
+                pin("kept", "https://github.com/rust-lang/crates.io-index"),
+                pin("other", "https://example.org/index")
+            ),
+        )
+        .unwrap();
+        let member = root.join("crates/app");
+        create_dir_all(&member).unwrap();
+        write(
+            member.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['crates/app']\n",
+        )
+        .unwrap();
+        let member = CrawlerOptions {
+            cwd: member,
+            global: false,
+            global_prefix: None,
+        };
+        for direct in [false, true] {
+            if direct {
+                write(
+                    &config,
+                    generated.replace("crates/crates-io", pnpm::DIRECTORY),
+                )
+                .unwrap();
+            }
+            for scope in [&options, &member] {
+                let crates = crawler.crawl_all(scope).await;
+                assert_eq!(crates.len(), 1);
+                assert_eq!(crates[0].name, "kept");
+            }
+        }
+        write(root.join("Cargo.lock"), "invalid").unwrap();
+        assert!(crawler.crawl_all(&options).await.is_empty());
+        assert!(crawler.crawl_all(&member).await.is_empty());
+    }
 
     #[test]
     fn test_parse_dir_name_version() {

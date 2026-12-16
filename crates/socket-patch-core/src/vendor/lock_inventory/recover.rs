@@ -371,15 +371,28 @@ fn recover_npm_fragment(
             return Ok(mk(resolved, LockIntegrity::Sri(sri.to_string())));
         }
     }
-    // pnpm: the original is the packages block's lines, read with the
-    // format model's entry grammar.
-    if let Some(lines) = wiring_original(entry, &["pnpm_lock_package"]).and_then(lines_of) {
-        if let Some((Some(sri), tarball)) = crate::formats::pnpm::fragment_resolution(&lines) {
+    // pnpm stores v13 resolution fields or the original YAML block.
+    // Tar pins retain their target even after the lock points at our file.
+    if let Some(record) = wiring_original(entry, &["pnpm_lock_package"]) {
+        let tar = record.get("integrityTarget").is_some_and(|v| v == "tar");
+        let resolved =
+            if let Some(sri) = record.get("integrity").and_then(serde_json::Value::as_str) {
+                Some((
+                    Some(sri.to_owned()),
+                    record["resolution"]["tarball"].as_str().map(str::to_owned),
+                ))
+            } else {
+                let block = if tar { &record["lines"] } else { record };
+                lines_of(block).and_then(|lines| crate::formats::pnpm::fragment_resolution(&lines))
+            };
+        if let Some((Some(sri), url)) = resolved {
             if is_sri_pin(&sri) {
-                return Ok(mk(
-                    tarball.as_deref().and_then(http_url),
-                    LockIntegrity::Sri(sri),
-                ));
+                let pin = if tar {
+                    LockIntegrity::TarSri(sri)
+                } else {
+                    LockIntegrity::Sri(sri)
+                };
+                return Ok(mk(url.as_deref().and_then(http_url), pin));
             }
         }
     }

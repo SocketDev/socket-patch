@@ -1881,7 +1881,7 @@ async fn the_removed_entries_are_listed_for_a_person() {
         format!(
             "{verb} 3 pnpm registry entries that no lockfile uses any more:\n  \
              - overrides entry `gone-pkg@2.0.0` of pnpm-lock.yaml\n  \
-             - namedRegistries entry `socket-bbbbbbbb` of pnpm-workspace.yaml\n  \
+             - registry declaration `socket-bbbbbbbb` of pnpm-workspace.yaml\n  \
              - overrides entry `gone-pkg@2.0.0` of pnpm-workspace.yaml\n"
         )
     };

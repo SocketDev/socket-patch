@@ -6,6 +6,7 @@ use super::{DepOverride, FileEdit, RewriteResult, RewriteWarning};
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::formats::text::{split_bom, strip_bom};
 use crate::utils::purl::percent_decode_purl_component;
+use crate::utils::python_lock::{pipenv_reads_pylock, pnpm, PythonLockSession};
 use crate::utils::requirements::{parse_requirement, requirement_name, Requirement};
 use crate::vendor::state::{VendorEntry, WiringAction};
 
@@ -216,6 +217,17 @@ pub(crate) fn rewrite(
     let Some(content) = files.get("requirements.txt") else {
         return;
     };
+    // A frozen pnpm install compares the resolved inputs to requirements.txt
+    // before using the selected wheel. Stage the two together or leave the
+    // requirement alone. The regular lock pass also handles transitives.
+    let mut paired = files
+        .get("pylock.toml")
+        .filter(|_| {
+            pnpm::uses_requirements(files.get("pyproject.toml").map(String::as_str))
+                && !pipenv_reads_pylock("pylock.toml", |rel| files.contains_key(rel))
+        })
+        .map(|text| (text.clone(), PythonLockSession::new(text)))
+        .filter(|(_, session)| session.is_pnpm());
     let mut requirements = logical_requirements(content);
     let settings = super::pylock_uv_settings(files);
     let mut options =
@@ -336,6 +348,8 @@ pub(crate) fn rewrite(
                 {
                     continue
                 }
+                RequirementVersion::UserReference { ref location, .. }
+                    if paired.is_some() && pnpm::registry_wheel(location) => {}
                 RequirementVersion::UserReference { location, .. } => {
                     matched = true;
                     let detail =
@@ -391,9 +405,6 @@ pub(crate) fn rewrite(
             if blocked && parsed.direct_reference.is_none() {
                 continue;
             }
-            result
-                .confirmed_requirements_uuids
-                .insert(dep.patch_uuid.clone());
             let options = requirement_tokens(specifier)
                 .into_iter()
                 .skip_while(|token| !token.starts_with("--"))
@@ -402,6 +413,33 @@ pub(crate) fn rewrite(
             let (bom, prefix_body) = split_bom(&requirement.original);
             let indent = &prefix_body
                 [..prefix_body.len() - prefix_body.trim_start_matches([' ', '\t']).len()];
+            if let Some((lock, session)) = &mut paired {
+                let next = match session.rewrite_pnpm_requirement(
+                    lock,
+                    &dep.name,
+                    &dep.version,
+                    &dep.artifact_url,
+                    &location,
+                    sha256,
+                ) {
+                    Ok(Some(next)) => next,
+                    Ok(None) => continue,
+                    Err(detail) => {
+                        result.warnings.push(RewriteWarning {
+                            code: "redirect_requirements_version_ambiguous".into(),
+                            detail,
+                        });
+                        continue;
+                    }
+                };
+                if next != *lock {
+                    super::record_python_lock_edits("pylock.toml", dep, lock, &next, result);
+                    *lock = next;
+                }
+            }
+            result
+                .confirmed_requirements_uuids
+                .insert(dep.patch_uuid.clone());
             let mut rewritten = format!("{bom}{indent}{}{extras} @ {location}", dep.name);
             for suffix in [marker.trim(), options.as_str()] {
                 if !suffix.is_empty() {
@@ -435,6 +473,11 @@ pub(crate) fn rewrite(
                 code: "redirect_requirements_entry_not_found".into(),
                 detail: format!("no requirements.txt entry for {}@{}", dep.name, dep.version),
             });
+        }
+    }
+    if let Some((lock, _)) = paired {
+        if files.get("pylock.toml") != Some(&lock) {
+            result.files.insert("pylock.toml".into(), lock);
         }
     }
     if changed {

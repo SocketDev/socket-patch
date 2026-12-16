@@ -75,7 +75,7 @@
 //! hidden `node_modules/.vlt-lock.json` (install state, not wiring) and
 //! `vlt.json` as wiring (it is read only for its `modifiers`, above).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{
     npm_purl, vendor_ref, DiscoverCtx, Discovery, PatchedRef, DIAG_LOCKFILE_UNPARSEABLE,
@@ -83,12 +83,16 @@ use super::{
 };
 use crate::constants::npm_family::{VLT_CONFIG, VLT_LOCK};
 use crate::patch::redirect::hosted_url_names;
-use crate::patch::redirect::vlt::{discarding_lock_codes, discarding_lock_detail};
+use crate::patch::redirect::vlt::{
+    discarding_lock_codes, discarding_lock_detail, is_legacy_default,
+};
 use crate::utils::digest::is_sri_pin;
 use crate::vendor::lock_inventory::vlt::{vlt_lock_model, VltLockNode};
 use crate::vendor::lock_inventory::LockIntegrity;
 use crate::vendor::vlt_bundled::store_bundled_copies;
-use crate::vendor::vlt_lock_text::{installs_outside_registry, parse_vendored_path, DepIdKind};
+use crate::vendor::vlt_lock_text::{
+    outside_registry_version, parse_vendored_path, DepIdKind, OutsideVersion,
+};
 
 pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
     let Some(text) = ctx.read_text(VLT_LOCK, out).await else {
@@ -107,12 +111,14 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
     };
     // `vlt.json` is never wiring; read only for its `modifiers`.
     let vlt_config = ctx.read_text(VLT_CONFIG, out).await;
-    let discards = discarding_lock_codes(
-        lock.version,
-        lock.options.as_ref(),
-        lock.nodes.iter().map(|n| &n.dep_id),
-        vlt_config.as_deref(),
-    );
+    let options = lock.options.as_ref();
+    let legacy_default = lock.version != Some(1)
+        && lock
+            .nodes
+            .iter()
+            .any(|n| is_legacy_default(&n.dep_id, options));
+    let discards =
+        discarding_lock_codes(lock.version, options, legacy_default, vlt_config.as_deref());
     let mut discarded_pins: BTreeSet<&str> = BTreeSet::new();
     let classified: Vec<Classified> = lock.nodes.iter().map(|n| classify(ctx, n)).collect();
     let unattested: BTreeSet<&str> = classified
@@ -125,13 +131,25 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
             _ => None,
         })
         .collect();
-    // A git, remote or user `file:` node of the same package installs bytes
-    // no Socket writer rewires, and its id records no version.
+    // Only locks with a patch need this index. Keep the first position
+    // for each key so diagnostics still name the earliest conflicting node.
+    let mut first = HashMap::new();
+    if classified
+        .iter()
+        .any(|c| matches!(c, Classified::Hosted { .. } | Classified::Vendored { .. }))
+    {
+        for (i, node) in lock.nodes.iter().enumerate() {
+            if let Some(version) = outside_registry_version(&node.dep_id, &node.name) {
+                first.entry((node.name.as_str(), version)).or_insert(i);
+            }
+        }
+    }
     let outside = |name: &str, version: &str| {
-        lock.nodes
-            .iter()
-            .find(|n| installs_outside_registry(&n.dep_id, &n.name, name, version))
-            .map(|n| n.key.as_str())
+        [OutsideVersion::Any, OutsideVersion::Exact(version)]
+            .into_iter()
+            .filter_map(|v| first.get(&(name, v)))
+            .min()
+            .map(|&i| lock.nodes[i].key.as_str())
     };
     for (node, found) in lock.nodes.iter().zip(&classified) {
         let outside_source = match found {
@@ -326,11 +344,11 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
     let Some((name, version)) = node.dep_id.registry_identity() else {
         return Classified::Other;
     };
-    let hosted = node.location.as_deref().and_then(|url| {
-        let uuid = ctx.hosted_uuid(url)?;
-        Some((url, uuid))
-    });
-    let Some((url, uuid)) = hosted else {
+    let hosted = node
+        .location
+        .as_deref()
+        .and_then(|url| ctx.hosted_patch(url).map(|patch| (url, patch)));
+    let Some((url, patch)) = hosted else {
         return match npm_purl(name, version) {
             Some(purl) if node.name == name => Classified::Registry(purl),
             _ => Classified::Other,
@@ -346,7 +364,11 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
             node.name
         ));
     }
-    if !hosted_url_names(url, name, version) || !embedded_identity_agrees(ctx, url, name, version) {
+    if !hosted_url_names(url, name, version)
+        || !patch
+            .served_path()
+            .is_some_and(|segments| embedded_identity_agrees(&segments, name, version))
+    {
         return invalid(format!(
             "{key}: {url:?} is not an artifact of {name}@{version} (its leaf must be the \
              package's own <name>-<version>.tgz and its path must embed that name and \
@@ -370,7 +392,7 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
     };
     Classified::Hosted {
         purl,
-        uuid,
+        uuid: patch.uuid,
         url: url.to_string(),
         integrity: integrity.to_string(),
     }
@@ -382,22 +404,21 @@ fn classify_registry(ctx: &DiscoverCtx<'_>, node: &VltLockNode) -> Classified {
 /// `/patch/npm/<token>/<uuid>/<leaf>` shape embeds neither and agrees; any
 /// other path does not. The path is the one the patch server serves, read
 /// below a patch mirror's base or a deployment's path prefix
-/// ([`DiscoverCtx::hosted_served_path`]).
-fn embedded_identity_agrees(ctx: &DiscoverCtx<'_>, url: &str, name: &str, version: &str) -> bool {
-    let Some(segments) = ctx.hosted_served_path(url) else {
+/// ([`DiscoverCtx::hosted_patch`]).
+fn embedded_identity_agrees(segments: &[String], name: &str, version: &str) -> bool {
+    let [root, ecosystem, rest @ ..] = segments else {
         return false;
     };
-    let Some(rest) = segments
-        .strip_prefix(&["patch".to_string(), "npm".to_string()])
-        .filter(|rest| rest.len() == 3 || rest.len() >= 5)
-    else {
+    if root != "patch" || ecosystem != "npm" {
         return false;
-    };
-    if rest.len() == 3 {
-        return true;
     }
-    let (embedded_name, tail) = rest.split_at(rest.len() - 4);
-    embedded_name.join("/") == name && tail[0] == version
+    match rest {
+        [_, _, _] => true,
+        [embedded_name @ .., release, _, _, _] if !embedded_name.is_empty() => {
+            release == version && embedded_name.join("/") == name
+        }
+        _ => false,
+    }
 }
 
 fn classify_file(node: &VltLockNode) -> Classified {
@@ -1170,6 +1191,32 @@ mod tests {
         ))
         .await;
         assert_refs(&out, &[(PURL, UUID_B, WiringMode::Vendored)]);
+    }
+
+    #[tokio::test]
+    async fn vendored_conflict_names_the_first_matching_source_in_lock_order() {
+        let path = dir_path(UUID_B);
+        let older = "remote~https_c++registry.npmjs.org+left-pad+-+left-pad-1.2.0.tgz";
+        let exact = "remote~https_c++registry.npmjs.org+left-pad+-+left-pad-1.3.0.tgz";
+        let git = "git~github_cfoo+left-pad~v1.3.0";
+        for (first, second) in [(exact, git), (git, exact)] {
+            let out = discover(&lock(
+                Some(1),
+                &[
+                    node(older, "left-pad", Some(UPSTREAM), None),
+                    node("file~other", "right-pad", None, None),
+                    node(first, "left-pad", None, None),
+                    node(&file_id(&path), "left-pad", None, Some(&path)),
+                    node(second, "left-pad", None, None),
+                    node("file~later", "left-pad", None, None),
+                ],
+            ))
+            .await;
+            assert!(out.refs.is_empty());
+            assert_eq!(diag_codes(&out), vec![DIAG_REF_UNATTRIBUTABLE]);
+            let detail = &out.diagnostics[0].detail;
+            assert!(detail.contains(first), "{detail}");
+        }
     }
 
     #[tokio::test]

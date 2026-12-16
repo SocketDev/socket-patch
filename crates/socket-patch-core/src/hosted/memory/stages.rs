@@ -13,7 +13,7 @@ use crate::formats::cargo::source_replacement::CratesIoSource;
 use crate::hosted::engine::{
     self, Candidate, CandidateFiles, Refusal, RewriteOptions, SkippedPatch,
 };
-use crate::hosted::npm_manifest::HostedClassicArtifact;
+use crate::hosted::npm_manifest::HostedNpmArtifact;
 use crate::patch::redirect::npmrc::OuterAllowRemote;
 use crate::patch::redirect::yarnrc::OuterYarnMirror;
 use crate::utils::purl::strip_purl_qualifiers;
@@ -162,9 +162,11 @@ pub(crate) struct Planned {
     /// `(artifact url, sha512)` of every npm tarball whose own
     /// package.json a yarn berry pin needs (#718).
     pub(crate) npm_manifests: Vec<(String, Option<String>)>,
-    /// `(artifact url, sha512)` of every npm tarball a yarn classic pin
-    /// reads (its sha1, #558, and its package.json, #591).
-    pub(crate) npm_classic: Vec<(String, String)>,
+    /// Tarballs whose bytes are required by Yarn classic or pnpm.
+    pub(crate) npm_artifacts: Vec<(
+        (String, String),
+        crate::hosted::npm_manifest::NpmArtifactNeeds,
+    )>,
     /// The compact-index documents the gem rewriter checks a lock of
     /// platform builds against ([`engine::gem_index_targets`]).
     pub(crate) gem_indexes: Vec<String>,
@@ -242,18 +244,21 @@ pub(crate) async fn plan(
         .into_iter()
         .map(|dep| (dep.artifact_url.clone(), dep.integrity.sha512.clone()))
         .collect();
-    let npm_classic = stated
-        .answer_classic_artifacts(
-            engine::yarn_classic_artifact_targets(
-                &candidates,
-                &read.files,
-                &OuterYarnMirror::default(),
-            ),
-            &mut reference_metadata,
-        )
-        .into_iter()
-        .filter_map(|dep| Some((dep.artifact_url.clone(), dep.integrity.sha512.clone()?)))
-        .collect();
+    let npm_artifacts = engine::npm_artifact_targets(
+        stated,
+        &mut reference_metadata,
+        &candidates,
+        &read.files,
+        &OuterYarnMirror::default(),
+    )
+    .into_iter()
+    .filter_map(|(dep, needs)| {
+        Some((
+            (dep.artifact_url.clone(), dep.integrity.sha512.clone()?),
+            needs,
+        ))
+    })
+    .collect();
     let gem_indexes = engine::gem_index_targets(&candidates, &read.files);
     Ok(Planned {
         project,
@@ -264,7 +269,7 @@ pub(crate) async fn plan(
         reference_metadata,
         wheels,
         npm_manifests,
-        npm_classic,
+        npm_artifacts,
         gem_indexes,
         selected: selected.to_vec(),
     })
@@ -290,13 +295,13 @@ pub(crate) struct RewriteRefused {
 }
 
 /// Wheel metadata, served npm manifests and the served npm tarballs a
-/// yarn classic pin reads (each keyed by artifact URL), and what the gem
+/// Yarn classic or pnpm pin reads (keyed by URL and SHA-512), and what the gem
 /// patch registries list (`gem_indexes`, by document URL) → the engine's
 /// rewrite → the guard.
 pub(crate) async fn rewrite(
     planned: Planned,
     artifact_metadata: &BTreeMap<String, Result<Option<String>, String>>,
-    artifact_classic: &BTreeMap<String, Result<HostedClassicArtifact, String>>,
+    npm_archives: &BTreeMap<(String, String), Result<HostedNpmArtifact, String>>,
     gem_indexes: &BTreeMap<String, Result<String, String>>,
     options: StageOptions,
 ) -> Result<Rewritten, RewriteRefused> {
@@ -309,7 +314,7 @@ pub(crate) async fn rewrite(
         reference_metadata,
         wheels,
         npm_manifests,
-        npm_classic,
+        npm_artifacts,
         gem_indexes: gem_index_urls,
         selected,
     } = planned;
@@ -370,30 +375,23 @@ pub(crate) async fn rewrite(
             }
         }
     }
-    for (url, _) in &npm_classic {
-        match artifact_classic.get(url) {
-            Some(Ok(artifact)) => engine::record_checked_classic_artifact(
-                &mut candidates,
-                &mut python_metadata,
-                url,
-                artifact,
-                &mut skipped,
-            ),
-            Some(Err(detail)) => {
-                if unavailable.insert(url.clone()) {
-                    for dep in candidates
-                        .iter()
-                        .map(|c| &c.dep)
-                        .filter(|d| &d.artifact_url == url)
-                    {
-                        skipped.push(engine::npm_tarball_unavailable(dep, detail));
-                    }
-                }
+    for (key, _) in &npm_artifacts {
+        let (url, sha512) = key;
+        let detail = match npm_archives.get(key) {
+            Some(Ok(artifact)) => {
+                engine::record_npm_artifact(
+                    &mut candidates,
+                    &mut python_metadata,
+                    url,
+                    artifact,
+                    &mut skipped,
+                );
+                continue;
             }
-            None => {
-                unavailable.insert(url.clone());
-            }
-        }
+            Some(Err(detail)) => detail,
+            None => "the host did not provide the requested npm archive",
+        };
+        engine::reject_npm_artifact(&mut candidates, url, sha512, detail, &mut skipped);
     }
     candidates.retain(|c| !unavailable.contains(&c.dep.artifact_url));
 
@@ -424,8 +422,15 @@ pub(crate) async fn rewrite(
             npm_allow_remote_config: options.npm_allow_remote_config,
             npm_outer: &npm_outer,
             yarn_classic_outer: &yarn_classic_outer,
-            // The in-memory engine has no project on disk to read.
-            cargo_outer: &|| CratesIoSource::Registry,
+            // Match the on-disk source before the first pnpm install,
+            // when there is no generated .cargo/config.toml yet.
+            cargo_outer: &|| {
+                if project.inherited_pnpm_cargo {
+                    CratesIoSource::Directory(crate::formats::pnpm::cargo::DIRECTORY.into())
+                } else {
+                    CratesIoSource::Registry
+                }
+            },
             // Maven is not rewritten in memory (no local repository).
             maven_selection: &|| None,
             // Nor the environment the project's installs run in.

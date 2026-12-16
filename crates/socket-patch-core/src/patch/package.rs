@@ -1023,6 +1023,48 @@ mod tests {
         gzip(&tar_bytes)
     }
 
+    #[test]
+    fn npm_tar_headers_require_unsigned_checksums() {
+        let files = ["package/file.txt".to_owned()];
+        // Check both an ordinary header and metadata consumed by the
+        // reader before it gives us the entry.
+        for (kind, data) in [(FILE, &b"ok"[..]), (b'L', &b"package/name.txt\0"[..])] {
+            let mut tar = raw_tar(&[
+                ("package/café", kind, data),
+                ("package/file.txt", FILE, b"file"),
+            ]);
+            tar.extend([0; 1024]);
+            read_archive_bytes_to_map(&gzip(&tar)).unwrap();
+            shadowed_member(&gzip(&tar), &files).unwrap();
+
+            // Some historic writers summed signed bytes instead.
+            tar[148..156].fill(b' ');
+            let sum: i32 = tar[..512].iter().map(|&byte| i32::from(byte as i8)).sum();
+            tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let tgz = gzip(&tar);
+            assert!(read_archive_bytes_to_map(&tgz).is_err());
+            assert!(shadowed_member(&tgz, &files).is_err());
+        }
+    }
+
+    #[test]
+    fn tar_header_checks_use_original_bytes_and_pax_member_sizes() {
+        // The reader edits uid/gid after checking the header and takes
+        // the body size from PAX. The next header follows that whole body.
+        let mut tar = raw_tar(&[("PaxHeader", b'x', b"9 uid=42\n9 gid=43\n12 size=513\n")]);
+        tar.extend(raw_entry(b"package/data", 0, &[7; 513]));
+        tar.extend(raw_entry(b"package/file.txt", 4, b"file"));
+        tar.extend([0; 1024]);
+        let tgz = gzip(&tar);
+        let members = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(members["data"], [7; 513]);
+        assert_eq!(members["file.txt"], b"file");
+        assert_eq!(
+            shadowed_member(&tgz, &["package/file.txt".to_owned()]).unwrap(),
+            None
+        );
+    }
+
     const FILE: u8 = b'0';
     const DIR: u8 = b'5';
     const MIB: usize = 1024 * 1024;

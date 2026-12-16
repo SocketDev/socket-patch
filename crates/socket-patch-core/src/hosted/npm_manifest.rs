@@ -108,6 +108,60 @@ pub async fn fetch_hosted_classic_artifact(
     decode_hosted_classic_artifact(&bytes, sha512)
 }
 
+/// The parts of a verified npm archive required by the project's locks.
+/// Combining them allows one request even when a workspace has both.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NpmArtifactNeeds {
+    pub yarn_classic: bool,
+    pub pnpm_tar: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostedNpmArtifact {
+    /// A URL alone does not identify which grant authenticated these bytes.
+    pub(crate) verified_sha512: String,
+    pub(crate) classic: Option<HostedClassicArtifact>,
+    pub(crate) tar_sha512: Option<String>,
+}
+
+pub(crate) fn decode_hosted_npm_artifact(
+    bytes: &[u8],
+    sha512: &str,
+    needs: NpmArtifactNeeds,
+) -> Result<HostedNpmArtifact, String> {
+    let classic = if needs.yarn_classic {
+        Some(decode_hosted_classic_artifact(bytes, sha512)?)
+    } else {
+        // A pnpm tar SRI is computed locally. Authenticate the compressed
+        // bytes against the grant before inflating any of them.
+        crate::vendor::registry_fetch::verify_sri(bytes, sha512)
+            .map_err(|_| "hosted tarball does not match its published sha512".to_string())?;
+        None
+    };
+    let tar_sha512 = needs
+        .pnpm_tar
+        .then(|| crate::utils::digest::tar_sha512_sri(bytes))
+        .transpose()?;
+    Ok(HostedNpmArtifact {
+        verified_sha512: sha512.to_owned(),
+        classic,
+        tar_sha512,
+    })
+}
+
+pub async fn fetch_hosted_npm_artifact(
+    client: &ApiClient,
+    url: &str,
+    sha512: &str,
+    needs: NpmArtifactNeeds,
+) -> Result<HostedNpmArtifact, String> {
+    let bytes = client
+        .download_artifact(url)
+        .await
+        .map_err(|error| format!("cannot fetch the hosted tarball: {error}"))?;
+    decode_hosted_npm_artifact(&bytes, sha512, needs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +196,38 @@ mod tests {
         assert!(
             decode_hosted_classic_artifact(&no_manifest, &sha512_sri_of(&no_manifest)).is_err()
         );
+    }
+
+    #[test]
+    fn pnpm_tar_integrity_verifies_the_resource_before_hashing_the_archive() {
+        use crate::vendor::lock_inventory::LockIntegrity;
+        use crate::vendor::registry_fetch::artifact_matches_integrity;
+        use std::io::Read;
+        let bytes = tgz(&[("package/package.json", br#"{"name":"example"}"#)]);
+        let sri = sha512_sri_of(&bytes);
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut tar)
+            .unwrap();
+        let expected = sha512_sri_of(&tar);
+        assert_ne!(sri, expected);
+        for (yarn_classic, pnpm_tar) in [(false, true), (true, true), (true, false)] {
+            let needs = NpmArtifactNeeds {
+                yarn_classic,
+                pnpm_tar,
+            };
+            let artifact = decode_hosted_npm_artifact(&bytes, &sri, needs).unwrap();
+            assert_eq!(artifact.classic.is_some(), yarn_classic);
+            assert_eq!(artifact.tar_sha512.as_ref(), pnpm_tar.then_some(&expected));
+            assert!(decode_hosted_npm_artifact(&bytes, &expected, needs).is_err());
+        }
+        let pin = LockIntegrity::TarSri(expected);
+        assert!(artifact_matches_integrity(&bytes, "example", &pin).is_ok());
+        assert!(artifact_matches_integrity(&tar, "example", &pin).is_ok());
+        assert!(
+            artifact_matches_integrity(&bytes, "example", &LockIntegrity::TarSri(sri)).is_err()
+        );
+        assert!(artifact_matches_integrity(&bytes[..bytes.len() - 4], "example", &pin).is_err());
     }
 
     #[test]
