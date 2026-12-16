@@ -80,8 +80,9 @@ pub(crate) mod telemetry_outcomes;
 #[allow(dead_code)]
 #[path = "../../socket-patch-core/src/test_env.rs"]
 pub(crate) mod test_env;
-/// Holds unset, through the env guard, the Bundler variables that decide
-/// which manifest, lock, config and gem paths a project resolves.
+/// Holds every `BUNDLE_*` variable of the process unset, through the env
+/// guard: the manifest, lock, config, gem paths and mirrors Bundler
+/// resolves for a project all follow them.
 ///
 /// Some unit tests set these for the whole process (`BUNDLE_GEMFILE`,
 /// `BUNDLE_IGNORE_CONFIG`). A test whose result depends on the Bundler
@@ -90,17 +91,12 @@ pub(crate) mod test_env;
 /// developer exported (#2914).
 #[cfg(test)]
 pub(crate) fn bundler_env_unset() -> test_env::EnvGuard {
-    test_env::EnvGuard::many([
-        ("BUNDLE_IGNORE_CONFIG", None::<&str>),
-        ("BUNDLE_FORCE_RUBY_PLATFORM", None),
-        ("BUNDLE_APP_CONFIG", None),
-        ("BUNDLE_GEMFILE", None),
-        ("BUNDLE_LOCKFILE", None),
-        ("BUNDLE_PATH", None),
-        ("BUNDLE_CACHE_PATH", None),
-        ("BUNDLE_USER_CONFIG", None),
-        ("BUNDLE_CONFIG", None),
-    ])
+    test_env::EnvGuard::many(
+        std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| key.to_string_lossy().starts_with("BUNDLE_"))
+            .map(|key| (key, None::<&str>)),
+    )
 }
 pub mod ui;
 pub mod update_notifier;
