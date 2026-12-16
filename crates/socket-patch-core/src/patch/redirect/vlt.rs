@@ -20,6 +20,7 @@ use crate::vendor::vlt_lock_text::{
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
     parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
     split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan, NODE_FLAG_BROTLI,
+    REMOVE_BOM_REMEDY, REPLACE_LOCK_REMEDY, RESAVE_LOCK_REMEDY,
 };
 
 /// The ledger kind of a hosted vlt node splice.
@@ -45,13 +46,12 @@ pub fn vlt_drives(files: &BTreeMap<String, String>, bun_lockb_present: bool) -> 
             || sibling_locks(files, bun_lockb_present).is_empty())
 }
 
-fn lock_unsupported(detail: &str) -> RewriteWarning {
+/// `redirect_vlt_lock_unsupported`: what the lock is, and a remedy that
+/// works on that lock. A plain `vlt install` is never one (#2889).
+fn lock_unsupported(what: &str, remedy: &str) -> RewriteWarning {
     RewriteWarning {
         code: "redirect_vlt_lock_unsupported".into(),
-        detail: format!(
-            "vlt-lock.json {detail}; re-save it with a current vlt (`vlt install`) or update \
-             socket-patch"
-        ),
+        detail: format!("vlt-lock.json {what}; {remedy}"),
     }
 }
 
@@ -144,11 +144,20 @@ fn parse_hosted_lock<'a>(
         LockSniff::Bom => {
             return Err(lock_unsupported(
                 "starts with a UTF-8 BOM, which vlt cannot read",
+                REMOVE_BOM_REMEDY,
             ))
         }
-        LockSniff::NotJsonObject => return Err(lock_unsupported("is not a JSON object")),
+        LockSniff::NotJsonObject => {
+            return Err(lock_unsupported(
+                "is not a JSON object",
+                REPLACE_LOCK_REMEDY,
+            ))
+        }
         LockSniff::UnsupportedVersion(raw) => {
-            return Err(lock_unsupported(&format!("has lockfileVersion {raw}")))
+            return Err(lock_unsupported(
+                &format!("has lockfileVersion {raw}"),
+                "update socket-patch",
+            ))
         }
     };
     let lines = split_lines(text);
@@ -162,6 +171,7 @@ fn parse_hosted_lock<'a>(
     if !one_node_per_line && parsed.nodes().is_some_and(|n| !n.is_empty()) {
         return Err(lock_unsupported(
             "nodes section is not in vlt's canonical layout",
+            &format!("{RESAVE_LOCK_REMEDY}, or update socket-patch"),
         ));
     }
     let entries = nodes.map(SectionSpan::entry_lines).unwrap_or_default();

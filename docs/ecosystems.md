@@ -1317,7 +1317,12 @@ reads all of them:
 A lock socket-patch cannot read exactly as vlt does (a UTF-8 BOM, another
 `lockfileVersion`, a `nodes` section outside vlt's one-node-per-line layout) is refused:
 `redirect_vlt_lock_unsupported` (hosted) or `vendor_lockfile_version_unsupported`
-(vendored). Agent mode never needs the lock.
+(vendored). Agent mode never needs the lock. The refusal names what to do about that
+lock. A formatter such as Prettier re-flows the `nodes` tuples: run `vlt ci` (or delete
+`node_modules` and run `vlt install`) to have vlt write the lock again, and keep
+formatters away from `vlt-lock.json`. From vlt 0.0.0-19 a plain `vlt install` over an
+installed `node_modules` leaves such a lock as it is. vlt cannot read a lock with a
+byte-order mark either, so save the file without it.
 
 **Hosted: the slot rewrite.** Only nodes on vlt's default registry (the `''` / `npm`
 segment, or a URL segment equal to the lock's scalar `registry`) are redirected, every

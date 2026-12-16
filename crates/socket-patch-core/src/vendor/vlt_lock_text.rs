@@ -654,6 +654,24 @@ impl ParsedLock {
     }
 }
 
+/// The remedy for a lock whose `nodes` are not laid out one per line (a
+/// formatter re-flowed them). `vlt ci` installs the locked graph and writes
+/// the lock afresh. From 0.0.0-19 a plain `vlt install` over an installed
+/// `node_modules` keeps an unchanged lock byte for byte (#2889). Earlier
+/// releases have no `vlt ci`, hence the second form, which works on all.
+pub(crate) const RESAVE_LOCK_REMEDY: &str =
+    "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)";
+
+/// The remedy for a lock that starts with a byte-order mark. vlt cannot
+/// parse it either: `vlt ci` fails on it, and `vlt install` leaves it in
+/// place or resolves the project again without it.
+pub(crate) const REMOVE_BOM_REMEDY: &str = "save the file without the byte-order mark";
+
+/// The remedy for a lock that is not a JSON object, which vlt cannot read
+/// and `vlt ci` refuses.
+pub(crate) const REPLACE_LOCK_REMEDY: &str =
+    "restore it from version control, or delete it and run `vlt install` to write a new lock";
+
 /// What reading a `vlt-lock.json` found. vlt itself cannot read a BOM or a
 /// non-object, and fails on any version but `0` and `1`, so none of those
 /// is ever parsed around.

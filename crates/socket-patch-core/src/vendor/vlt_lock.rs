@@ -43,6 +43,7 @@ use super::vlt_lock_text::{
     parse_vendored_dir_path, render_entry_line, render_tuple_with_slots, section_value_span,
     sniff_lock, split_dep_id, split_lines, top_level_value_spans, vendored_dir_rel, vlt_collate,
     vlt_edge_cmp, DepIdEra, DepIdKind, EdgeSortKey, LockSniff, ParsedLock, SectionSpan,
+    REMOVE_BOM_REMEDY, REPLACE_LOCK_REMEDY, RESAVE_LOCK_REMEDY,
 };
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 
@@ -56,8 +57,12 @@ const KIND_LOCK_EDGE: &str = "vlt_lock_edge";
 const PACKAGE_JSON: &str = "package.json";
 const UNSUPPORTED: &str = "vendor_lock_entry_unsupported";
 const OUT_OF_SYNC: &str = "vendor_vlt_lock_out_of_sync";
-const NOT_CANONICAL: &str =
-    "vlt-lock.json is not in vlt's canonical layout; re-save it with `vlt install`";
+
+/// `vendor_lockfile_version_unsupported` for a lock outside vlt's
+/// one-entry-per-line layout.
+fn not_canonical() -> String {
+    format!("vlt-lock.json is not in vlt's canonical layout; {RESAVE_LOCK_REMEDY}")
+}
 
 /// A refusal: a stable code and its detail.
 pub type Refusal = (&'static str, String);
@@ -74,14 +79,13 @@ pub(crate) fn sniff_vendor_lock(text: &str) -> Result<ParsedLock, String> {
         LockSniff::UnsupportedVersion(raw) => Err(format!(
             "vlt-lock.json has lockfileVersion {raw}; update socket-patch"
         )),
-        LockSniff::Bom => Err(
-            "vlt-lock.json starts with a byte-order mark; re-save vlt-lock.json with `vlt install`"
-                .to_string(),
-        ),
-        LockSniff::NotJsonObject => Err(
-            "vlt-lock.json is not a JSON object; re-save vlt-lock.json with `vlt install`"
-                .to_string(),
-        ),
+        LockSniff::Bom => Err(format!(
+            "vlt-lock.json starts with a byte-order mark, which vlt cannot read; \
+             {REMOVE_BOM_REMEDY}"
+        )),
+        LockSniff::NotJsonObject => Err(format!(
+            "vlt-lock.json is not a JSON object; {REPLACE_LOCK_REMEDY}"
+        )),
     }
 }
 
@@ -183,12 +187,7 @@ fn parse_block(
 fn parse_doc(text: &str) -> Result<LockDoc, Refusal> {
     let parsed = sniff_vendor_lock(text).map_err(|d| ("vendor_lockfile_version_unsupported", d))?;
     let lines = split_lines(text);
-    let not_canonical = || {
-        (
-            "vendor_lockfile_version_unsupported",
-            NOT_CANONICAL.to_string(),
-        )
-    };
+    let not_canonical = || ("vendor_lockfile_version_unsupported", not_canonical());
     let node_count = parsed.nodes().map_or(0, |n| n.len());
     let edge_count = parsed.edges().map_or(0, |e| e.len());
     let nodes =
@@ -972,12 +971,8 @@ fn plan_wiring(
     let file_id = file_dep_id(rel, doc.era);
     let node = &doc.nodes.entries[target.index];
     let node_text = node.text();
-    let node_entry = parse_node_entry_text(&node_text).ok_or_else(|| {
-        (
-            "vendor_lockfile_version_unsupported",
-            NOT_CANONICAL.to_string(),
-        )
-    })?;
+    let node_entry = parse_node_entry_text(&node_text)
+        .ok_or_else(|| ("vendor_lockfile_version_unsupported", not_canonical()))?;
     let rel_slot = json_string(rel);
     let file_tuple = render_tuple_with_slots(
         &node_entry.elems,
@@ -4669,7 +4664,7 @@ mod tests {
             let fx = fx(&lock, &[(PACKAGE_JSON, pkg)]).await;
             let (code, detail) = refusal(run(&fx, UUID, dry_run).await);
             assert_eq!(code, "vendor_lockfile_version_unsupported", "{detail}");
-            assert_eq!(detail, NOT_CANONICAL);
+            assert_eq!(detail, not_canonical());
             assert_eq!(
                 preflight_packages(&fx.root, &[(PURL, &record(UUID))]).await,
                 [Err("vendor_lockfile_version_unsupported")]
@@ -4689,7 +4684,7 @@ mod tests {
         for dry_run in [true, false] {
             let out = revert_vlt_opts(&entry, &fx.root, RevertOpts::new(dry_run)).await;
             assert!(!out.success, "{out:?}");
-            assert_eq!(out.error.as_deref(), Some(NOT_CANONICAL));
+            assert_eq!(out.error, Some(not_canonical()));
             assert_eq!(read(&fx, VLT_LOCK).await, vendored);
             assert!(fx.root.join(&entry.artifact.path).exists());
         }
