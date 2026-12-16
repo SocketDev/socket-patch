@@ -1874,6 +1874,8 @@ fn restored_source_warning(
     let within = |path: &Path| {
         if bound.contains(path) {
             Ok(())
+        } else if crate::utils::repo_root::dangling_project_link(root, path) {
+            Err(Error::from(ErrorKind::NotFound))
         } else {
             Err(Error::from(ErrorKind::PermissionDenied))
         }
@@ -4002,6 +4004,9 @@ mod tests {
             check(None).await;
             std::fs::remove_file(&path).unwrap();
             let external = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(external.path().join("missing"), &path).unwrap();
+            check(missing).await;
+            std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(external.path(), &path).unwrap();
             check(Some(SOURCE_UNVERIFIED)).await;
             std::fs::remove_file(&path).unwrap();

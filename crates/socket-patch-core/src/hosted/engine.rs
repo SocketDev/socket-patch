@@ -1152,8 +1152,8 @@ impl CandidateFiles {
                 // (the file itself, or a directory on its path, is a link
                 // out of it; a candidate name never climbs): the bound
                 // refuses the read, but the package manager still follows
-                // the link, so the guard refuses it, never takes it for
-                // absent. Install state under `node_modules/` (a linked
+                // the link, so the guard refuses it unless its target is
+                // missing. Install state under `node_modules/` (a linked
                 // `node_modules` is a common layout) is no rewrite target:
                 // only a link of the file itself counts there.
                 Err(e)
@@ -1161,6 +1161,16 @@ impl CandidateFiles {
                         && (view.is_symlink(rel)
                             || !rel.split('/').any(|segment| segment == "node_modules")) =>
                 {
+                    // Only a dangling leaf is absent. The write guard
+                    // refuses that leaf, but cannot see a directory link
+                    // from the metadata of a missing file below it.
+                    if view.is_symlink(rel)
+                        && view.disk_root_reading([rel]).is_some_and(|root| {
+                            crate::utils::repo_root::dangling_project_link(root, &root.join(rel))
+                        })
+                    {
+                        return false;
+                    }
                     self.symlinked_reads.push(rel.to_string());
                     None
                 }
@@ -7561,6 +7571,24 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_external_lock_is_absent_but_the_link_is_still_a_write_barrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let lock = "pnpm-lock.yaml";
+        std::os::unix::fs::symlink(tmp.path().join("missing"), repo.join(lock)).unwrap();
+        let view = ProjectView::Disk(&repo);
+        let mut out = CandidateFiles::default();
+        assert!(!out.read(&view, &BTreeSet::new(), lock).await);
+        assert!(out.files.is_empty() && out.symlinked_reads.is_empty());
+        assert!(view.is_symlink(lock));
+        let mut done = pnpm_rewrite_read(&view, out, &[], true, false, &no_env, Vec::new()).await;
+        done.rewrite.files.insert(lock.into(), "new".into());
+        assert_eq!(guard(&view, &done, &[]).unwrap().code, SYMLINK_REFUSAL);
+    }
+
     /// A disk candidate whose real path leaves the repository root, as
     /// the file itself or through a directory link on its path, is
     /// recorded as a linked read (refused by the guard), never as absent.
@@ -7578,10 +7606,11 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("sub"), repo.join("sub")).unwrap();
         let view = ProjectView::Disk(&repo);
         let mut out = CandidateFiles::default();
-        for rel in ["uv.lock", "sub/package-lock.json"] {
+        let linked = ["uv.lock", "sub/package-lock.json", "sub/missing-lock.yaml"];
+        for rel in linked {
             assert!(!out.read(&view, &BTreeSet::new(), rel).await, "{rel}");
         }
-        assert_eq!(out.symlinked_reads, ["uv.lock", "sub/package-lock.json"]);
+        assert_eq!(out.symlinked_reads, linked);
         assert!(out.files.is_empty());
         let file = linked_read_refusal(&view, "uv.lock");
         assert_eq!(file.code, SYMLINK_REFUSAL);
