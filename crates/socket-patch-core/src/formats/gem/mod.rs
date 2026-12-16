@@ -22,6 +22,7 @@ pub(crate) mod declarations;
 pub(crate) mod gemfile;
 pub(crate) mod gemspec;
 pub(crate) mod hosted;
+pub(crate) mod loaded_project;
 pub(crate) mod manifest;
 pub(crate) mod mirror;
 pub(crate) mod platform;

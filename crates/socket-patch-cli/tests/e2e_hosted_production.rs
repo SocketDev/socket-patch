@@ -533,7 +533,7 @@ fn assert_hosted_pin(lock_body: &str, uuids: &[&str], what: &str) {
 /// UUIDs published for `purl`, or an `Err` describing a transport failure.
 async fn published_uuids(purl: &str) -> Result<Vec<String>, String> {
     let url = format!("{PROXY}/patch/by-package/{}", urlencode(purl));
-    let resp = reqwest::Client::new()
+    let resp = socket_patch_core::utils::test_http_client()
         .get(&url)
         .header("Accept", "application/json")
         .send()
@@ -563,7 +563,7 @@ async fn published_uuids(purl: &str) -> Result<Vec<String>, String> {
 /// advisory_count)` pair that drives merge-state inference.
 async fn published_patch_advisory_counts(purl: &str) -> Result<Vec<(String, usize)>, String> {
     let url = format!("{PROXY}/patch/by-package/{}", urlencode(purl));
-    let resp = reqwest::Client::new()
+    let resp = socket_patch_core::utils::test_http_client()
         .get(&url)
         .header("Accept", "application/json")
         .send()
@@ -600,7 +600,7 @@ async fn published_patch_advisory_counts(purl: &str) -> Result<Vec<(String, usiz
 /// rather than just which UUIDs exist.
 async fn published_patch_dates(purl: &str) -> Result<Vec<(String, String)>, String> {
     let url = format!("{PROXY}/patch/by-package/{}", urlencode(purl));
-    let resp = reqwest::Client::new()
+    let resp = socket_patch_core::utils::test_http_client()
         .get(&url)
         .header("Accept", "application/json")
         .send()
@@ -1086,7 +1086,11 @@ async fn canary_published_at_is_a_patch_date_not_a_package_date() {
 
     // (2) Cross-check against the real upstream release date.
     let pypi_url = format!("https://pypi.org/pypi/{PYPI_NAME}/json");
-    let Ok(resp) = reqwest::Client::new().get(&pypi_url).send().await else {
+    let Ok(resp) = socket_patch_core::utils::test_http_client()
+        .get(&pypi_url)
+        .send()
+        .await
+    else {
         eprintln!("[skip] pypi.org unreachable; distinct-dates assertion still enforced");
         return;
     };

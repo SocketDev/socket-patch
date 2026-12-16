@@ -29,7 +29,15 @@ fn patch_api_serves_both_view_routes_and_counts_requests() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let get = |path: &str| {
         let url = format!("{}{path}", api.uri());
-        rt.block_on(async { reqwest::get(url).await.unwrap().status().as_u16() })
+        rt.block_on(async {
+            socket_patch_core::utils::test_http_client()
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        })
     };
     assert_eq!(get(&format!("/patch/view/{UUID}")), 200);
     assert_eq!(get(&format!("/v0/orgs/acme/patches/view/{UUID}")), 200);
@@ -41,7 +49,15 @@ fn patch_api_serves_both_view_routes_and_counts_requests() {
     let failing = PatchApi::empty();
     failing.fail_view(UUID, 403);
     let url = format!("{}/patch/view/{UUID}", failing.uri());
-    let status = rt.block_on(async { reqwest::get(url).await.unwrap().status().as_u16() });
+    let status = rt.block_on(async {
+        socket_patch_core::utils::test_http_client()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    });
     assert_eq!(status, 403);
 }
 
