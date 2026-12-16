@@ -218,20 +218,6 @@ jobs:
         # shellcheck is pre-installed on ubuntu-latest.
         run: shellcheck --shell=sh scripts/install.sh
 
-      - name: Shell — retry the installer's release downloads
-        # The three installer steps below fetch real release assets from
-        # github.com, and install.sh's `curl -fsSL` makes one attempt, so
-        # any release-CDN 504 failed this job (and ci-ok with it): twice on
-        # 2026-11-09 alone. curl reads $CURL_HOME/.curlrc, so the steps
-        # that run install.sh point CURL_HOME here and retry transient
-        # errors (timeouts, 408/429/5xx) with exponential backoff, ~2 min
-        # in all; a 404 or a checksum mismatch still fails at once. This
-        # stays out of install.sh itself: install.socket.dev serves a
-        # byte-for-byte copy of it (installer-drift.yml).
-        run: |
-          mkdir -p "$RUNNER_TEMP/curl-retry"
-          printf 'retry = 7\n' > "$RUNNER_TEMP/curl-retry/.curlrc"
-
       - name: Shell — run the installer end to end
         # shellcheck proves the script parses; this proves it installs. The
         # script is what install.socket.dev/patch serves and what the README
@@ -240,8 +226,15 @@ jobs:
         # worth asserting on every PR rather than discovering from a user.
         # Installs the LATEST RELEASE, not this checkout — on a version-bump PR
         # that is deliberately the previous version.
+        # These three steps fetch real release assets. One release-CDN 504
+        # (twice on 2026-11-09) or 618 (twice on 2026-11-30) used to fail
+        # this job, so they ran with a curl retry config. install.sh now
+        # retries those itself, for every user; scripts/tests/test_install_sh.py
+        # covers the failure cases offline. Seven attempts wait about two
+        # minutes in all, the budget that config had; the script's own default
+        # of four waits 14 seconds.
         run: |
-          CURL_HOME="$RUNNER_TEMP/curl-retry" sh scripts/install.sh
+          SOCKET_PATCH_DOWNLOAD_ATTEMPTS=7 sh scripts/install.sh
           command -v socket-patch
           socket-patch --version
 
@@ -254,7 +247,7 @@ jobs:
         run: |
           SOCKET_PATCH_BASE_URL=https://github.com/SocketDev/socket-patch/releases \
           SOCKET_PATCH_INSTALL_DIR="$RUNNER_TEMP/alt-origin" \
-          CURL_HOME="$RUNNER_TEMP/curl-retry" \
+          SOCKET_PATCH_DOWNLOAD_ATTEMPTS=7 \
             sh scripts/install.sh
           "$RUNNER_TEMP/alt-origin/socket-patch" --version
 
@@ -264,15 +257,15 @@ jobs:
         # step skips itself until the host resolves rather than being red from
         # the day it merges (same posture as the installer-drift workflow).
         run: |
-          if ! curl -sfI -m 20 https://install.socket.dev/patch/latest >/dev/null 2>&1; then
-            echo "::notice::install.socket.dev/patch/latest does not answer yet — skipping the Socket-origin install."
+          if ! curl -sfI -m 20 --retry 3 https://install.socket.dev/patch/latest >/dev/null 2>&1; then
+            echo "::warning::install.socket.dev/patch/latest did not answer — skipping the Socket-origin install."
             exit 0
           fi
-          latest=$(curl -fsSL -m 20 https://install.socket.dev/patch/latest)
+          latest=$(curl -fsSL -m 20 --retry 3 https://install.socket.dev/patch/latest)
           echo "install.socket.dev reports latest=$latest"
           SOCKET_PATCH_BASE_URL=https://install.socket.dev/patch/SocketDev/socket-patch/releases \
           SOCKET_PATCH_INSTALL_DIR="$RUNNER_TEMP/socket-origin" \
-          CURL_HOME="$RUNNER_TEMP/curl-retry" \
+          SOCKET_PATCH_DOWNLOAD_ATTEMPTS=7 \
             sh scripts/install.sh
           installed=$("$RUNNER_TEMP/socket-origin/socket-patch" --version | awk '{print $NF}')
           if [ "$installed" != "$latest" ]; then

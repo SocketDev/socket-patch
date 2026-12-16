@@ -47,6 +47,38 @@ exposes a cleaner shape for humans and for scripts that want the version:
 request against the upstream release, so cutting 3.4.0 makes it installable from
 `install.socket.dev` immediately — nothing runs at release time.
 
+## Retries, and one resolution of "latest"
+
+The script resolves "latest" once. It asks `<base>/latest`, which redirects to
+`<base>/tag/v<ver>` on GitHub and on `install.socket.dev`, and then fetches the
+archive and `SHA256SUMS` from `<base>/download/v<ver>/`. Asking for
+`<base>/latest/download/<file>` twice resolves "latest" twice, and a release
+published in between pairs a new archive with the old checksums. The redirect
+may point anywhere that ends in `/tag/v<ver>`. The question is retried like a
+download. A base that serves the two asset paths but not that redirect still
+works: the script says so and falls back to `<base>/latest/download/`.
+
+With `wget` the script asks that question only when `wget` can be told not to
+follow a redirect (`--max-redirect`, which GNU wget has and BusyBox's does
+not). Otherwise it goes straight to `<base>/latest/download/`.
+
+Each download is tried up to four times, with a doubling delay, when the origin
+answers 408, 421, 425, 429 or anything from 500 up, does not answer at all, or
+is cut off before the whole file arrives. Any other status fails at once, and so
+does a checksum mismatch. Every failure names the URL, so a report shows which
+host failed.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SOCKET_PATCH_DOWNLOAD_ATTEMPTS` | `4` | How many tries each download gets. `1` turns retries off. |
+| `SOCKET_PATCH_RETRY_DELAY` | `2` | Seconds to wait before the second try. The wait doubles after each failure, so the defaults wait 2, 4 and 8 seconds. It stops doubling at 60 seconds, or at this value if it is larger. |
+
+Each takes a plain whole number: 1 to 999 attempts, 0 to 9999 seconds. Anything
+else, such as zero attempts or a leading zero, falls back to the default.
+
+[`scripts/tests/test_install_sh.py`](../scripts/tests/test_install_sh.py) runs
+these cases against a local origin.
+
 `socket-patch --update` can use the same host today, with no changes to the CLI,
 via the endpoint override it already has:
 
