@@ -13,8 +13,7 @@
 //! crates.io copy exists, check other registries for matching bytes but
 //! never write to them. The copy agent mode patches behind a registry
 //! mirror beside the crates.io ones (the crates.io crate by its archive)
-//! is checked the same way, whatever else the cache holds and whatever the
-//! cargo config says now. Only an
+//! is checked the same way, whatever else the cache holds. Only an
 //! identified copy that holds the record's patched bytes is written, and a
 //! before-blob that is not in `.socket/blobs` is downloaded. The bytes are
 //! the whole test: a
@@ -45,7 +44,8 @@ pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 
 /// Which copies in another registry's directory of the cache [`restore`]
 /// judges, when no crates.io copy of the crate exists. (With or without
-/// one, it judges a mirror's copy of the crates.io crate.)
+/// one, it judges the copy of the crates.io crate that a project behind
+/// a registry mirror builds.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OtherRegistries {
     /// Every one: a copy that holds the record's patched bytes blocks the
@@ -264,16 +264,21 @@ async fn recorded_copies(
     let first_found =
         !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await;
     // Behind a registry mirror or a local registry it also patches the
-    // copy that is the crates.io crate by its archive, beside any
-    // crates.io copy (#2909). The archive is asked whatever the cargo
-    // config says now: it may have changed since the patch.
+    // copy that is the crates.io crate, beside any crates.io copy
+    // (#2909). Only a copy its archive proves to be that crate is judged
+    // here: each judged copy can fail the restore.
     let mirror = crawler
-        .earlier_crates_io_mirror(&common.crawler_options())
-        .await;
+        .crates_io_mirror(&common.crawler_options())
+        .await
+        .map(|mirror| mirror.proven_only());
     for root in other_indexes {
         // Any other directory's copy is none of the record's, readable
         // or not.
-        if !first_found && !mirror.holds_crates_io_crate(purl, &root).await {
+        let proven = match &mirror {
+            Some(mirror) if !first_found => mirror.holds_crates_io_crate(purl, &root).await,
+            _ => false,
+        };
+        if !first_found && !proven {
             continue;
         }
         // A copy that cannot be read is no proof that the patch is

@@ -1024,22 +1024,30 @@ async fn rollback_finds_the_mirrors_copy_after_cargo_vendor() {
     );
 }
 
-/// A local registry's copy has no archive in the cache, and its registry
-/// is named only by the cargo config. Once the config drops it, the undo
-/// still takes the copy for one `apply` may have reached.
+/// A trimmed cache keeps the unpacked crates and no archive, so nothing
+/// says which registry's crate the mirror's copy is. Behind a mirror it
+/// may be the copy the build reads, so it still counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rollback_finds_a_local_registrys_copy_after_the_registry_is_dropped() {
+async fn agent_mode_behind_a_mirror_covers_a_copy_whose_archive_is_gone() {
+    let server = start_proxy().await;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (proj, src) = replaced_project(root, "");
-    let local = fake_registry_crate(
-        &src.join("-340bac2c30504f9e"),
-        "cfg-if",
-        "1.0.0",
-        MIRROR_PATCHED,
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    std::fs::remove_dir_all(root.join(".cargo/registry/cache")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() || lib_of(&mirror) == MIRROR_PATCHED,
+        "apply exited 0 and left the copy this project builds unpatched\n{stdout}"
     );
-    fake_registry_crate(&src.join(CRATES_IO_DIR), "cfg-if", "1.0.0", MIRROR_PATCHED);
-    assert_rollback_never_strands(root, &proj, &local, &[]).await;
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
 }
 
 /// An archive that is there and cannot be read says nothing about the
