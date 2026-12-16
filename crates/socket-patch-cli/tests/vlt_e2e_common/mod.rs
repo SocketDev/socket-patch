@@ -976,7 +976,7 @@ pub async fn fetch_pkg(name: &str, version: &str) -> CachedPkg {
             }
         }
     }
-    let client = reqwest::Client::new();
+    let client = socket_patch_core::utils::test_http_client();
     let url = format!(
         "https://registry.npmjs.org/{}",
         name.replacen('/', "%2f", 1)

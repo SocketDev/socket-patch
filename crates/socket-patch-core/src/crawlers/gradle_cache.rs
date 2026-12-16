@@ -438,7 +438,7 @@ impl DerivedIndex {
         let mut out = Self::default();
         for root in roots {
             let mut visited = 0usize;
-            for entry in walkdir::WalkDir::new(&root)
+            for entry in crate::utils::fs::walk_dir(&root)
                 .follow_links(false)
                 .max_depth(DERIVED_DEPTH)
                 .sort_by_file_name()

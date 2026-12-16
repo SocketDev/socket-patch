@@ -53,7 +53,7 @@ fn read_member(
     archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
 ) -> Option<String> {
-    let entry = archive.by_name(name).ok()?;
+    let entry = crate::utils::zip_entry::by_exact_name(archive, name).ok()?;
     if entry.size() > MAX_RECORD_BYTES {
         return None;
     }
@@ -66,7 +66,7 @@ fn read_member(
 }
 
 fn parse_wheel_record(bytes: &[u8]) -> Option<WheelRecord> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut archive = crate::utils::zip_entry::package_archive(std::io::Cursor::new(bytes)).ok()?;
     // The wheel's own dist-info sits at the root, never nested.
     let dist_info = archive.file_names().find_map(|name| {
         let name = name.ok()?;

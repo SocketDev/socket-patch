@@ -39,6 +39,36 @@ pub(crate) const RESTORED: &str = "cargo_cache_copy_restored";
 /// The same on a dry run: the copy a wet unwind would restore.
 pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 
+/// Which copies in another registry's directory of the cache [`restore`]
+/// judges, when no crates.io copy of the crate exists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherRegistries {
+    /// Every one: a copy that holds the record's patched bytes blocks the
+    /// restore, since the record cannot say which registry agent mode
+    /// patched.
+    Judged,
+    /// Only where the project's cargo config replaces crates.io with
+    /// another registry, or may (a config above the checkout, a global
+    /// run): agent mode patched a copy there. Elsewhere it patched a
+    /// crates.io copy, and a copy in another registry's directory is not
+    /// the record's. For a caller that keeps a hosted pin of the crate,
+    /// whose own copy sits in such a directory and can hold the very bytes
+    /// the record names (the record of the patch the lockfile pinned
+    /// before, a patch republished under a new id).
+    JudgedBehindAMirror,
+}
+
+impl OtherRegistries {
+    async fn judged(self, common: &GlobalArgs) -> bool {
+        self == Self::Judged
+            || common.global
+            || socket_patch_core::vendor::cargo_config::config_above_repo(&common.cwd).is_some()
+            || socket_patch_core::crawlers::CargoCrawler::new()
+                .crates_io_is_mirrored(&common.cwd)
+                .await
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Source {
     Registry,
@@ -159,7 +189,11 @@ impl Restored {
 /// An undo can outlive Cargo.toml or Cargo.lock. Always check the registry,
 /// including when a configured directory source now shadows the cache.
 /// Do not treat a failed listing as proof that no copy exists.
-async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec<CargoCopy>> {
+async fn recorded_copies(
+    common: &GlobalArgs,
+    purl: &str,
+    others: OtherRegistries,
+) -> std::io::Result<Vec<CargoCopy>> {
     use socket_patch_core::crawlers::CargoCrawler;
     use socket_patch_core::utils::cargo_home::cargo_home;
     use std::io::{Error, ErrorKind};
@@ -222,9 +256,11 @@ async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec
     }
     // Agent mode can pick the first registry match if no crates.io
     // copy exists. Listing order cannot tell us which copy it chose.
-    if !copies.iter().any(|c| matches!(c.source, Source::Registry)) {
+    if !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await {
         for root in other_indexes {
-            if let Ok(Some(path)) = crawler.recorded_copy(&root, purl).await {
+            // A copy that cannot be read is no proof that the patch is
+            // gone, here as in the crates.io directories above.
+            if let Some(path) = crawler.recorded_copy(&root, purl).await? {
                 copies.push(CargoCopy {
                     path,
                     source: Source::UnverifiedRegistry,
@@ -245,19 +281,20 @@ async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec
 /// caller is about to drop the last record that names it. The exception is
 /// a copy restored before a later one failed: the entry stays, and the
 /// blobs stay for its retry. `dry_run` writes and downloads nothing, and
-/// fails where a wet run is known to.
+/// fails where a wet run is known to. `others`: see [`OtherRegistries`].
 pub(crate) async fn restore(
     common: &GlobalArgs,
     purl: &str,
     record: &PatchRecord,
     dry_run: bool,
     api_client: &RunApiClient,
+    others: OtherRegistries,
 ) -> Result<Option<Restored>, String> {
     if record.files.is_empty() {
         return Ok(None);
     }
     let blobs = common.socket_dir().join("blobs");
-    let copies = recorded_copies(common, purl)
+    let copies = recorded_copies(common, purl, others)
         .await
         .map_err(|e| format!("could not check the Cargo copies of {purl}: {e}"))?;
 

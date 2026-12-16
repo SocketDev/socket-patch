@@ -954,7 +954,7 @@ mod screen {
             libc::FD_SET(libc::STDIN_FILENO, &mut readable);
             let mut wait = libc::timeval {
                 tv_sec: 0,
-                tv_usec: wait.as_micros() as libc::suseconds_t,
+                tv_usec: wait.as_micros() as _,
             };
             libc::select(
                 libc::STDIN_FILENO + 1,

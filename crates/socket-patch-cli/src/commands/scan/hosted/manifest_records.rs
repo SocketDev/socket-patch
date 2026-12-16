@@ -23,33 +23,50 @@
 //! (`remove_manifest_records`), so the change reads as a removal to a
 //! reviewer and to a service that accepts nothing else from that file. The
 //! patch files under `.socket/blobs/` and the install hook stay as they are.
+//!
+//! The copy the record's patch was applied to is left to the reinstall the
+//! pin asks for, which replaces it. A Cargo crate is the exception
+//! ([`patched_in_cargos_cache`]): the pinned crate unpacks beside the copy
+//! agent mode patched, in a cache the whole machine builds from, and the
+//! record is the only thing that can put that copy back. So a crate's
+//! record stays while a cache copy still holds its patch, as `scan --prune`
+//! keeps it in agent mode ([`cache_copies_still_patched`]). The run only
+//! reads the cache: `rollback` restores the copy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
 use socket_patch_core::crawlers::types::Ecosystem;
-use socket_patch_core::manifest::operations::{manifest_record_uuids, remove_manifest_records};
+use socket_patch_core::manifest::operations::{
+    manifest_record_uuids, read_manifest_records, remove_manifest_records,
+};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::redirect::RewriteResult;
 use socket_patch_core::utils::purl::gem_platform_qualifier;
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vex::discover::Discovery;
 
-use crate::args::GlobalArgs;
+use crate::args::{GlobalArgs, RunApiClient};
+use crate::commands::cargo_cache_restore::{self, OtherRegistries};
 use crate::json_envelope::RunWarning;
 
 /// Records were removed from the manifest (on a dry run: would be).
 pub(in crate::commands::scan) const RECORD_DROPPED: &str = "hosted_manifest_record_dropped";
 /// The manifest could not be read or rewritten: its records were left.
 pub(in crate::commands::scan) const CLEANUP_FAILED: &str = "hosted_manifest_cleanup_failed";
+/// A crate's record was left because a copy in cargo's cache still holds
+/// its patch, or may: the code agent mode's `scan --prune` keeps such a
+/// record under.
+const CACHE_PATCH_KEPT: &str = "cargo_cache_patch_kept";
 
 /// What [`boxed_drop_superseded_records`] did.
 #[derive(Default)]
 pub(super) struct Dropped {
-    /// What it removed (on a dry run: would remove), or why it could not.
-    pub(super) warning: Option<RunWarning>,
+    /// The run warnings: what it removed (on a dry run: would remove) or
+    /// why it could not, and each record it left for its cache copy.
+    pub(super) warning: Vec<RunWarning>,
     /// The manifest, as the user names it, and how many records went,
     /// when this run rewrote it: a file to commit with the lockfiles.
     pub(super) rewritten: Option<(String, usize)>,
@@ -191,6 +208,145 @@ fn shown(common: &GlobalArgs, manifest_path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Whether the copy agent mode patched for `purl` sits in cargo's
+/// registry cache, where it outlives a hosted pin of its release: the
+/// pinned crate unpacks under its patch's own registry directory, so no
+/// install replaces the copy the record patched, and every project on the
+/// machine goes on building it (#2884). In the other ecosystems the copy
+/// is left to the reinstall the pin asks for.
+fn patched_in_cargos_cache(purl: &str) -> bool {
+    Ecosystem::from_purl(purl) == Some(Ecosystem::Cargo)
+}
+
+/// Of `crates` (manifest keys, each [`patched_in_cargos_cache`]), the
+/// records whose patch a copy in cargo's cache still holds, or may, each
+/// with the warning that says so: these stay. A record with no copy, or
+/// with copies that hold none of its patch, is not listed and goes as
+/// before.
+///
+/// The copies are judged, without writing or downloading anything, by
+/// the restore a vendored run makes before a newer patch replaces an
+/// entry ([`cargo_cache_restore::restore`] on a dry run, #2658): a copy
+/// it would restore holds the patch, and one it refuses (a file that
+/// cannot be read, a copy the patch is only partly on) may.
+///
+/// The pinned crate's own copy is not the record's, though it can hold
+/// the very bytes the record names (the record of the patch the lockfile
+/// pinned before, a patch republished under a new id). Cargo's cache
+/// holds one copy of a crate per registry, a pinned crate's among them,
+/// and agent mode patches the crates.io one. A copy in another registry's
+/// directory is judged only where the project resolves crates.io from
+/// such a registry ([`OtherRegistries::JudgedBehindAMirror`]).
+///
+/// The records are read through the schema here, each on its own, since
+/// the check works from their files: one this version cannot read that
+/// way is kept.
+async fn cache_copies_still_patched(
+    common: &GlobalArgs,
+    manifest_path: &Path,
+    shown: &str,
+    crates: &[String],
+) -> BTreeMap<String, RunWarning> {
+    let unread = |purl: &str, why: &str| {
+        kept_warning(
+            shown,
+            purl,
+            &format!(
+                "its record could not be read ({why}), so its copies in cargo's cache could not \
+                 be checked; correct the record, or remove it by hand once no copy holds its \
+                 patch"
+            ),
+            None,
+            common.dry_run,
+        )
+    };
+    let (manifest, rejected) = match read_manifest_records(manifest_path).await {
+        Ok(Some(read)) => read,
+        Ok(None) => return BTreeMap::new(),
+        Err(e) => {
+            return crates
+                .iter()
+                .map(|purl| (purl.clone(), unread(purl, &e.to_string())))
+                .collect();
+        }
+    };
+    let mut kept = BTreeMap::new();
+    for (purl, why) in rejected {
+        if crates.contains(&purl) {
+            let warning = unread(&purl, &why);
+            kept.insert(purl, warning);
+        }
+    }
+    // A dry run of the restore downloads nothing: this is never built.
+    let api_client = RunApiClient::new();
+    for purl in crates {
+        let Some(record) = manifest.patches.get(purl) else {
+            continue;
+        };
+        // Boxed: the restore's future is large, and this one is awaited on
+        // the hosted run's chain.
+        let judged = Box::pin(cargo_cache_restore::restore(
+            common,
+            purl,
+            record,
+            true,
+            &api_client,
+            OtherRegistries::JudgedBehindAMirror,
+        ))
+        .await;
+        let warning = match judged {
+            Ok(None) => continue,
+            Ok(Some(patched)) => {
+                // As the user would type it for this project: quoted, with
+                // the flags that pick the tree this run scanned.
+                let undo = format!(
+                    "socket-patch rollback {}{}",
+                    crate::ui::shell_word(purl),
+                    crate::ui::scope_args(common)
+                );
+                kept_warning(
+                    shown,
+                    purl,
+                    &format!("{} still holds the recorded patch", patched.copies()),
+                    Some(&undo),
+                    common.dry_run,
+                )
+            }
+            Err(why) => kept_warning(shown, purl, why.trim_end_matches('.'), None, common.dry_run),
+        };
+        kept.insert(purl.clone(), warning);
+    }
+    kept
+}
+
+/// The warning for a record [`cache_copies_still_patched`] keeps. `undo`:
+/// the command that restores the copy, where the copy is known to hold
+/// the patch.
+fn kept_warning(
+    shown: &str,
+    purl: &str,
+    why: &str,
+    undo: Option<&str>,
+    dry_run: bool,
+) -> RunWarning {
+    let stays = if dry_run { "would be left" } else { "was left" };
+    let remedy = match undo {
+        Some(command) => format!(
+            " `{command}` restores that copy and removes the record; it undoes the pin too, \
+             so run this command again after it."
+        ),
+        None => String::new(),
+    };
+    RunWarning::new(
+        CACHE_PATCH_KEPT,
+        format!(
+            "{purl}: its record {stays} in {shown}, though the hosted pin for it names another \
+             patch: {why}. No install replaces a copy in cargo's cache, and the record is the \
+             only way to restore one.{remedy}"
+        ),
+    )
+}
+
 fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool) -> String {
     let records = crate::ui::plural(dropped.len(), "manifest record", "manifest records");
     // Worded for a pin this run writes and for one it found in place: a
@@ -223,6 +379,9 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 /// from missing). Best-effort: a manifest that cannot be read or rewritten
 /// keeps its records and is a warning, never a run error.
 ///
+/// A Cargo record stays while a copy in cargo's cache still holds its
+/// patch ([`cache_copies_still_patched`]), with a warning of its own.
+///
 /// Only the scanned project's own manifest, `<--cwd>/.socket/manifest.json`,
 /// is touched. A `--manifest-path` elsewhere may be one file several
 /// scanned projects share (each is scanned with its own `--cwd` and under
@@ -232,7 +391,8 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 ///
 /// The records are read as JSON, not through the schema: a field this
 /// version does not know, on this record or another, does not stop the
-/// removal.
+/// removal. The one exception is a Cargo record the schema rejects: its
+/// cache copies cannot be checked, so it stays.
 ///
 /// `after`: a discovery that describes the lockfiles as the run leaves
 /// them, when the run already has one; without it they are walked here,
@@ -246,7 +406,7 @@ async fn drop_superseded_records(
     locked: bool,
 ) -> Dropped {
     let failed = |detail: String| Dropped {
-        warning: Some(RunWarning::new(CLEANUP_FAILED, detail)),
+        warning: vec![RunWarning::new(CLEANUP_FAILED, detail)],
         rewritten: None,
     };
     if pinned.is_empty() || !(common.dry_run || locked) {
@@ -281,7 +441,7 @@ async fn drop_superseded_records(
             &fresh
         }
     };
-    let dropped = records_to_drop(&records, &deciding_pins(pinned, after));
+    let mut dropped = records_to_drop(&records, &deciding_pins(pinned, after));
     if dropped.is_empty() {
         return Dropped::default();
     }
@@ -294,6 +454,26 @@ async fn drop_superseded_records(
             dropped.join(", ")
         ));
     }
+    // A crate's cache copy is not replaced by the pin's install: its
+    // record stays while that copy still holds the patch.
+    let crates: Vec<String> = dropped
+        .iter()
+        .filter(|purl| patched_in_cargos_cache(purl))
+        .cloned()
+        .collect();
+    let kept = if crates.is_empty() {
+        BTreeMap::new()
+    } else {
+        cache_copies_still_patched(common, &manifest_path, &shown, &crates).await
+    };
+    dropped.retain(|purl| !kept.contains_key(purl));
+    let mut warning: Vec<RunWarning> = kept.into_values().collect();
+    if dropped.is_empty() {
+        return Dropped {
+            warning,
+            rewritten: None,
+        };
+    }
     let mut emptied = dropped.len() == records.len();
     if !common.dry_run {
         // As JSON, not through the schema: the records that stay keep
@@ -301,18 +481,29 @@ async fn drop_superseded_records(
         match remove_manifest_records(&manifest_path, &dropped).await {
             Ok(now_empty) => emptied = now_empty,
             Err(e) => {
-                return failed(format!(
-                    "could not rewrite {shown}: {e}; the records of {} were left in place",
-                    dropped.join(", ")
+                warning.push(RunWarning::new(
+                    CLEANUP_FAILED,
+                    format!(
+                        "could not rewrite {shown}: {e}; the records of {} were left in place",
+                        dropped.join(", ")
+                    ),
                 ));
+                return Dropped {
+                    warning,
+                    rewritten: None,
+                };
             }
         }
     }
-    Dropped {
-        warning: Some(RunWarning::new(
+    warning.insert(
+        0,
+        RunWarning::new(
             RECORD_DROPPED,
             dropped_detail(&shown, &dropped, emptied, common.dry_run),
-        )),
+        ),
+    );
+    Dropped {
+        warning,
         rewritten: (!common.dry_run).then_some((shown, dropped.len())),
     }
 }
@@ -519,6 +710,65 @@ mod tests {
         // attests either of them.
         let both = [(PURL, PINNED), (PURL, ANCHOR)];
         assert_eq!(deciding_pins(&both, &attested), both);
+    }
+
+    /// Only a crate's record waits on its copy (#2884): that copy sits in
+    /// cargo's cache, which no install replaces.
+    #[test]
+    fn only_a_cargo_record_is_patched_in_cargos_cache() {
+        assert!(patched_in_cargos_cache("pkg:cargo/cfg-if@1.0.5"));
+        for purl in [
+            "pkg:npm/left-pad@1.3.0",
+            "pkg:pypi/six@1.16.0?artifact_id=wheel",
+            "pkg:gem/padlock@1.2.0",
+            "pkg:composer/psr/log@3.0.0",
+            "pkg:golang/github.com/pkg/errors@v0.9.1",
+            "pkg:nuget/Newtonsoft.Json@13.0.1",
+            "pkg:maven/org.apache.commons/commons-text@1.10.0",
+            "pkg:unknown/x@1",
+            "not a purl",
+        ] {
+            assert!(!patched_in_cargos_cache(purl), "{purl}");
+        }
+    }
+
+    /// A kept record's warning names the record, where the patch still
+    /// is, and the undo that restores it where that is known to work.
+    #[test]
+    fn a_kept_records_warning_names_the_copy_and_the_undo() {
+        let purl = "pkg:cargo/cfg-if@1.0.5";
+        let kept = kept_warning(
+            ".socket/manifest.json",
+            purl,
+            "cargo's registry cache (/c/registry/src/x/cfg-if-1.0.5) still holds the recorded patch",
+            Some("socket-patch rollback pkg:cargo/cfg-if@1.0.5 --cwd services/api"),
+            false,
+        );
+        assert_eq!(kept.code, "cargo_cache_patch_kept");
+        assert_eq!(
+            kept.detail,
+            "pkg:cargo/cfg-if@1.0.5: its record was left in .socket/manifest.json, though the \
+             hosted pin for it names another patch: cargo's registry cache \
+             (/c/registry/src/x/cfg-if-1.0.5) still holds the recorded patch. No install \
+             replaces a copy in cargo's cache, and the record is the only way to restore one. \
+             `socket-patch rollback pkg:cargo/cfg-if@1.0.5 --cwd services/api` restores that \
+             copy and removes the record; it undoes the pin too, so run this command again \
+             after it."
+        );
+        // A copy that could not be judged: no undo is promised.
+        let unjudged = kept_warning(
+            ".socket/manifest.json",
+            purl,
+            "it cannot be read",
+            None,
+            true,
+        );
+        assert_eq!(
+            unjudged.detail,
+            "pkg:cargo/cfg-if@1.0.5: its record would be left in .socket/manifest.json, though \
+             the hosted pin for it names another patch: it cannot be read. No install replaces \
+             a copy in cargo's cache, and the record is the only way to restore one."
+        );
     }
 
     #[test]
