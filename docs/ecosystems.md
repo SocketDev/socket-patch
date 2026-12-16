@@ -1322,7 +1322,8 @@ lock. A formatter such as Prettier re-flows the `nodes` tuples: run `vlt ci` (or
 `node_modules` and run `vlt install`) to have vlt write the lock again, and keep
 formatters away from `vlt-lock.json`. From vlt 0.0.0-19 a plain `vlt install` over an
 installed `node_modules` leaves such a lock as it is. vlt cannot read a lock with a
-byte-order mark either, so save the file without it.
+byte-order mark either, so save the file without it. A lock that is not a JSON object, or
+whose `lockfileVersion` no vlt release writes, is restored from version control.
 
 **Hosted: the slot rewrite.** Only nodes on vlt's default registry (the `''` / `npm`
 segment, or a URL segment equal to the lock's scalar `registry`) are redirected, every

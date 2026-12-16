@@ -20,7 +20,7 @@ use crate::vendor::vlt_lock_text::{
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
     parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
     split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan, NODE_FLAG_BROTLI,
-    REMOVE_BOM_REMEDY, REPLACE_LOCK_REMEDY, RESAVE_LOCK_REMEDY,
+    OTHER_VERSION_REMEDY, REMOVE_BOM_REMEDY, RESAVE_LOCK_REMEDY, RESTORE_LOCK_REMEDY,
 };
 
 /// The ledger kind of a hosted vlt node splice.
@@ -150,13 +150,13 @@ fn parse_hosted_lock<'a>(
         LockSniff::NotJsonObject => {
             return Err(lock_unsupported(
                 "is not a JSON object",
-                REPLACE_LOCK_REMEDY,
+                RESTORE_LOCK_REMEDY,
             ))
         }
         LockSniff::UnsupportedVersion(raw) => {
             return Err(lock_unsupported(
                 &format!("has lockfileVersion {raw}"),
-                "update socket-patch",
+                OTHER_VERSION_REMEDY,
             ))
         }
     };
@@ -1882,18 +1882,26 @@ mod tests {
             ("\u{feff}{}", "save the file without the byte-order mark"),
             (
                 "[]",
-                "restore it from version control, or delete it and run `vlt install`",
+                "is not a JSON object; restore it from version control",
             ),
-            ("{\"lockfileVersion\": 2}", "update socket-patch"),
+            (
+                "{\"lockfileVersion\": 2}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
+            (
+                "{\"lockfileVersion\": 1.0}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
         ] {
             let detail = refused(lock);
             assert!(detail.contains(remedy), "{lock}: {detail}");
+            // No vlt command re-saves a lock vlt cannot read as written.
             if !detail.contains("canonical layout") {
-                assert!(!detail.contains("re-save"), "{lock}: {detail}");
-                assert!(!detail.contains("vlt ci"), "{lock}: {detail}");
+                assert!(!detail.contains("`vlt "), "{lock}: {detail}");
             }
         }
-        assert!(!refused("{\"lockfileVersion\": 2}").contains("vlt install"));
         assert!(lock_level_refusal(&files(&[])).is_ok());
         assert!(lock_level_refusal(&files(&[(VLT_LOCK, "{\"nodes\": {}}")])).is_ok());
         let ok = lock_with(&[&registry_entry()]);

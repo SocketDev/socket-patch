@@ -43,7 +43,7 @@ use super::vlt_lock_text::{
     parse_vendored_dir_path, render_entry_line, render_tuple_with_slots, section_value_span,
     sniff_lock, split_dep_id, split_lines, top_level_value_spans, vendored_dir_rel, vlt_collate,
     vlt_edge_cmp, DepIdEra, DepIdKind, EdgeSortKey, LockSniff, ParsedLock, SectionSpan,
-    REMOVE_BOM_REMEDY, REPLACE_LOCK_REMEDY, RESAVE_LOCK_REMEDY,
+    OTHER_VERSION_REMEDY, REMOVE_BOM_REMEDY, RESAVE_LOCK_REMEDY, RESTORE_LOCK_REMEDY,
 };
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 
@@ -77,14 +77,14 @@ pub(crate) fn sniff_vendor_lock(text: &str) -> Result<ParsedLock, String> {
                 .to_string(),
         ),
         LockSniff::UnsupportedVersion(raw) => Err(format!(
-            "vlt-lock.json has lockfileVersion {raw}; update socket-patch"
+            "vlt-lock.json has lockfileVersion {raw}; {OTHER_VERSION_REMEDY}"
         )),
         LockSniff::Bom => Err(format!(
             "vlt-lock.json starts with a byte-order mark, which vlt cannot read; \
              {REMOVE_BOM_REMEDY}"
         )),
         LockSniff::NotJsonObject => Err(format!(
-            "vlt-lock.json is not a JSON object; {REPLACE_LOCK_REMEDY}"
+            "vlt-lock.json is not a JSON object; {RESTORE_LOCK_REMEDY}"
         )),
     }
 }

@@ -1931,11 +1931,13 @@ mod tests {
             ("{\"nodes\": {}}", "has no lockfileVersion (vlt ≤ 0.0.0-18)"),
             (
                 "{\"lockfileVersion\": 2}",
-                "lockfileVersion 2; update socket-patch",
+                "lockfileVersion 2; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "{\"lockfileVersion\": 1e0}",
-                "lockfileVersion 1e0; update socket-patch",
+                "lockfileVersion 1e0; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "\u{feff}{\"lockfileVersion\": 1}",
@@ -1943,11 +1945,11 @@ mod tests {
             ),
             (
                 "{\"lockfileVersion\": 1",
-                "restore it from version control, or delete it and run `vlt install`",
+                "is not a JSON object; restore it from version control",
             ),
             (
                 "[1]",
-                "restore it from version control, or delete it and run `vlt install`",
+                "is not a JSON object; restore it from version control",
             ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
