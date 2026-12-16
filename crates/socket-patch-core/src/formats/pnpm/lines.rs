@@ -164,7 +164,18 @@ pub(super) fn next_block_ref(
                 if line.starts_with("    ") {
                     j = body + 1;
                 } else if !line.trim_start().starts_with('#') {
-                    break;
+                    // An older rekey treated a comment containing ": " as a
+                    // separate block and inserted a blank before it. Keep
+                    // the fields below it with their package. Other blank
+                    // lines may split a scalar and still end the block.
+                    if !line.is_empty()
+                        || body + 2 >= end
+                        || !lines[body + 1].as_ref().starts_with("  #")
+                        || parse_key_line(lines[body + 1].as_ref(), 2).is_none()
+                        || !lines[body + 2].as_ref().starts_with("    ")
+                    {
+                        break;
+                    }
                 }
                 body += 1;
             }

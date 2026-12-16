@@ -1438,6 +1438,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_legacy_writer_split_at_a_keyed_comment_can_still_revert() {
+        let (fx, entry) = vendored(T7_BEFORE_LOCK).await;
+        // Older versions read the comment as its own block and
+        // inserted a blank before it when sorting the two file keys.
+        let tail = "  /z/2.0.0:\n    dev: false\n\n  # note: keep\n    extra: true\n\n";
+        let at = |lock: &str| lock.replacen("\n  file:", &format!("\n{tail}  file:"), 1);
+        let lock = at(&fx.read(PNPM_LOCK).await);
+        assert_ne!(lock, fx.read(PNPM_LOCK).await);
+        std::fs::write(fx.root().join(PNPM_LOCK), &lock).unwrap();
+        for dry_run in [true, false] {
+            let outcome = revert_pnpm_legacy(&entry, fx.root(), dry_run).await;
+            assert!(
+                outcome.success && outcome.warnings.is_empty(),
+                "{outcome:?}"
+            );
+        }
+        let before = at(T7_BEFORE_LOCK);
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        assert_eq!(fx.read(PNPM_LOCK).await, lock);
+        let outcome = revert_pnpm_legacy(&next.unwrap(), fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
     #[test]
     fn sorted_rekey_keeps_comments_and_an_older_ledgers_trailer() {
         // Older releases stored the package up to the first blank line,

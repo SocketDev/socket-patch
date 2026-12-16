@@ -4358,7 +4358,32 @@ fn revert_importer_dep(
         }
         i = importer.end;
     }
+    if let Some((header, stop)) = old_comment_block(lines, start, end, importer_key) {
+        return pair.restore(lines, header + 1, stop, 6, dirty, warnings);
+    }
     pair.removed(warnings);
+}
+
+/// Old writers could record a ref under a two-space comment parsed as
+/// its own block. Look only below that exact header, after trying the
+/// real keys (including quoted names that happen to start with `#`).
+fn old_comment_block(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    key: &str,
+) -> Option<(usize, usize)> {
+    if !key.starts_with('#') {
+        return None;
+    }
+    let at = (start + 1..end).find(|&at| {
+        let line = &lines[at];
+        line.starts_with("  #") && parse_key_line(line, 2).is_some_and(|(k, _, _)| k == key)
+    })?;
+    let stop = (at + 1..end)
+        .find(|&i| !lines[i].starts_with("    "))
+        .unwrap_or(end);
+    Some((at, stop))
 }
 
 /// One recorded `specifier:` / `version:` pair to restore: a v9 importer
@@ -4668,6 +4693,9 @@ fn ref_record_blocks(
     if let Some(block) = blocks().find(|b| b.key == block_key) {
         return vec![(block.header, block.end)];
     }
+    if let Some(range) = old_comment_block(lines, start, end, block_key) {
+        return vec![range];
+    }
     let leaves = key_package_leaves(block_key);
     blocks()
         .filter(|b| key_package_leaves(b.key).iter().any(|l| leaves.contains(l)))
@@ -4853,26 +4881,41 @@ fn owned_fragment<'a>(original: &[String], saved: &'a [String]) -> &'a [String] 
     if original.iter().any(|line| low_comment(line)) {
         return saved;
     }
-    fn field(line: &str) -> Option<&str> {
-        parse_key_line(line, 4).map(|(name, _, _)| name)
+    // Nested keys (for example under dependencies) can have their
+    // values rewritten by another patch. Match by indent and name.
+    fn field(line: &str) -> Option<(usize, &str)> {
+        let depth = indent_of(line);
+        if depth < 4 || line.trim_start().starts_with('#') || line.trim().is_empty() {
+            return None;
+        }
+        let name = parse_key_line(line, depth).map_or(line.trim_start(), |(key, _, _)| key);
+        Some((depth, name))
     }
     let original_fields: std::collections::HashSet<_> =
         original.iter().filter_map(|line| field(line)).collect();
     if saved[at..]
         .iter()
         .filter_map(|line| field(line))
-        .any(|name| matches!(name, "resolution" | "version") || original_fields.contains(name))
+        .any(|key| matches!(key, (4, "resolution" | "version")) || original_fields.contains(&key))
     {
         return saved;
     }
-    &saved[..at]
+    let prefix = &saved[..at];
+    // The blank inserted by an older rekey belongs to the comment.
+    if prefix.last().is_some_and(String::is_empty) {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    }
 }
 
 /// A comment less indented than a field stopped the old block reader.
 /// Match the entire saved fragment, allowing only refs moved by another
 /// package, so a reflowed current entry still reverts as a whole.
 fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
-    if live.get(saved.len()).is_some_and(|line| low_comment(line))
+    let tail = live.get(saved.len()..).unwrap_or_default();
+    let after_blank = usize::from(tail.first().is_some_and(String::is_empty));
+    if tail.get(after_blank).is_some_and(|line| low_comment(line))
         && same_modulo_dep_refs(&live[..saved.len()], saved)
     {
         &live[..saved.len()]
@@ -7243,6 +7286,48 @@ snapshots:
         assert!(outcome.success, "{outcome:?}");
         assert!(outcome.warnings.is_empty(), "{outcome:?}");
         assert_eq!(fx.read(PNPM_LOCK).await, with_tails(&before));
+    }
+
+    #[tokio::test]
+    async fn a_nested_field_after_a_comment_reverts_once_after_a_second_patch() {
+        let before = P1_BEFORE_LOCK.replace(
+            "  left-pad@1.3.0: {}",
+            "  left-pad@1.3.0:\n    dependencies:\n      react: 1.0.0\n      vue: 2.0.0",
+        );
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let changed = fx
+            .read(PNPM_LOCK)
+            .await
+            .replace("      vue:", "  # note\n      vue:");
+        std::fs::write(fx.root().join(PNPM_LOCK), changed).unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_restores_a_reference_recorded_under_a_keyed_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad:", "  # pinned: keep\n      left-pad:");
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut entry = entry.unwrap();
+        for kind in [KIND_LOCK_SNAPSHOT_REF, KIND_LOCK_IMPORTER_DEP] {
+            rec_mut(&mut entry, kind).key = Some("# pinned|left-pad".to_string());
+        }
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
     }
 
     #[test]
