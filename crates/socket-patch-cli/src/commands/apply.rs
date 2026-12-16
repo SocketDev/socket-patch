@@ -6174,17 +6174,67 @@ const LOCKFILE_ONLY_DETAIL: &str =
 /// --mode agent` treats lockfile-only packages. Global runs have no project
 /// lock, so nothing is lockfile-resolved there, and neither is a Cargo
 /// crate ([`lock_resolution_is_calm`]).
+///
+/// The lock resolves a purl's release under any spelling of it
+/// ([`PurlKey::held_by`]): `six==1.16` resolves `six@1.16.0`.
 async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet<String> {
     if unmatched.is_empty() || common.is_global() {
         return HashSet::new();
     }
     let ctx = crate::commands::context::ProjectContext::new(common);
     let lock_purls = ctx.lock_resolved().await;
-    unmatched
+    let mut resolved: HashSet<String> = unmatched
         .iter()
-        .filter(|p| lock_resolution_is_calm(p) && lock_purls.contains(&PurlKey::new(p)))
+        .filter(|p| lock_resolution_is_calm(p) && PurlKey::new(p).held_by(&lock_purls))
         .cloned()
-        .collect()
+        .collect();
+    // A record the lock resolves only under another spelling than its own
+    // (`six==1.16` for `six@1.16.0`) is a calm skip while the package has
+    // no installed copy at all. Installed copies are matched by the
+    // record's text, so a copy of the pinned release whose metadata spells
+    // it as the pin does, or that carries a local version label
+    // (`2.1.0+cu118` under `torch==2.1`), is unmatched, not absent: "not
+    // installed on this host" would be false there and would hide that
+    // nothing patched it. Which installed version a pin selects is pip's
+    // rule; any copy of the package keeps the purl unmatched, as it was.
+    let respelled: Vec<String> = resolved
+        .iter()
+        .filter(|p| !lock_purls.contains(&PurlKey::new(p)))
+        .cloned()
+        .collect();
+    if !respelled.is_empty() {
+        let ecosystems: Vec<String> = respelled
+            .iter()
+            .filter_map(|p| Ecosystem::from_purl(p))
+            .map(|ecosystem| ecosystem.cli_name().to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (installed, _, _) = crate::ecosystem_dispatch::crawl_ecosystems_for_name(
+            &common.crawler_options(),
+            Some(&ecosystems),
+        )
+        .await;
+        let installed: Vec<PurlKey> = installed
+            .iter()
+            .map(|package| PurlKey::new(&package.purl))
+            .collect();
+        let installed: HashSet<&str> = installed
+            .iter()
+            .filter_map(PurlKey::package_and_version)
+            .map(|(package, _)| package)
+            .collect();
+        for purl in respelled {
+            let key = PurlKey::new(&purl);
+            if key
+                .package_and_version()
+                .is_some_and(|(package, _)| installed.contains(package))
+            {
+                resolved.remove(&purl);
+            }
+        }
+    }
+    resolved
 }
 
 /// Whether a lock-resolved but uninstalled `purl` can be a calm skip.
@@ -6703,6 +6753,56 @@ mod tests {
     use socket_patch_core::patch::apply::{
         AppliedVia as CoreAppliedVia, ApplyResult, VerifyResult, VerifyStatus,
     };
+
+    /// A record whose release `requirements.txt` pins under another PEP 440
+    /// spelling is lockfile-resolved, as it is under its own (#2866);
+    /// another release of the package is not.
+    #[tokio::test]
+    async fn a_pypi_pin_under_another_spelling_is_lockfile_resolved() {
+        // A name no interpreter holds, and an empty environment of the
+        // project's own: a pin spelled unlike the record asks what is
+        // installed, and the answer must not come from this machine.
+        async fn resolved(record: &str, pin: &str) -> bool {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join("requirements.txt"),
+                format!("sp-fixture-pin=={pin}\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(tmp.path().join(".venv").join(if cfg!(windows) {
+                "Lib/site-packages"
+            } else {
+                "lib/python3.11/site-packages"
+            }))
+            .unwrap();
+            let common = crate::args::GlobalArgs {
+                cwd: tmp.path().to_path_buf(),
+                ..Default::default()
+            };
+            let unmatched = vec![format!("pkg:pypi/sp-fixture-pin@{record}")];
+            Box::pin(super::lockfile_resolved(&common, &unmatched)).await
+                == unmatched.into_iter().collect()
+        }
+        let mut unresolved = Vec::new();
+        for (record, pin) in [
+            ("1.16.0", "1.16.0"),
+            ("1.16.0", "1.16"),
+            ("1.16.0", "1.16.0.0"),
+            ("1.16.0", "01.16.0"),
+            ("1.16", "1.16.0"),
+            ("1.16.0rc1", "1.16rc1"),
+            ("1.16.0.post1", "1.16.0-1"),
+        ] {
+            if !resolved(record, pin).await {
+                unresolved.push(format!("{record} under =={pin}"));
+            }
+        }
+        assert!(
+            unresolved.is_empty(),
+            "not lockfile-resolved: {unresolved:?}"
+        );
+        assert!(!resolved("1.16.0", "1.15.0").await, "another release");
+    }
 
     /// Review finding 3: a workspace apply of Cargo patches refuses when a
     /// `.cargo/config.toml` above the repository root (never read) may

@@ -224,7 +224,7 @@ impl Stage {
             }
             // The copy helper skips links and special files. Refuse a
             // crate it could not reproduce, including linked subtrees.
-            for entry in walkdir::WalkDir::new(slot) {
+            for entry in crate::utils::fs::walk_dir(slot) {
                 let kind = entry.map_err(Error::other)?.file_type();
                 if !kind.is_dir() && !kind.is_file() {
                     return Err(bad_entry());
@@ -403,20 +403,18 @@ pub(crate) async fn relink_if_pristine(key: &str, link: &Path) {
 fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
     use super::file_hash::compute_file_git_sha256_sync as hash;
     let mut count = 0;
-    for entry in walkdir::WalkDir::new(a) {
+    for entry in crate::utils::fs::walk_dir(a) {
         let entry = entry.map_err(Error::other)?;
         let path = entry.path();
         let rel = path.strip_prefix(a).map_err(Error::other)?;
         let other = b.join(rel);
         let kind = entry.file_type();
-        if kind != fs::symlink_metadata(&other)?.file_type() {
-            return Ok(false);
-        }
+        let other_kind = fs::symlink_metadata(&other)?.file_type();
         count += 1;
-        if kind.is_dir() {
+        if kind.is_dir() && other_kind.is_dir() {
             continue;
         }
-        if !kind.is_file() {
+        if !kind.is_file() || !other_kind.is_file() {
             return Ok(false);
         }
         #[cfg(unix)]
@@ -441,7 +439,7 @@ fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    Ok(count == walkdir::WalkDir::new(b).into_iter().count())
+    Ok(count == crate::utils::fs::walk_dir(b).into_iter().count())
 }
 
 #[cfg(test)]

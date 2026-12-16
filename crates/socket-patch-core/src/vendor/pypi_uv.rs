@@ -2426,7 +2426,7 @@ pub(super) async fn wheel_metadata_block(wheel_path: &Path) -> Result<Option<Str
 /// Extract the top-level `*.dist-info/METADATA` text from a wheel zip.
 pub(super) fn wheel_metadata_text(bytes: &[u8]) -> Option<String> {
     use std::io::Read as _;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut archive = crate::utils::zip_entry::package_archive(std::io::Cursor::new(bytes)).ok()?;
     let mut metadata_name: Option<String> = None;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).ok()?;
@@ -2442,7 +2442,7 @@ pub(super) fn wheel_metadata_text(bytes: &[u8]) -> Option<String> {
         }
     }
     let metadata_name = metadata_name?;
-    let entry = archive.by_name(&metadata_name).ok()?;
+    let entry = crate::utils::zip_entry::by_exact_name(&mut archive, &metadata_name).ok()?;
     if entry.size() > MAX_WHEEL_METADATA_BYTES {
         return None;
     }

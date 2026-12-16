@@ -1768,6 +1768,14 @@ fn standalone_setup_may_load(copy: &Path) -> bool {
     })
 }
 
+/// Whether a `bundle install --standalone` tree may load the gem dir
+/// `copy` by a path in its `bundler/setup.rb`, whatever build Bundler
+/// would pick ([`retain_loaded_gem_builds`] has the details).
+pub async fn standalone_bundle_may_load(copy: &Path) -> bool {
+    let copy = copy.to_path_buf();
+    run_blocking(move || standalone_setup_may_load(&copy)).await
+}
+
 /// One gem home from [`RubyCrawler::bundler_install_homes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundlerGemHome {
@@ -2627,6 +2635,9 @@ pub enum BundlerPlatformUncertainty {
 pub struct BundlerRubyPlatforms {
     choices: HashMap<String, Option<bool>>,
     unattributed: Option<BundlerPlatformUncertainty>,
+    /// The gems with a forcing declaration Bundler can leave out of a
+    /// run (a group, a `platforms` or an `install_if` option).
+    excludable: HashSet<String>,
 }
 
 impl BundlerRubyPlatforms {
@@ -2658,6 +2669,15 @@ impl BundlerRubyPlatforms {
         } else {
             self.choices.get(name).copied().unwrap_or(Some(false))
         }
+    }
+
+    /// Whether the ruby platform is forced for the gem in every run:
+    /// [`Self::forces_ruby`], by a declaration no group, `platforms` or
+    /// `install_if` option can leave out. Where one can, the gem may
+    /// still load as another gem's dependency, and then nothing forces
+    /// it. For a check that must not vouch for a prebuild.
+    pub fn always_forces_ruby(&self, name: &str) -> bool {
+        self.forces_ruby(name) == Some(true) && !self.excludable.contains(name)
     }
 }
 
@@ -2697,20 +2717,129 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
             return None;
         }
     }
+    Some(declared_ruby_platforms(&view, lock).await)
+}
+
+/// The `force_ruby_platform` choices the manifest of the lock `lock`
+/// declares, with the manifests it loads through `eval_gemfile`.
+async fn declared_ruby_platforms(view: &ProjectView<'_>, lock: &str) -> BundlerRubyPlatforms {
     let manifest = crate::formats::gem::bundler_manifest_for(lock);
     let mut forced = BundlerRubyPlatforms::default();
-    let complete = visit_gemfiles(&view, manifest, |text| {
+    let complete = visit_gemfiles(view, manifest, |text| {
         let local = forced_ruby_declarations(text);
         for (name, choice) in local.choices {
             forced.record(name, choice);
         }
         forced.unattributed = forced.unattributed.or(local.unattributed);
+        forced.excludable.extend(local.excludable);
     })
     .await;
     if !complete {
         forced.unattributed = Some(BundlerPlatformUncertainty::Include);
     }
-    Some(forced)
+    forced
+}
+
+/// The gems of a project that Bundler loads as their ruby gem, for a
+/// check that must not vouch for a copy it did not read
+/// ([`gems_loaded_as_ruby_gem`]).
+pub struct RubyGemLoads {
+    /// The lock Bundler loads, relative to the project root. `None` when
+    /// there is none socket-patch reads; `ruby` is then all `false`.
+    pub lock: Option<&'static str>,
+    /// Element `i` answers the `i`th gem asked about.
+    pub ruby: Vec<bool>,
+}
+
+/// Whether Bundler is certain to load the ruby gem (`<name>-<version>`),
+/// and no precompiled build, of each gem of `purls` for the project at
+/// `root`. Both must hold:
+///
+/// - the lock Bundler loads names the gem as its ruby gem alone
+///   (`nokogiri (1.18.10)`, with no `nokogiri (1.18.10-<platform>)`
+///   beside it). A lock Bundler would refuse (a merge conflict) names
+///   nothing;
+/// - the ruby platform is forced: by Bundler's `force_ruby_platform`
+///   setting (written the way a current Bundler reads it: `KEY: value`,
+///   with a space after the colon), or by one unconditional
+///   `force_ruby_platform: true` on the gem in the active manifest that
+///   no group, `platforms` or
+///   `install_if` option can leave out of a run
+///   ([`BundlerRubyPlatforms::always_forces_ruby`]).
+///
+/// Everything else is `false`. With only `PLATFORMS ruby` and nothing
+/// forced, Bundler loads the machine's precompiled build where one is
+/// installed, and an unclear declaration settles nothing. A specific
+/// platform under `PLATFORMS` is not counted either: a current Bundler
+/// then takes the exact build the lock names, but Bundler 2.1 and earlier
+/// pick the best installed build, and so does JRuby under a `java`
+/// platform, and the lock does not say which Bundler runs. This is
+/// stricter than [`bundler_ruby_platforms`], which a scan asks before it
+/// replaces a copy and so reads every doubt as "leave the prebuild
+/// alone".
+pub async fn gems_loaded_as_ruby_gem(root: &Path, purls: &[String]) -> RubyGemLoads {
+    gems_loaded_as_ruby_gem_with_env(
+        root,
+        purls,
+        bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
+        bundle_env("BUNDLE_APP_CONFIG").as_deref(),
+        bundler_ignores_config(),
+        ambient_bundler_global_config_file(root).as_deref(),
+    )
+    .await
+}
+
+/// [`gems_loaded_as_ruby_gem`] with the environment passed explicitly
+/// (hermetic tests).
+pub async fn gems_loaded_as_ruby_gem_with_env(
+    root: &Path,
+    purls: &[String],
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> RubyGemLoads {
+    let mut loads = RubyGemLoads {
+        lock: None,
+        ruby: vec![false; purls.len()],
+    };
+    let view = ProjectView::Disk(root);
+    let Some(lock) = bundler_loaded_lock_in(&view).await else {
+        return loads;
+    };
+    let Ok(text) = view.read_text(lock).await else {
+        return loads;
+    };
+    if crate::formats::gem::locked_versions(&text).is_none() {
+        return loads;
+    }
+    loads.lock = Some(lock);
+    let alone: Vec<bool> = crate::formats::gem::locked_gem_builds(&text, purls)
+        .iter()
+        .map(|builds| matches!(builds.as_slice(), [build] if build.platform.is_none()))
+        .collect();
+    if !alone.contains(&true) {
+        return loads;
+    }
+    if bundler_certainly_forces_ruby_platform(
+        root,
+        setting_env,
+        app_config_env,
+        ignore_config,
+        global_config,
+    )
+    .await
+    {
+        loads.ruby = alone;
+        return loads;
+    }
+    let declared = declared_ruby_platforms(&view, lock).await;
+    for ((purl, alone), ruby) in purls.iter().zip(alone).zip(&mut loads.ruby) {
+        *ruby = alone
+            && crate::utils::purl::purl_parts(purl)
+                .is_some_and(|(_, name, _)| declared.always_forces_ruby(&name));
+    }
+    loads
 }
 
 fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
@@ -2729,6 +2858,9 @@ fn declaration_choices(
     };
     for decl in calls.literal {
         let choice = decl.force_ruby_platform(text);
+        if choice == Some(true) && decl.excludable(text) {
+            forced.excludable.insert(decl.name.clone());
+        }
         forced.record(decl.name, choice);
     }
     forced
@@ -2743,16 +2875,70 @@ async fn bundler_forces_ruby_platform_with_env(
     ignore_config: bool,
     global_config: Option<&Path>,
 ) -> bool {
+    let app = read_app_config(root, app_config_env, ignore_config).await;
+    let global = read_global_config(global_config, ignore_config).await;
+    force_ruby_platform_setting(
+        app.as_deref(),
+        setting_env,
+        global.as_deref(),
+        bundle_config_setting_including_empty,
+    )
+}
+
+/// The `force_ruby_platform` setting across Bundler's tiers (the app
+/// config text, the environment, the global config text), with `read`
+/// taking the key's value from a config text.
+fn force_ruby_platform_setting(
+    app: Option<&str>,
+    setting_env: Option<&OsStr>,
+    global: Option<&str>,
+    read: fn(&str, &str) -> Option<String>,
+) -> bool {
     const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
-    let in_file = |text: Option<String>| {
-        text.and_then(|text| bundle_config_setting_including_empty(&text, KEY))
-    };
-    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
+    let setting = app
+        .and_then(|text| read(text, KEY))
         .or_else(|| setting_env.map(|value| value.to_string_lossy().into_owned()))
-        .or(in_file(
-            read_global_config(global_config, ignore_config).await,
-        ));
+        .or_else(|| global.and_then(|text| read(text, KEY)));
     setting.as_deref().is_some_and(bundler_truthy)
+}
+
+/// [`bundle_config_setting_including_empty`], for the lines a current
+/// Bundler reads as a setting: the key, the colon, then white space or
+/// the end of the line. Bundler takes `BUNDLE_FORCE_RUBY_PLATFORM:true`
+/// (no space) for no setting at all.
+fn spaced_bundle_config_setting(contents: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in contents.lines() {
+        let rest = line.strip_prefix(key).and_then(|r| r.strip_prefix(':'));
+        if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            found = Some(unquote_bundle_config_value(rest).to_string());
+        }
+    }
+    found
+}
+
+/// Whether Bundler's `force_ruby_platform` setting is on however the
+/// config files are read, for a check that must not vouch for a
+/// prebuild. A current Bundler ignores a config line with no space after
+/// the colon (`BUNDLE_FORCE_RUBY_PLATFORM:true`) and falls through to the
+/// next tier, where a lenient reader stops at it. The setting counts
+/// only when both readings say it is on.
+async fn bundler_certainly_forces_ruby_platform(
+    root: &Path,
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> bool {
+    let app = read_app_config(root, app_config_env, ignore_config).await;
+    let global = read_global_config(global_config, ignore_config).await;
+    let readers: [fn(&str, &str) -> Option<String>; 2] = [
+        spaced_bundle_config_setting,
+        bundle_config_setting_including_empty,
+    ];
+    readers.into_iter().all(|read| {
+        force_ruby_platform_setting(app.as_deref(), setting_env, global.as_deref(), read)
+    })
 }
 
 /// Compatibility query for explicit ruby-platform settings, in the order
@@ -7176,6 +7362,159 @@ mod tests {
         let choices =
             forced_ruby_declarations("gem 'rack', force_ruby_platform: true\ngem 'rack', **opts");
         assert_eq!(choices.forces_ruby("rack"), None);
+    }
+
+    /// #2892: a check drops a prebuild only where Bundler is certain to
+    /// load the ruby gem. The lock must name the gem as its ruby gem
+    /// alone, and the setting or the gem's own declaration must force
+    /// the ruby platform.
+    #[tokio::test]
+    async fn the_ruby_gem_is_loaded_only_where_the_ruby_platform_is_forced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let purls = [
+            "pkg:gem/ffi@1.17.2".to_string(),
+            "pkg:gem/nokogiri@1.18.10".to_string(),
+            "pkg:gem/rack@3.2.9".to_string(),
+            "pkg:npm/left-pad@1.3.0".to_string(),
+        ];
+        let lock = |platforms: &str| {
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    ffi (1.17.2)\n    \
+                 nokogiri (1.18.10)\n    nokogiri (1.18.10-x86_64-linux)\n    rack (3.2.8)\n\n\
+                 PLATFORMS\n{platforms}\n\nDEPENDENCIES\n  ffi\n"
+            )
+        };
+        let write = |gemfile: &str, platforms: &str| {
+            std::fs::write(root.join("Gemfile"), gemfile).unwrap();
+            std::fs::write(root.join("Gemfile.lock"), lock(platforms)).unwrap();
+        };
+        let purls = &purls;
+        let ask = |setting: Option<&'static str>| async move {
+            let loads = gems_loaded_as_ruby_gem_with_env(
+                root,
+                purls,
+                setting.map(OsStr::new),
+                None,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(loads.lock, Some("Gemfile.lock"));
+            loads.ruby
+        };
+        // Only ffi is named as its ruby gem alone: nokogiri has a platform
+        // build beside it, rack is locked at another version.
+        let ffi = [true, false, false, false];
+        let none = [false; 4];
+        let plain = "gem 'ffi'\ngem 'nokogiri'\ngem 'rack'\n";
+
+        // Nothing forced on a `ruby`-only lock: Bundler loads a prebuild.
+        write(plain, "  ruby");
+        assert_eq!(ask(None).await, none);
+        // The setting, from the environment or the app config. An empty
+        // or false value does not force.
+        assert_eq!(ask(Some("true")).await, ffi);
+        assert_eq!(ask(Some("false")).await, none);
+        assert_eq!(ask(Some("")).await, none);
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        let config = root.join(".bundle/config");
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert_eq!(ask(None).await, ffi);
+        // Bundler takes a line with no space after the colon, or one
+        // before it, for no setting: the next tier decides.
+        for ignored in [
+            "BUNDLE_FORCE_RUBY_PLATFORM:true",
+            "BUNDLE_FORCE_RUBY_PLATFORM:\"true\"",
+            "BUNDLE_FORCE_RUBY_PLATFORM : true",
+        ] {
+            std::fs::write(&config, format!("---\n{ignored}\n")).unwrap();
+            assert_eq!(ask(None).await, none, "{ignored}");
+            assert_eq!(ask(Some("true")).await, ffi, "{ignored}");
+        }
+        // A reader that takes such a line would stop at it, so it must
+        // not hide a tier below that turns the setting off, nor stand in
+        // for one that turns it on.
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM:false\n").unwrap();
+        assert_eq!(ask(Some("true")).await, none);
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM:true\n").unwrap();
+        assert_eq!(ask(Some("false")).await, none);
+        std::fs::remove_file(&config).unwrap();
+
+        // One unconditional declaration of the gem itself.
+        write(
+            "gem 'ffi', force_ruby_platform: true\ngem 'nokogiri', force_ruby_platform: true\n",
+            "  ruby",
+        );
+        assert_eq!(ask(None).await, ffi);
+        for unclear in [
+            "gem 'ffi', force_ruby_platform: ENV['MUSL'] == '1'\n",
+            "gem 'ffi', force_ruby_platform: true if musl?\n",
+            "gem 'ffi', force_ruby_platform: false\n",
+            "gem 'rack', force_ruby_platform: true\ngem 'ffi'\n",
+            "gem name, force_ruby_platform: true\ngem 'ffi'\n",
+            // A declaration Bundler can leave out: the gem may still load
+            // as a dependency, and then nothing forces it.
+            "gem 'ffi', force_ruby_platform: true, platforms: :jruby\n",
+            "gem 'ffi', force_ruby_platform: true, platform: [:jruby]\n",
+            "gem 'ffi', force_ruby_platform: true, group: :test\n",
+            "gem 'ffi', :groups => [:test], :force_ruby_platform => true\n",
+            "gem 'ffi', force_ruby_platform: true, install_if: -> { musl? }\n",
+            "group :test do\n  gem 'ffi', force_ruby_platform: true\nend\n",
+            "platforms :jruby do\n  gem 'ffi', force_ruby_platform: true\nend\n",
+            "gem 'ffi', force_ruby_platform: true\ngem 'ffi', force_ruby_platform: true, group: :test\n",
+        ] {
+            write(unclear, "  ruby");
+            assert_eq!(ask(None).await, none, "{unclear}");
+        }
+
+        // A specific locked platform settles nothing by itself: an old
+        // Bundler, or JRuby under `java`, still picks an installed build.
+        // The setting and the gem's own declaration hold there too.
+        for platforms in [
+            "  x86_64-linux",
+            "  ruby\n  arm64-darwin",
+            "  java",
+            "  universal-java-17\n  x86_64-linux",
+        ] {
+            write(plain, platforms);
+            assert_eq!(ask(None).await, none, "{platforms}");
+            assert_eq!(ask(Some("true")).await, ffi, "{platforms}");
+            write("gem 'ffi', force_ruby_platform: true\n", platforms);
+            assert_eq!(ask(None).await, ffi, "{platforms}");
+        }
+
+        // A lock Bundler would refuse does not say what it names: the
+        // other side of a conflict may add a platform build.
+        write(plain, "  ruby");
+        let conflicted = lock("  ruby").replace(
+            "    nokogiri (1.18.10)\n",
+            "<<<<<<< ours\n    nokogiri (1.18.10)\n=======\n    ffi (1.17.2-x86_64-linux)\n>>>>>>> theirs\n",
+        );
+        std::fs::write(root.join("Gemfile.lock"), conflicted).unwrap();
+        let loads = gems_loaded_as_ruby_gem_with_env(
+            root,
+            purls,
+            Some(OsStr::new("true")),
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!((loads.lock, loads.ruby), (None, none.to_vec()));
+
+        // No lock Bundler loads: nothing says which build is the project's.
+        std::fs::remove_file(root.join("Gemfile.lock")).unwrap();
+        let loads = gems_loaded_as_ruby_gem_with_env(
+            root,
+            purls,
+            Some(OsStr::new("true")),
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!((loads.lock, loads.ruby), (None, none.to_vec()));
     }
 
     #[tokio::test]

@@ -26,8 +26,7 @@ use crate::utils::purl::{build_maven_purl, parse_maven_purl};
 use crate::vendor::jvm::layout;
 
 use super::common::{
-    already_patched_result, done, failed_result, refused, synthesized_result,
-    zip_bytes_match_after_hashes,
+    already_patched_result, done, failed_result, refused, synthesized_result, ZipKind,
 };
 use super::path::vendor_uuid_dir_rel;
 use super::revert::{self, KeepPolicy};
@@ -101,7 +100,10 @@ pub(crate) async fn service_preflight(
     // `service_archive_copy` checks the archive's members against the
     // afterHashes before writing it verbatim.
     Some(crate::api::client::PlannedDownload {
-        stage: Some(super::prestage::PrestageRecipe::verify_zip(&record.files)),
+        stage: Some(super::prestage::PrestageRecipe::verify_zip(
+            ZipKind::Jar,
+            &record.files,
+        )),
         ..crate::api::client::PlannedDownload::archive(record.uuid.clone())
     })
 }
@@ -475,14 +477,20 @@ async fn vendor_hub(
     let on_record = |jar: &Vec<u8>| Some(hex::encode(Sha256::digest(jar))) == recorded;
     let mut warnings = Vec::new();
     let committed = read_regular_to_bytes(&jar_path).await.ok();
-    let committed =
-        committed.filter(|jar| on_record(jar) && zip_bytes_match_after_hashes(jar, &record.files));
+    let committed = committed
+        .filter(|jar| on_record(jar) && ZipKind::Jar.matches_after_hashes(jar, &record.files));
     let was_committed = committed.is_some();
     let jar = match committed {
         Some(jar) => jar,
         None if dry_run => Vec::new(),
-        None => match service_archive_copy(service, record, &hub.1.artifact, ".jar", &mut warnings)
-            .await
+        None => match service_archive_copy(
+            service,
+            record,
+            &hub.1.artifact,
+            ZipKind::Jar,
+            &mut warnings,
+        )
+        .await
         {
             Ok(jar) => jar,
             Err(outcome) => return *outcome,
@@ -1429,7 +1437,7 @@ async fn jvm_committed_patch(
             super::jvm::gradle::committed_extras(&read, &coords)?,
         ),
     };
-    (!record.files.is_empty() && zip_bytes_match_after_hashes(&committed.0, &record.files))
+    (!record.files.is_empty() && ZipKind::Jar.matches_after_hashes(&committed.0, &record.files))
         .then_some((committed, extras))
 }
 
@@ -1712,16 +1720,21 @@ async fn vendor_maven_jvm(
             already_patched_result(purl, &display_path, &record.files),
         ),
         None => {
-            let (jar, result) =
-                match service_archive_copy(service, record, &artifact_id, ".jar", &mut warnings)
-                    .await
-                {
-                    Ok(bytes) => (
-                        bytes,
-                        already_patched_result(purl, &display_path, &record.files),
-                    ),
-                    Err(outcome) => return *outcome,
-                };
+            let (jar, result) = match service_archive_copy(
+                service,
+                record,
+                &artifact_id,
+                ZipKind::Jar,
+                &mut warnings,
+            )
+            .await
+            {
+                Ok(bytes) => (
+                    bytes,
+                    already_patched_result(purl, &display_path, &record.files),
+                ),
+                Err(outcome) => return *outcome,
+            };
             if !result.success {
                 return done(result, None, warnings);
             }
