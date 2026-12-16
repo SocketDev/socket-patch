@@ -2739,10 +2739,6 @@ async fn read_gem_loaded_projects(
     unreadable: &BTreeSet<String>,
     out: &mut CandidateFiles,
 ) {
-    use crate::formats::gem::loaded_project::{self, LoadedProject};
-    use crate::formats::gem::manifest::eval_gemfile_paths;
-    use crate::utils::relpath::normalize_lexically_keeping_escapes;
-    use std::path::Path;
     let own = [("gems.rb", "gems.locked"), ("Gemfile", "Gemfile.lock")];
     let Some((own_manifest, own_lock, gemfile)) = own
         .iter()
@@ -2750,6 +2746,27 @@ async fn read_gem_loaded_projects(
     else {
         return;
     };
+    let projects = gem_loaded_projects(view, unreadable, (own_manifest, own_lock), gemfile).await;
+    if !projects.is_empty() {
+        crate::formats::gem::loaded_project::record(&mut out.files, &projects);
+    }
+}
+
+/// The projects [`read_gem_loaded_projects`] describes, for the manifest
+/// `own_manifest` of the project in `view`, whose text is `gemfile` and
+/// whose lock is `own_lock`. Vendored mode reads them through this too
+/// ([`crate::vendor::gem`]), so both modes leave the same gems to a loaded
+/// project.
+pub(crate) async fn gem_loaded_projects(
+    view: &ProjectView<'_>,
+    unreadable: &BTreeSet<String>,
+    (own_manifest, own_lock): (&str, &str),
+    gemfile: &str,
+) -> Vec<crate::formats::gem::loaded_project::LoadedProject> {
+    use crate::formats::gem::loaded_project::{self, LoadedProject};
+    use crate::formats::gem::manifest::eval_gemfile_paths;
+    use crate::utils::relpath::normalize_lexically_keeping_escapes;
+    use std::path::Path;
     // Root-relative, as the calls spell them once `.` and inner `..` are
     // folded: `../../Gemfile` stays as written.
     let spelled = |dir: &str, path: &str| {
@@ -2761,7 +2778,7 @@ async fn read_gem_loaded_projects(
             .map_or(String::new(), |(dir, _)| dir.into())
     };
     let mut seen: BTreeSet<String> = BTreeSet::from([own_manifest.to_string()]);
-    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.clone())]);
+    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string())]);
     let mut projects = Vec::new();
     while let Some((dir, text)) = queue.pop_front() {
         let (mut paths, _) = eval_gemfile_paths(&text);
@@ -2791,9 +2808,7 @@ async fn read_gem_loaded_projects(
             }
         }
     }
-    if !projects.is_empty() {
-        loaded_project::record(&mut out.files, &projects);
-    }
+    projects
 }
 
 /// The compact-index documents the gem rewriter checks a lock of platform

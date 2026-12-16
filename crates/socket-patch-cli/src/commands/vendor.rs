@@ -416,6 +416,14 @@ async fn takeover_dry_refusal(
         {
             Some((code, detail))
         }
+        // A skip in the vendor loop as well, and the pin stays: the gem
+        // is the project's whose manifest the Gemfile loads (#2904). An
+        // eject, which has no skip, refuses it.
+        Some(VendorOutcome::Refused { code, detail })
+            if code == vendor::gem::GEM_LOADED_PROJECT_OWNS =>
+        {
+            Some((code, detail))
+        }
         // A takeover has no older vendored patch to keep in force.
         Some(VendorOutcome::Refused { code, detail }) if vendor::is_unserved(code) => {
             Some((vendor::VENDOR_PREBUILT_REQUIRED, detail))
@@ -1860,12 +1868,60 @@ async fn run_check(args: &VendorArgs) -> i32 {
         .flat_map(|entry| entry.gem_builds.iter().map(|built| built.uuid.as_str()))
         .collect();
     let mut unledgered_uuids: HashSet<&str> = HashSet::new();
+    // A gem the vendored run leaves to the project whose manifest the
+    // Gemfile loads (#2904) has no entry here by design: that project
+    // vendors it, and its own check verifies the copy.
+    let loaded_project_gems: HashMap<String, String> = {
+        let gems: Vec<&str> = manifest
+            .patches
+            .keys()
+            .filter(|k| !state.entries.contains_key(*k) && k.starts_with("pkg:gem/"))
+            .map(String::as_str)
+            .collect();
+        vendor::gem::gem_lock_refusals(root, &gems)
+            .await
+            .into_iter()
+            .filter(|(_, (code, _))| *code == vendor::gem::GEM_LOADED_PROJECT_OWNS)
+            .map(|(purl, (_, detail))| (purl, detail))
+            .collect()
+    };
+    // A managed block this project still holds for such a gem verifies
+    // above, and is a second declaration beside the loaded project's:
+    // said here, with the rollback that takes it out. A warning, since
+    // the pair installs while that project has not vendored the gem.
+    let own_blocks: Vec<&str> = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.ecosystem == "gem")
+        .map(|(key, _)| key.as_str())
+        .collect();
+    for (purl, (code, detail)) in vendor::gem::gem_lock_refusals(root, &own_blocks).await {
+        if code == vendor::gem::GEM_LOADED_PROJECT_OWNS {
+            if !args.common.json {
+                eprintln!("Warning: {purl}: {detail}");
+            }
+            env.warnings.push(RunWarning {
+                code: code.into(),
+                detail: format!("{purl}: {detail}"),
+            });
+        }
+    }
     for (key, record) in manifest
         .patches
         .iter()
         .filter(|(k, _)| !state.entries.contains_key(*k))
         .filter(|(_, record)| !built_through.contains(record.uuid.as_str()))
     {
+        if let Some(detail) = loaded_project_gems.get(key) {
+            if !args.common.json && !args.common.silent {
+                println!("{key}: skipped: {detail}");
+            }
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, key)
+                    .with_reason(vendor::gem::GEM_LOADED_PROJECT_OWNS, detail.clone()),
+            );
+            continue;
+        }
         unledgered_uuids.insert(record.uuid.as_str());
         if !args.common.json {
             eprintln!("{key}: patch has no vendored ledger entry");
@@ -2740,6 +2796,25 @@ async fn run_eject(
             .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
             .or_else(|| anchors.get(pin.purl.as_str()))
             .unwrap_or(&pin.purl);
+        // A gem left to the project whose manifest the Gemfile loads
+        // (#2904) stays hosted. Asked here for its wording: the backend
+        // preview below reads the restored Gemfile, and cannot say that
+        // the hosted line it no longer sees has to go first.
+        if pin.purl.starts_with("pkg:gem/") {
+            let opts = socket_patch_core::patch::redirect::upstream::RestoreOptions {
+                dry_run: true,
+                offline: common.offline,
+                patch_server_origins: origins.clone(),
+                bun_lockb: true,
+            };
+            let owned = vendor::gem::gem_vendor_target_preflight(&common.cwd, lead, pin, &opts)
+                .await
+                .filter(|(code, _)| *code == vendor::gem::GEM_LOADED_PROJECT_OWNS);
+            if let Some((code, detail)) = owned {
+                refused.push((pin.purl.clone(), code, detail));
+                continue;
+            }
+        }
         if let Some((code, detail)) = takeover_dry_refusal(
             &plan,
             lead,

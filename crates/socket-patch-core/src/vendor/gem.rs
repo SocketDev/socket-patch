@@ -406,9 +406,113 @@ pub fn patched_in_other_mode_detail(refusal: &str, name: &str, mode: &str, uuid:
     format!("{why}; it stays patched in {mode} mode (patch {uuid})")
 }
 
+/// Skip code of a gem the `Gemfile` holds no declaration of (or only the
+/// managed block of an earlier run) in a project whose `Gemfile` loads
+/// another project's manifest with `eval_gemfile`, where that project's
+/// lock locks the gem too (#2904). An expected skip, not a failure: the
+/// vendored run of the loaded project wires the gem in the loaded
+/// manifest, which is part of this `Gemfile` as well, and a block here
+/// would declare the gem a second time. The vendored twin of hosted
+/// mode's `redirect_gem_loaded_project_owns_gem`.
+pub const GEM_LOADED_PROJECT_OWNS: &str = crate::formats::gem::loaded_project::VENDORED_CODE;
+
+/// Why the gem `name`, locked at `version`, is left to a project whose
+/// manifest `gemfile_text` loads ([`GEM_LOADED_PROJECT_OWNS`]); `None`
+/// when vendored mode wires it here.
+///
+/// The gem is the loaded project's when a managed block is all this
+/// `Gemfile` would get or has for it, and a loaded project's lock locks
+/// it:
+///
+/// * no declaration here, so the run would append the block
+///   ([`GemfilePlan::Append`]). A gem `lock_text` lists as a direct
+///   dependency is the loaded project's only when that project's manifest
+///   declares it; declared out of sight anywhere else it keeps
+///   [`refuse_append_of_direct_dependency`].
+/// * the block of an earlier run ([`GemfilePlan::RewireOurs`] inside the
+///   fence, also one a formatter wrapped): it is a second declaration
+///   already, and is neither updated nor reported as vendored. The detail
+///   names the rollback that takes it out.
+///
+/// A declaration this `Gemfile` holds itself is wired as before. The
+/// loaded projects are the ones hosted mode reads
+/// ([`crate::hosted::engine::gem_loaded_projects`]): a literal
+/// `eval_gemfile` path to a `Gemfile` or a `gems.rb` with its lock beside
+/// it, read inside the repository only. A `Gemfile` with no `eval_gemfile`
+/// call costs no read.
+async fn loaded_project_refusal(
+    project_root: &Path,
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+) -> Option<String> {
+    let (project, own_block) =
+        loaded_project_owner(project_root, gemfile_text, lock_text, name, version).await?;
+    let gem = (name, version);
+    Some(match own_block {
+        true => project.vendored_block_detail(gem, GEMFILE, GEMFILE_LOCK),
+        false => project.vendored_detail(gem, GEMFILE, GEMFILE_LOCK),
+    })
+}
+
+/// The loaded project [`loaded_project_refusal`] leaves the gem to, and
+/// whether this `Gemfile` holds a managed block of its own for the gem.
+async fn loaded_project_owner(
+    project_root: &Path,
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+) -> Option<(crate::formats::gem::loaded_project::LoadedProject, bool)> {
+    use crate::formats::gem::loaded_project::locking_among;
+    use crate::vendor::lock_inventory::ProjectView;
+    // The copy path only shapes the plan; which plan it is rests on the
+    // declaration alone.
+    let rel = format!(".socket/vendor/gem/_/{name}-{version}");
+    let own_block = match plan_gemfile_edit(gemfile_text, name, version, &rel) {
+        Ok(GemfilePlan::Append { .. }) => false,
+        // The block as vendor wrote it, or one a formatter wrapped over
+        // several lines (`rubocop -a`, #2782): the plan repoints its first
+        // line all the same.
+        Ok(GemfilePlan::RewireOurs {
+            line,
+            managed_block,
+            ..
+        }) if managed_block.is_some() || inside_managed_fence(gemfile_text, line) => true,
+        _ => return None,
+    };
+    let projects = crate::hosted::engine::gem_loaded_projects(
+        &ProjectView::Disk(project_root),
+        &std::collections::BTreeSet::new(),
+        (GEMFILE, GEMFILE_LOCK),
+        gemfile_text,
+    )
+    .await;
+    let project = locking_among(projects, name, version)?;
+    let direct = crate::formats::gem::lock_lists_direct_dependency(lock_text, name);
+    (own_block || !direct || project.declares.contains(name)).then_some((project, own_block))
+}
+
+/// Whether line `line` of `gemfile_text` (split at `\n`) stands between
+/// the fence lines of a managed block: the nearest fence line above it is
+/// the opening one and the nearest below it the closing one.
+fn inside_managed_fence(gemfile_text: &str, line: usize) -> bool {
+    let lines: Vec<&str> = gemfile_text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let fence = |l: &str| l == MANAGED_OPEN || l == MANAGED_CLOSE;
+    let above = lines.get(..line).unwrap_or_default();
+    let below = lines.get(line + 1..).unwrap_or_default();
+    let above = above.iter().rev().copied().find(|l| fence(l));
+    let below = below.iter().copied().find(|l| fence(l));
+    above == Some(MANAGED_OPEN) && below == Some(MANAGED_CLOSE)
+}
+
 /// The refusals the backend raises for the gem purls of `purls` from
-/// `Gemfile.lock` alone, each with its purl, decided before the patch
-/// service is asked for anything:
+/// the project's `Gemfile` and `Gemfile.lock` alone, each with its purl,
+/// decided before the patch service is asked for anything:
 ///
 /// * [`GEM_VERSION_NOT_LOCKED`] for a version the lock doesn't resolve. A
 ///   project that installs to a shared gem home (the Bundler default) is
@@ -423,6 +527,9 @@ pub fn patched_in_other_mode_detail(refusal: &str, name: &str, mode: &str, uuid:
 ///   pre-download refusals, so a gem under a hosted pin is refused BEFORE
 ///   the hosted→vendored takeover restores its upstream entry; refused by
 ///   the backend afterwards, it would end up unpatched in both modes.
+/// * [`GEM_LOADED_PROJECT_OWNS`] for a gem the lock resolves that is left
+///   to a project whose manifest the `Gemfile` loads
+///   ([`loaded_project_refusal`]).
 ///
 /// Read-only: the lock is read and parsed once for every purl. Nothing is
 /// returned when bundler loads another manifest or the lock can't be read:
@@ -444,20 +551,37 @@ pub async fn gem_lock_refusals(
     let Ok(lock_text) = read_regular_to_string(&project_root.join(GEMFILE_LOCK)).await else {
         return Vec::new();
     };
+    // Read for the loaded-project skip alone: an unreadable Gemfile is the
+    // backend's to report.
+    let gemfile_text = read_regular_to_string(&project_root.join(GEMFILE))
+        .await
+        .ok();
     let lock = crate::formats::gem::parse(&lock_text);
-    gems.into_iter()
-        .filter_map(|(purl, name, version)| {
-            let locked = locked_gem(&lock, &name, &version);
-            let refusal = match locked.absent() {
-                true => (
-                    GEM_VERSION_NOT_LOCKED,
-                    version_not_locked_detail(&name, &version),
-                ),
-                false => platform_lock_refusal(&name, &version, &locked, &lock_text)?,
-            };
-            Some((purl.to_string(), refusal))
-        })
-        .collect()
+    let mut refusals = Vec::new();
+    for (purl, name, version) in gems {
+        let locked = locked_gem(&lock, &name, &version);
+        let refusal = if locked.absent() {
+            Some((
+                GEM_VERSION_NOT_LOCKED,
+                version_not_locked_detail(&name, &version),
+            ))
+        } else if let Some(refusal) = platform_lock_refusal(&name, &version, &locked, &lock_text) {
+            Some(refusal)
+        } else {
+            match &gemfile_text {
+                Some(gemfile_text) => {
+                    loaded_project_refusal(project_root, gemfile_text, &lock_text, &name, &version)
+                        .await
+                        .map(|detail| (GEM_LOADED_PROJECT_OWNS, detail))
+                }
+                None => None,
+            }
+        };
+        if let Some(refusal) = refusal {
+            refusals.push((purl.to_string(), refusal));
+        }
+    }
+    refusals
 }
 
 /// The [`GEM_VERSION_NOT_LOCKED`] refusals of [`gem_lock_refusals`].
@@ -521,6 +645,21 @@ pub async fn gem_vendor_target_preflight(
             .await
             .ok()?,
     };
+    if let Some((project, own_block)) =
+        loaded_project_owner(project_root, &gemfile_text, &lock_text, &name, &version).await
+    {
+        let gem = (&*name, &*version);
+        // The restore takes the gem's hosted line out of the Gemfile, and
+        // the skip keeps the pin: the line is still there, and the way on
+        // starts with the rollback that removes it.
+        let hosted_line = matches!(restore.staged_text.get(GEMFILE), Some(Some(_)));
+        let detail = match (own_block, hosted_line) {
+            (true, _) => project.vendored_block_detail(gem, GEMFILE, GEMFILE_LOCK),
+            (false, true) => project.vendored_hosted_line_detail(gem, GEMFILE, GEMFILE_LOCK),
+            (false, false) => project.vendored_detail(gem, GEMFILE, GEMFILE_LOCK),
+        };
+        return Some((GEM_LOADED_PROJECT_OWNS, detail));
+    }
     plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             gemspec_merge_refusal(
@@ -709,6 +848,16 @@ async fn gem_prelude(
             GEM_VERSION_NOT_LOCKED,
             version_not_locked_detail(name, version),
         ));
+    }
+
+    // ── a gem the project of a loaded manifest wires (#2904) ─────────────
+    // Before the in-sync answer below as well: the block of an earlier run
+    // beside the loaded project's is a second declaration, and is not
+    // reported as vendored.
+    if let Some(detail) =
+        loaded_project_refusal(project_root, &gemfile_text, &lock_text, name, version).await
+    {
+        return Err(refused(GEM_LOADED_PROJECT_OWNS, detail));
     }
 
     // ── a gem the lock pins as precompiled platform gems ─────────────────
@@ -1047,7 +1196,9 @@ pub async fn gem_platform_lock_refusals(
     purls: &[&str],
 ) -> Vec<(String, (&'static str, String))> {
     let mut refusals = gem_lock_refusals(project_root, purls).await;
-    refusals.retain(|(_, (code, _))| *code != GEM_VERSION_NOT_LOCKED);
+    refusals.retain(|(_, (code, _))| {
+        *code != GEM_VERSION_NOT_LOCKED && *code != GEM_LOADED_PROJECT_OWNS
+    });
     refusals
 }
 
@@ -15902,6 +16053,286 @@ mod tests {
         let (refusal, dir) = takeover_preflight(&gemfile).await;
         assert_eq!(refusal, None);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ── #2904: a gem the project of a loaded manifest wires ──────────────
+
+    const LOADS_ROOT: &str = "eval_gemfile \"../Gemfile\"\n";
+
+    /// [`fixture`] as a nested project: the directory above it is a git
+    /// checkout (when `checkout`) that holds the root project's
+    /// `root_gemfile` and `root_lock`.
+    async fn nested_fixture(
+        gemfile: &str,
+        lock: &str,
+        (root_gemfile, root_lock): (&str, &str),
+        checkout: bool,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PatchRecord) {
+        let fx = fixture(gemfile, lock).await;
+        let repo = fx.1.parent().unwrap();
+        std::fs::write(repo.join(GEMFILE), root_gemfile).unwrap();
+        std::fs::write(repo.join(GEMFILE_LOCK), root_lock).unwrap();
+        if checkout {
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        }
+        fx
+    }
+
+    async fn assert_pair(root: &Path, gemfile: &str, lock: &str) {
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(read(GEMFILE), gemfile);
+        assert_eq!(read(GEMFILE_LOCK), lock);
+    }
+
+    /// The nested `Gemfile` loads the root one and has no declaration of
+    /// rack; the root lock locks rack too. The root project's vendored run
+    /// wires rack in the root `Gemfile`, which is part of the nested one,
+    /// so the nested run skips the gem and writes nothing: before any
+    /// download ([`gem_lock_refusals`]) and in the backend, dry run or not.
+    #[tokio::test]
+    async fn a_gem_a_loaded_project_locks_gets_no_managed_block() {
+        let root = (GEMFILE_TRANSITIVE, LOCK_TRANSITIVE);
+        let purl = "pkg:gem/rack@3.2.6";
+        for dry_run in [false, true] {
+            let (_tmp, proj, installed, blobs, record) =
+                nested_fixture(LOADS_ROOT, LOCK_TRANSITIVE, root, true).await;
+            let early = gem_lock_refusals(&proj, &[purl]).await;
+            let (code, detail) =
+                unwrap_refused(run_vendor(&proj, &blobs, &installed, &record, dry_run).await);
+            assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+            assert!(crate::vendor::refusals::refusal_is_benign(code));
+            assert_eq!(early, [(purl.to_string(), (code, detail.clone()))]);
+            assert!(gem_platform_lock_refusals(&proj, &[purl]).await.is_empty());
+            assert!(
+                detail.starts_with(
+                    "Gemfile loads ../Gemfile with `eval_gemfile`, and ../Gemfile.lock locks \
+                     rack too: "
+                ) && detail.ends_with(
+                    "Vendor rack in the project of ../Gemfile, then run `bundle install` here \
+                     and commit Gemfile.lock. If that run cannot vendor rack, patch it with \
+                     `--mode agent`"
+                ),
+                "{detail}"
+            );
+            assert_pair(&proj, LOADS_ROOT, LOCK_TRANSITIVE).await;
+            assert!(!proj.join(".socket").exists(), "nothing written");
+        }
+
+        // The root lock holds another version: its run has nothing for
+        // this one, and a block here would contradict its own.
+        let older = LOCK_TRANSITIVE.replace("rack (3.2.6)", "rack (3.1.0)");
+        let (_tmp, proj, installed, blobs, record) = nested_fixture(
+            LOADS_ROOT,
+            LOCK_TRANSITIVE,
+            (GEMFILE_TRANSITIVE, &older),
+            true,
+        )
+        .await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+        assert!(
+            detail.contains("at 3.1.0 where Gemfile.lock locks 3.2.6")
+                && detail.ends_with(
+                    "Bring both locks to one version of rack and run again, or patch it with \
+                     `--mode agent`"
+                ),
+            "{detail}"
+        );
+        assert_pair(&proj, LOADS_ROOT, LOCK_TRANSITIVE).await;
+
+        // This lock lists rack as a direct dependency, and the root
+        // manifest is where it is declared: the root project's as well.
+        let (_tmp, proj, installed, blobs, record) =
+            nested_fixture(LOADS_ROOT, LOCK_DIRECT, (GEMFILE_DIRECT, LOCK_DIRECT), true).await;
+        let (code, _) = unwrap_refused(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+        assert_pair(&proj, LOADS_ROOT, LOCK_DIRECT).await;
+    }
+
+    /// What the rule leaves as it was: a gem the nested `Gemfile` declares
+    /// itself, a gem no loaded project locks, a direct dependency declared
+    /// out of sight somewhere other than the loaded manifest, and a root
+    /// manifest outside a git checkout, which is not read.
+    #[tokio::test]
+    async fn a_gem_the_loaded_project_does_not_own_is_wired_as_before() {
+        let root = (GEMFILE_TRANSITIVE, LOCK_TRANSITIVE);
+        let vendored = |outcome: VendorOutcome| {
+            let (result, entry, _) = unwrap_done(outcome);
+            assert!(result.success, "{:?}", result.error);
+            assert!(entry.is_some());
+        };
+        let gemfile = |proj: &Path| std::fs::read_to_string(proj.join(GEMFILE)).unwrap();
+
+        // Declared here: the line is rewritten where it stands.
+        let declares = format!("{LOADS_ROOT}gem \"rack\", \"~> 3.1\"\n");
+        let (_tmp, proj, installed, blobs, record) =
+            nested_fixture(&declares, LOCK_DIRECT, root, true).await;
+        assert!(gem_lock_refusals(&proj, &["pkg:gem/rack@3.2.6"])
+            .await
+            .is_empty());
+        vendored(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert!(
+            gemfile(&proj).contains(&format!(
+                "gem \"rack\", \"3.2.6\", path: \"{}\"",
+                copy_rel()
+            )),
+            "{}",
+            gemfile(&proj)
+        );
+
+        // The root project does not lock rack: the block goes here.
+        let without = LOCK_TRANSITIVE.replace("    rack (3.2.6)\n      base64 (>= 0.1.0)\n", "");
+        let (_tmp, proj, installed, blobs, record) = nested_fixture(
+            LOADS_ROOT,
+            LOCK_TRANSITIVE,
+            (GEMFILE_TRANSITIVE, &without),
+            true,
+        )
+        .await;
+        vendored(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert!(gemfile(&proj).contains(MANAGED_OPEN), "{}", gemfile(&proj));
+
+        // A direct dependency the root manifest does not declare is
+        // declared out of sight somewhere else: the refusal it had.
+        let (_tmp, proj, installed, blobs, record) =
+            nested_fixture(LOADS_ROOT, LOCK_DIRECT, root, true).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert_eq!(code, GEMFILE_DECLARATION_NOT_EDITABLE);
+        assert!(detail.contains("as a direct dependency"), "{detail}");
+
+        // No checkout: a manifest above the project is not read.
+        let (_tmp, proj, installed, blobs, record) =
+            nested_fixture(LOADS_ROOT, LOCK_TRANSITIVE, root, false).await;
+        vendored(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert!(gemfile(&proj).contains(MANAGED_OPEN), "{}", gemfile(&proj));
+    }
+
+    /// A nested project that already holds a managed block for a gem the
+    /// root project locks (an earlier release, or a run outside a
+    /// checkout): the block is a second declaration beside the root's. It
+    /// is neither reported as vendored nor moved to a newer patch, and the
+    /// detail names the rollback.
+    #[tokio::test]
+    async fn a_managed_block_beside_a_loaded_projects_is_left_and_named() {
+        let root = (GEMFILE_TRANSITIVE, LOCK_TRANSITIVE);
+        let (_tmp, proj, installed, blobs, record) =
+            nested_fixture(LOADS_ROOT, LOCK_TRANSITIVE, root, false).await;
+        let (result, _, _) =
+            unwrap_done(run_vendor(&proj, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let read = |file: &str| std::fs::read_to_string(proj.join(file)).unwrap();
+        let (gemfile, lock) = (read(GEMFILE), read(GEMFILE_LOCK));
+        assert!(gemfile.contains(MANAGED_OPEN), "{gemfile}");
+
+        let repo = proj.parent().unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let newer = PatchRecord {
+            uuid: UUID2.to_string(),
+            ..record.clone()
+        };
+        // The block as vendor wrote it, and as `rubocop -a` wraps a long
+        // line (#2782): a block of its own either way.
+        let wrapped = gemfile.replace(", require: false", ",\n                require: false");
+        assert_ne!(wrapped, gemfile);
+        for gemfile in [&gemfile, &wrapped] {
+            std::fs::write(proj.join(GEMFILE), gemfile).unwrap();
+            for record in [&record, &newer] {
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&proj, &blobs, &installed, record, false).await);
+                assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+                assert!(
+                    detail.starts_with(
+                        "Gemfile holds the managed block an earlier vendored run added for \
+                         rack, and it loads ../Gemfile with `eval_gemfile`, whose lock \
+                         ../Gemfile.lock locks rack too: "
+                    ) && detail.contains("Run `socket-patch rollback pkg:gem/rack@3.2.6` here"),
+                    "{detail}"
+                );
+                assert_pair(&proj, gemfile, &lock).await;
+                assert!(!proj.join(format!(".socket/vendor/gem/{UUID2}")).exists());
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_between_the_fence_lines_is_inside_the_managed_block() {
+        let block = format!(
+            "gem \"puma\"\n{MANAGED_OPEN}\r\ngem \"rack\", \"3.2.6\",\n  path: \"x\"\n\
+             {MANAGED_CLOSE}\ngem \"rake\"\n"
+        );
+        let inside: Vec<bool> = (0..7).map(|i| inside_managed_fence(&block, i)).collect();
+        assert_eq!(inside, [false, false, true, true, false, false, false]);
+        // Fence lines that do not pair up enclose nothing.
+        let stray = format!("{MANAGED_CLOSE}\ngem \"rack\"\n{MANAGED_OPEN}\n");
+        assert!(!inside_managed_fence(&stray, 1));
+        assert!(!inside_managed_fence("gem \"rack\"\n", 0));
+    }
+
+    /// The hosted→vendored takeover of a gem whose hosted line an earlier
+    /// scan added to the nested `Gemfile`: restored, the `Gemfile` holds no
+    /// declaration of it, and the gem is the loaded project's. The
+    /// takeover is told before it restores anything, so the pin stays.
+    #[tokio::test]
+    async fn takeover_preflight_leaves_a_loaded_projects_gem_hosted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            repo.join(GEMFILE),
+            "source \"https://rubygems.org\"\n\ngem \"puma\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(GEMFILE_LOCK),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n    rails \
+             (7.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma\n\nBUNDLED WITH\n   2.4.0\n",
+        )
+        .unwrap();
+        let dir = repo.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let gemfile = format!(
+            "{LOADS_ROOT}gem \"rails\", \"7.0.0\", source: \"{TAKEOVER_IDX}\", require: false \
+             # added by socket-patch (transitive dependency)\n"
+        );
+        std::fs::write(dir.join(GEMFILE), &gemfile).unwrap();
+        std::fs::write(dir.join(GEMFILE_LOCK), hosted_takeover_lock()).unwrap();
+        let pin = crate::patch::redirect::upstream::HostedPin {
+            purl: "pkg:gem/rails@7.0.0".to_string(),
+            uuid: UUID.to_string(),
+            files: vec![GEMFILE.to_string(), GEMFILE_LOCK.to_string()],
+        };
+        let opts = crate::patch::redirect::upstream::RestoreOptions {
+            dry_run: false,
+            offline: true,
+            patch_server_origins: Vec::new(),
+            bun_lockb: true,
+        };
+        let refusal = gem_vendor_target_preflight(&dir, "pkg:gem/rails@7.0.0", &pin, &opts).await;
+        let (code, detail) = refusal.expect("the gem is the loaded project's");
+        assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+        // The hosted line is still in the Gemfile: the way on starts with
+        // the rollback that takes it out, or the root project's block
+        // would be a second declaration beside it.
+        assert!(
+            detail.starts_with(
+                "Gemfile holds the line a hosted scan added for rails, and it loads \
+                 ../Gemfile with `eval_gemfile`"
+            ) && detail.contains(
+                "Run `socket-patch rollback pkg:gem/rails@7.0.0` here to take the line out, \
+                 then vendor rails in the project of ../Gemfile"
+            ),
+            "{detail}"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join(GEMFILE)).unwrap(), gemfile);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(GEMFILE_LOCK)).unwrap(),
+            hosted_takeover_lock()
+        );
     }
 
     // ── #779: a gem outside the lock's first GEM section ──────────────────

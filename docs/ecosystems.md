@@ -5923,6 +5923,53 @@ copy that is already installed in the nested project's own gem home (see
 "Ruby gems: gems already installed"). A fresh install of the nested project
 takes the patched gem from the lock.
 
+### The nested project's own vendored run
+
+Vendored mode follows the same rule. It wires a gem the `Gemfile` doesn't
+declare with a managed block at the end of the `Gemfile`, and the root
+project's block is part of the nested `Gemfile` too. Bundler reads the block's
+`path:` against the root `Gemfile`'s directory, so the nested project loads
+the root's vendored copy once its lock is updated, and needs no block of its
+own. A second block in the nested `Gemfile` makes every frozen install fail
+("The list of sources changed"), and once the two blocks name different
+patches Bundler refuses every command ("You cannot specify the same gem twice
+coming from different sources").
+
+So a vendored run in the nested project (`vendor`, `scan --mode vendored`,
+`get --mode vendored`) skips such a gem with
+`vendor_gem_loaded_project_owns_gem`, downloads nothing for it and exits 0:
+
+```text
+Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock locks
+rack too: [...] Vendor rack in the project of ../../Gemfile, then run
+`bundle install` here and commit Gemfile.lock
+```
+
+The cases are the ones of the hosted scan above: a transitive gem is left to
+the loaded project, a direct dependency only when the loaded manifest declares
+it (otherwise `gemfile_declaration_not_editable`), and a gem the two locks
+hold at different versions is left alone with the advice to bring both locks
+to one version or use `--mode agent`. A gem the nested `Gemfile` declares
+itself is vendored where it stands. Outside a git checkout a manifest above
+the nested project isn't read, and the nested run adds its block as before.
+
+A nested `Gemfile` that already holds a managed block for such a gem (from an
+earlier release, or a run made outside a git checkout) keeps it: the run
+doesn't update or remove it, and the skip names the command that does,
+`socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
+followed by the vendored run in the root project and `bundle install`.
+The same command comes first when the nested `Gemfile` holds a line a hosted
+scan added for the gem: the gem stays in hosted mode until that line is taken
+out. A plain `socket-patch vendor` that would move the nested project's hosted
+gems to vendored mode is refused whole while such a gem is among them.
+
+After `bundle install`, the nested `Gemfile.lock` names the root project's
+copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy
+and its ledger entry belong to the root project, so `vendor --check`, `repair`
+and `rollback` in the nested project don't report it as a vendored gem whose
+ledger entry is missing. `vendor --check` in the nested project lists a patch
+its manifest records for such a gem as skipped, and passes.
+
 ## Ruby gems: gems already installed
 
 Bundler keeps a gem it has already installed, whatever source `Gemfile.lock` names for it. After
