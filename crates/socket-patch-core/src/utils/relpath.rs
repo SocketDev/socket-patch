@@ -208,31 +208,32 @@ fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
     (rest.components().next() != Some(Component::ParentDir)).then(|| rest.to_path_buf())
 }
 
-/// The directory `dir` names, absolute: [`absolute_lexically`], except
-/// where folding `..` by spelling names another directory than the OS
-/// resolves. A `..` after a symlinked level climbs from the link's
-/// target, not from the link's own parent; there the path up to the last
-/// `..` is the resolved one, and the names after it follow as spelled
-/// (a path with no `..` is never resolved either). Only a `dir` that
-/// holds a `..` is looked up, and only while that part of it exists.
+/// The directory `dir` names, absolute, as the chain of parents the OS
+/// climbs from it: [`absolute_lexically`], except where a `..` in `dir`
+/// is reached through a symlinked level. The OS then climbs from the
+/// link's target, and every `..` a walk appends climbs on from there,
+/// so the path up to the last `..` is the resolved one whenever it is
+/// spelled otherwise. The names after it follow as spelled (a path with
+/// no `..` is never resolved either). Only a `dir` that holds a `..` is
+/// looked up, and only while that part of it exists.
+///
+/// Windows folds `..` by spelling before it opens a path, so the folded
+/// path is the answer there.
 fn named_directory(dir: &Path) -> PathBuf {
     let folded = absolute_lexically(dir);
     let components: Vec<Component> = dir.components().collect();
-    let Some(last_climb) = components.iter().rposition(|c| *c == Component::ParentDir) else {
+    let Some(last_climb) = components
+        .iter()
+        .rposition(|c| *c == Component::ParentDir)
+        .filter(|_| !cfg!(windows))
+    else {
         return folded;
     };
     let climbing: PathBuf = components[..=last_climb].iter().collect();
     match std::fs::canonicalize(&climbing) {
-        Ok(real)
-            if std::fs::canonicalize(absolute_lexically(&climbing))
-                .ok()
-                .as_ref()
-                != Some(&real) =>
-        {
-            components[last_climb + 1..]
-                .iter()
-                .fold(real, |dir, name| dir.join(name))
-        }
+        Ok(real) if real != absolute_lexically(&climbing) => components[last_climb + 1..]
+            .iter()
+            .fold(real, |dir, name| dir.join(name)),
         _ => folded,
     }
 }
@@ -348,9 +349,13 @@ mod tests {
         std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
         symlink(&nested, tmp.join("other").join("link")).unwrap();
         symlink(tmp.join("elsewhere"), project.join("member")).unwrap();
+        // A link to the project itself: `nested/..` below it is the
+        // project, whose parents are the target's, not the link's.
+        symlink(&project, tmp.join("other").join("project")).unwrap();
         for (start, named) in [
             (tmp.join("other/link/.."), project.clone()),
             (tmp.join("other/link/../member"), project.join("member")),
+            (tmp.join("other/project/nested/.."), project.clone()),
         ] {
             let levels: Vec<_> = ancestors_keeping_spelling(&start).collect();
             let named: Vec<_> = named.ancestors().map(Path::to_path_buf).collect();
