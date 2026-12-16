@@ -2960,13 +2960,13 @@ mod tests {
                 serde_json::to_string_pretty(&serde_json::from_str::<Value>(&basic_lock()).unwrap()).unwrap(),
                 ROOT_PKG,
                 "vendor_lockfile_version_unsupported",
-                "canonical layout",
+                "canonical layout; re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)",
             ),
             (
                 format!("\u{feff}{}", basic_lock()),
                 ROOT_PKG,
                 "vendor_lockfile_version_unsupported",
-                "byte-order mark",
+                "byte-order mark, which vlt cannot read; save the file without the byte-order mark",
             ),
         ];
         for (lock, pkg, code, needle) in cases {

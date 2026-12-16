@@ -1861,6 +1861,29 @@ mod tests {
             "{{\n  \"lockfileVersion\": 1,\n  \"nodes\": {{\n    \"{ID}\": [\n      0,\n      \"left-pad\"\n    ]\n  }}\n}}\n"
         );
         assert!(refused(&pretty).contains("canonical layout"));
+        // Each refusal names a remedy that works on that lock (#2889).
+        // `vlt install` keeps an installed project's lock byte for byte,
+        // and vlt reads neither a BOM nor a lock that is not an object.
+        for (lock, remedy) in [
+            (
+                pretty.as_str(),
+                "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)",
+            ),
+            ("\u{feff}{}", "save the file without the byte-order mark"),
+            (
+                "[]",
+                "restore it from version control, or delete it and run `vlt install`",
+            ),
+            ("{\"lockfileVersion\": 2}", "update socket-patch"),
+        ] {
+            let detail = refused(lock);
+            assert!(detail.contains(remedy), "{lock}: {detail}");
+            if !detail.contains("canonical layout") {
+                assert!(!detail.contains("re-save"), "{lock}: {detail}");
+                assert!(!detail.contains("vlt ci"), "{lock}: {detail}");
+            }
+        }
+        assert!(!refused("{\"lockfileVersion\": 2}").contains("vlt install"));
         assert!(lock_level_refusal(&files(&[])).is_ok());
         assert!(lock_level_refusal(&files(&[(VLT_LOCK, "{\"nodes\": {}}")])).is_ok());
         let ok = lock_with(&[&registry_entry()]);

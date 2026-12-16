@@ -632,6 +632,11 @@ fn vendor_vlt_refuses_non_canonical() {
     .unwrap();
     let detail = refused_with(&pretty, ROOT_PKG, "vendor_lockfile_version_unsupported");
     assert!(detail.contains("canonical layout"), "{detail}");
+    // `vlt install` keeps an installed project's lock as it is (#2889).
+    assert!(
+        detail.contains("re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)"),
+        "{detail}"
+    );
 }
 
 #[test]

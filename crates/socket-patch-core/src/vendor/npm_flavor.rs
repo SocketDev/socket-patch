@@ -1939,13 +1939,16 @@ mod tests {
             ),
             (
                 "\u{feff}{\"lockfileVersion\": 1}",
-                "re-save vlt-lock.json with `vlt install`",
+                "save the file without the byte-order mark",
             ),
             (
                 "{\"lockfileVersion\": 1",
-                "re-save vlt-lock.json with `vlt install`",
+                "restore it from version control, or delete it and run `vlt install`",
             ),
-            ("[1]", "re-save vlt-lock.json with `vlt install`"),
+            (
+                "[1]",
+                "restore it from version control, or delete it and run `vlt install`",
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             touch(tmp.path(), "vlt-lock.json", lock).await;
