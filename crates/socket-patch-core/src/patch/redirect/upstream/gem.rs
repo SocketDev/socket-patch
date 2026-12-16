@@ -878,16 +878,16 @@ const LOADED_FILES: usize = 32;
 /// read is left out. None of them is ever written.
 ///
 /// A project's manifest in one of `unwound_roots` ([`Ctx::unwound_roots`])
-/// is left out too
-/// (the files it loads are still followed): the run has previewed that
-/// project's own unwind, which takes its patch sources out.
+/// comes with the lock Bundler keeps for it ([`Loaded::unwound_lock`]):
+/// that project's own unwind is part of the run, and takes out the source
+/// of each pin that lock holds.
 async fn loaded_manifests(
     view: &mut View<'_>,
     manifest_rel: &str,
     manifest: &str,
     unwound_roots: &[std::path::PathBuf],
-) -> Vec<(String, String)> {
-    use crate::formats::gem::loaded_project::{loaded_path, manifest_dir};
+) -> Vec<Loaded> {
+    use crate::formats::gem::loaded_project::{loaded_path, manifest_dir, project_lock};
     use crate::formats::gem::manifest::eval_gemfile_paths;
     use crate::utils::repo_root::{upward_bound, ReadScope};
     // Outside a checkout no file above the project is read, and a path
@@ -913,13 +913,32 @@ async fn loaded_manifests(
                 let unwound = !unwound_roots.is_empty()
                     && loaded_project_root(view.root(), &rel)
                         .is_some_and(|dir| unwound_roots.iter().any(|root| same_dir(root, &dir)));
-                if !unwound {
-                    out.push((rel, text));
-                }
+                let unwound_lock = match project_lock(&rel).filter(|_| unwound) {
+                    Some(lock) => view.read(&lock).await.ok().flatten(),
+                    None => None,
+                };
+                out.push(Loaded {
+                    rel,
+                    text,
+                    unwound_lock,
+                });
             }
         }
     }
     out
+}
+
+/// A file the manifest loads ([`loaded_manifests`]).
+struct Loaded {
+    /// Its root-relative path, as the calls spell it.
+    rel: String,
+    text: String,
+    /// The lock of the project whose manifest this is, when that project's
+    /// own unwind is part of the run ([`Ctx::unwound_roots`]) and the lock
+    /// could be read. That unwind restores the pins its lock holds, and
+    /// takes their sources out of this manifest; a source here for a patch
+    /// the lock does not hold is none of its pins and stays.
+    unwound_lock: Option<String>,
 }
 
 /// The directory of the project whose manifest is the loaded file `rel`
@@ -946,8 +965,8 @@ pub(super) async fn loaded_project_roots(view: &mut View<'_>) -> Vec<std::path::
         let Ok(Some(manifest)) = view.read(manifest_rel).await else {
             continue;
         };
-        for (rel, _) in loaded_manifests(view, manifest_rel, &manifest, &[]).await {
-            if let Some(dir) = loaded_project_root(view.root(), &rel) {
+        for loaded in loaded_manifests(view, manifest_rel, &manifest, &[]).await {
+            if let Some(dir) = loaded_project_root(view.root(), &loaded.rel) {
                 if !roots.contains(&dir) {
                     roots.push(dir);
                 }
@@ -969,19 +988,31 @@ fn left_to_loaded_manifest(
     gem: &Gem<'_>,
     (manifest_rel, manifest): (&str, Option<&str>),
     (lock_rel, lock): (&str, Option<&str>),
-    loaded: &[(String, String)],
+    loaded: &[Loaded],
     ctx: &Ctx<'_>,
 ) -> Option<String> {
     let wires = |rel: &str, text: &str| {
         // A wiring that cannot be read as the rewriter's is one all the same.
         !matches!(socket_wirings(text, gem, rel, ctx), Ok(found) if found.is_empty())
     };
-    let (loaded_rel, _) = loaded.iter().find(|(rel, text)| wires(rel, text))?;
+    let holds_pin = |lock: &str| {
+        let lines: Vec<&str> = lock.split('\n').collect();
+        matches!(wiring(&gem_sections(&lines), gem.uuid, ctx), Ok(Some(_)))
+    };
+    // A source its own project's unwind takes out in this run is no
+    // reason to leave the gem.
+    let stays = |file: &Loaded| {
+        let unwound = file
+            .unwound_lock
+            .as_deref()
+            .is_some_and(|lock| holds_pin(&to_lf(lock)));
+        !unwound && wires(&file.rel, &file.text)
+    };
+    let loaded_rel = &loaded.iter().find(|file| stays(file))?.rel;
     if manifest.is_some_and(|text| wires(manifest_rel, text)) {
         return None;
     }
-    let lines: Vec<&str> = lock?.split('\n').collect();
-    if !matches!(wiring(&gem_sections(&lines), gem.uuid, ctx), Ok(Some(_))) {
+    if !holds_pin(lock?) {
         return None;
     }
     let name = &gem.name;
@@ -4176,6 +4207,26 @@ mod tests {
         assert_eq!(outcome.pins[0].status, PinStatus::Restored);
         assert_eq!(outcome.reverted_files, ["Gemfile.lock"]);
         assert_eq!(nested_files(&nested), before, "a preview writes nothing");
+        // A root whose lock never followed its Gemfile holds no pin: its
+        // own rollback has nothing to restore and leaves the source, so
+        // the nested preview leaves the gem alone as the wet run does.
+        let upstream_lock = hosted_pair(false, "")["Gemfile.lock"].replace(
+            &format!("GEM\n  remote: {IDX}\n  specs:\n    rails (7.0.0)\n\n"),
+            "",
+        );
+        assert!(!upstream_lock.contains(IDX), "{upstream_lock}");
+        let unfollowed = [
+            ("Gemfile", hosted["Gemfile"].as_str()),
+            ("Gemfile.lock", upstream_lock.as_str()),
+        ];
+        let (_tmp, nested) = stage(LOADS_ROOT, &unfollowed, true);
+        let preview = RestoreOptions {
+            unwound_roots: vec![nested.join("../..")],
+            ..preview.clone()
+        };
+        let outcome = restore_upstream_with(&nested, &pins, &preview, async |_| {}).await;
+        assert!(refusal(&outcome).contains("gives rails its patch source"));
+
         // The projects the nested one loads, for the order of such a run.
         let repo = nested.join("../..").canonicalize().unwrap();
         let loaded: Vec<_> = super::super::gem_loaded_project_roots(&nested)

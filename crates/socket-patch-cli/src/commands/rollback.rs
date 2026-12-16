@@ -1990,7 +1990,8 @@ async fn roll_back_projects(
 
 /// `dirs` with each Bundler project after the ones in `dirs` whose
 /// manifest it loads with `eval_gemfile`, and otherwise in the order
-/// given. Two projects that load each other keep their order.
+/// given. Of two projects that load each other, the first in `dirs` runs
+/// after the other: neither order has every loaded manifest unwound.
 async fn loaded_first(dirs: Vec<(&str, GlobalArgs)>) -> Vec<(&str, GlobalArgs)> {
     use socket_patch_core::patch::redirect::upstream::gem_loaded_project_roots;
     let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -4972,7 +4973,7 @@ mod tests {
         project("services/api", "eval_gemfile \"../shared/Gemfile\"\n");
         project("services/other", "gem \"rack\"\n");
         project("services/shared", "eval_gemfile \"../zeta/Gemfile\"\n");
-        // Two that load each other keep their order.
+        // Of two that load each other, the first given runs second.
         project("services/yak", "eval_gemfile \"../zeta/Gemfile\"\n");
         project("services/zeta", "eval_gemfile \"../yak/Gemfile\"\n");
         let names = [
