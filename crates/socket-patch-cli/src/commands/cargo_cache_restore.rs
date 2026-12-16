@@ -247,7 +247,13 @@ async fn recorded_copies(
                         if kind.is_dir() {
                             roots.entry(path).or_insert(Source::Registry);
                         }
-                    } else if index.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                    } else if tokio::fs::metadata(&path)
+                        .await
+                        .is_ok_and(|meta| meta.is_dir())
+                    {
+                        // A linked directory as well: the lookups agent
+                        // mode patches by follow the link, and nothing
+                        // here writes another registry's copy.
                         other_indexes.push(path);
                     }
                 }

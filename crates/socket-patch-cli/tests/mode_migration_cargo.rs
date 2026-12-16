@@ -2590,7 +2590,8 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
 /// * Behind a registry mirror, agent mode patches the mirror's copy of the
 ///   crate beside any crates.io copy (#2909). A pristine crates.io copy
 ///   does not make that copy's patch go away: the entry stays here too,
-///   with the archive cargo unpacked the mirror's copy from or without it.
+///   with the archive cargo unpacked the mirror's copy from or without it,
+///   and with the mirror's directory of the cache a link.
 /// * A linked crate directory in a registry that is neither crates.io nor
 ///   such a mirror is none of the record's: the undo goes ahead.
 #[tokio::test(flavor = "multi_thread")]
@@ -2602,6 +2603,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         "mirror",
         "mirror beside crates.io",
         "mirror beside crates.io, archive gone",
+        "mirror beside crates.io, linked directory",
         "linked copy elsewhere",
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -2637,7 +2639,9 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                 )
                 .unwrap();
             }
-            "mirror beside crates.io" | "mirror beside crates.io, archive gone" => {
+            "mirror beside crates.io"
+            | "mirror beside crates.io, archive gone"
+            | "mirror beside crates.io, linked directory" => {
                 // The mirror's copy, beside the archive cargo unpacked it
                 // from (crates.io's own bytes), holds the patch. The
                 // crates.io copy is as cargo unpacks it. In a trimmed
@@ -2647,13 +2651,23 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                 let index = crate_dir.parent().unwrap().file_name().unwrap();
                 let leaf = crate_dir.file_name().unwrap().to_str().unwrap();
                 let mirror = "mirror.corp.example-1234567890abcdef";
+                if case.ends_with("linked directory") {
+                    // The mirror's directory of the cache is a link (to
+                    // another volume, say): agent mode patches through it.
+                    let target = tmp.path().join("mirror-directory");
+                    std::fs::create_dir_all(&target).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(&target, registry.join("src").join(mirror)).unwrap();
+                    #[cfg(not(unix))]
+                    continue;
+                }
                 let copy = registry.join("src").join(mirror).join(leaf);
                 std::fs::create_dir_all(copy.join("src")).unwrap();
                 for file in ["Cargo.toml", "src/lib.rs"] {
                     std::fs::copy(crate_dir.join(file), copy.join(file)).unwrap();
                 }
                 std::fs::write(&lib, &orig).unwrap();
-                if case == "mirror beside crates.io" {
+                if !case.ends_with("archive gone") {
                     let archive = format!("{leaf}.crate");
                     std::fs::create_dir_all(registry.join("cache").join(mirror)).unwrap();
                     std::fs::copy(
