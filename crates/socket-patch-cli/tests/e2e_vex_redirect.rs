@@ -3318,6 +3318,8 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
     );
     let config = "---\nBUNDLE_PATH: \"vendor/bundle\"\n";
     let forced_config = format!("{config}BUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n");
+    // Bundler ignores a config line with no space after the colon.
+    let ignored_config = format!("{config}BUNDLE_FORCE_RUBY_PLATFORM:true\n");
     let gemfile = redirect_fixture("gem/bundler/basic/expected/Gemfile");
     let declared = "gem \"rails\", \"7.0.0\", ";
     assert!(gemfile.contains(declared), "{gemfile}");
@@ -3401,6 +3403,11 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
         Case {
             what: "an unclear Gemfile line",
             gemfile: &unclear_gemfile,
+            ..base
+        },
+        Case {
+            what: "an app config line Bundler does not read as the setting",
+            config: &ignored_config,
             ..base
         },
         Case {

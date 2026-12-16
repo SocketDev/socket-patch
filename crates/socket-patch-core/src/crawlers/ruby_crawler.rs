@@ -2760,8 +2760,10 @@ pub struct RubyGemLoads {
 ///   beside it). A lock Bundler would refuse (a merge conflict) names
 ///   nothing;
 /// - the ruby platform is forced: by Bundler's `force_ruby_platform`
-///   setting, or by one unconditional `force_ruby_platform: true` on the
-///   gem in the active manifest that no group, `platforms` or
+///   setting (written the way a current Bundler reads it: `KEY: value`,
+///   with a space after the colon), or by one unconditional
+///   `force_ruby_platform: true` on the gem in the active manifest that
+///   no group, `platforms` or
 ///   `install_if` option can leave out of a run
 ///   ([`BundlerRubyPlatforms::always_forces_ruby`]).
 ///
@@ -2819,7 +2821,7 @@ pub async fn gems_loaded_as_ruby_gem_with_env(
     if !alone.contains(&true) {
         return loads;
     }
-    if bundler_forces_ruby_platform_with_env(
+    if bundler_certainly_forces_ruby_platform(
         root,
         setting_env,
         app_config_env,
@@ -2873,16 +2875,70 @@ async fn bundler_forces_ruby_platform_with_env(
     ignore_config: bool,
     global_config: Option<&Path>,
 ) -> bool {
+    let app = read_app_config(root, app_config_env, ignore_config).await;
+    let global = read_global_config(global_config, ignore_config).await;
+    force_ruby_platform_setting(
+        app.as_deref(),
+        setting_env,
+        global.as_deref(),
+        bundle_config_setting_including_empty,
+    )
+}
+
+/// The `force_ruby_platform` setting across Bundler's tiers (the app
+/// config text, the environment, the global config text), with `read`
+/// taking the key's value from a config text.
+fn force_ruby_platform_setting(
+    app: Option<&str>,
+    setting_env: Option<&OsStr>,
+    global: Option<&str>,
+    read: fn(&str, &str) -> Option<String>,
+) -> bool {
     const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
-    let in_file = |text: Option<String>| {
-        text.and_then(|text| bundle_config_setting_including_empty(&text, KEY))
-    };
-    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
+    let setting = app
+        .and_then(|text| read(text, KEY))
         .or_else(|| setting_env.map(|value| value.to_string_lossy().into_owned()))
-        .or(in_file(
-            read_global_config(global_config, ignore_config).await,
-        ));
+        .or_else(|| global.and_then(|text| read(text, KEY)));
     setting.as_deref().is_some_and(bundler_truthy)
+}
+
+/// [`bundle_config_setting_including_empty`], for the lines a current
+/// Bundler reads as a setting: the key, the colon, then white space or
+/// the end of the line. Bundler takes `BUNDLE_FORCE_RUBY_PLATFORM:true`
+/// (no space) for no setting at all.
+fn spaced_bundle_config_setting(contents: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in contents.lines() {
+        let rest = line.strip_prefix(key).and_then(|r| r.strip_prefix(':'));
+        if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+            found = Some(unquote_bundle_config_value(rest).to_string());
+        }
+    }
+    found
+}
+
+/// Whether Bundler's `force_ruby_platform` setting is on however the
+/// config files are read, for a check that must not vouch for a
+/// prebuild. A current Bundler ignores a config line with no space after
+/// the colon (`BUNDLE_FORCE_RUBY_PLATFORM:true`) and falls through to the
+/// next tier, where a lenient reader stops at it. The setting counts
+/// only when both readings say it is on.
+async fn bundler_certainly_forces_ruby_platform(
+    root: &Path,
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> bool {
+    let app = read_app_config(root, app_config_env, ignore_config).await;
+    let global = read_global_config(global_config, ignore_config).await;
+    let readers: [fn(&str, &str) -> Option<String>; 2] = [
+        spaced_bundle_config_setting,
+        bundle_config_setting_including_empty,
+    ];
+    readers.into_iter().all(|read| {
+        force_ruby_platform_setting(app.as_deref(), setting_env, global.as_deref(), read)
+    })
 }
 
 /// Compatibility query for explicit ruby-platform settings, in the order
@@ -7365,6 +7421,24 @@ mod tests {
         let config = root.join(".bundle/config");
         std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
         assert_eq!(ask(None).await, ffi);
+        // Bundler takes a line with no space after the colon, or one
+        // before it, for no setting: the next tier decides.
+        for ignored in [
+            "BUNDLE_FORCE_RUBY_PLATFORM:true",
+            "BUNDLE_FORCE_RUBY_PLATFORM:\"true\"",
+            "BUNDLE_FORCE_RUBY_PLATFORM : true",
+        ] {
+            std::fs::write(&config, format!("---\n{ignored}\n")).unwrap();
+            assert_eq!(ask(None).await, none, "{ignored}");
+            assert_eq!(ask(Some("true")).await, ffi, "{ignored}");
+        }
+        // A reader that takes such a line would stop at it, so it must
+        // not hide a tier below that turns the setting off, nor stand in
+        // for one that turns it on.
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM:false\n").unwrap();
+        assert_eq!(ask(Some("true")).await, none);
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM:true\n").unwrap();
+        assert_eq!(ask(Some("false")).await, none);
         std::fs::remove_file(&config).unwrap();
 
         // One unconditional declaration of the gem itself.
