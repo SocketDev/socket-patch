@@ -211,15 +211,28 @@ fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
 /// The directory `dir` names, absolute: [`absolute_lexically`], except
 /// where folding `..` by spelling names another directory than the OS
 /// resolves. A `..` after a symlinked level climbs from the link's
-/// target, not from the link's own parent; the resolved path is taken
-/// there. Only a `dir` that holds a `..` and exists is looked up.
+/// target, not from the link's own parent; there the path up to the last
+/// `..` is the resolved one, and the names after it follow as spelled
+/// (a path with no `..` is never resolved either). Only a `dir` that
+/// holds a `..` is looked up, and only while that part of it exists.
 fn named_directory(dir: &Path) -> PathBuf {
     let folded = absolute_lexically(dir);
-    if !dir.components().any(|c| c == Component::ParentDir) {
+    let components: Vec<Component> = dir.components().collect();
+    let Some(last_climb) = components.iter().rposition(|c| *c == Component::ParentDir) else {
         return folded;
-    }
-    match std::fs::canonicalize(dir) {
-        Ok(real) if std::fs::canonicalize(&folded).ok().as_ref() != Some(&real) => real,
+    };
+    let climbing: PathBuf = components[..=last_climb].iter().collect();
+    match std::fs::canonicalize(&climbing) {
+        Ok(real)
+            if std::fs::canonicalize(absolute_lexically(&climbing))
+                .ok()
+                .as_ref()
+                != Some(&real) =>
+        {
+            components[last_climb + 1..]
+                .iter()
+                .fold(real, |dir, name| dir.join(name))
+        }
         _ => folded,
     }
 }
@@ -313,6 +326,49 @@ mod tests {
         let abs: Vec<_> = ancestors_keeping_spelling(&cwd).collect();
         assert_eq!(abs.len(), cwd.ancestors().count());
         assert!(abs.iter().all(|(a, s)| a == s));
+    }
+
+    /// #2859: `..` after a symlinked directory climbs from the link's
+    /// target, so each level's absolute member is the directory its
+    /// spelling resolves to, and the walk has as many levels as that
+    /// directory has ancestors: the project sits deeper than the link. A
+    /// name after the `..` is taken as spelled, a symlinked one included.
+    #[cfg(unix)]
+    #[test]
+    fn ancestors_keeping_spelling_climbs_from_a_links_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = (0..12)
+            .fold(tmp.join("real"), |dir, level| dir.join(format!("d{level}")))
+            .join("project");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(tmp.join("other")).unwrap();
+        std::fs::create_dir_all(tmp.join("elsewhere")).unwrap();
+        symlink(&nested, tmp.join("other").join("link")).unwrap();
+        symlink(tmp.join("elsewhere"), project.join("member")).unwrap();
+        for (start, named) in [
+            (tmp.join("other/link/.."), project.clone()),
+            (tmp.join("other/link/../member"), project.join("member")),
+        ] {
+            let levels: Vec<_> = ancestors_keeping_spelling(&start).collect();
+            let named: Vec<_> = named.ancestors().map(Path::to_path_buf).collect();
+            assert_eq!(
+                levels
+                    .iter()
+                    .map(|(named, _)| named.clone())
+                    .collect::<Vec<_>>(),
+                named,
+                "{}",
+                start.display()
+            );
+            // Above the start itself, each spelling resolves to the
+            // directory beside it.
+            for (named, spelled) in levels.iter().skip(1) {
+                assert_eq!(&std::fs::canonicalize(spelled).unwrap(), named);
+            }
+        }
     }
 
     /// #2859: an absolute start that holds `..` climbs from the directory
