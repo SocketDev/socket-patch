@@ -707,3 +707,27 @@ fn yarn_1_0_default_global_folder_follows_yarn_1_0_2() {
         )
     );
 }
+
+/// A project reached through `..` (`--cwd ..` from a folder inside it):
+/// yarn 1 run in the project reads the rc files above it, never the nested
+/// folder's, so a mirror set there is not the project's (#2859).
+#[test]
+#[serial_test::serial]
+fn a_project_through_dotdot_reads_no_rc_below_it() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    let app = d.path().join("work").join("app");
+    let nested = app.join("sub");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join(".yarnrc"), "yarn-offline-mirror \"./mirror\"\n").unwrap();
+    std::fs::write(nested.join(".npmrc"), "yarn-offline-mirror=./mirror\n").unwrap();
+    let _env = crate::test_env::EnvGuard::many([
+        ("HOME", Some(home.as_os_str())),
+        ("USERPROFILE", Some(home.as_os_str())),
+    ]);
+    assert_eq!(
+        resolve_outer_yarn_mirror_for_process(&nested.join("..")),
+        resolve_outer_yarn_mirror_for_process(&app),
+    );
+}

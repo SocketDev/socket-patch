@@ -811,6 +811,112 @@ async fn nuget_hosted_wires_source_mapping_and_lock_hash() {
         .unwrap();
 }
 
+/// #2859: the catch-all the grant writes names the sources the project
+/// inherits from the repository's config (#354) however the project's
+/// directory is spelled. Run from the project with the default `--cwd .`,
+/// the parents were never read, so a private feed was left out of the
+/// mapping and its packages stopped restoring.
+#[tokio::test]
+#[serial]
+async fn nuget_hosted_catch_all_names_inherited_sources_under_every_cwd() {
+    const UUID: &str = "c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3";
+    const PURL: &str = "pkg:nuget/Newtonsoft.Json@13.0.3";
+    let index_url = format!("https://patch.test/patch-registry/nuget/{TOKEN}/{UUID}/index.json");
+    let url = format!(
+        "https://patch.test/patch-registry/nuget/{TOKEN}/{UUID}/flat/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg"
+    );
+    // Per spelling: the exit code and the sources the catch-all names.
+    let mut rows = Vec::new();
+    for spelling in ["absolute", "named", "default"] {
+        let server = MockServer::start().await;
+        mock_view(&server, UUID, PURL).await;
+        mock_reference(
+            &server,
+            UUID,
+            PURL,
+            &url,
+            serde_json::json!({
+                "sha512": "sha512-NUGETPATCHEDcontenthashbase64NUGETPATCHEDcontenthashAA=="
+            }),
+            serde_json::json!({
+                "kind": "nuget-v3",
+                "indexUrl": index_url,
+                "identifiers": {
+                    "name": "Newtonsoft.Json",
+                    "version": "13.0.3",
+                    "nugetIdLower": "newtonsoft.json",
+                    "nugetVersionNorm": "13.0.3",
+                }
+            }),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let app = repo.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        // The repository's config: a private feed beside nuget.org.
+        std::fs::write(
+            repo.join("nuget.config"),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+    <add key="team" value="https://team.example/v3/index.json" />
+  </packageSources>
+</configuration>
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("packages.lock.json"),
+            r#"{
+  "version": 1,
+  "dependencies": {
+    "net6.0": {
+      "Newtonsoft.Json": {
+        "type": "Direct",
+        "requested": "[13.0.3, )",
+        "resolved": "13.0.3",
+        "contentHash": "UPSTREAMnugetHASHupstream=="
+      }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let prev = std::env::current_dir().unwrap();
+        let cwd = match spelling {
+            "absolute" => app.clone(),
+            "named" => {
+                std::env::set_current_dir(&repo).unwrap();
+                std::path::PathBuf::from("app")
+            }
+            _ => {
+                std::env::set_current_dir(&app).unwrap();
+                std::path::PathBuf::from(".")
+            }
+        };
+        let code =
+            socket_patch_cli::commands::get::run(get_hosted_args(UUID, &cwd, server.uri())).await;
+        std::env::set_current_dir(prev).unwrap();
+        let config = std::fs::read_to_string(app.join("nuget.config")).unwrap_or_default();
+        let catch_all: Vec<&str> = ["nuget.org", "team"]
+            .into_iter()
+            .filter(|key| {
+                let mapped =
+                    format!("<packageSource key=\"{key}\">\n      <package pattern=\"*\" />");
+                config.contains(&mapped)
+            })
+            .collect();
+        rows.push((spelling, code, catch_all));
+    }
+    let want = |spelling| (spelling, 0, vec!["nuget.org", "team"]);
+    assert_eq!(rows, ["absolute", "named", "default"].map(want));
+}
+
 /// NuGet reads `NuGet.config` when no `nuget.config` exists: the grant must
 /// wire that file in place, not author a `nuget.config` that shadows it.
 #[tokio::test]
