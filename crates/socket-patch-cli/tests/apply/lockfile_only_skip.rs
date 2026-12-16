@@ -497,3 +497,67 @@ fn cargo_crate_with_pruned_registry_src_fails_with_fetch_remedy() {
 
     assert_cold_cargo_apply_fails(&project, &cargo_home);
 }
+
+// ---- PyPI: a pin spelled another way than the record (#2866) ----
+
+const SIX: &str = "pkg:pypi/six@1.16.0";
+
+/// A Python project before its install: `requirements.txt` pins `six` as
+/// `pin` spells it, an empty `.venv` keeps the crawl off the machine's
+/// interpreter, and the manifest records a patch for `six@1.16.0`, the
+/// spelling the registry publishes.
+fn write_pinned_six_project(root: &Path, pin: &str) {
+    std::fs::write(root.join("requirements.txt"), format!("six=={pin}\n")).unwrap();
+    let venv = root.join(".venv");
+    std::fs::create_dir_all(venv.join(if cfg!(windows) {
+        "Lib/site-packages"
+    } else {
+        "lib/python3.11/site-packages"
+    }))
+    .unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "version = 3.11.0\n").unwrap();
+    write_manifest(
+        root,
+        json!({ SIX: super::apply_fixture::patch_record(
+            "40340340-0000-4000-8000-000000002866",
+            super::apply_fixture::one_file("six.py", MM_BEFORE, MM_AFTER),
+        )}),
+    );
+    stage_blob(root, &git_sha256(MM_AFTER), MM_AFTER);
+}
+
+/// pip installs 1.16.0 for `six==1.16`, `==1.16.0.0` and `==01.16.0`, so
+/// before the install each is the calm lockfile-only skip `six==1.16.0`
+/// is: exit 0, never the all-miss failure that sends the user to check
+/// `--cwd`.
+#[test]
+fn a_pypi_pin_under_another_spelling_is_a_calm_skip() {
+    for pin in ["1.16.0", "1.16", "1.16.0.0", "01.16.0"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pinned_six_project(tmp.path(), pin);
+
+        let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "six=={pin}: {v}\n{stderr}");
+        assert_eq!(v["status"], "success", "six=={pin}: {v}");
+        let ev = event_for(&v, SIX);
+        assert_eq!(ev["action"], "skipped", "six=={pin}: {ev}");
+        assert_eq!(ev["errorCode"], "package_not_installed", "six=={pin}: {ev}");
+        assert!(ev.to_string().contains("lockfile-only"), "six=={pin}: {ev}");
+    }
+}
+
+/// Control: a pin of another release is no lock evidence for the record.
+/// It is the stale skip, not the lockfile-only one.
+#[test]
+fn a_pypi_pin_of_another_release_is_not_lockfile_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_pinned_six_project(tmp.path(), "1.15.0");
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    let ev = event_for(&v, SIX);
+    assert_eq!(ev["action"], "skipped", "{ev}");
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+}

@@ -6182,7 +6182,7 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
     let lock_purls = ctx.lock_resolved().await;
     unmatched
         .iter()
-        .filter(|p| lock_resolution_is_calm(p) && lock_purls.contains(&PurlKey::new(p)))
+        .filter(|p| lock_resolution_is_calm(p) && PurlKey::new(p).held_by(&lock_purls))
         .cloned()
         .collect()
 }
@@ -6703,6 +6703,43 @@ mod tests {
     use socket_patch_core::patch::apply::{
         AppliedVia as CoreAppliedVia, ApplyResult, VerifyResult, VerifyStatus,
     };
+
+    /// A record whose release `requirements.txt` pins under another PEP 440
+    /// spelling is lockfile-resolved, as it is under its own (#2866);
+    /// another release of the package is not.
+    #[tokio::test]
+    async fn a_pypi_pin_under_another_spelling_is_lockfile_resolved() {
+        async fn resolved(record: &str, pin: &str) -> bool {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("requirements.txt"), format!("six=={pin}\n")).unwrap();
+            let common = crate::args::GlobalArgs {
+                cwd: tmp.path().to_path_buf(),
+                ..Default::default()
+            };
+            let unmatched = vec![format!("pkg:pypi/six@{record}")];
+            Box::pin(super::lockfile_resolved(&common, &unmatched)).await
+                == unmatched.into_iter().collect()
+        }
+        let mut unresolved = Vec::new();
+        for (record, pin) in [
+            ("1.16.0", "1.16.0"),
+            ("1.16.0", "1.16"),
+            ("1.16.0", "1.16.0.0"),
+            ("1.16.0", "01.16.0"),
+            ("1.16", "1.16.0"),
+            ("1.16.0rc1", "1.16rc1"),
+            ("1.16.0.post1", "1.16.0-1"),
+        ] {
+            if !resolved(record, pin).await {
+                unresolved.push(format!("{record} under =={pin}"));
+            }
+        }
+        assert!(
+            unresolved.is_empty(),
+            "not lockfile-resolved: {unresolved:?}"
+        );
+        assert!(!resolved("1.16.0", "1.15.0").await, "another release");
+    }
 
     /// Review finding 3: a workspace apply of Cargo patches refuses when a
     /// `.cargo/config.toml` above the repository root (never read) may
