@@ -7,7 +7,7 @@ use crate::formats::cargo::manifest::package_name_version;
 use crate::formats::cargo::source_replacement::{
     self, config_layer_paths, ConfigLayer, CratesIoSource,
 };
-use crate::formats::cargo::CargoLock;
+use crate::formats::cargo::{is_crates_io_source, CargoLock};
 use crate::formats::pnpm::cargo as pnpm;
 use crate::patch::path_safety;
 use crate::utils::fs::{is_dir, is_dir_sync, run_blocking};
@@ -156,6 +156,43 @@ impl CargoCrawler {
             crates_io_source(crate::utils::repo_root::ReadScope::Workspace, cwd).await,
             Some(CratesIoSource::Registry | CratesIoSource::Directory(_))
         )
+    }
+
+    /// What tells a mirror's copy of a crates.io crate from another
+    /// registry's crate ([`CratesIoMirror`]), for a local project whose
+    /// cargo config replaces crates.io with a registry (a mirror) or a
+    /// local registry: cargo builds the copy in that source's directory of
+    /// the registry cache, never one in a crates.io index's. `None` for
+    /// every other run (crates.io itself, a directory source, a global
+    /// run, a source that cannot be resolved): there a copy in another
+    /// registry's directory is another crate.
+    pub async fn crates_io_mirror(&self, options: &CrawlerOptions) -> Option<CratesIoMirror> {
+        if options.global || options.global_prefix.is_some() {
+            return None;
+        }
+        let local_registry = match crates_io_source(options.read_scope(), &options.cwd).await? {
+            CratesIoSource::LocalRegistry(dir) => Some(dir),
+            CratesIoSource::Other(_) => None,
+            CratesIoSource::Registry | CratesIoSource::Directory(_) => return None,
+        };
+        // A lock that cannot be read pins nothing.
+        let packages = crate::vendor::cargo_lock::project_packages(&options.cwd)
+            .await
+            .ok()
+            .flatten();
+        let locked = packages
+            .iter()
+            .flat_map(|packages| packages.iter())
+            .filter(|p| p.replace.is_none() && p.source.as_deref().is_some_and(is_crates_io_source))
+            .filter_map(|p| {
+                let key = (fold_cargo_name(&p.name).into_owned(), p.version.clone());
+                Some((key, p.checksum.clone()?))
+            })
+            .collect();
+        Some(CratesIoMirror {
+            locked,
+            local_registry,
+        })
     }
 
     /// The crates a local Cargo project's build takes from the shared
@@ -455,6 +492,97 @@ pub fn is_crates_io_index(path: &Path) -> bool {
             || n == "github.com-1ecc6299db9ec823"
             || n == "github.com-25cdd57fae9f0462"
     })
+}
+
+/// What identifies a cache copy in another registry's directory as a
+/// crates.io crate ([`CargoCrawler::crates_io_mirror`], #2909).
+///
+/// A project behind a registry mirror or a local registry builds its
+/// crates.io crates from that source's directory of `registry/src`, and
+/// the directory's name (`<host>-<hash of the source>`) does not say which
+/// source it is. The archive does. Cargo unpacks a copy from
+/// `registry/cache/<the same directory>/<name>-<version>.crate` (a local
+/// registry keeps the archive in its own directory), and only after it
+/// checked the archive against the lock's checksum, which source
+/// replacement leaves as crates.io's. So a copy whose archive has that
+/// checksum, or the bytes of the archive a crates.io index directory of
+/// the cache holds for the release, is the crate a `pkg:cargo` purl names.
+/// Nothing identifies any other copy: another registry's crate of the same
+/// name and version, a hosted Socket patch registry's patched crate, a
+/// copy whose archive is gone.
+pub struct CratesIoMirror {
+    /// The checksum `Cargo.lock` pins for each crates.io package, by
+    /// folded name and version.
+    locked: HashMap<(String, String), String>,
+    /// The local registry that replaces crates.io, if one does.
+    local_registry: Option<PathBuf>,
+}
+
+impl CratesIoMirror {
+    /// Whether `copy` (`registry/src/<dir>/<name>-<version>`) was unpacked
+    /// from the archive of the crates.io crate `purl` names.
+    pub async fn unpacked_crates_io_crate(&self, purl: &str, copy: &Path) -> bool {
+        let Some((name, version)) = crate::utils::purl::parse_cargo_purl(purl) else {
+            return false;
+        };
+        let pinned = self
+            .locked
+            .get(&(fold_cargo_name(&name).into_owned(), version.into_owned()))
+            .cloned();
+        let local_registry = self.local_registry.clone();
+        let copy = copy.to_path_buf();
+        run_blocking(move || {
+            unpacked_crates_io_archive(&copy, pinned.as_deref(), local_registry.as_deref())
+        })
+        .await
+    }
+}
+
+/// [`CratesIoMirror::unpacked_crates_io_crate`], given the checksum the
+/// lock pins for the crate and the project's local registry. Blocking
+/// file reads.
+fn unpacked_crates_io_archive(
+    copy: &Path,
+    pinned: Option<&str>,
+    local_registry: Option<&Path>,
+) -> bool {
+    let (Some(index), Some(crate_dir)) = (copy.parent(), copy.file_name()) else {
+        return false;
+    };
+    let Some(index_name) = index.file_name() else {
+        return false;
+    };
+    let Some(registry) = index
+        .parent()
+        .filter(|src| src.file_name().is_some_and(|name| name == "src"))
+        .and_then(Path::parent)
+    else {
+        return false;
+    };
+    let cache = registry.join("cache");
+    let mut archive = crate_dir.to_os_string();
+    archive.push(".crate");
+    let digest = |path: PathBuf| {
+        crate::utils::fs::read_regular_to_bytes_sync(&path)
+            .ok()
+            .map(|bytes| crate::utils::digest::sha256_hex_of(&bytes))
+    };
+    // Where cargo keeps the archive of this copy: with its registry's
+    // other archives, or for a local registry (unpacked under `-<hash>`:
+    // its source has no host) in the registry's own directory.
+    let own = digest(cache.join(index_name).join(&archive)).or_else(|| {
+        local_registry
+            .filter(|_| index_name.to_string_lossy().starts_with('-'))
+            .and_then(|dir| digest(dir.join(&archive)))
+    });
+    let Some(own) = own else {
+        return false;
+    };
+    pinned.is_some_and(|pinned| pinned.trim().eq_ignore_ascii_case(&own))
+        || list_dir_sync(&cache).iter().any(|entry| {
+            let dir = cache.join(&entry.name);
+            is_crates_io_index(&dir) && digest(dir.join(&archive)).as_deref() == Some(own.as_str())
+        })
 }
 
 /// The registry-sourced `(name, version)`s of a project's `Cargo.lock`
@@ -2005,6 +2133,167 @@ version = "fake"
                 .crawl_all(&local(project.path()))
                 .await
                 .is_empty());
+        }
+
+        // ── A mirror's copy of a crates.io crate (#2909) ────────────────
+
+        const ARCHIVE: &str = "the archive crates.io publishes";
+        const MIRROR: &str = "mirror.corp.example-0123456789abcdef";
+        const SPARSE: &str = "index.crates.io-1949cf8c6b5b557f";
+
+        /// A crate dir under `<home>/registry/src/<index>`, and with
+        /// `archive` the archive cargo unpacked it from, in the cache.
+        fn unpacked(home: &Path, index: &str, archive: Option<&str>) -> PathBuf {
+            let registry = home.join("registry");
+            stage(&registry.join("src").join(index), "serde", "1.0.200");
+            if let Some(archive) = archive {
+                let file = registry.join("cache").join(index);
+                write(&file.join("serde-1.0.200.crate"), archive);
+            }
+            registry.join("src").join(index).join("serde-1.0.200")
+        }
+
+        fn pin_of(archive: &str) -> String {
+            crate::utils::digest::sha256_hex_of(archive.as_bytes())
+        }
+
+        /// The archive a copy was unpacked from says whether it is the
+        /// crates.io crate: the one the lock pins, or the one a crates.io
+        /// index directory of the cache holds.
+        #[test]
+        fn a_copy_is_the_crates_io_crate_by_its_archive() {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let pin = pin_of(ARCHIVE);
+            let mirror = unpacked(home, MIRROR, Some(ARCHIVE));
+            assert!(unpacked_crates_io_archive(&mirror, Some(&pin), None));
+            assert!(unpacked_crates_io_archive(
+                &mirror,
+                Some(&pin.to_uppercase()),
+                None
+            ));
+            // The lock pins another archive, or the release no more, and
+            // the cache holds no crates.io archive to compare with.
+            assert!(!unpacked_crates_io_archive(
+                &mirror,
+                Some(&pin_of("other")),
+                None
+            ));
+            assert!(!unpacked_crates_io_archive(&mirror, None, None));
+
+            // Another registry's crate, and a copy whose archive is gone.
+            let private = unpacked(home, "corp.example-fedcba9876543210", Some("another crate"));
+            let pruned = unpacked(home, "pruned.example-0000000000000000", None);
+            for copy in [&private, &pruned] {
+                assert!(!unpacked_crates_io_archive(copy, Some(&pin), None));
+            }
+
+            // With crates.io's own archive in the cache the lock is not
+            // needed (it may have moved off the release).
+            unpacked(home, SPARSE, Some(ARCHIVE));
+            assert!(unpacked_crates_io_archive(&mirror, None, None));
+            assert!(unpacked_crates_io_archive(
+                &mirror,
+                Some(&pin_of("other")),
+                None
+            ));
+            for copy in [&private, &pruned] {
+                assert!(!unpacked_crates_io_archive(copy, None, None));
+            }
+
+            // A path that is no `registry/src/<index>/<crate>` names no
+            // archive.
+            let vendored = home.join("vendor").join("serde");
+            assert!(!unpacked_crates_io_archive(&vendored, Some(&pin), None));
+        }
+
+        /// A local registry keeps its archives in its own directory, and
+        /// cargo unpacks them under `-<hash>`: its source has no host.
+        #[test]
+        fn a_local_registry_copy_is_identified_by_the_registrys_archive() {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let pin = pin_of(ARCHIVE);
+            let local = home.join("local-registry");
+            write(&local.join("serde-1.0.200.crate"), ARCHIVE);
+            let copy = unpacked(home, "-340bac2c30504f9e", None);
+            assert!(unpacked_crates_io_archive(&copy, Some(&pin), Some(&local)));
+            assert!(!unpacked_crates_io_archive(&copy, Some(&pin), None));
+            assert!(!unpacked_crates_io_archive(
+                &copy,
+                Some(&pin_of("other")),
+                Some(&local)
+            ));
+            // A registry with a host keeps its archives in the cache.
+            let hosted = unpacked(home, "corp.example-fedcba9876543210", None);
+            assert!(!unpacked_crates_io_archive(
+                &hosted,
+                Some(&pin),
+                Some(&local)
+            ));
+        }
+
+        /// Only a local project behind a registry or a local registry has
+        /// a mirror's copies to identify, and only its crates.io packages
+        /// are pinned.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn crates_io_mirror_reads_the_project_config_and_lock() {
+            let home = tempfile::tempdir().unwrap();
+            let _g = CargoHome::set(home.path());
+            let mirror = unpacked(home.path(), MIRROR, Some(ARCHIVE));
+            let crawler = CargoCrawler::new();
+            let serde = "pkg:cargo/serde@1.0.200";
+
+            let project = tempfile::tempdir().unwrap();
+            let root = project.path();
+            write(&root.join("Cargo.toml"), "[workspace]\n");
+            let pinned = |source: &str, archive: &str| {
+                format!(
+                    "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\n\
+                     source = \"{source}\"\nchecksum = \"{}\"\n",
+                    pin_of(archive)
+                )
+            };
+            write(&root.join("Cargo.lock"), &pinned(CRATES_IO, ARCHIVE));
+
+            // crates.io itself: a copy in another directory is another crate.
+            assert!(crawler.crates_io_mirror(&local(root)).await.is_none());
+
+            write(
+                &root.join(".cargo/config.toml"),
+                "[source.crates-io]\nreplace-with = \"corp\"\n\n[source.corp]\n\
+                 registry = \"sparse+https://mirror.corp.example/index/\"\n",
+            );
+            let behind = crawler.crates_io_mirror(&local(root)).await.unwrap();
+            assert!(behind.unpacked_crates_io_crate(serde, &mirror).await);
+            assert!(
+                !behind
+                    .unpacked_crates_io_crate("pkg:cargo/serde@1.0.201", &mirror)
+                    .await
+            );
+            // A global run asks for no project.
+            let global = CrawlerOptions {
+                global: true,
+                ..local(root)
+            };
+            assert!(crawler.crates_io_mirror(&global).await.is_none());
+
+            // The same release locked from another registry is not the
+            // crates.io crate, whatever its checksum.
+            write(
+                &root.join("Cargo.lock"),
+                &pinned("sparse+https://corp.example/index/", ARCHIVE),
+            );
+            let behind = crawler.crates_io_mirror(&local(root)).await.unwrap();
+            assert!(!behind.unpacked_crates_io_crate(serde, &mirror).await);
+
+            // A directory source builds from no registry cache at all.
+            write(
+                &root.join(".cargo/config.toml"),
+                "[source.crates-io]\nreplace-with = \"v\"\n\n[source.v]\ndirectory = \"vendor\"\n",
+            );
+            assert!(crawler.crates_io_mirror(&local(root)).await.is_none());
         }
     }
 
