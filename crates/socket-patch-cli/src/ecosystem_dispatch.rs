@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::args::GlobalArgs;
 
+use socket_patch_core::crawlers::cargo_crawler::is_crates_io_index;
 use socket_patch_core::crawlers::npm_crawler::{
     build_npm_purl, parse_package_name, with_manifest_peer_variants, LiveStoreEntries,
 };
@@ -588,16 +589,9 @@ fn merge_cargo_copies(
 }
 
 /// Whether `crate_dir` sits in a crates.io index dir of the registry
-/// cache: `index.crates.io-<hash>` (sparse, cargo ≥ 1.70) or the git
-/// index's `github.com-1ecc6299db9ec823` (cargo < 1.70).
+/// cache ([`is_crates_io_index`]).
 fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
     crate_dir.parent().is_some_and(is_crates_io_index)
-}
-
-pub(crate) fn is_crates_io_index(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("index.crates.io-") || n == "github.com-1ecc6299db9ec823")
 }
 
 /// npm merge: the npm crawler returns EVERY physical copy of each PURL

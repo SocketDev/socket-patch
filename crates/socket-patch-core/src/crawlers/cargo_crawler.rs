@@ -444,6 +444,15 @@ impl CargoCrawler {
     }
 }
 
+/// Whether `path` is a crates.io index directory of the registry cache
+/// (`registry/src/<dir>`): `index.crates.io-<hash>` (sparse, cargo ≥ 1.70)
+/// or the git index's `github.com-1ecc6299db9ec823` (cargo < 1.70).
+pub fn is_crates_io_index(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("index.crates.io-") || n == "github.com-1ecc6299db9ec823")
+}
+
 /// The registry-sourced `(name, version)`s of a project's `Cargo.lock`
 /// ([`CargoCrawler::locked_registry_crates`]), names folded
 /// ([`fold_cargo_name`]).

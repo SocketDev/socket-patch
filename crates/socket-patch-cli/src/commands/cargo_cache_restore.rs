@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use socket_patch_core::api::blob_fetcher::fetch_blobs_by_hash;
+use socket_patch_core::crawlers::cargo_crawler::is_crates_io_index;
 use socket_patch_core::manifest::schema::PatchRecord;
 use socket_patch_core::patch::apply::is_valid_blob_hash;
 use socket_patch_core::patch::rollback::{
@@ -31,7 +32,6 @@ use socket_patch_core::utils::cargo_build_cache;
 use socket_patch_core::vendor::VendorWarning;
 
 use crate::args::{GlobalArgs, RunApiClient};
-use crate::ecosystem_dispatch::is_crates_io_index;
 
 /// The `--json` note of a registry cache copy a vendored unwind restored;
 /// a human run prints a progress line instead.
