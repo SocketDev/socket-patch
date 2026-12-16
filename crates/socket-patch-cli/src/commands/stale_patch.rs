@@ -729,7 +729,9 @@ mod tests {
     /// Apply and prune use the same lock evidence. The stale check also
     /// sees the Gemfile.lock sections for gems from a checkout.
     #[tokio::test]
+    #[serial_test::serial]
     async fn all_scoped_locks_match_apply_and_prune_plus_bundler_checkout_sources() {
+        let _env = crate::bundler_env_unset();
         use crate::commands::context::ProjectContext;
         let tmp = tempfile::tempdir().unwrap();
         let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
@@ -768,7 +770,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn scoped_locks_keep_gem_platforms_and_non_registry_sections() {
+        let _env = crate::bundler_env_unset();
         let tmp = tempfile::tempdir().unwrap();
         let args = common(&["--cwd", tmp.path().to_str().unwrap()]);
         std::fs::write(tmp.path().join("Gemfile.lock"), "PATH\n  remote: .\n  specs:\n    local (2.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    native (2.0.0-arm64-darwin)\n").unwrap();

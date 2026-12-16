@@ -5384,17 +5384,7 @@ mod tests {
     }
 
     fn ruby_only_prebuild(root: &std::path::Path, leaf: &str) -> crate::test_env::EnvGuard {
-        let env = crate::test_env::EnvGuard::many([
-            ("BUNDLE_IGNORE_CONFIG", None::<&str>),
-            ("BUNDLE_FORCE_RUBY_PLATFORM", None),
-            ("BUNDLE_APP_CONFIG", None),
-            ("BUNDLE_GEMFILE", None),
-            ("BUNDLE_LOCKFILE", None),
-            ("BUNDLE_PATH", None),
-            ("BUNDLE_CACHE_PATH", None),
-            ("BUNDLE_USER_CONFIG", None),
-            ("BUNDLE_CONFIG", None),
-        ]);
+        let env = crate::bundler_env_unset();
         let home = gem_home(root);
         std::fs::create_dir_all(root.join(".bundle")).unwrap();
         std::fs::write(
@@ -6073,7 +6063,9 @@ mod tests {
     /// there never warns and the purl stays in the same-run `--vex`
     /// `assume_applied` set.
     #[tokio::test]
+    #[serial_test::serial]
     async fn gem_stale_probe_reads_refused_out_of_tree_config_path() {
+        let _env = crate::bundler_env_unset();
         let proj = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(proj.path().join("Gemfile"), b"gem \"stale-unit\"\n").unwrap();
@@ -6446,7 +6438,9 @@ mod tests {
     /// dir) and joins a stale install's delete list (folded) — and the
     /// default `vendor/cache`, which bundler no longer reads, is ignored.
     #[tokio::test]
+    #[serial_test::serial]
     async fn gem_stale_probe_follows_the_configured_bundle_cache_path() {
+        let _env = crate::bundler_env_unset();
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".bundle")).unwrap();
         std::fs::write(

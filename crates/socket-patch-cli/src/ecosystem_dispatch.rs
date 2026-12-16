@@ -3476,7 +3476,9 @@ mod tests {
     /// so does a gem home outside the project's path, which plain
     /// RubyGems and other projects load from.
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_prebuild_bundler_never_loads_is_dropped_only_in_the_projects_bundle_path() {
+        let _env = crate::bundler_env_unset();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(
