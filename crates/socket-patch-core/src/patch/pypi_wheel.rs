@@ -249,10 +249,19 @@ pub(crate) async fn adds_metadata_directory<'f>(
         if !info.before_hash.is_empty() {
             continue;
         }
-        let Some((dir, rest)) = normalize_file_path(file).split_once(['/', '\\']) else {
+        // The directory the engine's own `join` creates first: the path
+        // is read as it reads it, so `./six-1.16.0.dist-info/NOTICE` names
+        // the same directory as the plain spelling.
+        let mut parts = Path::new(normalize_file_path(file))
+            .components()
+            .filter_map(|part| match part {
+                std::path::Component::Normal(part) => part.to_str(),
+                _ => None,
+            });
+        let (Some(dir), Some(_)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if rest.is_empty() || !dir.to_ascii_lowercase().ends_with(".dist-info") {
+        if !dir.to_ascii_lowercase().ends_with(".dist-info") {
             continue;
         }
         let absent = tokio::fs::symlink_metadata(site_packages.join(dir))
@@ -606,6 +615,18 @@ mod tests {
             "six-1.16.0.dist-info/NOTICE".to_string(),
             "six-1.16.0.dist-info".to_string(),
         ));
+        // The directory is the one the engine's `join` would create,
+        // however the path to it is spelled.
+        let dir = site("six", "1.16", None);
+        for spelled in [
+            "./six-1.16.0.dist-info/NOTICE",
+            "six-1.16.0.dist-info//NOTICE",
+            "six-1.16.0.dist-info/./NOTICE",
+            "SIX-1.16.0.DIST-INFO/NOTICE",
+        ] {
+            let found = named(dir.path(), &[added(spelled, "a")]).await;
+            assert_eq!(found.as_ref().map(|(file, _)| file.as_str()), Some(spelled));
+        }
 
         // The version respelled by the build, then the name.
         for (name, version) in [("six", "1.16"), ("Six", "1.16.0.0")] {
