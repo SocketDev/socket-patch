@@ -48,6 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::maven_scope::{is_import, Chain, Node, Reads, Walk};
 use crate::formats::maven::version::{MavenVersion, VersionRange};
@@ -98,7 +99,8 @@ pub enum Standing {
 /// The versions Maven selects in each module of a project.
 #[derive(Debug, Clone, Default)]
 pub struct MavenSelection {
-    modules: Vec<Module>,
+    /// Sorted by pom. A cached answer and its callers share the same immutable picks.
+    modules: Arc<[Module]>,
     /// Why nothing could be modelled.
     unavailable: Option<String>,
     /// Why some module of the build was not read: no answer covers the
@@ -106,7 +108,7 @@ pub struct MavenSelection {
     incomplete: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Module {
     /// The module's pom, relative to the project root (`pom.xml`,
     /// `core/pom.xml`).
@@ -123,7 +125,7 @@ struct Module {
     uncached: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Pick {
     /// `None`: declared, at a version that cannot be told.
     version: Option<String>,
@@ -137,10 +139,18 @@ struct Pick {
 impl MavenSelection {
     /// A selection that answers [`Verdict::Undetermined`] everywhere.
     pub fn unavailable(why: impl Into<String>) -> Self {
-        MavenSelection {
-            modules: Vec::new(),
+        Self {
             unavailable: Some(why.into()),
-            incomplete: None,
+            ..Self::default()
+        }
+    }
+
+    fn from_modules(mut modules: Vec<Module>, incomplete: Option<String>) -> Self {
+        modules.sort_by(|a, b| a.pom.cmp(&b.pom));
+        Self {
+            modules: modules.into(),
+            unavailable: None,
+            incomplete,
         }
     }
 
@@ -188,9 +198,16 @@ impl MavenSelection {
         if let Some(why) = &self.unavailable {
             return Verdict::Undetermined(why.clone());
         }
-        let Some(module) = self.modules.iter().find(|m| m.pom == pom) else {
+        let first = self.modules.partition_point(|m| m.pom.as_str() < pom);
+        let Some(module) = self.modules.get(first).filter(|m| m.pom == pom) else {
             return Verdict::Undetermined(format!("{pom} was not read as a module of the build"));
         };
+        Self::module_verdict(module, &(group.to_string(), artifact.to_string()), base)
+    }
+
+    fn module_verdict(module: &Module, ga: &Ga, base: &str) -> Verdict {
+        let (group, artifact) = ga;
+        let pom = &module.pom;
         let unread = |depth: usize| {
             module
                 .unknown
@@ -201,7 +218,7 @@ impl MavenSelection {
         // Whatever else is in doubt, a file the local repository lacks is
         // the reason given: resolving the project comes first.
         let because = |why: String| module.uncached.clone().unwrap_or(why);
-        let Some(pick) = module.picks.get(&(group.to_string(), artifact.to_string())) else {
+        let Some(pick) = module.picks.get(ga) else {
             return match unread(usize::MAX) {
                 Some(why) => Verdict::Undetermined(because(why)),
                 None => Verdict::Absent,
@@ -233,6 +250,23 @@ impl MavenSelection {
         }
     }
 
+    /// Two module paths can normalize to the same pom. Like `verdict`, use the
+    /// first answer for each path, in pom order.
+    fn verdicts<'a>(
+        &'a self,
+        group: &str,
+        artifact: &str,
+        base: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Verdict)> + 'a {
+        let ga = (group.to_string(), artifact.to_string());
+        self.modules
+            .chunk_by(|a, b| a.pom == b.pom)
+            .map(move |same| {
+                let module = &same[0];
+                (module.pom.as_str(), Self::module_verdict(module, &ga, base))
+            })
+    }
+
     /// The first module whose selection of `group:artifact` cannot be
     /// told, and why.
     pub fn undetermined_in(
@@ -244,12 +278,11 @@ impl MavenSelection {
         if let Some(why) = &self.unavailable {
             return Some(("pom.xml".to_string(), why.clone()));
         }
-        self.modules.iter().find_map(|module| {
-            match self.verdict(&module.pom, group, artifact, base) {
-                Verdict::Undetermined(why) => Some((module.pom.clone(), why)),
+        self.verdicts(group, artifact, base)
+            .find_map(|(pom, verdict)| match verdict {
+                Verdict::Undetermined(why) => Some((pom.to_string(), why)),
                 _ => None,
-            }
-        })
+            })
     }
 
     /// [`Self::verdict`] over every module.
@@ -259,8 +292,8 @@ impl MavenSelection {
         }
         let mut others = BTreeSet::new();
         let mut undetermined = None;
-        for module in &self.modules {
-            match self.verdict(&module.pom, group, artifact, base) {
+        for (_, verdict) in self.verdicts(group, artifact, base) {
+            match verdict {
                 Verdict::Selected => return Standing::Selected,
                 Verdict::Other(version) => {
                     others.insert(version);
@@ -312,11 +345,7 @@ impl MavenSelection {
                 uncached: None,
             })
             .collect();
-        MavenSelection {
-            modules,
-            unavailable: None,
-            incomplete: None,
-        }
+        Self::from_modules(modules, None)
     }
 }
 
@@ -650,12 +679,7 @@ fn select(cwd: &Path, repo: &Path, reads: &Reads) -> MavenSelection {
         }
         modules.push(module);
     }
-    modules.sort_by(|a, b| a.pom.cmp(&b.pom));
-    MavenSelection {
-        modules,
-        unavailable: None,
-        incomplete: selector.walk.unread_modules.first().cloned(),
-    }
+    MavenSelection::from_modules(modules, selector.walk.unread_modules.first().cloned())
 }
 
 impl Selector<'_> {
