@@ -1074,10 +1074,12 @@ mod tests {
         std::fs::write(sub.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
         std::fs::write(nested.join("settings.gradle"), "").unwrap();
         let scope = crate::utils::repo_root::ReadScope::Workspace;
-        let real = |roots: Vec<PathBuf>| -> Vec<PathBuf> {
+        // Each root as the directory it names (`None`: it names none, as
+        // the empty path does).
+        let real = |roots: Vec<PathBuf>| -> Vec<Option<PathBuf>> {
             roots
                 .iter()
-                .map(|root| std::fs::canonicalize(root).unwrap())
+                .map(|root| std::fs::canonicalize(root).ok())
                 .collect()
         };
         // Each spelling of the subproject's directory, with the directory
@@ -1099,7 +1101,7 @@ mod tests {
             ),
         ];
         let prev = std::env::current_dir().unwrap();
-        let found: Vec<(&str, Vec<PathBuf>)> = spellings
+        let found: Vec<(&str, Vec<Option<PathBuf>>)> = spellings
             .iter()
             .map(|(spelling, from, cwd)| {
                 std::env::set_current_dir(from).unwrap();
