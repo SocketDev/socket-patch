@@ -502,20 +502,34 @@ fn cargo_crate_with_pruned_registry_src_fails_with_fetch_remedy() {
 
 const SIX: &str = "pkg:pypi/six@1.16.0";
 
+/// The `site-packages` of the project's `.venv`.
+fn six_site(root: &Path) -> std::path::PathBuf {
+    root.join(".venv").join(if cfg!(windows) {
+        "Lib/site-packages"
+    } else {
+        "lib/python3.11/site-packages"
+    })
+}
+
+/// `apply --offline --json` reading the project's `.venv`, whatever
+/// environment the shell that runs the suite has activated.
+fn run_six_apply(root: &Path) -> (i32, String, String) {
+    let venv = root.join(".venv");
+    run_apply(
+        root,
+        &["--offline", "--json"],
+        &[("VIRTUAL_ENV", venv.to_str().unwrap())],
+    )
+}
+
 /// A Python project before its install: `requirements.txt` pins `six` as
 /// `pin` spells it, an empty `.venv` keeps the crawl off the machine's
 /// interpreter, and the manifest records a patch for `six@1.16.0`, the
 /// spelling the registry publishes.
 fn write_pinned_six_project(root: &Path, pin: &str) {
     std::fs::write(root.join("requirements.txt"), format!("six=={pin}\n")).unwrap();
-    let venv = root.join(".venv");
-    std::fs::create_dir_all(venv.join(if cfg!(windows) {
-        "Lib/site-packages"
-    } else {
-        "lib/python3.11/site-packages"
-    }))
-    .unwrap();
-    std::fs::write(venv.join("pyvenv.cfg"), "version = 3.11.0\n").unwrap();
+    std::fs::create_dir_all(six_site(root)).unwrap();
+    std::fs::write(root.join(".venv/pyvenv.cfg"), "version = 3.11.0\n").unwrap();
     write_manifest(
         root,
         json!({ SIX: super::apply_fixture::patch_record(
@@ -536,7 +550,7 @@ fn a_pypi_pin_under_another_spelling_is_a_calm_skip() {
         let tmp = tempfile::tempdir().unwrap();
         write_pinned_six_project(tmp.path(), pin);
 
-        let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+        let (code, stdout, stderr) = run_six_apply(tmp.path());
         let v = parse_json_envelope(&stdout);
         assert_eq!(code, 0, "six=={pin}: {v}\n{stderr}");
         assert_eq!(v["status"], "success", "six=={pin}: {v}");
@@ -554,10 +568,38 @@ fn a_pypi_pin_of_another_release_is_not_lockfile_only() {
     let tmp = tempfile::tempdir().unwrap();
     write_pinned_six_project(tmp.path(), "1.15.0");
 
-    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let (code, stdout, stderr) = run_six_apply(tmp.path());
     let v = parse_json_envelope(&stdout);
     assert_eq!(code, 0, "{v}\n{stderr}");
     let ev = event_for(&v, SIX);
     assert_eq!(ev["action"], "skipped", "{ev}");
     assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+}
+
+/// A copy installed under the pin's spelling (a local build whose metadata
+/// says `Version: 1.16`) is installed, whatever the record spells. `apply`
+/// matches installed copies by the record's text and patches nothing
+/// there, so it must not also call the package "not installed on this
+/// host" and exit 0: the run fails, as for any record no copy matched.
+#[test]
+fn a_pypi_copy_installed_under_the_pins_spelling_is_not_lockfile_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_pinned_six_project(tmp.path(), "1.16");
+    let site = six_site(tmp.path());
+    let dist_info = site.join("six-1.16.dist-info");
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: six\nVersion: 1.16\n",
+    )
+    .unwrap();
+    std::fs::write(site.join("six.py"), MM_BEFORE).unwrap();
+
+    let (code, stdout, stderr) = run_six_apply(tmp.path());
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    let ev = event_for(&v, SIX);
+    assert_eq!(ev["errorCode"], "package_not_installed", "{ev}");
+    assert!(!ev.to_string().contains("lockfile-only"), "{ev}");
+    assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
 }

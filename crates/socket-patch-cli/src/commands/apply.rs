@@ -6174,17 +6174,54 @@ const LOCKFILE_ONLY_DETAIL: &str =
 /// --mode agent` treats lockfile-only packages. Global runs have no project
 /// lock, so nothing is lockfile-resolved there, and neither is a Cargo
 /// crate ([`lock_resolution_is_calm`]).
+///
+/// The lock resolves a purl's release under any spelling of it
+/// ([`PurlKey::held_by`]): `six==1.16` resolves `six@1.16.0`.
 async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet<String> {
     if unmatched.is_empty() || common.is_global() {
         return HashSet::new();
     }
     let ctx = crate::commands::context::ProjectContext::new(common);
     let lock_purls = ctx.lock_resolved().await;
-    unmatched
+    let mut resolved: HashSet<String> = unmatched
         .iter()
         .filter(|p| lock_resolution_is_calm(p) && PurlKey::new(p).held_by(&lock_purls))
         .cloned()
-        .collect()
+        .collect();
+    // A release the lock pins under another spelling than the record's
+    // (`six==1.16` for `six@1.16.0`) can be installed under that spelling
+    // too. Installed copies are matched by the record's text, so such a
+    // copy is unmatched, not absent: "not installed on this host" would
+    // be false, and the calm skip would hide that nothing patched it.
+    let respelled: Vec<String> = resolved
+        .iter()
+        .filter(|p| !lock_purls.contains(&PurlKey::new(p)))
+        .cloned()
+        .collect();
+    if !respelled.is_empty() {
+        let ecosystems: Vec<String> = respelled
+            .iter()
+            .filter_map(|p| Ecosystem::from_purl(p))
+            .map(|ecosystem| ecosystem.cli_name().to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (installed, _, _) = crate::ecosystem_dispatch::crawl_ecosystems_for_name(
+            &common.crawler_options(),
+            Some(&ecosystems),
+        )
+        .await;
+        let installed: HashSet<PurlKey> = installed
+            .iter()
+            .map(|package| PurlKey::new(&package.purl))
+            .collect();
+        for purl in respelled {
+            if PurlKey::new(&purl).held_by(&installed) {
+                resolved.remove(&purl);
+            }
+        }
+    }
+    resolved
 }
 
 /// Whether a lock-resolved but uninstalled `purl` can be a calm skip.
@@ -6709,14 +6746,27 @@ mod tests {
     /// another release of the package is not.
     #[tokio::test]
     async fn a_pypi_pin_under_another_spelling_is_lockfile_resolved() {
+        // A name no interpreter holds, and an empty environment of the
+        // project's own: a pin spelled unlike the record asks what is
+        // installed, and the answer must not come from this machine.
         async fn resolved(record: &str, pin: &str) -> bool {
             let tmp = tempfile::tempdir().unwrap();
-            std::fs::write(tmp.path().join("requirements.txt"), format!("six=={pin}\n")).unwrap();
+            std::fs::write(
+                tmp.path().join("requirements.txt"),
+                format!("sp-fixture-pin=={pin}\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(tmp.path().join(".venv").join(if cfg!(windows) {
+                "Lib/site-packages"
+            } else {
+                "lib/python3.11/site-packages"
+            }))
+            .unwrap();
             let common = crate::args::GlobalArgs {
                 cwd: tmp.path().to_path_buf(),
                 ..Default::default()
             };
-            let unmatched = vec![format!("pkg:pypi/six@{record}")];
+            let unmatched = vec![format!("pkg:pypi/sp-fixture-pin@{record}")];
             Box::pin(super::lockfile_resolved(&common, &unmatched)).await
                 == unmatched.into_iter().collect()
         }
