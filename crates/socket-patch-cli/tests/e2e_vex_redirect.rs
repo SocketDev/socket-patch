@@ -3284,3 +3284,114 @@ fn gem_hosted_ref_is_attested_beside_a_leftover_platform_dir_with_no_gemspec() {
         );
     }
 }
+
+/// Gem (#2892): on a lock that names the gem as its ruby gem alone, a
+/// project that forces the ruby platform runs the source-built
+/// `rails-7.0.0/`, and the hosted scan leaves a precompiled
+/// `rails-7.0.0-x86_64-linux/` of an earlier install alone. That copy is
+/// a complete install (its gemspec is there), but Bundler never loads it,
+/// so `vex` attests the gem under each way of forcing the platform: the
+/// app config, the environment, and the gem's own Gemfile line. Where
+/// nothing forces it, or the Gemfile leaves the choice unclear, Bundler
+/// may load the prebuild and `vex` refuses.
+#[test]
+fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_loads() {
+    const U: &str = "77777777-7777-7777-7777-777777777777";
+    let purl = "pkg:gem/rails@7.0.0";
+    let (pristine, patched) = (
+        &b"module Rails; STATUS = :vulnerable; end\n"[..],
+        &b"module Rails; STATUS = :patched; end\n"[..],
+    );
+    let config = "---\nBUNDLE_PATH: \"vendor/bundle\"\n";
+    let forced_config = format!("{config}BUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n");
+    let gemfile = redirect_fixture("gem/bundler/basic/expected/Gemfile");
+    let declared = "gem \"rails\", \"7.0.0\", ";
+    assert!(gemfile.contains(declared), "{gemfile}");
+    let forced_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: true, ",
+    );
+    let unclear_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: ENV[\"MUSL\"] == \"1\", ",
+    );
+    let yes = Path::new("true");
+    // (what forces the platform, app config, Gemfile, environment, attested)
+    let cases: [(&str, &str, &str, &[(&str, &Path)], bool); 5] = [
+        ("the app config", &forced_config, &gemfile, &[], true),
+        (
+            "the environment",
+            config,
+            &gemfile,
+            &[("BUNDLE_FORCE_RUBY_PLATFORM", yes)],
+            true,
+        ),
+        ("the Gemfile line", config, &forced_gemfile, &[], true),
+        ("nothing", config, &gemfile, &[], false),
+        ("an unclear Gemfile line", config, &unclear_gemfile, &[], false),
+    ];
+    for (what, config, gemfile, envs, attested) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("app");
+        put(&cwd, "Gemfile", gemfile.as_bytes());
+        let lock = redirect_fixture("gem/bundler/basic/expected/Gemfile.lock");
+        put(&cwd, "Gemfile.lock", lock.as_bytes());
+        put(&cwd, ".bundle/config", config.as_bytes());
+        let (_rt, server) = serve_patch_views(vec![(
+            U.to_string(),
+            one_file_view(U, purl, "lib/rails.rb", pristine, patched),
+        )]);
+        let args = ["--proxy-url", &server.uri()];
+        let home = cwd.join("vendor/bundle/ruby/3.3.0");
+        let ruby = "gems/rails-7.0.0/lib/rails.rb";
+        let prebuild = "gems/rails-7.0.0-x86_64-linux/lib/rails.rb";
+        put(&home, ruby, patched);
+        put(&home, "specifications/rails-7.0.0.gemspec", b"");
+        put(&home, prebuild, pristine);
+        put(
+            &home,
+            "specifications/rails-7.0.0-x86_64-linux.gemspec",
+            b"",
+        );
+
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        if attested {
+            assert_attested(&cwd, code, &env, U, &format!("forced by {what}"));
+        } else {
+            assert_eq!(code, Some(1), "forced by {what}: {env}");
+            let reason = skipped_reason(&env, purl);
+            assert!(
+                reason == "not_applied" || reason == "hash_mismatch",
+                "forced by {what}: the prebuild was read and failed, got {reason}: {env}"
+            );
+        }
+        // Read-only: the prebuild is not touched.
+        assert_eq!(std::fs::read(home.join(prebuild)).unwrap(), pristine);
+
+        // The ruby gem is the copy that counts: unpatched, it is refused
+        // whatever the prebuild holds.
+        put(&home, ruby, pristine);
+        put(&home, prebuild, patched);
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        assert_eq!(code, Some(1), "unpatched ruby gem, forced by {what}: {env}");
+        let reason = skipped_reason(&env, purl);
+        assert!(
+            reason == "not_applied" || reason == "hash_mismatch",
+            "forced by {what}: the ruby gem was read and failed, got {reason}: {env}"
+        );
+
+        // A prebuild alone is not ruled out: with no ruby gem installed
+        // nothing shows what the project loads, and the lock's pin must
+        // not stand in for an install that was never checked.
+        std::fs::remove_dir_all(home.join("gems/rails-7.0.0")).unwrap();
+        std::fs::remove_file(home.join("specifications/rails-7.0.0.gemspec")).unwrap();
+        put(&home, prebuild, pristine);
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        assert_eq!(code, Some(1), "prebuild alone, forced by {what}: {env}");
+        let reason = skipped_reason(&env, purl);
+        assert!(
+            reason == "not_applied" || reason == "hash_mismatch",
+            "forced by {what}: the lone prebuild was read and failed, got {reason}: {env}"
+        );
+    }
+}
