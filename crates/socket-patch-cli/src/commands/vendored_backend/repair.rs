@@ -53,12 +53,20 @@ struct Candidate {
 /// it folds ASCII case only where the project's file system does: on a
 /// case-sensitive disk another case names another directory. The orphan
 /// sweep's keep-vs-delete reads [`scan_vendor_references_any_case`].
+///
+/// One reference is not this project's and is left out here: a Bundler
+/// lock at the project root whose `PATH` remote climbs out of the project
+/// (`remote: ../../.socket/vendor/gem/<uuid>/<gem>`). It names the copy
+/// of another project, whose `Gemfile` this one loads with `eval_gemfile`
+/// (#2904), and the ledger entry of that copy is in that project, not
+/// lost in this one. The orphan sweep's form keeps it: there it can only
+/// keep a directory.
 pub(crate) async fn scan_vendor_references(project_root: &Path) -> Vec<(String, String, String)> {
     let fold_case = socket_patch_core::utils::fs::folds_case(
         &project_root.join(socket_patch_core::constants::SOCKET_DIR),
     )
     .await;
-    scan_vendor_references_folding(project_root, fold_case).await
+    scan_vendor_references_in(project_root, fold_case, false).await
 }
 
 /// [`scan_vendor_references`] matching the `.socket/vendor/<eco>/<uuid>`
@@ -69,7 +77,7 @@ pub(crate) async fn scan_vendor_references(project_root: &Path) -> Vec<(String, 
 pub(crate) async fn scan_vendor_references_any_case(
     project_root: &Path,
 ) -> Vec<(String, String, String)> {
-    scan_vendor_references_folding(project_root, true).await
+    scan_vendor_references_in(project_root, true, true).await
 }
 
 /// Recover a vendored reference from a folded `candidate`, ASCII
@@ -113,9 +121,18 @@ fn find_socket_anchor(text: &str, fold_case: bool) -> Option<usize> {
     })
 }
 
-async fn scan_vendor_references_folding(
+/// The Bundler lock vendored mode wires, at the project root: a reference
+/// in it is relative to the project root itself.
+const BUNDLER_LOCK: &str = "Gemfile.lock";
+
+/// The scan behind [`scan_vendor_references`] and
+/// [`scan_vendor_references_any_case`]. `outside` keeps the references of
+/// a Bundler lock that climb out of the project (see
+/// [`scan_vendor_references`]).
+async fn scan_vendor_references_in(
     project_root: &Path,
     fold_case: bool,
+    outside: bool,
 ) -> Vec<(String, String, String)> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut out = Vec::new();
@@ -150,9 +167,10 @@ async fn scan_vendor_references_folding(
     for file in files {
         // FIFO-safe: a pipe under a wiring-file name must be skipped, not
         // waited on forever in open(2).
-        let Ok(text) = read_regular_to_string(&project_root.join(file)).await else {
+        let Ok(text) = read_regular_to_string(&project_root.join(&file)).await else {
             continue;
         };
+        let skip_outside = !outside && file == BUNDLER_LOCK;
         // Every spelling folded first: escapes decoded and every run of `/`
         // and `\` collapsed to one `/` (an older composer.lock's `\/`, any
         // number of Windows backslashes). Missing one here lets the orphan
@@ -171,8 +189,12 @@ async fn scan_vendor_references_folding(
                 ])
                 .unwrap_or(slice.len());
             let candidate = &slice[..end];
+            // Another project's copy, named from this project's root.
+            let climbs_out = skip_outside && rest[..idx].ends_with("../");
             // NuGet's feed and Maven's repository name the uuid dir itself.
-            if let Some((eco, uuid, rel)) = parse_reference_folding(candidate, fold_case) {
+            if let Some((eco, uuid, rel)) =
+                parse_reference_folding(candidate, fold_case).filter(|_| !climbs_out)
+            {
                 if seen.insert((eco.clone(), uuid.clone())) {
                     out.push((eco, uuid, rel));
                 }
@@ -1115,6 +1137,59 @@ mod tests {
         // The same files outside a Rush repository are not wiring files.
         std::fs::remove_file(root.path().join("rush.json")).unwrap();
         assert!(scan_vendor_references(root.path()).await.is_empty());
+    }
+
+    /// #2904: a nested Bundler project whose `Gemfile` loads the root one
+    /// follows the root project's vendored gem with `bundle install`, and
+    /// its lock then names the root project's copy. That reference climbs
+    /// out of the project: it is no reference the nested project's ledger
+    /// lost, so the refusing scan leaves it out. The project's own copy
+    /// still counts, and the orphan sweep's scan keeps both.
+    #[tokio::test]
+    async fn a_bundler_lock_reference_to_another_projects_copy_is_not_this_projects() {
+        const THEIRS: &str = "3c4d5e6f-7a8b-4a1b-8c2d-0123456789ab";
+        const OURS: &str = "4d5e6f7a-8b9c-4b2c-9d3e-123456789abc";
+        let lock = |remote: &str| {
+            format!(
+                "PATH\n  remote: {remote}\n  specs:\n    rack (3.2.9)\n\nGEM\n  remote: \
+                 https://rubygems.org/\n  specs:\n\nDEPENDENCIES\n  rack (= 3.2.9)!\n"
+            )
+        };
+        let theirs = format!("../../.socket/vendor/gem/{THEIRS}/rack-3.2.9");
+        let ours = format!(".socket/vendor/gem/{OURS}/rack-3.2.9");
+        let uuids = |refs: Vec<(String, String, String)>| -> Vec<String> {
+            refs.into_iter().map(|(_, uuid, _)| uuid).collect()
+        };
+        {
+            let file = "Gemfile.lock";
+            let root = tempfile::tempdir().unwrap();
+            let at = root.path().join(file);
+            for remote in [theirs.clone(), theirs.replace('/', "\\")] {
+                std::fs::write(&at, lock(&remote)).unwrap();
+                assert!(
+                    scan_vendor_references(root.path()).await.is_empty(),
+                    "{file}: {remote}"
+                );
+                assert_eq!(
+                    uuids(scan_vendor_references_any_case(root.path()).await),
+                    [THEIRS],
+                    "{file}: the sweep's scan keeps it"
+                );
+            }
+            // The project's own copy beside it is this project's.
+            std::fs::write(&at, format!("{}{}", lock(&theirs), lock(&ours))).unwrap();
+            assert_eq!(
+                uuids(scan_vendor_references(root.path()).await),
+                [OURS],
+                "{file}"
+            );
+            std::fs::write(&at, lock(&format!("./{ours}"))).unwrap();
+            assert_eq!(
+                uuids(scan_vendor_references(root.path()).await),
+                [OURS],
+                "{file}"
+            );
+        }
     }
 
     #[tokio::test]

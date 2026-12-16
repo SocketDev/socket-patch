@@ -149,6 +149,29 @@ impl LoadedProject {
         )
     }
 
+    /// Why vendored mode does not take over the line a hosted scan added
+    /// to `gemfile_name` for `name`, and the way on. It starts with the
+    /// rollback: the loaded project's vendored block beside the hosted
+    /// line would be a second declaration from another source.
+    pub(crate) fn vendored_hosted_line_detail(
+        &self,
+        (name, version): (&str, &str),
+        gemfile_name: &str,
+        lock_name: &str,
+    ) -> String {
+        let (manifest, lock) = (&self.manifest, &self.lock);
+        format!(
+            "{gemfile_name} holds the line a hosted scan added for {name}, and it loads \
+             {manifest} with `eval_gemfile`, whose lock {lock} locks {name} too: {manifest} \
+             is the manifest of another project, and a vendored run in that project \
+             declares {name} there. A managed block here would be a second declaration, so \
+             {name} stays in hosted mode and nothing was changed for it. Run `socket-patch \
+             rollback pkg:gem/{name}@{version}` here to take the line out, then vendor \
+             {name} in the project of {manifest}, then `bundle install` here, and commit \
+             {gemfile_name} and {lock_name}"
+        )
+    }
+
     /// Why vendored mode adds no managed block for `name`, locked here at
     /// `version`, to `gemfile_name`, and what to do instead.
     pub(crate) fn vendored_detail(

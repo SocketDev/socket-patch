@@ -430,9 +430,9 @@ pub const GEM_LOADED_PROJECT_OWNS: &str = crate::formats::gem::loaded_project::V
 ///   declares it; declared out of sight anywhere else it keeps
 ///   [`refuse_append_of_direct_dependency`].
 /// * the block of an earlier run ([`GemfilePlan::RewireOurs`] inside the
-///   fence): it is a second declaration already, and is neither updated
-///   nor reported as vendored. The detail names the rollback that takes
-///   it out.
+///   fence, also one a formatter wrapped): it is a second declaration
+///   already, and is neither updated nor reported as vendored. The detail
+///   names the rollback that takes it out.
 ///
 /// A declaration this `Gemfile` holds itself is wired as before. The
 /// loaded projects are the ones hosted mode reads
@@ -447,6 +447,24 @@ async fn loaded_project_refusal(
     name: &str,
     version: &str,
 ) -> Option<String> {
+    let (project, own_block) =
+        loaded_project_owner(project_root, gemfile_text, lock_text, name, version).await?;
+    let gem = (name, version);
+    Some(match own_block {
+        true => project.vendored_block_detail(gem, GEMFILE, GEMFILE_LOCK),
+        false => project.vendored_detail(gem, GEMFILE, GEMFILE_LOCK),
+    })
+}
+
+/// The loaded project [`loaded_project_refusal`] leaves the gem to, and
+/// whether this `Gemfile` holds a managed block of its own for the gem.
+async fn loaded_project_owner(
+    project_root: &Path,
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+) -> Option<(crate::formats::gem::loaded_project::LoadedProject, bool)> {
     use crate::formats::gem::loaded_project::locking_among;
     use crate::vendor::lock_inventory::ProjectView;
     // The copy path only shapes the plan; which plan it is rests on the
@@ -454,10 +472,14 @@ async fn loaded_project_refusal(
     let rel = format!(".socket/vendor/gem/_/{name}-{version}");
     let own_block = match plan_gemfile_edit(gemfile_text, name, version, &rel) {
         Ok(GemfilePlan::Append { .. }) => false,
+        // The block as vendor wrote it, or one a formatter wrapped over
+        // several lines (`rubocop -a`, #2782): the plan repoints its first
+        // line all the same.
         Ok(GemfilePlan::RewireOurs {
-            managed_block: Some(_),
+            line,
+            managed_block,
             ..
-        }) => true,
+        }) if managed_block.is_some() || inside_managed_fence(gemfile_text, line) => true,
         _ => return None,
     };
     let projects = crate::hosted::engine::gem_loaded_projects(
@@ -468,13 +490,24 @@ async fn loaded_project_refusal(
     )
     .await;
     let project = locking_among(projects, name, version)?;
-    let gem = (name, version);
-    if own_block {
-        return Some(project.vendored_block_detail(gem, GEMFILE, GEMFILE_LOCK));
-    }
     let direct = crate::formats::gem::lock_lists_direct_dependency(lock_text, name);
-    (!direct || project.declares.contains(name))
-        .then(|| project.vendored_detail(gem, GEMFILE, GEMFILE_LOCK))
+    (own_block || !direct || project.declares.contains(name)).then_some((project, own_block))
+}
+
+/// Whether line `line` of `gemfile_text` (split at `\n`) stands between
+/// the fence lines of a managed block: the nearest fence line above it is
+/// the opening one and the nearest below it the closing one.
+fn inside_managed_fence(gemfile_text: &str, line: usize) -> bool {
+    let lines: Vec<&str> = gemfile_text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let fence = |l: &str| l == MANAGED_OPEN || l == MANAGED_CLOSE;
+    let above = lines.get(..line).unwrap_or_default();
+    let below = lines.get(line + 1..).unwrap_or_default();
+    let above = above.iter().rev().copied().find(|l| fence(l));
+    let below = below.iter().copied().find(|l| fence(l));
+    above == Some(MANAGED_OPEN) && below == Some(MANAGED_CLOSE)
 }
 
 /// The refusals the backend raises for the gem purls of `purls` from
@@ -551,24 +584,6 @@ pub async fn gem_lock_refusals(
     refusals
 }
 
-/// The [`GEM_LOADED_PROJECT_OWNS`] skips of [`gem_lock_refusals`]: the
-/// purls of `purls` left to a project whose manifest the `Gemfile` loads.
-/// Once this lock follows that project's vendored run it names that
-/// project's copy (`../../.socket/vendor/gem/<uuid>/…`), whose ledger
-/// entry is in that project: the `vendor` command asks this before it
-/// takes such a reference for one this project's ledger lost.
-pub async fn gem_loaded_project_skips(
-    project_root: &Path,
-    purls: &[&str],
-) -> std::collections::HashSet<String> {
-    gem_lock_refusals(project_root, purls)
-        .await
-        .into_iter()
-        .filter(|(_, (code, _))| *code == GEM_LOADED_PROJECT_OWNS)
-        .map(|(purl, _)| purl)
-        .collect()
-}
-
 /// The [`GEM_VERSION_NOT_LOCKED`] refusals of [`gem_lock_refusals`].
 pub async fn gem_version_not_locked_refusals(
     project_root: &Path,
@@ -630,9 +645,19 @@ pub async fn gem_vendor_target_preflight(
             .await
             .ok()?,
     };
-    if let Some(detail) =
-        loaded_project_refusal(project_root, &gemfile_text, &lock_text, &name, &version).await
+    if let Some((project, own_block)) =
+        loaded_project_owner(project_root, &gemfile_text, &lock_text, &name, &version).await
     {
+        let gem = (&*name, &*version);
+        // The restore takes the gem's hosted line out of the Gemfile, and
+        // the skip keeps the pin: the line is still there, and the way on
+        // starts with the rollback that removes it.
+        let hosted_line = matches!(restore.staged_text.get(GEMFILE), Some(Some(_)));
+        let detail = match (own_block, hosted_line) {
+            (true, _) => project.vendored_block_detail(gem, GEMFILE, GEMFILE_LOCK),
+            (false, true) => project.vendored_hosted_line_detail(gem, GEMFILE, GEMFILE_LOCK),
+            (false, false) => project.vendored_detail(gem, GEMFILE, GEMFILE_LOCK),
+        };
         return Some((GEM_LOADED_PROJECT_OWNS, detail));
     }
     plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
@@ -16078,10 +16103,6 @@ mod tests {
             assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
             assert!(crate::vendor::refusals::refusal_is_benign(code));
             assert_eq!(early, [(purl.to_string(), (code, detail.clone()))]);
-            assert_eq!(
-                gem_loaded_project_skips(&proj, &[purl]).await,
-                std::collections::HashSet::from([purl.to_string()])
-            );
             assert!(gem_platform_lock_refusals(&proj, &[purl]).await.is_empty());
             assert!(
                 detail.starts_with(
@@ -16213,21 +16234,42 @@ mod tests {
             uuid: UUID2.to_string(),
             ..record.clone()
         };
-        for record in [&record, &newer] {
-            let (code, detail) =
-                unwrap_refused(run_vendor(&proj, &blobs, &installed, record, false).await);
-            assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
-            assert!(
-                detail.starts_with(
-                    "Gemfile holds the managed block an earlier vendored run added for rack, \
-                     and it loads ../Gemfile with `eval_gemfile`, whose lock ../Gemfile.lock \
-                     locks rack too: "
-                ) && detail.contains("Run `socket-patch rollback pkg:gem/rack@3.2.6` here"),
-                "{detail}"
-            );
-            assert_pair(&proj, &gemfile, &lock).await;
-            assert!(!proj.join(format!(".socket/vendor/gem/{UUID2}")).exists());
+        // The block as vendor wrote it, and as `rubocop -a` wraps a long
+        // line (#2782): a block of its own either way.
+        let wrapped = gemfile.replace(", require: false", ",\n                require: false");
+        assert_ne!(wrapped, gemfile);
+        for gemfile in [&gemfile, &wrapped] {
+            std::fs::write(proj.join(GEMFILE), gemfile).unwrap();
+            for record in [&record, &newer] {
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&proj, &blobs, &installed, record, false).await);
+                assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+                assert!(
+                    detail.starts_with(
+                        "Gemfile holds the managed block an earlier vendored run added for \
+                         rack, and it loads ../Gemfile with `eval_gemfile`, whose lock \
+                         ../Gemfile.lock locks rack too: "
+                    ) && detail.contains("Run `socket-patch rollback pkg:gem/rack@3.2.6` here"),
+                    "{detail}"
+                );
+                assert_pair(&proj, gemfile, &lock).await;
+                assert!(!proj.join(format!(".socket/vendor/gem/{UUID2}")).exists());
+            }
         }
+    }
+
+    #[test]
+    fn a_line_between_the_fence_lines_is_inside_the_managed_block() {
+        let block = format!(
+            "gem \"puma\"\n{MANAGED_OPEN}\r\ngem \"rack\", \"3.2.6\",\n  path: \"x\"\n\
+             {MANAGED_CLOSE}\ngem \"rake\"\n"
+        );
+        let inside: Vec<bool> = (0..7).map(|i| inside_managed_fence(&block, i)).collect();
+        assert_eq!(inside, [false, false, true, true, false, false, false]);
+        // Fence lines that do not pair up enclose nothing.
+        let stray = format!("{MANAGED_CLOSE}\ngem \"rack\"\n{MANAGED_OPEN}\n");
+        assert!(!inside_managed_fence(&stray, 1));
+        assert!(!inside_managed_fence("gem \"rack\"\n", 0));
     }
 
     /// The hosted→vendored takeover of a gem whose hosted line an earlier
@@ -16273,8 +16315,17 @@ mod tests {
         let refusal = gem_vendor_target_preflight(&dir, "pkg:gem/rails@7.0.0", &pin, &opts).await;
         let (code, detail) = refusal.expect("the gem is the loaded project's");
         assert_eq!(code, GEM_LOADED_PROJECT_OWNS);
+        // The hosted line is still in the Gemfile: the way on starts with
+        // the rollback that takes it out, or the root project's block
+        // would be a second declaration beside it.
         assert!(
-            detail.starts_with("Gemfile loads ../Gemfile with `eval_gemfile`"),
+            detail.starts_with(
+                "Gemfile holds the line a hosted scan added for rails, and it loads \
+                 ../Gemfile with `eval_gemfile`"
+            ) && detail.contains(
+                "Run `socket-patch rollback pkg:gem/rails@7.0.0` here to take the line out, \
+                 then vendor rails in the project of ../Gemfile"
+            ),
             "{detail}"
         );
         assert_eq!(std::fs::read_to_string(dir.join(GEMFILE)).unwrap(), gemfile);

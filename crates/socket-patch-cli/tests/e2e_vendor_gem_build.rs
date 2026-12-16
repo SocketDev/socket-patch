@@ -6135,6 +6135,11 @@ fn gem_vendor_nested_project_with_a_block_of_its_own_is_shown_the_way_out() {
         patched.contains("SOCKET-PATCH-VENDOR-E2E-MARKER"),
         "{loaded}"
     );
+    // The nested lock now names the root project's copy, whose ledger
+    // entry is the root project's: no entry this project lost.
+    let (code, stdout, stderr) =
+        run_socket(&nested, &["vendor", "--check", "--json", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor --check failed.\n{stdout}\n{stderr}");
     // And a later nested run for the same patch stays a skip that changes
     // nothing: the copy the nested lock now names is the root project's,
     // and its ledger entry is there, not one this project lost.

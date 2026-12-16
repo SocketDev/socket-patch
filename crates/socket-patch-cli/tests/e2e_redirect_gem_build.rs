@@ -8851,6 +8851,70 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         "{nested_env}"
     );
     let upstream = format!("{api}/upstream");
+
+    // #2904: a plain `vendor` would move the nested project's hosted gems
+    // to vendored mode. The gem is the root project's there too, so the
+    // eject is refused whole, dry or wet, and the pair keeps its hosted
+    // wiring. The way on starts with the rollback of the line: a managed
+    // block in the root Gemfile beside it would be a second declaration.
+    let hosted_lock = std::fs::read(nested.join("Gemfile.lock")).unwrap();
+    for dry_run in [true, false] {
+        let mut argv = vec![
+            "vendor",
+            "--json",
+            "--yes",
+            "--cwd",
+            nested.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ];
+        if dry_run {
+            argv.push("--dry-run");
+        }
+        let label = format!("nested vendor eject (dry_run={dry_run})");
+        let (code, stdout, stderr) =
+            run_socket_env(&nested, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+        let env: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{label}: not JSON: {e}\n{stdout}\n{stderr}"));
+        assert_eq!(code, 1, "{label} must refuse: {env}\n{stderr}");
+        assert_eq!(env["error"]["code"], "eject_refused", "{label}: {env}");
+        let events = env["events"].as_array().expect("events");
+        assert_eq!(events.len(), 1, "{label}: {env}");
+        assert_eq!(
+            events[0]["errorCode"], "vendor_gem_loaded_project_owns_gem",
+            "{label}: {env}"
+        );
+        let detail = events[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            detail.starts_with(&format!(
+                "Gemfile holds the line a hosted scan added for {TRANSITIVE}"
+            )) && detail.contains(&format!(
+                "Run `socket-patch rollback {tiny_purl}` here to take the line out"
+            )),
+            "{label}: {env}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+            duplicated,
+            "{label}: the Gemfile keeps its hosted line"
+        );
+        assert_eq!(
+            std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+            hosted_lock,
+            "{label}: the lock keeps its hosted pin"
+        );
+        assert!(
+            !nested.join(".socket/vendor").exists(),
+            "{label}: nothing is vendored"
+        );
+    }
+
     let (code, stdout, stderr) = run_socket_env(
         &nested,
         &[

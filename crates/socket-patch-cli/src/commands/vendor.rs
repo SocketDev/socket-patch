@@ -416,6 +416,14 @@ async fn takeover_dry_refusal(
         {
             Some((code, detail))
         }
+        // A skip in the vendor loop as well, and the pin stays: the gem
+        // is the project's whose manifest the Gemfile loads (#2904). An
+        // eject, which has no skip, refuses it.
+        Some(VendorOutcome::Refused { code, detail })
+            if code == vendor::gem::GEM_LOADED_PROJECT_OWNS =>
+        {
+            Some((code, detail))
+        }
         // A takeover has no older vendored patch to keep in force.
         Some(VendorOutcome::Refused { code, detail }) if vendor::is_unserved(code) => {
             Some((vendor::VENDOR_PREBUILT_REQUIRED, detail))
@@ -2722,6 +2730,25 @@ async fn run_eject(
             .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
             .or_else(|| anchors.get(pin.purl.as_str()))
             .unwrap_or(&pin.purl);
+        // A gem left to the project whose manifest the Gemfile loads
+        // (#2904) stays hosted. Asked here for its wording: the backend
+        // preview below reads the restored Gemfile, and cannot say that
+        // the hosted line it no longer sees has to go first.
+        if pin.purl.starts_with("pkg:gem/") {
+            let opts = socket_patch_core::patch::redirect::upstream::RestoreOptions {
+                dry_run: true,
+                offline: common.offline,
+                patch_server_origins: origins.clone(),
+                bun_lockb: true,
+            };
+            let owned = vendor::gem::gem_vendor_target_preflight(&common.cwd, lead, pin, &opts)
+                .await
+                .filter(|(code, _)| *code == vendor::gem::GEM_LOADED_PROJECT_OWNS);
+            if let Some((code, detail)) = owned {
+                refused.push((pin.purl.clone(), code, detail));
+                continue;
+            }
+        }
         if let Some((code, detail)) = takeover_dry_refusal(
             &plan,
             lead,
@@ -4591,25 +4618,9 @@ pub(crate) async fn vendor_records_reusing(
     let mut fetch_failed: HashSet<String> = HashSet::new();
     let references =
         crate::commands::vendored_backend::repair::scan_vendor_references(&common.cwd).await;
-    // A gem left to the project whose manifest the Gemfile loads (#2904):
-    // once this lock follows that project's vendored run, it names that
-    // project's copy, and the ledger entry of that copy is there, not
-    // lost here. Such a gem goes on to its skip.
-    let loaded_project_gems = {
-        let gems: Vec<&str> = vendorable
-            .iter()
-            .map(String::as_str)
-            .filter(|purl| purl.starts_with("pkg:gem/"))
-            .collect();
-        match gems.is_empty() || references.is_empty() {
-            true => HashSet::new(),
-            false => vendor::gem::gem_loaded_project_skips(&common.cwd, &gems).await,
-        }
-    };
     for purl in &vendorable {
         let record = &records[purl];
         if lookup_entry(&state.entries, purl).is_none_or(|entry| entry.uuid != record.uuid)
-            && !loaded_project_gems.contains(purl)
             && references.iter().any(|(eco, uuid, _)| {
                 uuid == &record.uuid
                     && (vendor::ecosystem_dir_for_purl(purl) == Some(eco.as_str())

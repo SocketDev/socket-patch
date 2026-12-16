@@ -5958,6 +5958,16 @@ earlier release, or a run made outside a git checkout) keeps it: the run
 doesn't update or remove it, and the skip names the command that does,
 `socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
 followed by the vendored run in the root project and `bundle install`.
+The same command comes first when the nested `Gemfile` holds a line a hosted
+scan added for the gem: the gem stays in hosted mode until that line is taken
+out. A plain `socket-patch vendor` that would move the nested project's hosted
+gems to vendored mode is refused whole while such a gem is among them.
+
+After `bundle install`, the nested `Gemfile.lock` names the root project's
+copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy
+and its ledger entry belong to the root project, so `vendor --check`, `repair`
+and `rollback` in the nested project don't report it as a vendored gem whose
+ledger entry is missing.
 
 ## Ruby gems: gems already installed
 
