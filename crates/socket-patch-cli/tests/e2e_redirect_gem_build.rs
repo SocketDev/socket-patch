@@ -8962,4 +8962,90 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         [] as [&str; 0],
         "an updated nested lock is not warned about: {env}"
     );
+
+    // #2907: the unwind in the nested project. Both gems have their patch
+    // source in the root Gemfile and the nested lock follows it. A
+    // `rollback` or a `remove` here used to move the nested lock back to
+    // rubygems.org with exit 0, and the nested frozen install then failed
+    // ("The list of sources changed"). Both now leave the gems alone and
+    // say where the rollback belongs.
+    let vuln_purl = format!("pkg:gem/{DEP}@{DEP_VERSION}");
+    let unwind = |dir: &Path, command: &str, purl: Option<&str>| {
+        let mut argv = vec![command];
+        argv.extend(purl);
+        argv.extend(["--json", "--cwd", dir.to_str().expect("utf8 tmp path")]);
+        if command == "remove" {
+            argv.push("--yes");
+        }
+        argv.extend([
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ]);
+        run_socket_env(dir, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)])
+    };
+    let nested_unwinds = [
+        ("rollback", None, "hosted_restore_refused"),
+        (
+            "rollback",
+            Some(tiny_purl.as_str()),
+            "hosted_restore_refused",
+        ),
+        ("remove", Some(vuln_purl.as_str()), "hosted_revert_failed"),
+    ];
+    for (command, purl, refusal) in nested_unwinds {
+        let what = format!("nested {command} {purl:?}");
+        let (code, stdout, stderr) = unwind(&nested, command, purl);
+        assert_eq!(code, 1, "{what}: {stdout}\n{stderr}");
+        assert!(stdout.contains(refusal), "{what}: {stdout}\n{stderr}");
+        assert_eq!(pairs(), scanned, "{what} writes nothing: {stdout}");
+        for gem in purl.map_or(vec![tiny_purl.as_str(), vuln_purl.as_str()], |purl| {
+            vec![purl]
+        }) {
+            let way_on = format!(
+                "Run `socket-patch rollback {gem}` in the project of ../../Gemfile, then run \
+                 `bundle install` here, and commit Gemfile.lock"
+            );
+            assert!(stdout.contains(&way_on), "{what}: {gem}: {stdout}");
+        }
+        assert!(!stdout.contains("git checkout"), "{what}: {stdout}");
+        let frozen = bundle_env(&nested, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(frozen.status.success(), "{what}:\n{}", text(&frozen));
+    }
+
+    // The way on the refusal names: the rollback in the root project, then
+    // `bundle install` in the nested one. Both pairs are the pre-scan ones
+    // again and both frozen installs pass.
+    let (code, stdout, stderr) = unwind(&mono, "rollback", None);
+    assert_eq!(code, 0, "root rollback: {stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read(mono.join("Gemfile")).unwrap(),
+        fx.pristine_gemfile,
+        "the root rollback takes both sources out: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read(mono.join("Gemfile.lock")).unwrap(),
+        fx.pristine_lock,
+        "{stdout}"
+    );
+    let update = bundle_env(&nested, &["install"], &[]);
+    assert!(update.status.success(), "{}", text(&update));
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        LOADS_ROOT
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(nested.join("Gemfile.lock")).unwrap()),
+        String::from_utf8_lossy(&fx.pristine_lock),
+        "the nested lock is the pre-scan one again"
+    );
+    for dir in [&mono, &nested] {
+        let frozen = bundle_env(dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(frozen.status.success(), "{}", text(&frozen));
+    }
 }

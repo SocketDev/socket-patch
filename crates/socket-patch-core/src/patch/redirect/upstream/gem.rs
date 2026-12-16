@@ -865,6 +865,90 @@ fn constraint_args(entry: &str) -> String {
         .collect()
 }
 
+/// How many loaded files [`loaded_manifests`] follows, as the hosted
+/// scan does.
+const LOADED_FILES: usize = 32;
+
+/// The files the manifest `manifest_rel` loads with a literal
+/// `eval_gemfile` path, and the files those load in turn, each with its
+/// root-relative path as the calls spell it and its text. Read as the
+/// hosted scan reads them
+/// ([`crate::formats::gem::loaded_project`]): a file above the project is
+/// read only inside the repository, and one that is missing or cannot be
+/// read is left out. None of them is ever written.
+async fn loaded_manifests(
+    view: &mut View<'_>,
+    manifest_rel: &str,
+    manifest: &str,
+) -> Vec<(String, String)> {
+    use crate::formats::gem::loaded_project::{loaded_path, manifest_dir};
+    use crate::formats::gem::manifest::eval_gemfile_paths;
+    let mut seen: BTreeSet<String> = BTreeSet::from([manifest_rel.to_string()]);
+    let mut queue = std::collections::VecDeque::from([(String::new(), manifest.to_string())]);
+    let mut out = Vec::new();
+    while let Some((dir, text)) = queue.pop_front() {
+        let (mut paths, _) = eval_gemfile_paths(&text);
+        paths.sort();
+        for path in paths {
+            let rel = loaded_path(&dir, &path);
+            if seen.len() > LOADED_FILES || !seen.insert(rel.clone()) {
+                continue;
+            }
+            if let Ok(Some(text)) = view.read(&rel).await {
+                queue.push_back((manifest_dir(&rel), text.clone()));
+                out.push((rel, text));
+            }
+        }
+    }
+    out
+}
+
+/// Why `gem` is left as it is in this pair, when it is another file's to
+/// unwind (#2907): the lock wires it, the pair's own manifest holds no
+/// Socket source for it, and a file that manifest loads with
+/// `eval_gemfile` does. The loaded file is part of the manifest Bundler
+/// evaluates here, so the lock follows it: moved back on its own, the lock
+/// contradicts that manifest and a frozen install fails. In a nested
+/// project that loads the root `Gemfile` the source is the root project's,
+/// and its unwind takes it out there.
+fn left_to_loaded_manifest(
+    gem: &Gem<'_>,
+    (manifest_rel, manifest): (&str, Option<&str>),
+    (lock_rel, lock): (&str, Option<&str>),
+    loaded: &[(String, String)],
+    ctx: &Ctx<'_>,
+) -> Option<String> {
+    let wires = |rel: &str, text: &str| {
+        // A wiring that cannot be read as the rewriter's is one all the same.
+        !matches!(socket_wirings(text, gem, rel, ctx), Ok(found) if found.is_empty())
+    };
+    let (loaded_rel, _) = loaded.iter().find(|(rel, text)| wires(rel, text))?;
+    if manifest.is_some_and(|text| wires(manifest_rel, text)) {
+        return None;
+    }
+    let lines: Vec<&str> = lock?.split('\n').collect();
+    if !matches!(wiring(&gem_sections(&lines), gem.uuid, ctx), Ok(Some(_))) {
+        return None;
+    }
+    let name = &gem.name;
+    // A manifest a scan runs in is another project's: its own unwind takes
+    // the source out. Any other loaded file is edited by hand.
+    let way_on = if crate::formats::gem::loaded_project::project_lock(loaded_rel).is_some() {
+        format!(
+            "Run `socket-patch rollback pkg:gem/{name}@{}` in the project of {loaded_rel}",
+            gem.version
+        )
+    } else {
+        format!("Take the patch source off {name} in {loaded_rel}")
+    };
+    Some(format!(
+        "{manifest_rel} loads {loaded_rel} with `eval_gemfile`, which gives {name} its patch \
+         source, and {lock_rel} follows it. {lock_rel} moved back alone would contradict \
+         {loaded_rel}, and a frozen install would fail, so nothing was changed for {name}. \
+         {way_on}, then run `bundle install` here, and commit {lock_rel}"
+    ))
+}
+
 pub(crate) async fn restore(
     view: &mut View<'_>,
     pins: &[&HostedPin],
@@ -891,6 +975,10 @@ pub(crate) async fn restore(
         let mut lock: Option<String> = lock_raw.as_deref().map(|t| to_lf(t).into_owned());
         let mut manifest = manifest_raw.clone();
         let globals = manifest.as_deref().map(global_sources).unwrap_or_default();
+        let loaded = match manifest.as_deref() {
+            Some(text) => loaded_manifests(view, manifest_rel, text).await,
+            None => Vec::new(),
+        };
         let handled_before = result.handled.clone();
         // Pins the lock wires go first, so one whose superseding patch's
         // manifest block is also a pin here undoes that block itself
@@ -924,6 +1012,16 @@ pub(crate) async fn restore(
                 name,
                 version,
             };
+            if let Some(why) = left_to_loaded_manifest(
+                &gem,
+                (manifest_rel, manifest.as_deref()),
+                (lock_rel, lock.as_deref()),
+                &loaded,
+                ctx,
+            ) {
+                result.refuse_with_remedy(&pin.uuid, why);
+                continue;
+            }
             match restore_one(
                 &gem,
                 lock.as_deref(),
@@ -3908,7 +4006,8 @@ mod tests {
             (tmp, nested)
         };
         let nested_files = |nested: &std::path::Path| {
-            ["Gemfile", "Gemfile.lock"].map(|rel| std::fs::read_to_string(nested.join(rel)).unwrap())
+            ["Gemfile", "Gemfile.lock"]
+                .map(|rel| std::fs::read_to_string(nested.join(rel)).unwrap())
         };
         let refusal = |outcome: &super::super::RestoreOutcome| match &outcome.pins[0].status {
             PinStatus::Refused(why) => why.clone(),
@@ -3933,7 +4032,7 @@ mod tests {
                  patch source"
             ) && why.ends_with(
                 "Run `socket-patch rollback pkg:gem/rails@7.0.0` in the project of \
-                 ../../Gemfile, then `bundle install` here, and commit Gemfile.lock"
+                 ../../Gemfile, then run `bundle install` here, and commit Gemfile.lock"
             ),
             "{why}"
         );
@@ -3952,7 +4051,10 @@ mod tests {
         let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
         let why = refusal(&outcome);
         assert_eq!(nested_files(&nested), before, "{why}");
-        assert!(why.contains("in the project of ../../Gemfile, then"), "{why}");
+        assert!(
+            why.contains("in the project of ../../Gemfile, then"),
+            "{why}"
+        );
         let shared = [("shared.rb", hosted["Gemfile"].as_str())];
         let (_tmp, nested) = stage("eval_gemfile \"../../shared.rb\"\n", &shared, true);
         let before = nested_files(&nested);
