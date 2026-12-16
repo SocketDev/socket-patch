@@ -208,23 +208,39 @@ fn spelled_inside(dir: &Path, path: &Path) -> Option<PathBuf> {
     (rest.components().next() != Some(Component::ParentDir)).then(|| rest.to_path_buf())
 }
 
-/// The directories at and above `dir`, nearest first, each as its
-/// absolute path ([`absolute_lexically`]) paired with a spelling in
-/// `dir`'s own terms, for an upward walk whose finds are reported the
-/// way `dir` is spelled. A relative `dir` keeps its lexical ancestors
-/// (`./packages/a`, `./packages`, `.`), then spells each level above the
-/// working directory with `..` (`./..`, `./../..`). So one directory
-/// gets one spelling whichever descendant the walk starts from. An
-/// absolute `dir` walks its own lexical ancestors while it ends in a
-/// name, and climbs the same way from a `..` (`/a/b/..`, then
-/// `/a/b/../..`): the lexical parent of a path that ends in `..` is the
-/// directory it climbed out of, which is below it.
+/// The directory `dir` names, absolute: [`absolute_lexically`], except
+/// where folding `..` by spelling names another directory than the OS
+/// resolves. A `..` after a symlinked level climbs from the link's
+/// target, not from the link's own parent; the resolved path is taken
+/// there. Only a `dir` that holds a `..` and exists is looked up.
+fn named_directory(dir: &Path) -> PathBuf {
+    let folded = absolute_lexically(dir);
+    if !dir.components().any(|c| c == Component::ParentDir) {
+        return folded;
+    }
+    match std::fs::canonicalize(dir) {
+        Ok(real) if std::fs::canonicalize(&folded).ok().as_ref() != Some(&real) => real,
+        _ => folded,
+    }
+}
+
+/// The directories at and above `dir`, nearest first, each as the
+/// absolute path of the directory it names ([`named_directory`]) paired
+/// with a spelling in `dir`'s own terms, for an upward walk whose finds
+/// are reported the way `dir` is spelled. A relative `dir` keeps its
+/// lexical ancestors (`./packages/a`, `./packages`, `.`), then spells
+/// each level above the working directory with `..` (`./..`, `./../..`).
+/// So one directory gets one spelling whichever descendant the walk
+/// starts from. An absolute `dir` walks its own lexical ancestors while
+/// it ends in a name, and climbs the same way from a `..` (`/a/b/..`,
+/// then `/a/b/../..`): the lexical parent of a path that ends in `..` is
+/// the directory it climbed out of, which is below it.
 ///
-/// The spelling is the one to read through: the OS resolves it, so a
-/// `..` after a symlinked level climbs from the link's target, where the
-/// folded absolute path names the link's own parent.
+/// The OS resolves each spelling to the directory beside it, a `..`
+/// after a symlinked level included, and the walk has as many levels as
+/// that directory has ancestors.
 pub(crate) fn ancestors_keeping_spelling(dir: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> {
-    let abs_levels = std::iter::successors(Some(absolute_lexically(dir)), |p: &PathBuf| {
+    let named = std::iter::successors(Some(named_directory(dir)), |p: &PathBuf| {
         p.parent().map(Path::to_path_buf)
     });
     let spelled = std::iter::successors(Some(dir.to_path_buf()), |p: &PathBuf| {
@@ -235,7 +251,7 @@ pub(crate) fn ancestors_keeping_spelling(dir: &Path) -> impl Iterator<Item = (Pa
             _ => Some(p.join("..")),
         }
     });
-    abs_levels.zip(spelled)
+    named.zip(spelled)
 }
 
 /// The directories at and above `dir`, nearest first, for an upward walk

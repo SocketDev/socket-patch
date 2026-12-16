@@ -362,7 +362,7 @@ impl RcLayout {
             crate::utils::relpath::ancestors_keeping_spelling(project)
                 .skip(1)
                 .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
-                .filter(|(folded, _)| folded.parent().is_some())
+                .filter(|(named, _)| named.parent().is_some())
                 .map(|(_, dir)| dir.join(&local)),
         );
         out

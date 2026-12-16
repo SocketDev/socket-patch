@@ -293,9 +293,9 @@ impl YarnEnv {
             let mut rcs: Vec<(PathBuf, String)> =
                 crate::utils::relpath::ancestors_keeping_spelling(start)
                     .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
-                    .filter_map(|(folded, dir)| {
+                    .filter_map(|(named, dir)| {
                         let rc = read(&dir.join(&self.rc_filename))?;
-                        home_read |= self.home.as_deref() == Some(folded.as_path());
+                        home_read |= self.home.as_deref() == Some(named.as_path());
                         Some((dir, rc))
                     })
                     .collect();

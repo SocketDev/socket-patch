@@ -520,15 +520,20 @@ fn maven_config_below_the_project_is_not_read_through_dotdot() {
 
 /// #2859: `..` after a symlinked directory climbs from the link's target,
 /// as the OS resolves it. The project is the parent of that target, so
-/// its `.mvn` is the one in the directory above it: not the target's own
+/// its `.mvn` is the one in a directory above it: not the target's own
 /// (the lexical parent of `link/..`), and not the one beside the link
-/// (`link/..` folded by spelling).
+/// (`link/..` folded by spelling). The project sits deeper than the link,
+/// so the walk has to count the levels above the project, not those
+/// above the link.
 #[cfg(unix)]
 #[test]
 fn maven_config_is_found_above_a_project_reached_through_a_link() {
     let home = tempfile::tempdir().unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().join("real").join("project");
+    let above = tmp.path().join("real");
+    let project = (0..12)
+        .fold(above.clone(), |dir, level| dir.join(format!("d{level}")))
+        .join("project");
     let nested = project.join("nested");
     let beside_link = tmp.path().join("other");
     maven_build(&project);
@@ -536,7 +541,7 @@ fn maven_config_is_found_above_a_project_reached_through_a_link() {
     maven_build(&beside_link);
     std::os::unix::fs::symlink(&nested, beside_link.join("link")).unwrap();
     for (dir, repo) in [
-        (tmp.path().join("real"), "/above/repository"),
+        (above, "/above/repository"),
         (nested.clone(), "/nested/repository"),
         (beside_link.clone(), "/beside-link/repository"),
     ] {
