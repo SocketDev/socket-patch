@@ -8677,3 +8677,289 @@ async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_da
         "the second lock is the pre-scan one again"
     );
 }
+
+/// The warnings of a JSON envelope with `code`, as their details.
+fn warning_details(env: &serde_json::Value, code: &str) -> Vec<String> {
+    env["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter(|w| w["code"] == code)
+                .map(|w| w["detail"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2715, the monorepo layout: a nested project's Gemfile loads the root
+/// Gemfile with `eval_gemfile`, and each has its own lock. One scan visits
+/// both projects. In the root it gives the direct gem the patch source
+/// and adds a line for the patched transitive gem. Both edits are part of
+/// the nested Gemfile too, and the scan of the nested project used to add
+/// a second line for the transitive gem there: Bundler then says "lists
+/// the gem more than once" on every command. The nested project now
+/// leaves the gems the root project locks to the root project, and the
+/// command the scan names for the nested lock brings it in step.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
+    let Some(fx) = redirect_scanned_project(
+        "nested-eval-gemfile",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const VULN_GEN2: &str = "10000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    const TINY_GEN2: &str = "80000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    const NESTED: &str = "services/api";
+    const LOADS_ROOT: &str = "eval_gemfile \"../../Gemfile\"\n";
+    let stage = fx.tmp.path().join("generation-stage");
+    let vuln_gem = build_gem(
+        &stage.join(VULN_GEN2),
+        DEP,
+        DEP_VERSION,
+        "vuln_gem.rb",
+        &patched_lib(),
+        &[TRANSITIVE],
+    );
+    let tiny_patched = TINY_LIB.replace("tiny-ok", "tiny-patched");
+    let tiny_gem = build_gem(
+        &stage.join(TINY_GEN2),
+        TRANSITIVE,
+        "1.0.0",
+        "tiny_dep.rb",
+        &tiny_patched,
+        &[],
+    );
+    let api = fx._server.uri();
+    mount_patch_generation(
+        &fx._server,
+        2,
+        &[
+            GenerationGem {
+                name: DEP,
+                uuid: VULN_GEN2,
+                deps: vec![format!("{TRANSITIVE}:>= 0")],
+                lib_file: "vuln_gem.rb",
+                orig: orig_lib(),
+                gem: vuln_gem,
+                patched: patched_lib(),
+            },
+            GenerationGem {
+                name: TRANSITIVE,
+                uuid: TINY_GEN2,
+                deps: vec![],
+                lib_file: "tiny_dep.rb",
+                orig: TINY_LIB.to_string(),
+                patched: tiny_patched,
+                gem: tiny_gem,
+            },
+        ],
+    )
+    .await;
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // The monorepo before any scan: the root pair, and a nested project
+    // whose Gemfile is the root one. Both are installed.
+    let mono = fx.tmp.path().join("mono");
+    let nested = mono.join(NESTED);
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(mono.join("Gemfile"), &fx.pristine_gemfile).unwrap();
+    std::fs::write(mono.join("Gemfile.lock"), &fx.pristine_lock).unwrap();
+    std::fs::write(nested.join("Gemfile"), LOADS_ROOT).unwrap();
+    std::fs::write(nested.join("Gemfile.lock"), &fx.pristine_lock).unwrap();
+    for dir in [&mono, &nested] {
+        copy_dir_recursive(&fx.proj.join(".bundle"), &dir.join(".bundle"));
+        let install = bundle_env(dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(
+            install.status.success(),
+            "pre-scan frozen install in {}:\n{}",
+            dir.display(),
+            text(&install)
+        );
+    }
+    assert_eq!(
+        std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+        fx.pristine_lock,
+        "the nested project resolves the root's lock (test premise)"
+    );
+
+    // A scan from the root of the checkout runs once in each project,
+    // the root first, as if each were `--cwd`.
+    let scan = |dir: &Path, what: &str| -> serde_json::Value {
+        let (code, stdout, stderr) = run_hosted_scan(dir, &api);
+        let env: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{what}: not JSON: {e}\n{stdout}\n{stderr}"));
+        assert_eq!(code, 0, "{what}: {env}\n{stderr}");
+        env
+    };
+    let vuln_url = format!("{api}/patch-registry/gem/{TOKEN}/{VULN_GEN2}/");
+    let tiny_url = format!("{api}/patch-registry/gem/{TOKEN}/{TINY_GEN2}/");
+
+    // What an earlier release left: the nested scan adds a line for the
+    // transitive gem. Outside a git checkout it still does, since a
+    // project file above the scanned project is read only inside one.
+    let nested_env = scan(&nested, "nested scan outside a checkout");
+    let duplicated = std::fs::read_to_string(nested.join("Gemfile")).unwrap();
+    assert!(
+        duplicated.starts_with(LOADS_ROOT) && duplicated.contains(&tiny_url),
+        "the line of an earlier scan (test premise):\n{duplicated}\n{nested_env}"
+    );
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&mono)
+        .output()
+        .expect("failed to run git init");
+    assert!(init.status.success(), "git init: {}", text(&init));
+
+    let env = scan(&mono, "root scan");
+    let root_gemfile = std::fs::read_to_string(mono.join("Gemfile")).unwrap();
+    assert!(
+        root_gemfile.contains(&vuln_url) && root_gemfile.contains(&tiny_url),
+        "the root Gemfile names both patch sources:\n{root_gemfile}\n{env}"
+    );
+
+    // The line of the earlier scan is now a second declaration. The scan
+    // leaves it as it is and names the rollback that takes it out.
+    let nested_env = scan(&nested, "nested scan over the earlier line");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        duplicated,
+        "the earlier line is not rewritten: {nested_env}"
+    );
+    let left = warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem");
+    let tiny_purl = format!("pkg:gem/{TRANSITIVE}@1.0.0");
+    assert!(
+        left.iter().any(|detail| detail.starts_with(&format!(
+            "Gemfile holds the line an earlier hosted scan added for {TRANSITIVE}"
+        )) && detail
+            .contains(&format!("Run `socket-patch rollback {tiny_purl}` here"))),
+        "{nested_env}"
+    );
+    let upstream = format!("{api}/upstream");
+    let (code, stdout, stderr) = run_socket_env(
+        &nested,
+        &[
+            "rollback",
+            &tiny_purl,
+            "--json",
+            "--cwd",
+            nested.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ],
+        &[("SOCKET_RUBYGEMS_URL", &upstream)],
+    );
+    assert_eq!(code, 0, "rollback of the earlier line: {stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        LOADS_ROOT,
+        "the rollback takes the earlier line out: {stdout}"
+    );
+
+    // The nested Gemfile is the root one, edits and all: nothing is
+    // declared there a second time.
+    let nested_env = scan(&nested, "nested scan");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        LOADS_ROOT,
+        "the scan adds no line to the nested Gemfile: {nested_env}"
+    );
+    assert_eq!(
+        std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+        fx.pristine_lock,
+        "the scan leaves the nested lock to Bundler: {nested_env}"
+    );
+    let left = warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem");
+    assert_eq!(
+        left.len(),
+        2,
+        "one warning for each gem left to the root: {nested_env}"
+    );
+    for (detail, gem) in left.iter().zip([TRANSITIVE, DEP]) {
+        assert!(
+            detail.contains(&format!("../../Gemfile.lock locks {gem} too")),
+            "{detail}"
+        );
+    }
+
+    // The root scan names the nested lock and the command that updates it.
+    let warned = other_lock_warnings(&env);
+    assert_eq!(warned.len(), 1, "scan names the nested lock once: {env}");
+    assert!(
+        warned[0].starts_with(&format!(
+            "{NESTED}/Gemfile.lock is also resolved from Gemfile ({NESTED}/Gemfile loads it \
+             with `eval_gemfile`)"
+        )),
+        "{}",
+        warned[0]
+    );
+    let command = format!("BUNDLE_GEMFILE={NESTED}/Gemfile bundle install");
+    assert!(
+        warned[0].ends_with(&format!("Run `{command}` and commit {NESTED}/Gemfile.lock")),
+        "{}",
+        warned[0]
+    );
+    let frozen_root = bundle_env(&mono, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(frozen_root.status.success(), "{}", text(&frozen_root));
+    let update = bundle_env(
+        &mono,
+        &["install"],
+        &[("BUNDLE_GEMFILE", &format!("{NESTED}/Gemfile"))],
+    );
+    assert!(update.status.success(), "{}", text(&update));
+    let frozen_nested = bundle_env(&nested, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(frozen_nested.status.success(), "{}", text(&frozen_nested));
+    assert!(
+        !text(&frozen_nested).contains("more than once"),
+        "Bundler reads each gem once in the nested Gemfile:\n{}",
+        text(&frozen_nested)
+    );
+    let nested_lock = std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap();
+    assert!(
+        nested_lock.contains(&vuln_url) && nested_lock.contains(&tiny_url),
+        "the updated nested lock resolves both gems from their patch sources:\n{nested_lock}"
+    );
+
+    // A scan of the updated monorepo changes nothing and names no lock.
+    let pairs = || -> Vec<Vec<u8>> {
+        [&mono, &nested]
+            .iter()
+            .flat_map(|dir| ["Gemfile", "Gemfile.lock"].map(|file| dir.join(file)))
+            .map(|path| std::fs::read(path).unwrap())
+            .collect()
+    };
+    let scanned = pairs();
+    let env = scan(&mono, "root re-scan");
+    let nested_env = scan(&nested, "nested re-scan");
+    assert_eq!(
+        pairs(),
+        scanned,
+        "the re-scans write nothing: {env}\n{nested_env}"
+    );
+    assert_eq!(
+        other_lock_warnings(&env),
+        [] as [&str; 0],
+        "an updated nested lock is not warned about: {env}"
+    );
+}
