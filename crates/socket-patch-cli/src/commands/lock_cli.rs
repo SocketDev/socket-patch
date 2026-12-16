@@ -160,10 +160,18 @@ pub(crate) fn refused_in_this_run() -> bool {
 
 /// The one `LockError` → (`errorCode`, message) mapping every lock site
 /// renders, so the error message cannot drift between commands. Every
-/// refusal is rendered through it, so it is also where a refusal is noted
-/// ([`noting_refusals`]).
+/// refusal that fails a run is rendered through it, so it is also where
+/// the refusal is noted ([`noting_refusals`]). A step the run goes on
+/// without renders [`lock_skip_reason`] instead.
 pub(crate) fn lock_failure(err: &LockError, timeout: Duration) -> (&'static str, String) {
     let _ = REFUSED.try_with(|refused| refused.set(true));
+    lock_skip_reason(err, timeout)
+}
+
+/// [`lock_failure`]'s mapping for a step that is skipped when the lock is
+/// not free while the run goes on (the `scan --prune` pass, the restore of
+/// a withdrawn pin): the run was not refused the lock, so nothing is noted.
+pub(crate) fn lock_skip_reason(err: &LockError, timeout: Duration) -> (&'static str, String) {
     const HELD: &str = "another socket-patch process is operating in this directory";
     match err {
         // A zero budget never waited, so it claims no wait.

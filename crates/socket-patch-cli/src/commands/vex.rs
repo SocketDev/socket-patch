@@ -5034,6 +5034,31 @@ mod unattested_doc_tests {
         assert!(vex.remove_unattested_doc(&common).await.is_some());
     }
 
+    /// A step skipped for a busy lock (the `scan --prune` pass) is not a
+    /// refused run: a scan that fails after it still removes the document.
+    #[tokio::test]
+    async fn a_step_skipped_for_the_lock_does_not_keep_the_document() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        let watch = vex.watch(&common, true).await;
+        lock_cli::noting_refusals(async {
+            let held = socket_patch_core::patch::apply_lock::LockError::Held;
+            let skipped = lock_cli::lock_skip_reason(&held, std::time::Duration::ZERO);
+            assert_eq!(
+                skipped,
+                lock_cli::lock_failure(&held, std::time::Duration::ZERO)
+            );
+        })
+        .await;
+        lock_cli::noting_refusals(async {
+            let held = socket_patch_core::patch::apply_lock::LockError::Held;
+            lock_cli::lock_skip_reason(&held, std::time::Duration::ZERO);
+            assert!(!lock_cli::refused_in_this_run());
+            watch.settle(1).await;
+        })
+        .await;
+        assert!(!path.exists());
+    }
+
     /// The path is settled once: the removal is reported by whichever of
     /// the run's report and its way out gets there first.
     #[tokio::test]
