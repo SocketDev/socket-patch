@@ -549,7 +549,10 @@ fn importer_deps(lines: &[String], name: &str) -> Vec<ImporterDep> {
             .collect();
         for (header, field) in &headers {
             let field_end = (header + 1..importer.end)
-                .find(|k| parse_key_line(&lines[*k], 4).is_some())
+                .find(|k| {
+                    !lines[*k].trim_start().starts_with('#')
+                        && parse_key_line(&lines[*k], 4).is_some()
+                })
                 .unwrap_or(importer.end);
             for entry in dep_entries(lines, header + 1, field_end, 6).filter(|e| e.dep == name) {
                 if let Some((spec_line, specifier, ver_line, version)) = entry.pair() {
@@ -993,7 +996,13 @@ async fn plan(
                 original: (!ours).then(
                     || serde_json::json!({ "specifier": dep.specifier, "version": dep.version }),
                 ),
-                new: Some(serde_json::json!({ "specifier": importer_spec, "version": spec })),
+                new: Some(super::importer_update(
+                    &lines,
+                    dep.spec_line.min(dep.ver_line),
+                    ours,
+                    &importer_spec,
+                    &spec,
+                )),
             });
             lines[dep.spec_line] = format!("        specifier: {importer_spec}");
             lines[dep.ver_line] = format!("        version: {spec}");

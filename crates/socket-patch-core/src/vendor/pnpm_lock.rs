@@ -2319,6 +2319,35 @@ fn check_rewritable_refs(lines: &[String], name: &str, version: &str) -> Result<
     check_rewritable_refs_with(lines, name, version, None)
 }
 
+fn check_package_boundary(
+    lines: &[String],
+    end: usize,
+    reg_key: &str,
+    ours: bool,
+) -> Result<(), String> {
+    // The block reader stops at a blank line. Rebuilding only the
+    // first paragraph could leave the rest attached to the version.
+    for line in &lines[end..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("    ") {
+            let remedy = if ours {
+                ". Revert the vendored patch before normalizing the entry"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line{remedy}"
+            ));
+        }
+        if !line.trim_start().starts_with('#') {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// [`check_rewritable_refs`], answering the `snapshots:` and `importers:`
 /// scans from `index` when given — the section index of exactly these
 /// lines. The refusal reported is the scan's: each index map yields the
@@ -2344,25 +2373,10 @@ fn check_rewritable_refs_with(
                 "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
             ));
         }
-        // The block reader stops at a blank line. Rebuilding only the
-        // first paragraph could leave the rest attached to the version.
-        for line in &lines[end..] {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if line.starts_with("    ") {
-                let remedy = if ours {
-                    ". Revert the vendored patch before normalizing the entry"
-                } else {
-                    ""
-                };
-                return Err(format!(
-                    "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line{remedy}"
-                ));
-            }
-            if !line.trim_start().starts_with('#') {
-                break;
-            }
+        // For a vendored key, only the edit knows whether the
+        // resolution already names this artifact (including integrity).
+        if !ours {
+            check_package_boundary(lines, end, &reg_key, false)?;
         }
         Ok(())
     };
@@ -3315,6 +3329,31 @@ pub(super) fn dep_entries(
     })
 }
 
+/// Older writers could mistake a two-space comment for the importer
+/// header. Keep its key only if it actually precedes this dependency.
+/// A quoted importer whose name starts with `#` is a real header.
+fn importer_update(
+    lines: &[String],
+    first_field: usize,
+    was_ours: bool,
+    specifier: &str,
+    version: &str,
+) -> Value {
+    let mut update = serde_json::json!({ "specifier": specifier, "version": version });
+    if was_ours {
+        if let Some((key, repr, _)) = lines[..first_field]
+            .iter()
+            .rev()
+            .find_map(|line| parse_key_line(line, 2))
+        {
+            if repr.starts_with('#') {
+                update["commentKey"] = Value::String(key.to_string());
+            }
+        }
+    }
+    update
+}
+
 /// Edit 2: every importer's dep entry for the exact `name@version` —
 /// `specifier:` (re-relativized per importer) AND `version:` move to the
 /// `file:` spec.
@@ -3349,10 +3388,13 @@ fn edit_importers<L: EditLines>(
                 key: Some(format!("{importer_key}|{}", ctx.name)),
                 original: (!ctx.is_ours(&old_ver))
                     .then(|| serde_json::json!({ "specifier": old_spec, "version": old_ver })),
-                new: Some(serde_json::json!({
-                    "specifier": importer_spec,
-                    "version": ctx.spec,
-                })),
+                new: Some(importer_update(
+                    lines.read(),
+                    si.min(vi),
+                    ctx.is_ours(&old_ver),
+                    &importer_spec,
+                    ctx.spec,
+                )),
             });
             let lines = lines.write();
             lines[si] = format!("        specifier: {importer_spec}");
@@ -3392,6 +3434,9 @@ fn edit_packages<L: EditLines>(
             || crate::formats::pnpm::fragment_is_reflowed(&original_lines, ctx.integrity, ctx.spec);
         if block.key == new_key && in_sync {
             return Ok(false); // (only the exact version moves: done)
+        }
+        if is_ours_key {
+            check_package_boundary(lines.read(), block.end, &reg_key, true)?;
         }
         // Rebuild the block (registry → ours, or stale-ours → current).
         let mut new_lines = Vec::with_capacity(original_lines.len() + 1);
@@ -4240,7 +4285,10 @@ fn overrides_end(lines: &[String], start: usize, end: usize) -> usize {
                         matches!(value, "true" | "false")
                     }
                     "peersSuffixMaxLength" => value.parse::<u64>().is_ok(),
-                    "integrityTarget" => matches!(value, "tar" | "files"),
+                    "integrityTarget" => {
+                        let value = value.split_once(" #").map_or(value, |(v, _)| v);
+                        matches!(unquote_value(value.trim()), "tar" | "resource")
+                    }
                     _ => false,
                 } => {}
             Some("catalogs:") if value.is_empty() => {}
@@ -5046,6 +5094,9 @@ fn restore_dep_map_refs(
     let mut changed = false;
     let mut in_dep_map = !dep_maps_only;
     for line in lines[start + 1..end].iter_mut() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         if dep_maps_only {
             if parse_key_line(line, 2).is_some() {
                 in_dep_map = false;
@@ -5103,6 +5154,7 @@ async fn restore_importer_refs(
             let map = lines[importer.header + 1..si.min(vi)]
                 .iter()
                 .rev()
+                .filter(|l| !l.trim_start().starts_with('#'))
                 .find_map(|l| parse_key_line(l, 4).map(|(field, _, _)| field.to_string()))
                 .unwrap_or_default();
             found.push((importer.key.clone(), map, si, vi));
@@ -7506,6 +7558,51 @@ snapshots:
         let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
         assert!(outcome.success, "{outcome:?}");
         assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_an_indented_note_after_an_in_sync_package_does_not_require_a_rewrite() {
+        let mut fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        expect_done(fx.vendor(false).await);
+        let original = fx.read(PNPM_LOCK).await;
+        let live = original.replace("\n\nsnapshots:", "\n\n    # a note\n\nsnapshots:");
+        assert_ne!(original, live);
+        std::fs::write(fx.root().join(PNPM_LOCK), &live).unwrap();
+        for dry in [true, false] {
+            let (result, entry, _) = expect_done(fx.vendor(dry).await);
+            assert!(result.success && entry.is_none(), "{result:?}");
+            assert_eq!(fx.read(PNPM_LOCK).await, live);
+        }
+        // A different artifact would still have to rebuild the entry.
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let failure = fx.vendor(false).await;
+        assert!(format!("{failure:?}").contains("multiline"), "{failure:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, live);
+    }
+
+    #[test]
+    fn pnpm_restore_unrecorded_legacy_deps_ignores_keyed_comments() {
+        let before = "packages:\n  /a/1:\n    dependencies:\n  # pinned: keep\n      p: file:owned\n  /b/1:\n    optionalDependencies:\n    # pinned: keep\n      p: file:owned\n";
+        let mut lines = split_lines(before);
+        assert!(restore_dep_map_refs(
+            &mut lines,
+            "packages",
+            "p",
+            "1.0.0",
+            true,
+            &|v| v == "file:owned"
+        ));
+        assert_eq!(lines.join("\n"), before.replace("file:owned", "1.0.0"));
+    }
+
+    #[test]
+    fn pnpm_split_integrity_target_is_part_of_the_settings() {
+        for target in ["resource", "'resource'", "tar"] {
+            let live = format!("settings:\n  autoInstallPeers: true\noverrides:\n  p>left-pad@1.3.0: file:a.tgz\n\n# note\n  integrityTarget: {target}\n\nimporters:\n");
+            let lines = split_lines(&live);
+            let (start, end) = section_bounds(&lines, "overrides").unwrap();
+            assert_eq!(overrides_end(&lines, start, end), 4, "{live}");
+        }
     }
 
     #[tokio::test]

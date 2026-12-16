@@ -734,6 +734,23 @@ fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
                 rec.original = (*first).cloned();
             } else if let Some(&Some(old)) = pnpm_reference(rec).and_then(|key| comments.get(&key))
             {
+                // Importers can use different ranges for the same package.
+                // Require evidence of the old header at this exact reference.
+                if rec.kind == "pnpm_lock_importer_dep" {
+                    let comment = rec
+                        .new
+                        .as_ref()
+                        .and_then(|v| v.get("commentKey"))
+                        .and_then(serde_json::Value::as_str);
+                    let parent = prev.wiring[old]
+                        .key
+                        .as_deref()
+                        .and_then(|k| k.rsplit_once('|'))
+                        .map(|(p, _)| p);
+                    if comment != parent {
+                        continue;
+                    }
+                }
                 // A second possible parent makes the match ambiguous.
                 targets
                     .entry(old)
@@ -741,6 +758,19 @@ fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
                     .or_insert(Some(i));
             }
         }
+    }
+    if !targets.is_empty() {
+        // Exact matches claim their original even when this run also
+        // wrote a new original for the same surface.
+        let claimed: HashSet<_> = current
+            .iter()
+            .filter_map(WiringRecord::predecessor)
+            .collect();
+        targets.retain(|&old, _| {
+            prev.wiring[old]
+                .surface()
+                .is_some_and(|s| !claimed.contains(&s))
+        });
     }
     for (old, target) in targets {
         if let Some(i) = target {
@@ -2548,13 +2578,31 @@ mod tests {
         assert_eq!(entry.pnpm, prev.pnpm, "absent meta inherits the prior");
     }
 
-    /// The original-fill matcher's non-(Some,Some) key arm (`(a, b) => a == b`):
-    /// line-anchored kinds like `requirements_line`/`gemfile_line` record
-    /// `key: None`, so (None, None) must MATCH — the re-vendor's missing
-    /// pre-vendor original is filled from the prior generation — while a
-    /// one-sided key, (Some, None) or (None, Some), must NOT (a keyed record
-    /// and an unkeyed one name different fragments; filling across them would
-    /// restore the wrong original on `--revert`).
+    #[test]
+    fn pnpm_a_real_importer_named_with_a_hash_cannot_donate_its_range() {
+        let reference = |key: &str| WiringRecord {
+            file: "pnpm-lock.yaml".into(),
+            kind: "pnpm_lock_importer_dep".into(),
+            action: WiringAction::Rewritten,
+            key: Some(format!("{key}|left-pad")),
+            original: None,
+            new: None,
+        };
+        let mut prev = sample_entry();
+        let mut old = reference("#tools");
+        old.original = Some(serde_json::json!({"specifier": "^1", "version": "1.3.0"}));
+        prev.wiring = vec![old.clone()];
+        let mut current = [reference("apps/new"), reference("#tools")];
+        current[0].new = Some(serde_json::json!({"commentKey":"#tools"}));
+        fill_wiring_originals(&prev, &mut current);
+        assert_eq!(current[1].original, old.original);
+        assert!(current[0].original.is_none());
+        // A dropped importer or comment is not evidence for the new one either.
+        let mut added = [reference("apps/new")];
+        fill_wiring_originals(&prev, &mut added);
+        assert!(added[0].original.is_none());
+    }
+
     #[test]
     fn pnpm_comment_originals_require_a_unique_match_in_the_same_lock() {
         let reference = |key: &str| WiringRecord {
@@ -2563,7 +2611,7 @@ mod tests {
             action: WiringAction::Rewritten,
             key: Some(format!("{key}|left-pad")),
             original: None,
-            new: None,
+            new: Some(serde_json::json!({"commentKey":"# pinned"})),
         };
         let mut prev = sample_entry();
         let mut old = reference("# pinned");
@@ -2582,6 +2630,13 @@ mod tests {
         assert!(current[0].original.is_none());
     }
 
+    /// The original-fill matcher's non-(Some,Some) key arm (`(a, b) => a == b`):
+    /// line-anchored kinds like `requirements_line`/`gemfile_line` record
+    /// `key: None`, so (None, None) must MATCH — the re-vendor's missing
+    /// pre-vendor original is filled from the prior generation — while a
+    /// one-sided key, (Some, None) or (None, Some), must NOT (a keyed record
+    /// and an unkeyed one name different fragments; filling across them would
+    /// restore the wrong original on `--revert`).
     #[test]
     fn carry_forward_fills_original_across_none_keys() {
         let requirements_rec =
