@@ -6188,11 +6188,15 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
         .filter(|p| lock_resolution_is_calm(p) && PurlKey::new(p).held_by(&lock_purls))
         .cloned()
         .collect();
-    // A release the lock pins under another spelling than the record's
-    // (`six==1.16` for `six@1.16.0`) can be installed under that spelling
-    // too. Installed copies are matched by the record's text, so such a
-    // copy is unmatched, not absent: "not installed on this host" would
-    // be false, and the calm skip would hide that nothing patched it.
+    // A record the lock resolves only under another spelling than its own
+    // (`six==1.16` for `six@1.16.0`) is a calm skip while the package has
+    // no installed copy at all. Installed copies are matched by the
+    // record's text, so a copy of the pinned release whose metadata spells
+    // it as the pin does, or that carries a local version label
+    // (`2.1.0+cu118` under `torch==2.1`), is unmatched, not absent: "not
+    // installed on this host" would be false there and would hide that
+    // nothing patched it. Which installed version a pin selects is pip's
+    // rule; any copy of the package keeps the purl unmatched, as it was.
     let respelled: Vec<String> = resolved
         .iter()
         .filter(|p| !lock_purls.contains(&PurlKey::new(p)))
@@ -6211,12 +6215,21 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
             Some(&ecosystems),
         )
         .await;
-        let installed: HashSet<PurlKey> = installed
+        let installed: Vec<PurlKey> = installed
             .iter()
             .map(|package| PurlKey::new(&package.purl))
             .collect();
+        let installed: HashSet<&str> = installed
+            .iter()
+            .filter_map(PurlKey::package_and_version)
+            .map(|(package, _)| package)
+            .collect();
         for purl in respelled {
-            if PurlKey::new(&purl).held_by(&installed) {
+            let key = PurlKey::new(&purl);
+            if key
+                .package_and_version()
+                .is_some_and(|(package, _)| installed.contains(package))
+            {
                 resolved.remove(&purl);
             }
         }

@@ -576,30 +576,41 @@ fn a_pypi_pin_of_another_release_is_not_lockfile_only() {
     assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
 }
 
-/// A copy installed under the pin's spelling (a local build whose metadata
-/// says `Version: 1.16`) is installed, whatever the record spells. `apply`
-/// matches installed copies by the record's text and patches nothing
-/// there, so it must not also call the package "not installed on this
-/// host" and exit 0: the run fails, as for any record no copy matched.
+/// A copy of the package that is installed is installed, whatever the
+/// record spells: one whose metadata spells the release as the pin does
+/// (`Version: 1.16`, a local build), one that carries a local version
+/// label (`1.16.0+local`, the shape of `torch==2.1` installed as
+/// `2.1.0+cu118`). `apply` matches installed copies by the record's text
+/// and patches neither, so it must not also call the package "not
+/// installed on this host" and exit 0: the run fails, as it does for any
+/// record no copy matched.
 #[test]
-fn a_pypi_copy_installed_under_the_pins_spelling_is_not_lockfile_only() {
-    let tmp = tempfile::tempdir().unwrap();
-    write_pinned_six_project(tmp.path(), "1.16");
-    let site = six_site(tmp.path());
-    let dist_info = site.join("six-1.16.dist-info");
-    std::fs::create_dir_all(&dist_info).unwrap();
-    std::fs::write(
-        dist_info.join("METADATA"),
-        "Metadata-Version: 2.1\nName: six\nVersion: 1.16\n",
-    )
-    .unwrap();
-    std::fs::write(site.join("six.py"), MM_BEFORE).unwrap();
+fn a_pypi_copy_installed_under_another_spelling_is_not_lockfile_only() {
+    for installed in ["1.16", "1.16.0+local"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pinned_six_project(tmp.path(), "1.16");
+        let site = six_site(tmp.path());
+        let dist_info = site.join(format!("six-{installed}.dist-info"));
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            format!("Metadata-Version: 2.1\nName: six\nVersion: {installed}\n"),
+        )
+        .unwrap();
+        std::fs::write(site.join("six.py"), MM_BEFORE).unwrap();
 
-    let (code, stdout, stderr) = run_six_apply(tmp.path());
-    let v = parse_json_envelope(&stdout);
-    assert_eq!(code, 1, "{v}\n{stderr}");
-    let ev = event_for(&v, SIX);
-    assert_eq!(ev["errorCode"], "package_not_installed", "{ev}");
-    assert!(!ev.to_string().contains("lockfile-only"), "{ev}");
-    assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
+        let (code, stdout, stderr) = run_six_apply(tmp.path());
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 1, "six {installed}: {v}\n{stderr}");
+        let ev = event_for(&v, SIX);
+        assert_eq!(
+            ev["errorCode"], "package_not_installed",
+            "{installed}: {ev}"
+        );
+        assert!(
+            !ev.to_string().contains("lockfile-only"),
+            "{installed}: {ev}"
+        );
+        assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
+    }
 }
