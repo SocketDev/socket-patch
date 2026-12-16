@@ -1317,7 +1317,13 @@ reads all of them:
 A lock socket-patch cannot read exactly as vlt does (a UTF-8 BOM, another
 `lockfileVersion`, a `nodes` section outside vlt's one-node-per-line layout) is refused:
 `redirect_vlt_lock_unsupported` (hosted) or `vendor_lockfile_version_unsupported`
-(vendored). Agent mode never needs the lock.
+(vendored). Agent mode never needs the lock. The refusal names what to do about that
+lock. A formatter such as Prettier re-flows the `nodes` tuples: run `vlt ci` (or delete
+`node_modules` and run `vlt install`) to have vlt write the lock again, and keep
+formatters away from `vlt-lock.json`. From vlt 0.0.0-19 a plain `vlt install` over an
+installed `node_modules` leaves such a lock as it is. vlt cannot read a lock with a
+byte-order mark either, so save the file without it. A lock that is not a JSON object, or
+whose `lockfileVersion` no vlt release writes, is restored from version control.
 
 **Hosted: the slot rewrite.** Only nodes on vlt's default registry (the `''` / `npm`
 segment, or a URL segment equal to the lock's scalar `registry`) are redirected, every
@@ -5698,6 +5704,7 @@ wire is skipped, neither file changes for it, and the warning says why and what 
 | `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. Also a lock entry still pinned to the patch registry after the declaration lost its `source:` option: the gem is not patched then, see "Keep the Gemfile and the lock together" below. |
 | `redirect_gem_declared_more_than_once` | the Gemfile declares it more than once. Merge the declarations into one. |
 | `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. Over a lock that still resolves the gem from the patch registry, the warning also names `bundle install` without frozen mode, for a declaration that was removed. |
+| `redirect_gem_loaded_project_owns_gem` | the Gemfile has no declaration of it and loads another project's `Gemfile` or `gems.rb` with `eval_gemfile` (a nested project that loads the root `Gemfile`), whose lock locks the gem too. Run the hosted scan in that project, then `bundle install` here. When the two locks hold different versions of the gem, bring them to one version first, or use `--mode agent`. See "Ruby gems: a second lock for the same Gemfile" below. |
 | `redirect_gem_dependency_not_locked` | the Gemfile declares it and the lock's `DEPENDENCIES` does not list it. Run `bundle lock` and re-run. |
 | `redirect_gem_lock_unconvergeable` | the lock cannot be brought in line with the Gemfile: it has no `BUNDLED WITH` section to say which layout its Bundler accepts, or a Bundler < 2.2 lock lists its sources in an order the Gemfile's `source` lines do not explain. Run `bundle lock` with your current Bundler and re-run. Also a Gemfile with more than one top-level `source` line: Bundler 2.2 to 2.7 lock all its gems in one `GEM` section that names every source, which hosted mode does not rewrite, and `bundle lock` writes the same lock again. Keep the source that serves the gem as the one top-level `source` and move each other one into a `source "<url>" do … end` block around the gems that come from it (Bundler's own deprecation warning asks for the same), then run `bundle lock` and re-run; or use `--mode agent`. A Bundler 2.2 release before 2.2.25 keeps the one section even then, so run that `bundle lock` with a later Bundler; the warning says so when the lock was written by one. |
 | `redirect_gem_platform_unsupported` | the lock holds platform-specific builds of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) and no one fix has a patch for every one of them. The warning names the builds the lock holds and says which of them have no patch, or which fix patches which. See "Precompiled platform gems" below. |
@@ -5856,6 +5863,66 @@ and isn't named. A path that `eval_gemfile` computes isn't followed. The
 warning prints a command, so a lock whose path holds anything but letters,
 digits and `. _ - + @ /` isn't named either.
 
+### The nested project's own scan
+
+A scan from the root of a checkout also runs in the nested project, whose
+`Gemfile` is the root one plus its own lines. The patch source of a gem the
+root project locks belongs in the root `Gemfile`: the root scan puts it on the
+gem's declaration there, or on the line it adds for a transitive gem, and
+both are part of the nested `Gemfile` too. A line added to the nested
+`Gemfile` for the same gem would be a second declaration, and Bundler then
+says the Gemfile "lists the gem more than once" on every command.
+
+So the hosted scan of the nested project leaves such a gem alone and says so
+(`redirect_gem_loaded_project_owns_gem`):
+
+```text
+Gemfile loads ../../Gemfile with `eval_gemfile`, and ../../Gemfile.lock locks
+tilt too: [...] Run the hosted scan in the project of ../../Gemfile, then run
+`bundle install` here and commit Gemfile.lock
+```
+
+This holds for a gem the nested `Gemfile` has no declaration of, when it loads
+a `Gemfile` or a `gems.rb` with a literal `eval_gemfile` path and the lock
+beside that manifest locks the gem too:
+
+- A transitive gem is left to the loaded project whatever that project
+  declares.
+- A gem the nested lock lists as a direct dependency is left to it when the
+  loaded manifest declares the gem. Declared out of sight anywhere else, it
+  keeps `redirect_gem_declaration_not_visible`.
+- When the two locks hold different versions of the gem, the scan of the
+  loaded project has nothing for the nested version, and a line added in the
+  nested `Gemfile` would contradict the loaded project's own line once its
+  version has a patch (Bundler refuses a gem declared twice with different
+  requirements). The gem is left alone and the warning says so: bring both
+  locks to one version and scan again, or use `--mode agent`.
+
+A gem the nested `Gemfile` declares itself is edited where it stands, and a
+gem only the nested lock resolves gets its line in the nested `Gemfile`, as in
+any project. Any other loaded file (a shared `Gemfile.common`, with or without
+a lock) is part of the project that loads it and changes nothing. A loaded
+manifest above the nested project is read only inside a git checkout, and
+never outside the repository: without one the nested scan can't tell and adds
+its line as before.
+
+A nested `Gemfile` that already holds a line an earlier hosted scan added for
+such a gem (an earlier release, or a scan made outside a git checkout) keeps
+it: the scan doesn't refresh or remove it, and the warning names the command
+that does, `socket-patch rollback pkg:gem/<name>@<version>` in the nested
+project, followed by the scan of the root and `bundle install`.
+
+A file the nested `Gemfile` loads is followed to the files it loads in turn,
+so a root `Gemfile` reached through a shared `Gemfile.common` counts. A lock
+of a loaded project that isn't readable text is taken to lock every gem.
+
+The warning stays after the nested lock is updated: the nested scan still
+writes nothing for the gem, and the lock already holds its patch source. The
+nested scan doesn't count such a gem as redirected, so it doesn't replace a
+copy that is already installed in the nested project's own gem home (see
+"Ruby gems: gems already installed"). A fresh install of the nested project
+takes the patched gem from the lock.
+
 ## Ruby gems: gems already installed
 
 Bundler keeps a gem it has already installed, whatever source `Gemfile.lock` names for it. After
@@ -5977,6 +6044,14 @@ app setting disables it even if the environment or global config enables it.
 A single unconditional `force_ruby_platform: true` in the active manifest or a literal
 `eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
 do not force the ruby platform. Conflicting declarations leave the choice uncertain.
+`vex` and `apply --check` leave such a copy out too, in a narrower case: the ruby platform
+is forced (the setting, or the gem's own `force_ruby_platform: true`), the lock names the gem
+as its ruby gem alone, the ruby gem is installed, and the copy sits beside it in the project's
+own Bundler path (`bundle config set --local path vendor/bundle`). A precompiled copy of that
+version left there by an earlier install then does not withhold the gem's statement.
+`bundle clean` removes it. The copy is still checked in a gem home other projects or plain
+RubyGems load from, when a standalone bundle or another lock of the project may load it, and
+when only a specific platform in the lock rules it out.
 
 The scan may be unable to determine which gem Bundler loads if an argument is
 incomplete, options are computed or the manifest evaluates additional Ruby code.

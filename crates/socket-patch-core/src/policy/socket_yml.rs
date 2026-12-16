@@ -161,7 +161,7 @@ fn resolve_scalar(
 ) -> Result<(Scalar, bool), String> {
     let core = tag.and_then(|t| t.core_suffix().map(str::to_string));
     let custom = tag.is_some() && core.is_none();
-    let plain = style == ScalarStyle::Plain;
+    let plain = style.is_plain();
     let value = match core.as_deref() {
         Some("str") => Scalar::Str(raw.to_string()),
         Some(kind @ ("int" | "bool" | "null" | "float")) => {
@@ -247,14 +247,14 @@ fn build_tree(text: &str) -> Result<Option<Node>, String> {
             custom_tag: tag.is_some_and(|t| t.core_suffix().is_none()),
         };
         match event {
-            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Comment(..) => {}
-            Event::DocumentStart(..) => {
+            Event::StreamStart { .. } | Event::StreamEnd { .. } | Event::DocumentEnd { .. } => {}
+            Event::DocumentStart { .. } => {
                 documents += 1;
                 if documents > 1 {
                     return Err(format!("more than one YAML document (line {line})"));
                 }
             }
-            Event::Alias(_) => {
+            Event::Alias { .. } => {
                 let node = Node {
                     kind: Kind::Alias,
                     anchored: false,
@@ -262,49 +262,55 @@ fn build_tree(text: &str) -> Result<Option<Node>, String> {
                 };
                 attach(&mut stack, &mut root, node)?;
             }
-            Event::Scalar(raw, style, anchor, tag) => {
+            Event::Scalar {
+                value: raw,
+                style,
+                anchor_id,
+                tag,
+                ..
+            } => {
                 let (value, custom_tag) = resolve_scalar(&raw, style, tag.as_deref())
                     .map_err(|m| format!("{m} (line {line})"))?;
                 let node = Node {
                     kind: Kind::Scalar {
                         value,
                         raw: raw.into_owned(),
-                        plain: style == ScalarStyle::Plain,
+                        plain: style.is_plain(),
                     },
-                    anchored: anchor != 0,
+                    anchored: anchor_id != 0,
                     custom_tag,
                 };
                 attach(&mut stack, &mut root, node)?;
             }
-            Event::SequenceStart(_, anchor, tag) => {
+            Event::SequenceStart { anchor_id, tag, .. } => {
                 if stack.len() >= MAX_DEPTH {
                     return Err(format!(
                         "nesting is deeper than {MAX_DEPTH} levels (line {line})"
                     ));
                 }
-                stack.push(Frame::Seq(header(anchor, tag.as_deref()), Vec::new()));
+                stack.push(Frame::Seq(header(anchor_id, tag.as_deref()), Vec::new()));
             }
-            Event::MappingStart(_, anchor, tag) => {
+            Event::MappingStart { anchor_id, tag, .. } => {
                 if stack.len() >= MAX_DEPTH {
                     return Err(format!(
                         "nesting is deeper than {MAX_DEPTH} levels (line {line})"
                     ));
                 }
                 stack.push(Frame::Map(
-                    header(anchor, tag.as_deref()),
+                    header(anchor_id, tag.as_deref()),
                     Vec::new(),
                     None,
                     HashSet::new(),
                 ));
             }
-            Event::SequenceEnd => {
+            Event::SequenceEnd { .. } => {
                 let Some(Frame::Seq(mut node, items)) = stack.pop() else {
                     return Err("unbalanced sequence".to_string());
                 };
                 node.kind = Kind::Seq(items);
                 attach(&mut stack, &mut root, node)?;
             }
-            Event::MappingEnd => {
+            Event::MappingEnd { .. } => {
                 let Some(Frame::Map(mut node, pairs, _, _)) = stack.pop() else {
                     return Err("unbalanced mapping".to_string());
                 };

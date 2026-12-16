@@ -35,6 +35,15 @@ decide what is installed (one `vex` would not attest). When the manifest ends up
 `apply` has nothing to do and exits 0. `socket-patch repair` deletes the patch
 files under `.socket/blobs/` that no record uses any more.
 
+A Cargo crate is a special case. The pinned patch unpacks beside the copy agent
+mode patched in cargo's registry cache, so no install replaces that copy, and
+every project on the machine goes on building it. While that copy still holds the
+recorded patch the run leaves the record in the manifest and says so
+(`cargo_cache_patch_kept`): the record is the only way to restore the copy. The
+run itself never writes the cache. `socket-patch rollback <purl>` restores the
+copy and removes the record; it undoes the pin too, so run the scan again after
+it. See [Cargo: shared registry cache](ecosystems.md#cargo-shared-registry-cache).
+
 Package filters accept names or PURLs, with or without an exact version, and can be
 repeated or comma-separated. Hosted and vendored PATH arguments name project
 directories; quote globs to let the CLI expand them. Use one directory per invocation
