@@ -1,0 +1,305 @@
+diff --git a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+index e4f072e..a2b1769 100644
+--- a/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/apply/apply_failure_paths.rs
+@@ -389,16 +389,19 @@ fn pnp_refusal_holds_under_every_cwd_spelling() {
+     }
+ }
+ 
+-/// Yarn's pnpm linker with a relocated store (`pnpmStoreFolder`) links a
+-/// workspace member's `node_modules/<name>` into the root's store. Run in
+-/// the member with no `--cwd`, `apply` patches that copy as it does under
+-/// the member's absolute path, instead of refusing it as first-party
+-/// source: the Yarn project is above the directory the run starts in
+-/// (#2859).
++/// One `apply --offline --json` per spelling of a Yarn workspace member
++/// whose `node_modules/left-pad` links into the root's relocated
++/// pnpm-linker store (`pnpmStoreFolder`): the spelling, the exit code,
++/// whether the store copy was patched, and the status. The workspace is a
++/// git checkout; with `nested_checkout` the member is one of its own.
++/// Without `linked` the member has no link to the package, which then
++/// lives in the store alone, as a transitive dependency does.
+ #[cfg(unix)]
+-#[test]
+-fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
+-    let rows: Vec<(&str, bool, String)> = ["absolute", "default", "dot", "named"]
++fn relocated_yarn_store_rows(
++    nested_checkout: bool,
++    linked: bool,
++) -> Vec<(&'static str, i32, bool, String)> {
++    ["absolute", "default", "dot", "named"]
+         .into_iter()
+         .map(|spelling| {
+             let tmp = tempfile::tempdir().unwrap();
+@@ -411,6 +414,10 @@ fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
+                 .join("package");
+             std::fs::create_dir_all(&entry).unwrap();
+             std::fs::create_dir_all(member.join("node_modules")).unwrap();
++            std::fs::create_dir(ws.join(".git")).unwrap();
++            if nested_checkout {
++                std::fs::create_dir(member.join(".git")).unwrap();
++            }
+             std::fs::write(ws.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+             std::fs::write(
+                 ws.join(".yarnrc.yml"),
+@@ -423,7 +430,14 @@ fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
+             )
+             .unwrap();
+             std::fs::write(entry.join("index.js"), MM_BEFORE).unwrap();
+-            link_dir(&entry, &member.join("node_modules").join("left-pad"));
++            // Yarn links each entry to itself beside its dependencies,
++            // which is how a walk of the store lists it.
++            let own = entry.parent().unwrap().join("node_modules");
++            std::fs::create_dir(&own).unwrap();
++            std::os::unix::fs::symlink("../package", own.join("left-pad")).unwrap();
++            if linked {
++                link_dir(&entry, &member.join("node_modules").join("left-pad"));
++            }
+             write_npm_patch(&member, "left-pad", "72727272-7272-4272-8272-727272727272");
+ 
+             let absolute = member.to_str().unwrap();
+@@ -440,14 +454,56 @@ fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
+             let status = json_string(&parse_json_envelope(stdout.trim()), "status")
+                 .unwrap_or("?")
+                 .to_string();
+-            (spelling, code == 0 && patched, status)
++            (spelling, code, patched, status)
+         })
+-        .collect();
+-    let want: Vec<(&str, bool, String)> = rows
++        .collect()
++}
++
++/// Yarn's pnpm linker with a relocated store (`pnpmStoreFolder`) links a
++/// workspace member's `node_modules/<name>` into the root's store. Run in
++/// the member with no `--cwd`, `apply` patches that copy as it does under
++/// the member's absolute path, instead of refusing it as first-party
++/// source: the Yarn project is above the directory the run starts in
++/// (#2859).
++#[cfg(unix)]
++#[test]
++fn relocated_yarn_store_copy_is_patched_from_a_workspace_member() {
++    for linked in [true, false] {
++        let rows = relocated_yarn_store_rows(false, linked);
++        let want: Vec<_> = rows
++            .iter()
++            .map(|(spelling, ..)| (*spelling, 0, true, "success".to_string()))
++            .collect();
++        assert_eq!(rows, want, "linked from the member: {linked}");
++    }
++}
++
++/// A member that is a git checkout of its own (a submodule, a repository
++/// cloned inside another) reads nothing above its root. The Yarn project
++/// and the rc file that names the store are above it, so no store is
++/// admitted: the link out of `node_modules` is refused as first-party
++/// source under every spelling of the member, and the copy in the outer
++/// checkout's store is not written.
++#[cfg(unix)]
++#[test]
++fn relocated_yarn_store_above_a_nested_checkout_is_not_written() {
++    let rows = relocated_yarn_store_rows(true, true);
++    let want: Vec<_> = rows
+         .iter()
+-        .map(|(spelling, ..)| (*spelling, true, "success".to_string()))
++        .map(|(spelling, ..)| (*spelling, 1, false, "partialFailure".to_string()))
+         .collect();
+     assert_eq!(rows, want);
++    // A package that lives in that store alone is not found from the
++    // member, so it is not written either.
++    let written: Vec<_> = relocated_yarn_store_rows(true, false)
++        .into_iter()
++        .map(|(spelling, _, patched, _)| (spelling, patched))
++        .collect();
++    let want: Vec<_> = written
++        .iter()
++        .map(|(spelling, _)| (*spelling, false))
++        .collect();
++    assert_eq!(written, want, "a package in the store alone");
+ }
+ 
+ // ═══════════ 4. apply-loop wiring ═══════════
+diff --git a/crates/socket-patch-core/src/crawlers/npm_crawler.rs b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+index 3589532..94fcc3f 100644
+--- a/crates/socket-patch-core/src/crawlers/npm_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+@@ -2539,7 +2539,8 @@ fn relocated_pnpm_virtual_store_sync(nm: &Path) -> Option<PathBuf> {
+ ///
+ /// The project is the nearest folder at or above `nm`'s parent holding a
+ /// `yarn.lock` (a workspace member's `node_modules` uses the root's
+-/// store), and its active linker must be pnpm. Like a relocated pnpm
++/// store), inside the git checkout in a project run, and its active
++/// linker must be pnpm. Like a relocated pnpm
+ /// virtual store ([`relocated_pnpm_virtual_store_sync`]), only a store
+ /// strictly inside the project, reached through real directories, counts:
+ /// one elsewhere (a home rc's folder) may be shared with other projects,
+@@ -2561,8 +2562,13 @@ fn probe_yarn_pnpm_store(
+         return None;
+     }
+     let importer = nm.parent()?;
+-    let (abs_project, project) =
+-        crate::utils::relpath::ancestors_keeping_spelling(importer).find(|(abs, dir)| {
++    // In a project run the walk ends at the repository root: a Yarn
++    // project above the checkout is not read, so its store is not
++    // walked. `shared_store` judges a link into it the same way.
++    let bound = crate::utils::repo_root::upward_bound(scope, nm);
++    let (abs_project, project) = crate::utils::relpath::ancestors_keeping_spelling(importer)
++        .take_while(|(abs, _)| bound.as_ref().is_none_or(|b| b.contains(abs)))
++        .find(|(abs, dir)| {
+             let marker = abs.join("yarn.lock").metadata();
+             let metadata = if dir == importer {
+                 resolver_probe(marker, incomplete)
+@@ -12385,6 +12391,61 @@ mod tests {
+         );
+     }
+ 
++    /// A workspace member that is a git checkout of its own, below a Yarn
++    /// project whose `yarn.lock` and rc file name a relocated store. A
++    /// project run in the member reads nothing above its root, so the
++    /// store is not walked: a package that lives only there is not found
++    /// and so never written. A global run reads anywhere.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_yarn_store_above_a_nested_checkout_is_not_walked() {
++        use crate::utils::repo_root::ReadScope;
++        let tmp = tempfile::tempdir().unwrap();
++        let root = std::fs::canonicalize(tmp.path()).unwrap().join("ws");
++        let member = root.join("packages").join("a");
++        let nm = member.join("node_modules");
++        std::fs::create_dir_all(&nm).unwrap();
++        std::fs::create_dir(root.join(".git")).unwrap();
++        std::fs::write(root.join("yarn.lock"), "").unwrap();
++        std::fs::write(
++            root.join(".yarnrc.yml"),
++            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
++        )
++        .unwrap();
++        let store = root.join(".cache").join(".store");
++        let entry = store.join("is-number-npm-6.0.0-9f8e7d6c5b");
++        let number = entry.join("package");
++        write_pkg(&number, "is-number", "6.0.0");
++        link_own_package(&entry, "is-number");
++        let purls = vec!["pkg:npm/is-number@6.0.0".to_string()];
++        let found = |scope| {
++            let (nm, purls) = (nm.clone(), purls.clone());
++            async move {
++                let found = NpmCrawler::with_scope(scope)
++                    .find_by_purls(&nm, &purls)
++                    .await
++                    .unwrap();
++                let copies = found.get("pkg:npm/is-number@6.0.0");
++                copies.map_or(0, Vec::len)
++            }
++        };
++
++        // The member is part of the workspace's checkout: the store is its
++        // project's.
++        assert!(relocated_yarn_pnpm_store_sync(ReadScope::Workspace, &nm).is_some());
++        assert_eq!(found(ReadScope::Workspace).await, 1);
++
++        // The member is a checkout of its own.
++        std::fs::create_dir(member.join(".git")).unwrap();
++        assert_eq!(
++            relocated_yarn_pnpm_store_sync(ReadScope::Workspace, &nm),
++            None
++        );
++        assert_eq!(found(ReadScope::Workspace).await, 0);
++        assert!(relocated_yarn_pnpm_store_sync(ReadScope::Global, &nm).is_some());
++        assert_eq!(found(ReadScope::Global).await, 1);
++    }
++
+     /// #859: `pnpmStoreFolder` moves Yarn 4's pnpm-linker store out of
+     /// `node_modules`, to a hidden folder (`.cache/.store`, which the
+     /// workspace walk skips) or a plain one (`store`, whose entries'
+diff --git a/crates/socket-patch-core/src/patch/shared_store.rs b/crates/socket-patch-core/src/patch/shared_store.rs
+index 5b272bd..1aa9f19 100644
+--- a/crates/socket-patch-core/src/patch/shared_store.rs
++++ b/crates/socket-patch-core/src/patch/shared_store.rs
+@@ -371,7 +371,9 @@ fn linked_source_of(
+ /// workspace member:
+ ///
+ /// * the project is a Yarn project: the nearest folder at or above
+-///   `node_modules` holding a `yarn.lock`. A link found inside a store
++///   `node_modules` holding a `yarn.lock`, inside the git checkout in a
++///   project run (an upward lookup never reads above the repository
++///   root). A link found inside a store
+ ///   entry's own `node_modules` (a transitive dependency) is judged
+ ///   against that project, not against the store entry (#859);
+ /// * the active linker is pnpm and `<store>` is its `pnpmStoreFolder`, as
+@@ -389,9 +391,13 @@ fn in_yarn_pnpm_store(
+ ) -> bool {
+     // The real parents: a relative `node_modules` has no ancestor above
+     // the working directory, and the parent of a bare name is the empty
+-    // path (#2859).
++    // path (#2859). In a project run they end at the repository root: a
++    // Yarn project above the checkout is not read, so the store its rc
++    // file names is not admitted and the link stays first-party source.
++    let bound = crate::utils::repo_root::upward_bound(scope, node_modules);
+     let Some(project) = crate::utils::relpath::real_ancestors(node_modules)
+         .skip(1)
++        .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
+         .find(|dir| dir.join("yarn.lock").is_file())
+     else {
+         return false;
+@@ -1012,6 +1018,61 @@ mod tests {
+         }
+     }
+ 
++    /// A member that is a git checkout of its own reads nothing above its
++    /// root in a project run: the Yarn project that owns the store is above
++    /// it, so no store is admitted and the link is first-party source,
++    /// however the member's `node_modules` is spelled. A global run reads
++    /// anywhere.
++    #[cfg(unix)]
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn relocated_yarn_pnpm_store_above_a_nested_checkout_is_not_admitted() {
++        use crate::utils::repo_root::ReadScope;
++        use std::os::unix::fs::symlink;
++        let dir = tempfile::tempdir().unwrap();
++        let root = std::fs::canonicalize(dir.path()).unwrap().join("ws");
++        let member = root.join("packages").join("a");
++        let nm = member.join("node_modules");
++        std::fs::create_dir_all(&nm).unwrap();
++        std::fs::create_dir(root.join(".git")).unwrap();
++        std::fs::create_dir(member.join(".git")).unwrap();
++        let entry = root
++            .join(".cache")
++            .join(".store")
++            .join("left-pad-npm-1.3.0-0123456789")
++            .join("package");
++        std::fs::create_dir_all(&entry).unwrap();
++        symlink(&entry, nm.join("left-pad")).unwrap();
++        std::fs::write(root.join("yarn.lock"), "").unwrap();
++        std::fs::write(
++            root.join(".yarnrc.yml"),
++            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
++        )
++        .unwrap();
++
++        let prev = std::env::current_dir().unwrap();
++        let mut found = Vec::new();
++        for (from, pkg) in [
++            (&prev, nm.join("left-pad")),
++            (&member, PathBuf::from("node_modules/left-pad")),
++            (&root, PathBuf::from("packages/a/node_modules/left-pad")),
++        ] {
++            std::env::set_current_dir(from).unwrap();
++            let project = shared_store_of(ReadScope::Workspace, &pkg).await;
++            let global = shared_store_of(ReadScope::Global, &pkg).await;
++            found.push((pkg, project.map(|s| s.kind), global.map(|s| s.kind)));
++        }
++        std::env::set_current_dir(prev).unwrap();
++        for (pkg, project, global) in found {
++            assert_eq!(
++                (project, global),
++                (Some(SharedStoreKind::LinkedSource), None),
++                "{}",
++                pkg.display()
++            );
++        }
++    }
++
+     /// Yarn's pnpm linker with a relocated `pnpmStoreFolder` links
+     /// `node_modules/<name>` to `<store>/<entry>/package` outside every
+     /// `node_modules`: an installed copy, still patchable. Only an active

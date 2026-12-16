@@ -8,7 +8,7 @@ _Updated 2026-12-16 · 245 charter runs · `main` at b0f3040._
 ### In flight
 | PR | Issue | State |
 |---|---|---|
-| #2887 | #2859 (Go, Composer open) | ready |
+| #2887 | #2859 (Go, Composer, Yarn store open) | ready; 1 thread |
 | #2893 | #2866 | ready |
 | #2896 | #2881 | ready |
 
@@ -56,4 +56,4 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - Pick an area by a "not run" or "read only" line no later entry ran, a header's or the contract's claim, new merges (`bughunt` issues first), a parser guessing what its caller holds, a rewired file's other readers, the project's own build, a flag, source file or contract heading no entry names, kind of tool or arms a fix's `match` left out, one mode's warning, an old fix's twin, a list kept beside a reader, a lock-reading guard with no lock, a caller with less access, a check read at `--cwd` under a crawl that goes below, a hosted undo beside its agent twin, a definition the tool never edits, a member check one mode lacks (`governing_root.rs`), a containment check fed `--cwd` as spelled, a record a new merge drops against a copy no install replaces (#2884), a fix's tests' other fixture, a merged PR's "not changed here", a text match beside a parsed read (#2905), a cache keyed by source (#2909).
 - Before filing lock-reader drift: `docs/design/lock-model-divergences.md`. Give each rewriter every source its tool writes, generated files, the tool's lock and regenerate, `--check` after each, in both modes. Follow a printed remedy to its end with the real tool, with and without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, in a tree whose projects read two stores, then the check again, into each mode it names, then the undo, a newer patch (#2769).
 - An issue's test may call what production does not; its planned fix is a lead too. Before a shared reader gains a shape, list who splices by it. Run a rule fix's test through every writer of `Recorded`, and a stale-rule fix for a project below `--cwd`. Refetch the ledger before numbering leads. Search issues and Next PR for the symptom's word and the file's name before a row or a run (#2689). Give a lane's refusal the tool's other files and a second installer (#2783).
-- Nothing pushed names a model (`Assisted-by: Claude Code`). Re-check PRs mid-run. Never call the PR-subscription, session-listing or `send_later` tools: they wait for an approval. A review pass: 20 minutes. A `ready` PR can have a live run: reread its heartbeat. A reviewer's note with no ask still gates the merge: run the PR's tests on a merge with `main`, answer, resolve.
+- Nothing pushed names a model (`Assisted-by: Claude Code`). Never call the PR-subscription, session-listing or `send_later` tools: they wait on approval. A review pass: 20 minutes. A `ready` PR can have a live run: reread its heartbeat. A reviewer's note with no ask still gates the merge: run the PR's tests on a merge with `main`, answer, resolve.
