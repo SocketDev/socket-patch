@@ -5805,3 +5805,344 @@ fn gem_vendor_and_revert_name_a_dual_boot_lock_they_leave_out_of_date() {
     let fixed = bundle_next(true);
     assert!(fixed.status.success(), "{}", text(&fixed));
 }
+
+/// A nested project whose `Gemfile` loads the root one with `eval_gemfile`
+/// and keeps a lock of its own (docs/ecosystems.md, "Ruby gems: a second
+/// lock for the same Gemfile"). The managed block the root project gets
+/// for a transitive gem is part of the nested `Gemfile` too, so a block of
+/// the nested project's own is a second declaration of the gem. Whatever
+/// the order of the two runs, and whether or not the two projects hold the
+/// same patch, Bundler still takes the nested project afterwards: one
+/// `bundle install` (the lock update the root run asks for), then a frozen
+/// one.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_nested_project_that_loads_the_root_gemfile_still_installs() {
+    const ROOT: &str = "source \"https://rubygems.org\"\n\ngem \"rack-test\"\n";
+    const NESTED: &str = "eval_gemfile \"../../Gemfile\"\n";
+    let mut failures = Vec::new();
+    for (root_first, root_patch) in [
+        (true, UUID),
+        (false, UUID),
+        (true, UUID_NEXT),
+        (false, UUID_NEXT),
+    ] {
+        let what = format!(
+            "{}, the root project on {}",
+            if root_first {
+                "root, then services/api"
+            } else {
+                "services/api, then root"
+            },
+            if root_patch == UUID {
+                "the same patch"
+            } else {
+                "a newer patch"
+            },
+        );
+        let Some((_tmp, proj, bundler, purl)) = staged_rack_project("nested project") else {
+            return;
+        };
+        std::fs::write(proj.join("Gemfile"), ROOT).unwrap();
+        assert!(
+            bundle(&proj, &["install"], false).status.success(),
+            "{what}: root installs"
+        );
+        let nested = proj.join("services/api");
+        std::fs::create_dir_all(nested.join(".socket/blobs")).unwrap();
+        std::fs::write(nested.join("Gemfile"), NESTED).unwrap();
+        let config = bundler.config_local_args("path", "vendor/bundle");
+        assert!(bundle(&nested, &argv(&config), false).status.success());
+        assert!(
+            bundle(&nested, &["install"], false).status.success(),
+            "{what}: nested installs"
+        );
+        assert!(
+            bundle(&nested, &["install"], true).status.success(),
+            "{what}: and frozen"
+        );
+
+        // Each project holds the patch in its own manifest: the nested one
+        // the first patch, the root one that patch or a newer one.
+        for file in ["manifest.json", "blobs"] {
+            let (from, to) = (
+                proj.join(".socket").join(file),
+                nested.join(".socket").join(file),
+            );
+            if from.is_dir() {
+                for blob in std::fs::read_dir(&from).unwrap().flatten() {
+                    std::fs::copy(blob.path(), to.join(blob.file_name())).unwrap();
+                }
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+        if root_patch != UUID {
+            let version = purl.rsplit('@').next().unwrap();
+            let installed = std::fs::read_dir(proj.join("vendor/bundle/ruby"))
+                .unwrap()
+                .flatten()
+                .map(|api| {
+                    api.path()
+                        .join("gems")
+                        .join(format!("{DEP}-{version}"))
+                        .join("lib/rack.rb")
+                })
+                .find(|lib| lib.is_file())
+                .expect("installed lib/rack.rb");
+            let orig = std::fs::read(&installed).unwrap();
+            let next: Vec<u8> = [orig.as_slice(), b"\n# SOCKET-PATCH-NEXT-MARKER\n"].concat();
+            stage_patches_with_vuln(
+                &proj,
+                &[(purl.clone(), root_patch.to_string())],
+                "lib/rack.rb",
+                &orig,
+                &next,
+            );
+        }
+
+        // The root `Gemfile` is above the nested project: it is read
+        // inside a git checkout only.
+        git(&proj, &["init", "-q"]);
+        let nested_gemfile = || std::fs::read_to_string(nested.join("Gemfile")).unwrap();
+
+        let mut runs = Vec::new();
+        let order = if root_first {
+            [&proj, &nested]
+        } else {
+            [&nested, &proj]
+        };
+        for dir in order {
+            let cwd = dir.to_str().unwrap();
+            let (code, stdout, _) =
+                run_socket(dir, &["vendor", "--json", "--offline", "--cwd", cwd]);
+            let env = parse_json_envelope(&stdout);
+            runs.push(format!(
+                "{} exit {code} {}",
+                if dir == &proj { "root" } else { "services/api" },
+                env["status"]
+            ));
+            if dir == &nested {
+                // The gem is the root project's: skipped, and said so.
+                assert_eq!(code, 0, "{what}: the nested run: {env}");
+                let skips = loaded_project_skips(&env);
+                assert_eq!(skips.len(), 1, "{what}: {env}");
+                assert!(
+                    skips[0].starts_with(
+                        "Gemfile loads ../../Gemfile with `eval_gemfile`, and \
+                         ../../Gemfile.lock locks rack too: "
+                    ) && skips[0].contains(
+                        "Vendor rack in the project of ../../Gemfile, then run `bundle \
+                         install` here and commit Gemfile.lock"
+                    ),
+                    "{what}: {}",
+                    skips[0]
+                );
+            }
+        }
+        assert_eq!(
+            nested_gemfile(),
+            NESTED,
+            "{what}: the nested Gemfile gets no block"
+        );
+        assert!(
+            !nested.join(".socket/vendor").exists(),
+            "{what}: nothing is vendored in the nested project"
+        );
+
+        let install = bundle(&nested, &["install"], false);
+        let frozen = bundle(&nested, &["install"], true);
+        if !install.status.success() || !frozen.status.success() {
+            let said = |out: &Output| {
+                let all = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                [
+                    "You cannot specify the same gem twice",
+                    "more than once",
+                    "The list of sources changed",
+                ]
+                .into_iter()
+                .filter(|needle| all.contains(needle))
+                .collect::<Vec<_>>()
+                .join("; ")
+            };
+            failures.push(format!(
+                "{what}: vendor runs [{}]; then in services/api `bundle install` exit {} ({}), frozen exit {} ({})",
+                runs.join(", "),
+                install.status.code().unwrap_or(-1),
+                said(&install),
+                frozen.status.code().unwrap_or(-1),
+                said(&frozen),
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Bundler refuses the nested project after vendor runs that succeeded:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The details of the `vendor_gem_loaded_project_owns_gem` skips of a
+/// `vendor --json` envelope.
+fn loaded_project_skips(env: &serde_json::Value) -> Vec<String> {
+    env["events"]
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter(|e| {
+                    e["action"] == "skipped"
+                        && e["errorCode"] == "vendor_gem_loaded_project_owns_gem"
+                })
+                .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #2904, a nested project that already holds a managed block beside the
+/// root project's (an earlier release wrote it, or a run made outside a
+/// git checkout, which is how this test gets one). The nested run leaves
+/// the block as it is and names the way out, and that way out works: the
+/// rollback takes the block out, one `bundle install` brings the nested
+/// lock in step with the root `Gemfile`, and the nested project then
+/// installs frozen and loads rack from the root project's vendored copy.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_nested_project_with_a_block_of_its_own_is_shown_the_way_out() {
+    const ROOT: &str = "source \"https://rubygems.org\"\n\ngem \"rack-test\"\n";
+    const NESTED: &str = "eval_gemfile \"../../Gemfile\"\n";
+    let Some((_tmp, proj, bundler, purl)) = staged_rack_project("nested project block") else {
+        return;
+    };
+    std::fs::write(proj.join("Gemfile"), ROOT).unwrap();
+    assert!(bundle(&proj, &["install"], false).status.success());
+    let nested = proj.join("services/api");
+    std::fs::create_dir_all(nested.join(".socket/blobs")).unwrap();
+    std::fs::write(nested.join("Gemfile"), NESTED).unwrap();
+    let config = bundler.config_local_args("path", "vendor/bundle");
+    assert!(bundle(&nested, &argv(&config), false).status.success());
+    assert!(bundle(&nested, &["install"], false).status.success());
+    std::fs::copy(
+        proj.join(".socket/manifest.json"),
+        nested.join(".socket/manifest.json"),
+    )
+    .unwrap();
+    for blob in std::fs::read_dir(proj.join(".socket/blobs"))
+        .unwrap()
+        .flatten()
+    {
+        std::fs::copy(
+            blob.path(),
+            nested.join(".socket/blobs").join(blob.file_name()),
+        )
+        .unwrap();
+    }
+    let vendor = |dir: &Path| {
+        let cwd = dir.to_str().unwrap();
+        let (code, stdout, stderr) =
+            run_socket(dir, &["vendor", "--json", "--offline", "--cwd", cwd]);
+        assert_eq!(code, 0, "vendor in {cwd} failed.\n{stdout}\n{stderr}");
+        parse_json_envelope(&stdout)
+    };
+
+    let manifest = std::fs::read(nested.join(".socket/manifest.json")).unwrap();
+
+    // Outside a checkout the root `Gemfile` is not read, and the nested
+    // project gets its block as before.
+    vendor(&nested);
+    let with_block = std::fs::read_to_string(nested.join("Gemfile")).unwrap();
+    assert!(
+        with_block.contains("# >>> socket-patch vendor (managed) >>>"),
+        "the nested project holds a block of its own (test premise):\n{with_block}"
+    );
+    let lock_with_block = std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap();
+    git(&proj, &["init", "-q"]);
+    vendor(&proj);
+    assert!(
+        !bundle(&nested, &["install"], true).status.success(),
+        "two blocks fail the frozen install (test premise)"
+    );
+
+    // The nested run changes nothing and names the rollback.
+    let env = vendor(&nested);
+    let skips = loaded_project_skips(&env);
+    assert_eq!(skips.len(), 1, "{env}");
+    assert!(
+        skips[0]
+            .starts_with("Gemfile holds the managed block an earlier vendored run added for rack")
+            && skips[0].contains(&format!("Run `socket-patch rollback {purl}` here")),
+        "{}",
+        skips[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        with_block
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        lock_with_block
+    );
+
+    // The way out it names.
+    let cwd = nested.to_str().unwrap();
+    let (code, stdout, stderr) = run_socket(
+        &nested,
+        &["rollback", &purl, "--json", "--offline", "--cwd", cwd],
+    );
+    assert_eq!(code, 0, "rollback failed.\n{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        NESTED,
+        "the rollback takes the block out"
+    );
+    let install = bundle(&nested, &["install"], false);
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let frozen = bundle(&nested, &["install"], true);
+    assert!(
+        frozen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+    let loaded = bundle(
+        &nested,
+        &[
+            "exec",
+            "ruby",
+            "-e",
+            "require \"rack\"; puts $LOADED_FEATURES.grep(/rack\\.rb$/)",
+        ],
+        true,
+    );
+    let loaded = String::from_utf8_lossy(&loaded.stdout).into_owned();
+    let root_copy = format!(".socket/vendor/gem/{UUID}/");
+    assert!(
+        loaded.contains(&root_copy) && !loaded.contains("services/api"),
+        "the nested project loads rack from the root project's copy: {loaded}"
+    );
+    let patched = std::fs::read_to_string(loaded.trim()).unwrap();
+    assert!(
+        patched.contains("SOCKET-PATCH-VENDOR-E2E-MARKER"),
+        "{loaded}"
+    );
+    // And a later nested run for the same patch stays a skip that changes
+    // nothing: the copy the nested lock now names is the root project's,
+    // and its ledger entry is there, not one this project lost.
+    std::fs::write(nested.join(".socket/manifest.json"), &manifest).unwrap();
+    let env = vendor(&nested);
+    assert_eq!(loaded_project_skips(&env).len(), 1, "{env}");
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+        NESTED
+    );
+}
