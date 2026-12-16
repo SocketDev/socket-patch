@@ -705,9 +705,7 @@ mod tests {
             },
         );
         assert_ne!(manifest_of(served), blob);
-        assert!(!crate::vendor::common::zip_bytes_match_after_hashes(
-            served, &files
-        ));
+        assert!(!crate::vendor::common::ZipKind::Jar.matches_after_hashes(served, &files));
     }
 
     /// A member is found by the raw bytes of its name, in the manifest rule

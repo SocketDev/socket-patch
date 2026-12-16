@@ -161,9 +161,16 @@ pub fn modern_npm_writer() -> Option<OsString> {
     (out.status.success() && major >= 7).then_some(candidate)
 }
 
-/// Major of `npm_version()`.
+/// Keep the pinned version for reporting without running `npm --version` again.
+pub fn npm_version_and_major() -> Option<(String, u32)> {
+    let version = npm_version()?;
+    let major = version.split('.').next()?.parse().ok()?;
+    Some((version, major))
+}
+
+/// Major version of the npm executable used by the fixture.
 pub fn npm_major() -> Option<u32> {
-    npm_version()?.split('.').next()?.parse().ok()
+    npm_version_and_major().map(|(_, major)| major)
 }
 
 /// Skip (println) or, under `REQUIRED`, fail.

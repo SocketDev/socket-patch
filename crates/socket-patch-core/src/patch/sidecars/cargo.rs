@@ -29,10 +29,10 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 use crate::patch::apply::{apply_file_patch_at, is_safe_relative_subpath, normalize_file_path};
+use crate::utils::digest::sha256_hex_of;
 use crate::utils::fs::read_regular_to_bytes;
 
 use super::{SidecarError, SidecarFile, SidecarFileAction, SidecarPayload};
@@ -237,12 +237,7 @@ async fn update_entries(
         };
         // Cargo wants the plain lowercase-hex SHA256 of the raw bytes
         // (not the Git "blob N\0" framing used elsewhere).
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        files.insert(
-            normalized,
-            Value::String(format!("{:x}", hasher.finalize())),
-        );
+        files.insert(normalized, Value::String(sha256_hex_of(&bytes)));
     }
     Ok(())
 }
@@ -252,9 +247,8 @@ mod tests {
     use super::*;
 
     fn expected_sha256(bytes: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(bytes);
-        format!("{:x}", h.finalize())
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
     }
 
     /// Round trip: file with a known hash gets rewritten to its

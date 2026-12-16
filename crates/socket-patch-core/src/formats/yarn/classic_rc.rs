@@ -291,14 +291,14 @@ fn yaml_fallback(text: &str) -> Option<HashMap<String, RcScalar>> {
     for event in Parser::new_from_str_with_options(text, options) {
         let (event, span) = event.ok()?;
         match event {
-            Event::DocumentStart(..) => {
+            Event::DocumentStart { .. } => {
                 documents += 1;
                 if documents > 1 {
                     return None;
                 }
             }
-            Event::MappingStart(_, _, ref tag) | Event::SequenceStart(_, _, ref tag) => {
-                let is_map = matches!(event, Event::MappingStart(..));
+            Event::MappingStart { ref tag, .. } | Event::SequenceStart { ref tag, .. } => {
+                let is_map = matches!(event, Event::MappingStart { .. });
                 let known = if is_map { "map" } else { "seq" };
                 if tag
                     .as_ref()
@@ -313,22 +313,27 @@ fn yaml_fallback(text: &str) -> Option<HashMap<String, RcScalar>> {
                 }
                 depth += 1;
             }
-            Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
-            Event::Scalar(text, _, anchor, tag) => {
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => depth = depth.saturating_sub(1),
+            Event::Scalar {
+                value: text,
+                anchor_id,
+                tag,
+                ..
+            } => {
                 if tag.is_some_and(|t| !t.is_yaml_core_schema_tag("str")) {
                     return None;
                 }
                 // An empty node is null; a written `~` is the string `~`.
                 let node = (!span.is_empty()).then(|| text.into_owned());
-                if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
+                if anchor_id != 0 {
+                    anchors.insert(anchor_id, node.clone());
                 }
                 if depth == 1 && root_is_mapping {
                     root_node(node, &mut pending_key, &mut at_key, &mut out)?;
                 }
             }
-            Event::Alias(anchor) if depth == 1 && root_is_mapping => {
-                let node = anchors.get(&anchor).cloned().flatten();
+            Event::Alias { anchor_id, .. } if depth == 1 && root_is_mapping => {
+                let node = anchors.get(&anchor_id).cloned().flatten();
                 root_node(node, &mut pending_key, &mut at_key, &mut out)?;
             }
             _ => {}
