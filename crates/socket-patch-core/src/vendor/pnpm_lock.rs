@@ -1130,7 +1130,10 @@ fn preflight_package(
                     ),
                 )));
             }
-            if let Err(detail) = check_rewritable_refs_with(lines, name, version, lines.index()) {
+            let new_key = format!("{name}@file:{}", coords.rel_tgz());
+            if let Err(detail) =
+                check_rewritable_refs_with(lines, name, version, lines.index(), Some(&new_key))
+            {
                 return Err(Box::new(refused("vendor_lock_entry_unsupported", detail)));
             }
             if let Err(detail) = check_hosted_dependents(lines, name, version, lines.index()) {
@@ -2316,7 +2319,7 @@ pub(super) fn registry_revision_pinned(key: &str, body: &[String]) -> bool {
 /// scan-only spelling is the unit tests' entry point and oracle.
 #[cfg(test)]
 fn check_rewritable_refs(lines: &[String], name: &str, version: &str) -> Result<(), String> {
-    check_rewritable_refs_with(lines, name, version, None)
+    check_rewritable_refs_with(lines, name, version, None, None)
 }
 
 fn check_package_boundary(
@@ -2359,6 +2362,7 @@ fn check_rewritable_refs_with(
     name: &str,
     version: &str,
     index: Option<&LockIndex>,
+    new_key: Option<&str>,
 ) -> Result<(), String> {
     let reg_key = format!("{name}@{version}");
     // Check every registry spelling the edit recognizes. If two coexist,
@@ -2373,10 +2377,11 @@ fn check_rewritable_refs_with(
                 "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
             ));
         }
-        // For a vendored key, only the edit knows whether the
-        // resolution already names this artifact (including integrity).
-        if !ours {
-            check_package_boundary(lines, end, &reg_key, false)?;
+        // A changed artifact always requires a rewrite, even when the
+        // older key is ours. Only the edit can check the integrity of
+        // a resolution that already uses this exact key.
+        if !ours || new_key.is_some_and(|new| new != key) {
+            check_package_boundary(lines, end, &reg_key, ours)?;
         }
         Ok(())
     };
@@ -3329,9 +3334,26 @@ pub(super) fn dep_entries(
     })
 }
 
-/// Older writers could mistake a two-space comment for the importer
-/// header. Keep its key only if it actually precedes this dependency.
-/// A quoted importer whose name starts with `#` is a real header.
+/// The old reader used the last two-space key as the parent. A
+/// quoted name such as `'#tools'` is an actual key, never a comment.
+fn preceding_comment(lines: &[String], at: usize) -> Option<&str> {
+    let (key, repr, _) = lines[..at]
+        .iter()
+        .rev()
+        .find_map(|line| parse_key_line(line, 2))?;
+    repr.starts_with('#').then_some(key)
+}
+
+/// Keep the usual string for package and snapshot references. On
+/// replacement only, retain the old header when a comment split the
+/// block, so the ledger can distinguish two references to the same dep.
+pub(super) fn dep_update(spec: &str, comment: Option<&str>) -> Value {
+    match comment {
+        Some(key) => serde_json::json!({ "version": spec, "commentKey": key }),
+        None => Value::String(spec.to_string()),
+    }
+}
+
 fn importer_update(
     lines: &[String],
     first_field: usize,
@@ -3341,14 +3363,8 @@ fn importer_update(
 ) -> Value {
     let mut update = serde_json::json!({ "specifier": specifier, "version": version });
     if was_ours {
-        if let Some((key, repr, _)) = lines[..first_field]
-            .iter()
-            .rev()
-            .find_map(|line| parse_key_line(line, 2))
-        {
-            if repr.starts_with('#') {
-                update["commentKey"] = Value::String(key.to_string());
-            }
+        if let Some(key) = preceding_comment(lines, first_field) {
+            update["commentKey"] = Value::String(key.to_string());
         }
     }
     update
@@ -3623,7 +3639,14 @@ fn edit_snapshot_refs<L: EditLines>(
             } else {
                 Some(Value::String(rest.to_string()))
             },
-            new: Some(Value::String(ctx.spec.to_string())),
+            new: Some(dep_update(
+                ctx.spec,
+                if was_ours {
+                    preceding_comment(lines.read(), k)
+                } else {
+                    None
+                },
+            )),
         };
         let rewritten = format!("      {}: {}", yaml_key(dep), ctx.spec);
         lines.write()[k] = rewritten;
@@ -4278,17 +4301,17 @@ fn overrides_end(lines: &[String], start: usize, end: usize) -> usize {
         let Some((name, _, value)) = parse_key_line(line, 2) else {
             return end;
         };
+        // pnpm may quote a scalar and users can annotate any setting.
+        // Catalogs have mapping values and must retain their own check.
+        let scalar = unquote_value(value.split_once(" #").map_or(value, |(v, _)| v).trim());
         match header {
             Some("settings:")
                 if match name {
                     "autoInstallPeers" | "excludeLinksFromLockfile" | "injectWorkspacePackages" => {
-                        matches!(value, "true" | "false")
+                        matches!(scalar, "true" | "false")
                     }
-                    "peersSuffixMaxLength" => value.parse::<u64>().is_ok(),
-                    "integrityTarget" => {
-                        let value = value.split_once(" #").map_or(value, |(v, _)| v);
-                        matches!(unquote_value(value.trim()), "tar" | "resource")
-                    }
+                    "peersSuffixMaxLength" => scalar.parse::<u64>().is_ok(),
+                    "integrityTarget" => matches!(scalar, "tar" | "resource"),
                     _ => false,
                 } => {}
             Some("catalogs:") if value.is_empty() => {}
@@ -4832,7 +4855,11 @@ impl DepRef<'_> {
         if rec.original.as_ref().and_then(Value::as_str) == Some(rest) {
             return true;
         }
-        let ours = Some(rest) == rec.new.as_ref().and_then(Value::as_str)
+        let written = rec
+            .new
+            .as_ref()
+            .and_then(|v| v.as_str().or_else(|| v.get("version")?.as_str()));
+        let ours = Some(rest) == written
             || (self.parse)(rest).is_some_and(|p| p.eco == "npm" && p.uuid == self.entry_uuid);
         if !ours {
             warnings.push(revert::re_resolved(
@@ -5456,7 +5483,7 @@ mod tests {
             assert!(!rekeyed);
             let index = LockIndex::build(&lines);
             for mode in [None, Some(&index)] {
-                let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
                 assert!(
                     result.is_err_and(|e| e.contains("revision-specific")),
                     "{key}"
@@ -5472,7 +5499,7 @@ mod tests {
         );
         let index = LockIndex::build(&lines);
         for mode in [None, Some(&index)] {
-            let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+            let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
             assert!(result.is_err_and(|e| e.contains("revision-specific")));
         }
     }
@@ -5489,7 +5516,7 @@ mod tests {
                 ));
                 let index = LockIndex::build(&lines);
                 for mode in [None, Some(&index)] {
-                    let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                    let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
                     assert!(
                         result.is_err_and(|e| e.contains("revision-specific")),
                         "{field}:{value}"
@@ -5504,10 +5531,12 @@ mod tests {
         let lines = split_lines("lockfileVersion: '9.0'\npackages:\n  pkg@1.0.0:\n    resolution: {integrity: sha512-ORIGINAL, revision: 3}\n  other@1.0.0:\n    resolution: {integrity: sha512-OTHER}\n    peerDependencies:\n      revision: 3\n");
         let index = LockIndex::build(&lines);
         for mode in [None, Some(&index)] {
-            assert!(check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode)
-                .unwrap_err()
-                .contains("revision-specific"));
-            check_rewritable_refs_with(&lines, "other", "1.0.0", mode).unwrap();
+            assert!(
+                check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None)
+                    .unwrap_err()
+                    .contains("revision-specific")
+            );
+            check_rewritable_refs_with(&lines, "other", "1.0.0", mode, None).unwrap();
         }
         let package = serde_json::json!({"revision": 3, "integrity": "sha512-ORIGINAL"});
         assert!(crate::formats::pnpm::v13::graph::repoint(
@@ -7497,6 +7526,62 @@ snapshots:
         assert_eq!(fx.read(PNPM_LOCK).await, before);
     }
 
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_distinct_ranges_under_two_importer_comments() {
+        let before = P1_BEFORE_LOCK
+            .replacen("      left-pad:\n        specifier: 1.3.0", "  # a-note: keep\n      left-pad:\n        specifier: ^1.0.0", 1)
+            .replace("\npackages:\n", "\n  apps/b:\n    dependencies:\n  # b-note: keep\n      left-pad:\n        specifier: ~1.3.0\n        version: 1.3.0\n\npackages:\n");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        for rec in &mut previous.wiring {
+            if rec.kind == KIND_LOCK_IMPORTER_DEP {
+                rec.key = Some(
+                    match rec.key.as_deref().unwrap() {
+                        ".|left-pad" => "# a-note|left-pad",
+                        "apps/b|left-pad" => "# b-note|left-pad",
+                        other => panic!("unexpected key {other}"),
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_the_original_under_each_snapshot_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad: 1.3.0\n", "  # a-note: keep\n      left-pad: 1.3.0\n\n  other@1.0.0:\n    dependencies:\n  # b-note: keep\n      left-pad: 1.3.0\n");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        let mut old = previous
+            .wiring
+            .iter_mut()
+            .filter(|r| r.kind == KIND_LOCK_SNAPSHOT_REF);
+        old.next().unwrap().key = Some("# a-note|left-pad".into());
+        old.next().unwrap().key = Some("# b-note|left-pad".into());
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
     #[test]
     fn a_comment_added_above_an_owned_field_does_not_duplicate_it() {
         let original = split_lines("  a@1:\n    resolution: {}\n    engines: {}\n");
@@ -7575,9 +7660,15 @@ snapshots:
         }
         // A different artifact would still have to rebuild the entry.
         fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
-        let failure = fx.vendor(false).await;
-        assert!(format!("{failure:?}").contains("multiline"), "{failure:?}");
-        assert_eq!(fx.read(PNPM_LOCK).await, live);
+        for dry in [true, false] {
+            let detail = expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+            assert!(detail.contains("multiline"), "{detail}");
+            assert_eq!(fx.read(PNPM_LOCK).await, live);
+        }
+        assert_eq!(
+            preflight_packages(fx.root(), &[("pkg:npm/left-pad@1.3.0", &fx.record)]).await,
+            [Err("vendor_lock_entry_unsupported")]
+        );
     }
 
     #[test]
@@ -11228,7 +11319,7 @@ snapshots:
             let lines = split_lines(text);
             let index = LockIndex::build(&lines);
             for (indexed, path) in [(None, "scan"), (Some(&index), "indexed")] {
-                let err = check_rewritable_refs_with(&lines, name, "1.1.0", indexed)
+                let err = check_rewritable_refs_with(&lines, name, "1.1.0", indexed, None)
                     .expect_err(&format!("{what} must refuse ({path}):\n{text}"));
                 assert!(err.contains(what), "{err}");
                 assert!(
@@ -12980,10 +13071,10 @@ snapshots:
             );
             for name in NAMES {
                 for version in VERSIONS {
-                    let scan = check_rewritable_refs_with(&lines, name, version, None);
+                    let scan = check_rewritable_refs_with(&lines, name, version, None, None);
                     refusals += usize::from(scan.is_err());
                     assert_eq!(
-                        check_rewritable_refs_with(&lines, name, version, Some(&index)),
+                        check_rewritable_refs_with(&lines, name, version, Some(&index), None),
                         scan,
                         "seed {seed} refs {name}@{version}\n{text}"
                     );

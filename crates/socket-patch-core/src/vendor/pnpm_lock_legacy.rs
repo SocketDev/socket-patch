@@ -806,8 +806,12 @@ fn edit_pkg_dep_refs(
     let mut i = start + 1;
     while let Some(block) = next_block(lines, i, end) {
         let mut in_dep_map = false;
+        let mut comment = None;
         for line in lines[block.header + 1..block.end].iter_mut() {
             if line.trim_start().starts_with('#') {
+                if let Some((key, _, _)) = parse_key_line(line, 2) {
+                    comment = Some(key.to_string());
+                }
                 continue;
             }
             if let Some((field, _repr, rest)) = parse_key_line(line, 4) {
@@ -840,7 +844,10 @@ fn edit_pkg_dep_refs(
                 } else {
                     Some(Value::String(rest.to_string()))
                 },
-                new: Some(Value::String(ctx.spec.to_string())),
+                new: Some(super::pnpm_lock::dep_update(
+                    ctx.spec,
+                    if was_ours { comment.as_deref() } else { None },
+                )),
             };
             let rewritten = format!("      {}: {}", yaml_key(dep), ctx.spec);
             *line = rewritten;
@@ -1204,8 +1211,23 @@ mod tests {
 
     #[test]
     fn later_overrides_do_not_swallow_a_settings_continuation() {
+        for setting in [
+            "excludeLinksFromLockfile: false",
+            "excludeLinksFromLockfile: false # keep",
+            "injectWorkspacePackages: 'true' # keep",
+            "peersSuffixMaxLength: \"12\"   # keep",
+            "integrityTarget: 'tar' # keep",
+        ] {
+            let before = T8_BEFORE_LOCK.replace(
+                "  excludeLinksFromLockfile: false",
+                &format!("# settings note\n  {setting}"),
+            );
+            check_later_overrides(&before);
+        }
+    }
+
+    fn check_later_overrides(before: &str) {
         use super::super::pnpm_lock::edit_legacy_overrides;
-        let before = T8_BEFORE_LOCK.replace("  excludeLinks", "# settings note\n  excludeLinks");
         let old = before.replace(
             "# settings note",
             "overrides:\n  a@1: file:a.tgz\n\n# settings note",
@@ -1317,6 +1339,25 @@ mod tests {
             );
             assert_eq!(fx.read(PNPM_LOCK).await, before);
         }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_replacement_keeps_dependencies_under_distinct_comments() {
+        let before = T7_BEFORE_LOCK.replace("      left-pad: 1.3.0\n", "  # a-note: keep\n      left-pad: 1.3.0\n\n  /other/1.0.0:\n    dependencies:\n  # b-note: keep\n      left-pad: 1.3.0\n");
+        let (mut fx, mut previous) = vendored(&before).await;
+        let mut old = previous
+            .wiring
+            .iter_mut()
+            .filter(|r| r.kind == KIND_LOCK_PKG_DEP_REF);
+        old.next().unwrap().key = Some("# a-note|left-pad".into());
+        old.next().unwrap().key = Some("# b-note|left-pad".into());
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let result = revert_pnpm_legacy(&merged, fx.root(), false).await;
+        assert!(result.success && result.warnings.is_empty(), "{result:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
     }
 
     #[tokio::test]
@@ -1512,7 +1553,7 @@ mod tests {
         let (fx, entry) = vendored(T7_BEFORE_LOCK).await;
         // Older versions read the comment as its own block and
         // inserted a blank before it when sorting the two file keys.
-        let tail = "  /z/2.0.0:\n    dev: false\n\n  # note: keep\n    extra: true\n\n";
+        let tail = "  /z/2.0.0:\n    dev: false\n\n  # note: keep\n\n  # second: keep\n    extra: true\n\n";
         let at = |lock: &str| lock.replacen("\n  file:", &format!("\n{tail}  file:"), 1);
         let lock = at(&fx.read(PNPM_LOCK).await);
         assert_ne!(lock, fx.read(PNPM_LOCK).await);

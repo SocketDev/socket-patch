@@ -732,25 +732,9 @@ fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
         } else if let Some(surface) = rec.predecessor() {
             if let Some(first) = originals.get(&surface) {
                 rec.original = (*first).cloned();
-            } else if let Some(&Some(old)) = pnpm_reference(rec).and_then(|key| comments.get(&key))
+            } else if let Some(&Some(old)) =
+                pnpm_comment_reference(rec, false).and_then(|key| comments.get(&key))
             {
-                // Importers can use different ranges for the same package.
-                // Require evidence of the old header at this exact reference.
-                if rec.kind == "pnpm_lock_importer_dep" {
-                    let comment = rec
-                        .new
-                        .as_ref()
-                        .and_then(|v| v.get("commentKey"))
-                        .and_then(serde_json::Value::as_str);
-                    let parent = prev.wiring[old]
-                        .key
-                        .as_deref()
-                        .and_then(|k| k.rsplit_once('|'))
-                        .map(|(p, _)| p);
-                    if comment != parent {
-                        continue;
-                    }
-                }
                 // A second possible parent makes the match ambiguous.
                 targets
                     .entry(old)
@@ -779,13 +763,22 @@ fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
     }
 }
 
-type PnpmReference<'a> = (&'a str, &'a str, &'a str);
+type PnpmReference<'a> = (&'a str, &'a str, &'a str, &'a str);
 
-fn pnpm_reference(rec: &WiringRecord) -> Option<PnpmReference<'_>> {
+fn pnpm_comment_reference(rec: &WiringRecord, old: bool) -> Option<PnpmReference<'_>> {
     match rec.kind.as_str() {
         "pnpm_lock_importer_dep" | "pnpm_lock_snapshot_ref" | "pnpm_lock_pkg_dep_ref" => {
-            let (_, dep) = rec.key.as_deref()?.rsplit_once('|')?;
-            Some((&rec.file, &rec.kind, dep))
+            let (parent, dep) = rec.key.as_deref()?.rsplit_once('|')?;
+            // The old record used the comment itself. Its replacement
+            // names the real parent and records the preceding comment.
+            let comment = if old {
+                parent
+            } else {
+                rec.new.as_ref()?.get("commentKey")?.as_str()?
+            };
+            comment
+                .starts_with('#')
+                .then_some((&rec.file, &rec.kind, comment, dep))
         }
         _ => None,
     }
@@ -798,10 +791,7 @@ fn pnpm_reference(rec: &WiringRecord) -> Option<PnpmReference<'_>> {
 fn pnpm_comment_originals(wiring: &[WiringRecord]) -> HashMap<PnpmReference<'_>, Option<usize>> {
     let mut comments = HashMap::new();
     for (i, rec) in wiring.iter().enumerate() {
-        if !rec.key.as_deref().is_some_and(|k| k.starts_with('#')) {
-            continue;
-        }
-        if let Some(key) = pnpm_reference(rec) {
+        if let Some(key) = pnpm_comment_reference(rec, true) {
             comments
                 .entry(key)
                 .and_modify(|old| *old = None)

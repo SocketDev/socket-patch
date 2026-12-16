@@ -931,7 +931,8 @@ async fn plan(
                 detail.replace(PNPM_LOCK, lock_rel),
             )
         };
-        check_rewritable_refs_with(&doc.lines, name, version, None).map_err(unsupported)?;
+        check_rewritable_refs_with(&doc.lines, name, version, None, Some(&ctx.new_key()))
+            .map_err(unsupported)?;
         check_hosted_dependents(&doc.lines, name, version, None).map_err(unsupported)?;
         override_conflict(
             lock_rel,
