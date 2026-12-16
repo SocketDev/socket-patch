@@ -288,14 +288,23 @@ impl YarnEnv {
                     .flatten()
             };
             // The real parents (#2859), each with the folder it names, so
-            // the home folder is known however `start` reaches it.
+            // the home folder is known however `start` reaches it and
+            // however `home` is spelled (a home folder behind a link).
+            let is_home = |named: &Path| {
+                self.home.as_deref().is_some_and(|home| {
+                    home == named
+                        || std::fs::canonicalize(home).is_ok_and(|home| {
+                            std::fs::canonicalize(named).is_ok_and(|named| named == home)
+                        })
+                })
+            };
             let mut home_read = false;
             let mut rcs: Vec<(PathBuf, String)> =
                 crate::utils::relpath::ancestors_keeping_spelling(start)
                     .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
                     .filter_map(|(named, dir)| {
                         let rc = read(&dir.join(&self.rc_filename))?;
-                        home_read |= self.home.as_deref() == Some(named.as_path());
+                        home_read |= is_home(&named);
                         Some((dir, rc))
                     })
                     .collect();
