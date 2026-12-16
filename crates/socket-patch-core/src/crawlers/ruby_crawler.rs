@@ -1768,6 +1768,14 @@ fn standalone_setup_may_load(copy: &Path) -> bool {
     })
 }
 
+/// Whether a `bundle install --standalone` tree may load the gem dir
+/// `copy` by a path in its `bundler/setup.rb`, whatever build Bundler
+/// would pick ([`retain_loaded_gem_builds`] has the details).
+pub async fn standalone_bundle_may_load(copy: &Path) -> bool {
+    let copy = copy.to_path_buf();
+    run_blocking(move || standalone_setup_may_load(&copy)).await
+}
+
 /// One gem home from [`RubyCrawler::bundler_install_homes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundlerGemHome {
@@ -2697,9 +2705,15 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
             return None;
         }
     }
+    Some(declared_ruby_platforms(&view, lock).await)
+}
+
+/// The `force_ruby_platform` choices the manifest of the lock `lock`
+/// declares, with the manifests it loads through `eval_gemfile`.
+async fn declared_ruby_platforms(view: &ProjectView<'_>, lock: &str) -> BundlerRubyPlatforms {
     let manifest = crate::formats::gem::bundler_manifest_for(lock);
     let mut forced = BundlerRubyPlatforms::default();
-    let complete = visit_gemfiles(&view, manifest, |text| {
+    let complete = visit_gemfiles(view, manifest, |text| {
         let local = forced_ruby_declarations(text);
         for (name, choice) in local.choices {
             forced.record(name, choice);
@@ -2710,7 +2724,106 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
     if !complete {
         forced.unattributed = Some(BundlerPlatformUncertainty::Include);
     }
-    Some(forced)
+    forced
+}
+
+/// The gems of a project that Bundler loads as their ruby gem, for a
+/// check that must not vouch for a copy it did not read
+/// ([`gems_loaded_as_ruby_gem`]).
+pub struct RubyGemLoads {
+    /// The lock Bundler loads, relative to the project root. `None` when
+    /// there is none socket-patch reads; `ruby` is then all `false`.
+    pub lock: Option<&'static str>,
+    /// Element `i` answers the `i`th gem asked about.
+    pub ruby: Vec<bool>,
+}
+
+/// Whether Bundler is certain to load the ruby gem (`<name>-<version>`),
+/// and no precompiled build, of each gem of `purls` for the project at
+/// `root`. Both must hold:
+///
+/// - the lock Bundler loads names the gem as its ruby gem alone
+///   (`nokogiri (1.18.10)`, with no `nokogiri (1.18.10-<platform>)`
+///   beside it);
+/// - Bundler takes that entry as written. It does under its
+///   `force_ruby_platform` setting, under one unconditional
+///   `force_ruby_platform: true` on the gem in the active manifest, and
+///   when `PLATFORMS` lists a platform more specific than the generic
+///   one of the Ruby that runs. That last rule is used only for a lock
+///   that lists no `java` platform: on JRuby the generic platform is
+///   `java`, and for a lock whose most specific platform is `java`
+///   Bundler still picks the best installed build.
+///
+/// Everything else is `false`: with only `PLATFORMS ruby` and nothing
+/// forced, Bundler loads the machine's precompiled build where one is
+/// installed, and an unclear declaration settles nothing. This is
+/// stricter than [`bundler_ruby_platforms`], which a scan asks before it
+/// replaces a copy and so reads every doubt as "leave the prebuild
+/// alone".
+pub async fn gems_loaded_as_ruby_gem(root: &Path, purls: &[String]) -> RubyGemLoads {
+    gems_loaded_as_ruby_gem_with_env(
+        root,
+        purls,
+        bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
+        bundle_env("BUNDLE_APP_CONFIG").as_deref(),
+        bundler_ignores_config(),
+        ambient_bundler_global_config_file(root).as_deref(),
+    )
+    .await
+}
+
+/// [`gems_loaded_as_ruby_gem`] with the environment passed explicitly
+/// (hermetic tests).
+pub async fn gems_loaded_as_ruby_gem_with_env(
+    root: &Path,
+    purls: &[String],
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> RubyGemLoads {
+    let mut loads = RubyGemLoads {
+        lock: None,
+        ruby: vec![false; purls.len()],
+    };
+    let view = ProjectView::Disk(root);
+    let Some(lock) = bundler_loaded_lock_in(&view).await else {
+        return loads;
+    };
+    let Ok(text) = view.read_text(lock).await else {
+        return loads;
+    };
+    loads.lock = Some(lock);
+    let alone: Vec<bool> = crate::formats::gem::locked_gem_builds(&text, purls)
+        .iter()
+        .map(|builds| matches!(builds.as_slice(), [build] if build.platform.is_none()))
+        .collect();
+    if !alone.contains(&true) {
+        return loads;
+    }
+    let platforms = crate::formats::gem::locked_platforms(&text);
+    let exact =
+        platforms.iter().any(|p| *p != "ruby") && !platforms.iter().any(|p| p.contains("java"));
+    if exact
+        || bundler_forces_ruby_platform_with_env(
+            root,
+            setting_env,
+            app_config_env,
+            ignore_config,
+            global_config,
+        )
+        .await
+    {
+        loads.ruby = alone;
+        return loads;
+    }
+    let declared = declared_ruby_platforms(&view, lock).await;
+    for ((purl, alone), ruby) in purls.iter().zip(alone).zip(&mut loads.ruby) {
+        *ruby = alone
+            && crate::utils::purl::purl_parts(purl)
+                .is_some_and(|(_, name, _)| declared.forces_ruby(&name) == Some(true));
+    }
+    loads
 }
 
 fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
@@ -7176,6 +7289,120 @@ mod tests {
         let choices =
             forced_ruby_declarations("gem 'rack', force_ruby_platform: true\ngem 'rack', **opts");
         assert_eq!(choices.forces_ruby("rack"), None);
+    }
+
+    /// #2892: a check drops a prebuild only where Bundler is certain to
+    /// load the ruby gem. The lock must name the gem as its ruby gem
+    /// alone, and the setting, the gem's own declaration or a specific
+    /// locked platform must make Bundler take that entry as written.
+    #[tokio::test]
+    async fn the_ruby_gem_is_loaded_only_where_bundler_takes_the_entry_as_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let purls = [
+            "pkg:gem/ffi@1.17.2".to_string(),
+            "pkg:gem/nokogiri@1.18.10".to_string(),
+            "pkg:gem/rack@3.2.9".to_string(),
+            "pkg:npm/left-pad@1.3.0".to_string(),
+        ];
+        let lock = |platforms: &str| {
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    ffi (1.17.2)\n    \
+                 nokogiri (1.18.10)\n    nokogiri (1.18.10-x86_64-linux)\n    rack (3.2.8)\n\n\
+                 PLATFORMS\n{platforms}\n\nDEPENDENCIES\n  ffi\n"
+            )
+        };
+        let write = |gemfile: &str, platforms: &str| {
+            std::fs::write(root.join("Gemfile"), gemfile).unwrap();
+            std::fs::write(root.join("Gemfile.lock"), lock(platforms)).unwrap();
+        };
+        let purls = &purls;
+        let ask = |setting: Option<&'static str>| async move {
+            let loads = gems_loaded_as_ruby_gem_with_env(
+                root,
+                purls,
+                setting.map(OsStr::new),
+                None,
+                false,
+                None,
+            )
+            .await;
+            assert_eq!(loads.lock, Some("Gemfile.lock"));
+            loads.ruby
+        };
+        // Only ffi is named as its ruby gem alone: nokogiri has a platform
+        // build beside it, rack is locked at another version.
+        let ffi = [true, false, false, false];
+        let none = [false; 4];
+        let plain = "gem 'ffi'\ngem 'nokogiri'\ngem 'rack'\n";
+
+        // Nothing forced on a `ruby`-only lock: Bundler loads a prebuild.
+        write(plain, "  ruby");
+        assert_eq!(ask(None).await, none);
+        // The setting, from the environment or the app config. An empty
+        // or false value does not force.
+        assert_eq!(ask(Some("true")).await, ffi);
+        assert_eq!(ask(Some("false")).await, none);
+        assert_eq!(ask(Some("")).await, none);
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        let config = root.join(".bundle/config");
+        std::fs::write(&config, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert_eq!(ask(None).await, ffi);
+        std::fs::remove_file(&config).unwrap();
+
+        // One unconditional declaration of the gem itself.
+        write(
+            "gem 'ffi', force_ruby_platform: true\ngem 'nokogiri', force_ruby_platform: true\n",
+            "  ruby",
+        );
+        assert_eq!(ask(None).await, ffi);
+        for unclear in [
+            "gem 'ffi', force_ruby_platform: ENV['MUSL'] == '1'\n",
+            "gem 'ffi', force_ruby_platform: true if musl?\n",
+            "gem 'ffi', force_ruby_platform: false\n",
+            "gem 'rack', force_ruby_platform: true\ngem 'ffi'\n",
+            "gem name, force_ruby_platform: true\ngem 'ffi'\n",
+        ] {
+            write(unclear, "  ruby");
+            assert_eq!(ask(None).await, none, "{unclear}");
+        }
+
+        // A specific locked platform, beside `ruby` or not.
+        for platforms in [
+            "  x86_64-linux",
+            "  ruby\n  arm64-darwin",
+            "  x64-mingw-ucrt",
+        ] {
+            write(plain, platforms);
+            assert_eq!(ask(None).await, ffi, "{platforms}");
+        }
+        // Not where the lock lists a `java` platform: that is JRuby's
+        // generic platform, under which Bundler still picks a build. The
+        // setting and the gem's own declaration hold there too.
+        for platforms in [
+            "  java",
+            "  ruby\n  java",
+            "  universal-java-17\n  x86_64-linux",
+        ] {
+            write(plain, platforms);
+            assert_eq!(ask(None).await, none, "{platforms}");
+            assert_eq!(ask(Some("true")).await, ffi, "{platforms}");
+            write("gem 'ffi', force_ruby_platform: true\n", platforms);
+            assert_eq!(ask(None).await, ffi, "{platforms}");
+        }
+
+        // No lock Bundler loads: nothing says which build is the project's.
+        std::fs::remove_file(root.join("Gemfile.lock")).unwrap();
+        let loads = gems_loaded_as_ruby_gem_with_env(
+            root,
+            purls,
+            Some(OsStr::new("true")),
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!((loads.lock, loads.ruby), (None, none.to_vec()));
     }
 
     #[tokio::test]

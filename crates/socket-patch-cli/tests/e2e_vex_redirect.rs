@@ -757,7 +757,19 @@ fn vex_json_env(cwd: &Path, extra: &[&str], envs: &[(&str, &Path)]) -> (Option<i
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
     let mut cmd = cli();
-    common::hermetic::scrub_extra(&mut cmd, &[common::hermetic::Extra::Venv]);
+    // An ambient `BUNDLE_*` setting or `~/.bundle/config` (a path, a
+    // forced ruby platform) changes which gem copies are judged.
+    common::hermetic::scrub_extra(
+        &mut cmd,
+        &[
+            common::hermetic::Extra::Venv,
+            common::hermetic::Extra::Bundle,
+        ],
+    );
+    cmd.env(
+        "BUNDLE_USER_CONFIG",
+        common::hermetic::NO_BUNDLE_USER_CONFIG,
+    );
     cmd.env("SOCKET_NO_API_TOKEN", "1");
     for (key, value) in envs {
         cmd.env(key, value);
@@ -3320,50 +3332,108 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
     let lock = redirect_fixture("gem/bundler/basic/expected/Gemfile.lock");
     assert!(lock.contains("PLATFORMS\n  ruby\n"), "{lock}");
     let platform_lock = lock.replace("PLATFORMS\n  ruby\n", "PLATFORMS\n  x86_64-linux\n");
+    let java_lock = lock.replace("PLATFORMS\n  ruby\n", "PLATFORMS\n  java\n");
     let env: &[(&str, &Path)] = &[("BUNDLE_FORCE_RUBY_PLATFORM", Path::new("true"))];
-    // (what rules the prebuild out, app config, Gemfile, lock, environment,
-    // attested)
-    type Case<'a> = (
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a [(&'a str, &'a Path)],
-        bool,
-    );
-    let cases: [Case; 6] = [
-        ("the app config", &forced_config, &gemfile, &lock, &[], true),
-        ("the environment", config, &gemfile, &lock, env, true),
-        (
-            "the Gemfile line",
-            config,
-            &forced_gemfile,
-            &lock,
-            &[],
-            true,
-        ),
-        (
-            "the lock's platform",
-            config,
-            &gemfile,
-            &platform_lock,
-            &[],
-            true,
-        ),
-        ("nothing", config, &gemfile, &lock, &[], false),
-        (
-            "an unclear Gemfile line",
-            config,
-            &unclear_gemfile,
-            &lock,
-            &[],
-            false,
-        ),
+    // Another Bundler lock of the project that lists the version: a run
+    // under that gemfile installs into, and loads from, the same path.
+    let other_lock: &[(&str, &str)] = &[(
+        "gemfiles/rails_7.gemfile.lock",
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0-x86_64-linux)\n\n\
+         PLATFORMS\n  x86_64-linux\n\nDEPENDENCIES\n  rails\n",
+    )];
+    // A standalone bundle loads a gem by the path its setup file names.
+    let standalone: &[(&str, &str)] = &[(
+        "vendor/bundle/bundler/setup.rb",
+        "$:.unshift File.expand_path(\"#{__dir__}/../ruby/3.3.0/gems/rails-7.0.0-x86_64-linux/lib\")\n",
+    )];
+    #[derive(Clone, Copy)]
+    struct Case<'a> {
+        /// What rules the prebuild out, or leaves it a copy.
+        what: &'a str,
+        config: &'a str,
+        gemfile: &'a str,
+        lock: &'a str,
+        envs: &'a [(&'a str, &'a Path)],
+        files: &'a [(&'a str, &'a str)],
+        attested: bool,
+    }
+    let base = Case {
+        what: "nothing",
+        config,
+        gemfile: &gemfile,
+        lock: &lock,
+        envs: &[],
+        files: &[],
+        attested: false,
+    };
+    let forced = Case {
+        config: &forced_config,
+        attested: true,
+        ..base
+    };
+    let cases = [
+        Case {
+            what: "the app config",
+            ..forced
+        },
+        Case {
+            what: "the environment",
+            envs: env,
+            attested: true,
+            ..base
+        },
+        Case {
+            what: "the Gemfile line",
+            gemfile: &forced_gemfile,
+            attested: true,
+            ..base
+        },
+        Case {
+            what: "the lock's platform",
+            lock: &platform_lock,
+            attested: true,
+            ..base
+        },
+        base,
+        Case {
+            what: "an unclear Gemfile line",
+            gemfile: &unclear_gemfile,
+            ..base
+        },
+        Case {
+            what: "a java lock, JRuby's generic platform",
+            lock: &java_lock,
+            ..base
+        },
+        Case {
+            what: "the app config, beside another lock that lists the version",
+            files: other_lock,
+            attested: false,
+            ..forced
+        },
+        Case {
+            what: "the app config, under a standalone setup that names the prebuild",
+            files: standalone,
+            attested: false,
+            ..forced
+        },
     ];
-    for (what, config, gemfile, lock, envs, attested) in cases {
+    for case in cases {
+        let Case {
+            what,
+            config,
+            gemfile,
+            lock,
+            envs,
+            files,
+            attested,
+        } = case;
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("app");
         put(&cwd, "Gemfile", gemfile.as_bytes());
+        for (rel, text) in files {
+            put(&cwd, rel, text.as_bytes());
+        }
         put(&cwd, "Gemfile.lock", lock.as_bytes());
         put(&cwd, ".bundle/config", config.as_bytes());
         let (_rt, server) = serve_patch_views(vec![(

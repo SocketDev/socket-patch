@@ -1024,7 +1024,11 @@ const OTHER_GEM_LOCK_DIRS: usize = 2_000;
 /// `None` when a lock file or a searched directory could not be read, or
 /// the tree is larger than [`OTHER_GEM_LOCK_DIRS`] directories: some lock
 /// may list a version this did not see.
-async fn other_gem_lock_versions(cwd: &Path, skip: &[PathBuf]) -> Option<GemLockedVersions> {
+async fn other_gem_lock_versions(
+    cwd: &Path,
+    skip: &[PathBuf],
+    except: Option<&Path>,
+) -> Option<GemLockedVersions> {
     let mut versions = GemLockedVersions::new();
     let mut pending = vec![(cwd.to_path_buf(), 0usize)];
     let mut visited = 0usize;
@@ -1055,7 +1059,7 @@ async fn other_gem_lock_versions(cwd: &Path, skip: &[PathBuf]) -> Option<GemLock
                 }
                 continue;
             }
-            if !(name.ends_with(".lock") || name.ends_with(".locked")) {
+            if !(name.ends_with(".lock") || name.ends_with(".locked")) || except == Some(&path) {
                 continue;
             }
             let bytes = socket_patch_core::utils::fs::read_regular_to_bytes(&path)
@@ -1114,7 +1118,7 @@ async fn drop_store_copies_of_replaced_versions(
     if replaced.is_empty() {
         return;
     }
-    let Some(elsewhere) = other_gem_lock_versions(cwd, stores).await else {
+    let Some(elsewhere) = other_gem_lock_versions(cwd, stores, None).await else {
         return;
     };
     for purl in replaced {
@@ -1883,10 +1887,10 @@ pub(crate) async fn find_manifest_package_copies_judged(
         )
         .await;
     }
-    // Nor is a precompiled build beside the ruby gem, once the project
-    // forces the ruby platform: Bundler loads the ruby gem (#2892).
+    // Nor is a precompiled build beside the ruby gem in the project's own
+    // Bundler path, where Bundler is certain to load the ruby gem (#2892).
     if !common.is_global() {
-        drop_prebuilds_of_ruby_platform_gems(&mut copies, &crawler_options.cwd, vendored_gems)
+        boxed(|| drop_prebuilds_bundler_never_loads(&mut copies, &crawler_options, vendored_gems))
             .await;
     }
     copies.retain(|_, paths| !paths.is_empty());
@@ -1894,52 +1898,72 @@ pub(crate) async fn find_manifest_package_copies_judged(
 }
 
 /// Drop the precompiled copies (`<name>-<version>-<platform>`) of each gem
-/// for which Bundler loads the ruby gem of the project at `cwd`, for a
-/// read-only check of what the project runs. All of these must hold:
-///
-/// - the lock names the gem as its ruby gem alone
-///   ([`ruby_gem_alone`](crate::commands::gem_refresh::ruby_gem_alone)). A
-///   lock that names a platform build says which copies are the project's;
-/// - Bundler cannot pick a prebuild for that entry: its
-///   `force_ruby_platform` setting is on, the lock names a specific
-///   platform, or the active manifest declares the gem with one
-///   unconditional `force_ruby_platform: true`
-///   ([`bundler_ruby_platforms`](socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms)).
-///   An unclear choice keeps every copy;
-/// - the ruby gem is installed. With a prebuild alone nothing shows what
-///   the project loads, and dropping it would leave the gem looking "not
-///   installed", which a hosted pin then attests unchecked.
-///
-/// This is the rule the hosted scan patches by
+/// that Bundler loads as its ruby gem for the project, for a read-only
+/// check of what the project runs. A hosted scan patches by this rule
 /// ([`held_platform_builds`](crate::commands::gem_refresh::held_platform_builds)):
-/// it leaves such a prebuild alone, where `bundle install` kept it from
-/// before the project moved to the ruby platform. Counting it here would
-/// withhold a gem the scan patched in the only copy Bundler loads (#2892).
-/// The gems of `disclosed` (the ones `vex` attests as vendored) keep every
-/// copy, for the caller to disclose. Rollback and remove, which resolve
-/// without this, still restore a prebuild an earlier release patched.
-async fn drop_prebuilds_of_ruby_platform_gems(
+/// it leaves alone the prebuild `bundle install` kept from before the
+/// project moved to the ruby platform. Counting that copy here withheld a
+/// gem the scan patched in the only copy Bundler loads (#2892).
+///
+/// A check vouches for what it leaves out, so a prebuild goes only when
+/// all of this holds, and stays on any doubt:
+///
+/// - Bundler is certain to load the ruby gem
+///   ([`gems_loaded_as_ruby_gem`](socket_patch_core::crawlers::ruby_crawler::gems_loaded_as_ruby_gem)):
+///   the lock names the gem as its ruby gem alone, and Bundler's
+///   `force_ruby_platform` setting, one unconditional
+///   `force_ruby_platform: true` on the gem, or a specific platform in
+///   the lock makes it take that entry as written;
+/// - the ruby gem is installed in the same gem home. With a prebuild
+///   alone nothing shows what the project loads, and without it the gem
+///   would look "not installed", which a hosted pin then attests;
+/// - the copy is in the project's own Bundler path (a `path` store, or
+///   the `.bundle/config` path outside the project). Without one Bundler
+///   installs into the gem home every project and plain RubyGems share,
+///   where the contract counts every copy as the project's (#1092);
+/// - no standalone bundle's `bundler/setup.rb` names the copy: that file
+///   loads a gem by path, whatever Bundler would pick;
+/// - no other Bundler lock of the project lists the gem at that version
+///   ([`other_gem_lock_versions`]): a run under that gemfile may load the
+///   prebuild from the same path. Every copy stays when those locks
+///   could not all be read;
+/// - the purl names no platform build. The record of a platform gem is
+///   judged by that build's own copy.
+///
+/// The gems of `disclosed` (the ones `vex` attests as vendored) keep
+/// every copy, for the caller to disclose. Rollback and remove, which
+/// resolve without this, still restore a prebuild an earlier release
+/// patched.
+async fn drop_prebuilds_bundler_never_loads(
     copies: &mut HashMap<String, Vec<PathBuf>>,
-    cwd: &Path,
+    options: &CrawlerOptions,
     disclosed: &HashSet<PurlKey>,
 ) {
-    use socket_patch_core::crawlers::ruby_crawler::bundler_ruby_platforms;
-    use socket_patch_core::formats::gem::GemBuild;
-    use socket_patch_core::vendor::lock_inventory::{gem_locked_builds_in, ProjectView};
-
-    let is_ruby_copy = |path: &Path, ruby: &GemBuild| {
-        path.file_name().and_then(|leaf| leaf.to_str()) == Some(ruby.leaf.as_str())
+    use socket_patch_core::crawlers::ruby_crawler::{
+        gems_loaded_as_ruby_gem, standalone_bundle_may_load,
     };
-    // The gems installed as the ruby gem and as some other build.
-    let mut candidates: Vec<(String, String, GemBuild)> = copies
+    use socket_patch_core::formats::gem::GemBuild;
+    use socket_patch_core::hosted::gem_fixes::GemLock;
+
+    let cwd = &options.cwd;
+    // The gems with a ruby gem and another build installed in one home.
+    let beside_ruby = |paths: &[PathBuf], ruby: &GemBuild, path: &Path| {
+        path.file_name().and_then(|leaf| leaf.to_str()) != Some(ruby.leaf.as_str())
+            && path
+                .parent()
+                .is_some_and(|gems| paths.contains(&gems.join(&ruby.leaf)))
+    };
+    let mut candidates: Vec<(String, GemBuild)> = copies
         .iter()
-        .filter(|(purl, _)| !disclosed.contains(&PurlKey::new(purl)))
+        .filter(|(purl, _)| {
+            !disclosed.contains(&PurlKey::new(purl)) && GemLock::platform_of(purl).is_none()
+        })
         .filter_map(|(purl, paths)| {
             let ruby = GemBuild::ruby(purl)?;
-            let (_, name, _) = socket_patch_core::utils::purl::purl_parts(purl)?;
-            let (ruby_copies, prebuilds): (Vec<_>, Vec<_>) =
-                paths.iter().partition(|path| is_ruby_copy(path, &ruby));
-            (!ruby_copies.is_empty() && !prebuilds.is_empty()).then(|| (purl.clone(), name, ruby))
+            paths
+                .iter()
+                .any(|path| beside_ruby(paths, &ruby, path))
+                .then(|| (purl.clone(), ruby))
         })
         .collect();
     if candidates.is_empty() {
@@ -1948,28 +1972,39 @@ async fn drop_prebuilds_of_ruby_platform_gems(
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
     let bases: Vec<String> = candidates
         .iter()
-        .map(|(purl, _, _)| strip_purl_qualifiers(purl).to_string())
+        .map(|(purl, _)| strip_purl_qualifiers(purl).to_string())
         .collect();
-    let named = gem_locked_builds_in(&ProjectView::Disk(cwd), &bases).await;
-    let alone: Vec<bool> = named
-        .iter()
-        .map(|builds| crate::commands::gem_refresh::ruby_gem_alone(builds))
-        .collect();
-    if !alone.contains(&true) {
+    let loads = gems_loaded_as_ruby_gem(cwd, &bases).await;
+    let Some(lock) = loads.lock.filter(|_| loads.ruby.contains(&true)) else {
         return;
-    }
-    // `None`: no gem of this lock gets a prebuild.
-    let platforms = bundler_ruby_platforms(cwd).await;
-    for ((purl, name, ruby), alone) in candidates.into_iter().zip(alone) {
-        let forced = platforms
-            .as_ref()
-            .is_none_or(|platforms| platforms.forces_ruby(&name) == Some(true));
-        if !alone || !forced {
+    };
+    let mut stores = RubyCrawler::discover_bundle_stores(cwd).await.stores;
+    stores.extend(RubyCrawler.verification_only_gem_paths(options).await);
+    let in_store = |path: &Path| stores.iter().any(|store| path.starts_with(store));
+    let Some(elsewhere) = other_gem_lock_versions(cwd, &stores, Some(&cwd.join(lock))).await else {
+        return;
+    };
+    for ((purl, ruby), loads_ruby) in candidates.into_iter().zip(loads.ruby) {
+        let listed_elsewhere = gem_name(&purl).is_some_and(|name| {
+            elsewhere.contains_key(name) && gem_versions_locked_instead(&elsewhere, &purl).is_none()
+        });
+        if !loads_ruby || listed_elsewhere {
             continue;
         }
-        if let Some(paths) = copies.get_mut(&purl) {
-            paths.retain(|path| is_ruby_copy(path, &ruby));
+        let Some(paths) = copies.get_mut(&purl) else {
+            continue;
+        };
+        let all = paths.clone();
+        let mut kept = Vec::with_capacity(all.len());
+        for path in paths.drain(..) {
+            let dropped = beside_ruby(&all, &ruby, &path)
+                && in_store(&path)
+                && !standalone_bundle_may_load(&path).await;
+            if !dropped {
+                kept.push(path);
+            }
         }
+        *paths = kept;
     }
 }
 
@@ -3363,6 +3398,72 @@ mod tests {
         // contract) keeps the first store's copy.
         let single = find_packages_for_purls(&partitioned, &opts, true).await;
         assert_eq!(single.get(&purl), Some(&scoped_copy));
+    }
+
+    /// #2892: once the project forces the ruby platform, the prebuild
+    /// beside the ruby gem in its own Bundler path is no copy Bundler
+    /// loads. The record of the platform gem itself keeps that copy, and
+    /// so does a gem home outside the project's path, which plain
+    /// RubyGems and other projects load from.
+    #[tokio::test]
+    async fn a_prebuild_bundler_never_loads_is_dropped_only_in_the_projects_bundle_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Gemfile"),
+            "source 'https://rubygems.org'\ngem 'rack', force_ruby_platform: true\ngem 'puma'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Gemfile.lock"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n    puma (6.0.0-x86_64-linux)\n    rack (3.1.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma\n  rack\n",
+        )
+        .unwrap();
+        let store = root.join("vendor/bundle/ruby/3.3.0/gems");
+        let shared = tmp.path().join("shared-home/gems");
+        let dirs = |home: &Path, name: &str| {
+            let copies = vec![home.join(name), home.join(format!("{name}-x86_64-linux"))];
+            for copy in &copies {
+                std::fs::create_dir_all(copy.join("lib")).unwrap();
+            }
+            copies
+        };
+        let rack = dirs(&store, "rack-3.1.0");
+        let rack_shared = dirs(&shared, "rack-3.1.0");
+        // The lock names puma's prebuild: that copy is the project's.
+        let puma = dirs(&store, "puma-6.0.0");
+        // A prebuild with no ruby gem beside it.
+        let lone = vec![shared.join("rack-3.1.0-arm64-darwin")];
+
+        let ruby_key = "pkg:gem/rack@3.1.0?platform=ruby".to_string();
+        let bare_key = "pkg:gem/rack@3.1.0".to_string();
+        let platform_key = "pkg:gem/rack@3.1.0?platform=x86_64-linux".to_string();
+        let puma_key = "pkg:gem/puma@6.0.0".to_string();
+        let all_rack: Vec<PathBuf> = [rack.clone(), rack_shared.clone(), lone.clone()].concat();
+        let mut copies = HashMap::from([
+            (ruby_key.clone(), all_rack.clone()),
+            (bare_key.clone(), all_rack.clone()),
+            (platform_key.clone(), all_rack.clone()),
+            (puma_key.clone(), puma.clone()),
+        ]);
+        let opts = local_options(root.to_path_buf());
+        drop_prebuilds_bundler_never_loads(&mut copies, &opts, &HashSet::new()).await;
+        let kept: Vec<PathBuf> =
+            [vec![rack[0].clone()], rack_shared.clone(), lone.clone()].concat();
+        assert_eq!(copies[&ruby_key], kept);
+        assert_eq!(copies[&bare_key], kept);
+        assert_eq!(
+            copies[&platform_key], all_rack,
+            "the platform gem's own record"
+        );
+        assert_eq!(copies[&puma_key], puma, "a build the lock names");
+
+        // A gem `vex` attests as vendored keeps every copy to disclose.
+        let mut copies = HashMap::from([(bare_key.clone(), all_rack.clone())]);
+        let disclosed = HashSet::from([PurlKey::new(&bare_key)]);
+        drop_prebuilds_bundler_never_loads(&mut copies, &opts, &disclosed).await;
+        assert_eq!(copies[&bare_key], all_rack);
     }
 
     fn npm_scope(root: &std::path::Path) -> crate::args::GlobalArgs {

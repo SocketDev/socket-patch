@@ -1937,14 +1937,19 @@ the model is **not uniform** today:
   last copy in a home this way), when its own gemspec cannot be probed, and when a standalone
   bundle's `bundler/setup.rb` names it. `apply` and `rollback` write and restore it like any
   other dir. `vex` and `apply --check` also leave out a precompiled build beside the installed
-  `ruby` platform build when Bundler loads the `ruby` one for the project: the lock names the gem
-  as its ruby gem alone, and either Bundler's `force_ruby_platform` setting is on, `PLATFORMS`
-  lists a specific platform, or the active manifest declares the gem with one unconditional
-  `force_ruby_platform: true`. This is the rule a hosted scan patches by, so the build it leaves
-  alone (the one `bundle install` kept from before the project moved to the ruby platform) no
-  longer withholds the `vex` statement (#2892); `bundle clean` removes it. The build stays a
-  copy when the choice is unclear (a computed or conditional option), when the lock names a
-  platform build of the gem, and when no `ruby` platform build is installed. PyPI follows the every-copy rule too: when the crawler resolves
+  `ruby` platform build, in the project's own Bundler path, when Bundler is certain to load the
+  `ruby` one: the lock names the gem as its ruby gem alone, and either Bundler's
+  `force_ruby_platform` setting is on, the active manifest declares the gem with one
+  unconditional `force_ruby_platform: true`, or `PLATFORMS` lists a specific platform (and no
+  `java` one, under which JRuby still picks a build). This is the rule a hosted scan patches by,
+  so the build it leaves alone (the one `bundle install` kept from before the project moved to the
+  ruby platform) no longer withholds the `vex` statement (#2892); `bundle clean` removes it. The
+  build stays a copy on any doubt: an unclear choice (a computed or conditional option), a lock
+  that names a platform build of the gem, a record of the platform gem itself (`?platform=`), no
+  `ruby` platform build in that gem home, a gem home outside the project's Bundler path (the
+  shared one plain RubyGems also loads from), a standalone bundle whose `bundler/setup.rb` names
+  the build, and another Bundler lock of the project that lists the version (or one that cannot
+  be read). PyPI follows the every-copy rule too: when the crawler resolves
   one release in several site-packages dirs (a Pipenv WORKON_HOME venv beside an auto-detected
   `./.venv`, or the user site beside a system dir in global scope), agent `apply` patches **every**
   copy, one summary event per copy, because any of them may be the one the interpreter imports.
