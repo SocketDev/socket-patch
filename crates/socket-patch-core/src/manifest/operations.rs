@@ -169,6 +169,36 @@ pub async fn manifest_record_uuids(
     Ok(Some(records))
 }
 
+/// The records of the manifest at `path` that this version's schema reads,
+/// each read on its own, and the `(purl, error)` of those it does not, in
+/// the file's order. For a caller that works from some records' files and
+/// must not be stopped by a record it does not touch, which
+/// [`read_manifest`] would be: one malformed record fails the whole file
+/// there. `Ok(None)` when there is no manifest; `InvalidData` as
+/// [`remove_manifest_records`].
+pub async fn read_manifest_records(
+    path: impl AsRef<Path>,
+) -> Result<Option<(PatchManifest, Vec<(String, String)>)>, std::io::Error> {
+    let Some((_, mut document)) = read_manifest_document(path.as_ref()).await? else {
+        return Ok(None);
+    };
+    let mut manifest = PatchManifest::new();
+    let mut unread = Vec::new();
+    let records = document["patches"]
+        .as_object_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    for (purl, record) in records {
+        match serde_json::from_value(record) {
+            Ok(record) => {
+                manifest.patches.insert(purl, record);
+            }
+            Err(e) => unread.push((purl, e.to_string())),
+        }
+    }
+    Ok(Some((manifest, unread)))
+}
+
 /// Remove the records `purls` name from the manifest at `path`, and change
 /// nothing else in it. Returns whether the manifest holds no patch any more.
 ///
@@ -554,6 +584,52 @@ mod tests {
 
         let result = parse_manifest(&json.to_string());
         assert!(result.is_err());
+    }
+
+    /// A record the schema rejects is reported by name and does not stop
+    /// the records beside it from being read, where [`read_manifest`]
+    /// fails the whole file.
+    #[tokio::test]
+    async fn read_manifest_records_reads_each_record_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let good = serde_json::json!({
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "files": { "package/a.js": { "beforeHash": "aa", "afterHash": "bb" } },
+            "vulnerabilities": {},
+            "description": "d", "license": "MIT", "tier": "free",
+        });
+        let document = serde_json::json!({ "patches": {
+            "pkg:cargo/good@1.0.0": good,
+            "pkg:npm/bad@1.0.0": { "uuid": "22222222-2222-4222-8222-222222222222", "files": 7 },
+        } });
+        tokio::fs::write(&path, serde_json::to_string_pretty(&document).unwrap())
+            .await
+            .unwrap();
+
+        assert!(read_manifest(&path).await.is_err(), "the schema read fails");
+        let (manifest, unread) = read_manifest_records(&path).await.unwrap().unwrap();
+        assert_eq!(
+            manifest.patches.keys().collect::<Vec<_>>(),
+            ["pkg:cargo/good@1.0.0"]
+        );
+        assert_eq!(
+            manifest.patches["pkg:cargo/good@1.0.0"].files["package/a.js"].after_hash,
+            "bb"
+        );
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert_eq!(unread[0].0, "pkg:npm/bad@1.0.0");
+
+        assert!(read_manifest_records(dir.path().join("absent.json"))
+            .await
+            .unwrap()
+            .is_none());
+        tokio::fs::write(&path, "[]").await.unwrap();
+        assert!(
+            read_manifest_records(&path).await.is_err(),
+            "no patches object"
+        );
     }
 
     /// Removing a record changes nothing else, also in a manifest whose
