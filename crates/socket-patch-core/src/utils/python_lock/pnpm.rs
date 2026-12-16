@@ -87,7 +87,10 @@ pub(crate) fn change_requirement(
 /// Older pins use the patch registry path, without the package's
 /// coordinates in the URL. Require the Socket host and exact wheel leaf.
 pub(crate) fn registry_wheel(url: &str) -> bool {
-    crate::origin::hosted_served_path(url, &[]).is_some_and(|path| {
+    let Some(patch) = crate::origin::OriginPolicy::new(&[]).hosted_patch(url) else {
+        return false;
+    };
+    patch.served_path().is_some_and(|path| {
         matches!(path.as_slice(), [root, ecosystem, _, _, leaf]
             if root == "patch-registry" && ecosystem == "pypi" && leaf.ends_with(".whl"))
     })
@@ -255,4 +258,25 @@ pub(crate) fn repoint(package: &mut Table, url: &str, sha256: &str) {
             .expect("checked SHA-256"),
         sha256,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::registry_wheel;
+
+    #[test]
+    fn an_old_registry_wheel_needs_the_socket_origin_and_exact_artifact_path() {
+        let url = "https://patch.socket.dev/patch-registry/pypi/grant/41041041-0410-4410-8410-410410410410/six-1.16.0-py2.py3-none-any.whl";
+        assert!(registry_wheel(url));
+        for other in [
+            url.replace("patch.socket.dev", "registry.example"),
+            url.replace("patch-registry", "patch"),
+            url.replace("/pypi/", "/npm/"),
+            url.replace("/grant/", "/extra/grant/"),
+            url.replace("41041041-", "bad-"),
+            url.replace(".whl", ".tar.gz"),
+        ] {
+            assert!(!registry_wheel(&other), "{other}");
+        }
+    }
 }
