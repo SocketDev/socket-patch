@@ -5950,6 +5950,20 @@ fn gem_vendor_nested_project_that_loads_the_root_gemfile_still_installs() {
             !nested.join(".socket/vendor").exists(),
             "{what}: nothing is vendored in the nested project"
         );
+        // The check agrees: the patch the nested manifest records is the
+        // root project's to vendor, not one whose ledger entry is missing.
+        let cwd = nested.to_str().unwrap();
+        let (code, stdout, stderr) =
+            run_socket(&nested, &["vendor", "--check", "--json", "--cwd", cwd]);
+        assert_eq!(
+            code, 0,
+            "{what}: vendor --check failed.\n{stdout}\n{stderr}"
+        );
+        assert_eq!(
+            loaded_project_skips(&parse_json_envelope(&stdout)).len(),
+            1,
+            "{what}: {stdout}"
+        );
 
         let install = bundle(&nested, &["install"], false);
         let frozen = bundle(&nested, &["install"], true);
@@ -6090,8 +6104,29 @@ fn gem_vendor_nested_project_with_a_block_of_its_own_is_shown_the_way_out() {
         lock_with_block
     );
 
-    // The way out it names.
+    // The way out it names. The check passes over the block, which is
+    // wired as recorded, and warns of it with the same way out.
     let cwd = nested.to_str().unwrap();
+    let (code, stdout, stderr) =
+        run_socket(&nested, &["vendor", "--check", "--json", "--cwd", cwd]);
+    assert_eq!(code, 0, "vendor --check failed.\n{stdout}\n{stderr}");
+    let check = parse_json_envelope(&stdout);
+    let warned: Vec<&str> = check["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter(|w| w["code"] == "vendor_gem_loaded_project_owns_gem")
+                .filter_map(|w| w["detail"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(warned.len(), 1, "{check}");
+    assert!(
+        warned[0].contains(&format!("Run `socket-patch rollback {purl}` here")),
+        "{}",
+        warned[0]
+    );
     let (code, stdout, stderr) = run_socket(
         &nested,
         &["rollback", &purl, "--json", "--offline", "--cwd", cwd],

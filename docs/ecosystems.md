@@ -5967,7 +5967,8 @@ After `bundle install`, the nested `Gemfile.lock` names the root project's
 copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy
 and its ledger entry belong to the root project, so `vendor --check`, `repair`
 and `rollback` in the nested project don't report it as a vendored gem whose
-ledger entry is missing.
+ledger entry is missing. `vendor --check` in the nested project lists a patch
+its manifest records for such a gem as skipped, and passes.
 
 ## Ruby gems: gems already installed
 

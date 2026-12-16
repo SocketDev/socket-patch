@@ -54,13 +54,15 @@ struct Candidate {
 /// case-sensitive disk another case names another directory. The orphan
 /// sweep's keep-vs-delete reads [`scan_vendor_references_any_case`].
 ///
-/// One reference is not this project's and is left out here: a Bundler
-/// lock at the project root whose `PATH` remote climbs out of the project
-/// (`remote: ../../.socket/vendor/gem/<uuid>/<gem>`). It names the copy
-/// of another project, whose `Gemfile` this one loads with `eval_gemfile`
-/// (#2904), and the ledger entry of that copy is in that project, not
-/// lost in this one. The orphan sweep's form keeps it: there it can only
-/// keep a directory.
+/// One reference is not this project's and is left out here: a `PATH`
+/// remote of the Bundler lock at the project root that names a
+/// `.socket/vendor/` of another directory
+/// (`remote: ../../.socket/vendor/gem/<uuid>/<gem>`, or
+/// `engines/billing/.socket/vendor/…`). It is the copy of another
+/// project, whose `Gemfile` this one loads with `eval_gemfile` (#2904),
+/// and the ledger entry of that copy is in that project, not lost in this
+/// one. The orphan sweep's form keeps it: there it can only keep a
+/// directory.
 pub(crate) async fn scan_vendor_references(project_root: &Path) -> Vec<(String, String, String)> {
     let fold_case = socket_patch_core::utils::fs::folds_case(
         &project_root.join(socket_patch_core::constants::SOCKET_DIR),
@@ -125,9 +127,25 @@ fn find_socket_anchor(text: &str, fold_case: bool) -> Option<usize> {
 /// in it is relative to the project root itself.
 const BUNDLER_LOCK: &str = "Gemfile.lock";
 
+/// Whether the path that ends in `before`, the text of a Bundler lock up
+/// to a `.socket` anchor, leads to another directory's `.socket/`: a
+/// relative path with anything but `./` before the anchor. An absolute
+/// path (or a drive) is not judged here and stays a reference.
+fn names_another_projects_socket_dir(before: &str) -> bool {
+    let path = before
+        .rsplit(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .next()
+        .unwrap_or_default();
+    let mut dir = path;
+    while let Some(rest) = dir.strip_prefix("./") {
+        dir = rest;
+    }
+    !dir.is_empty() && !dir.starts_with('/') && !dir.contains(':')
+}
+
 /// The scan behind [`scan_vendor_references`] and
 /// [`scan_vendor_references_any_case`]. `outside` keeps the references of
-/// a Bundler lock that climb out of the project (see
+/// a Bundler lock to another directory's `.socket/vendor/` (see
 /// [`scan_vendor_references`]).
 async fn scan_vendor_references_in(
     project_root: &Path,
@@ -190,7 +208,7 @@ async fn scan_vendor_references_in(
                 .unwrap_or(slice.len());
             let candidate = &slice[..end];
             // Another project's copy, named from this project's root.
-            let climbs_out = skip_outside && rest[..idx].ends_with("../");
+            let climbs_out = skip_outside && names_another_projects_socket_dir(&rest[..idx]);
             // NuGet's feed and Maven's repository name the uuid dir itself.
             if let Some((eco, uuid, rel)) =
                 parse_reference_folding(candidate, fold_case).filter(|_| !climbs_out)
@@ -1156,6 +1174,8 @@ mod tests {
             )
         };
         let theirs = format!("../../.socket/vendor/gem/{THEIRS}/rack-3.2.9");
+        let below = format!("engines/billing/.socket/vendor/gem/{THEIRS}/rack-3.2.9");
+        let sibling = format!("./../shared/.socket/vendor/gem/{THEIRS}/rack-3.2.9");
         let ours = format!(".socket/vendor/gem/{OURS}/rack-3.2.9");
         let uuids = |refs: Vec<(String, String, String)>| -> Vec<String> {
             refs.into_iter().map(|(_, uuid, _)| uuid).collect()
@@ -1164,7 +1184,12 @@ mod tests {
             let file = "Gemfile.lock";
             let root = tempfile::tempdir().unwrap();
             let at = root.path().join(file);
-            for remote in [theirs.clone(), theirs.replace('/', "\\")] {
+            for remote in [
+                theirs.clone(),
+                theirs.replace('/', "\\"),
+                below.clone(),
+                sibling.clone(),
+            ] {
                 std::fs::write(&at, lock(&remote)).unwrap();
                 assert!(
                     scan_vendor_references(root.path()).await.is_empty(),
@@ -1184,6 +1209,13 @@ mod tests {
                 "{file}"
             );
             std::fs::write(&at, lock(&format!("./{ours}"))).unwrap();
+            assert_eq!(
+                uuids(scan_vendor_references(root.path()).await),
+                [OURS],
+                "{file}"
+            );
+            // An absolute path is not judged: it stays a reference.
+            std::fs::write(&at, lock(&format!("/srv/app/{ours}"))).unwrap();
             assert_eq!(
                 uuids(scan_vendor_references(root.path()).await),
                 [OURS],

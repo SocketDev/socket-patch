@@ -1850,12 +1850,60 @@ async fn run_check(args: &VendorArgs) -> i32 {
         .flat_map(|entry| entry.gem_builds.iter().map(|built| built.uuid.as_str()))
         .collect();
     let mut unledgered_uuids: HashSet<&str> = HashSet::new();
+    // A gem the vendored run leaves to the project whose manifest the
+    // Gemfile loads (#2904) has no entry here by design: that project
+    // vendors it, and its own check verifies the copy.
+    let loaded_project_gems: HashMap<String, String> = {
+        let gems: Vec<&str> = manifest
+            .patches
+            .keys()
+            .filter(|k| !state.entries.contains_key(*k) && k.starts_with("pkg:gem/"))
+            .map(String::as_str)
+            .collect();
+        vendor::gem::gem_lock_refusals(root, &gems)
+            .await
+            .into_iter()
+            .filter(|(_, (code, _))| *code == vendor::gem::GEM_LOADED_PROJECT_OWNS)
+            .map(|(purl, (_, detail))| (purl, detail))
+            .collect()
+    };
+    // A managed block this project still holds for such a gem verifies
+    // above, and is a second declaration beside the loaded project's:
+    // said here, with the rollback that takes it out. A warning, since
+    // the pair installs while that project has not vendored the gem.
+    let own_blocks: Vec<&str> = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.ecosystem == "gem")
+        .map(|(key, _)| key.as_str())
+        .collect();
+    for (purl, (code, detail)) in vendor::gem::gem_lock_refusals(root, &own_blocks).await {
+        if code == vendor::gem::GEM_LOADED_PROJECT_OWNS {
+            if !args.common.json {
+                eprintln!("Warning: {purl}: {detail}");
+            }
+            env.warnings.push(RunWarning {
+                code: code.into(),
+                detail: format!("{purl}: {detail}"),
+            });
+        }
+    }
     for (key, record) in manifest
         .patches
         .iter()
         .filter(|(k, _)| !state.entries.contains_key(*k))
         .filter(|(_, record)| !built_through.contains(record.uuid.as_str()))
     {
+        if let Some(detail) = loaded_project_gems.get(key) {
+            if !args.common.json && !args.common.silent {
+                println!("{key}: skipped: {detail}");
+            }
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, key)
+                    .with_reason(vendor::gem::GEM_LOADED_PROJECT_OWNS, detail.clone()),
+            );
+            continue;
+        }
         unledgered_uuids.insert(record.uuid.as_str());
         if !args.common.json {
             eprintln!("{key}: patch has no vendored ledger entry");
