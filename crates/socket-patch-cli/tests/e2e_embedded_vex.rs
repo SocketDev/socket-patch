@@ -1417,3 +1417,68 @@ fn apply_refused_the_lock_keeps_the_previous_vex_document() {
     assert_eq!(out.status.code(), Some(1), "the apply fails");
     assert!(!vex_path.exists(), "the document stayed");
 }
+
+/// A file whose `@context` only mentions `openvex.dev` is not an OpenVEX
+/// document: a failed apply leaves it as it was.
+#[test]
+fn failed_apply_keeps_a_file_whose_context_only_mentions_openvex() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    attested_then_reinstalled(cwd);
+    let other = cwd.join("metadata.json");
+    let original = br#"{"@context":"https://example.org/ns/openvex.dev-metadata","statements":[]}"#;
+    std::fs::write(&other, original).unwrap();
+
+    let out = apply_with_vex(cwd, &other, &[]);
+    assert_eq!(out.status.code(), Some(1), "the apply fails");
+    assert_eq!(std::fs::read(&other).unwrap(), original);
+    assert_eq!(removal_reports(&out), 0);
+}
+
+/// While an apply waits for the project lock, the run holding it writes a
+/// new document. The apply then takes the lock and fails: the document
+/// predates its work, so it goes like any previous one.
+#[test]
+fn apply_that_waited_for_the_lock_removes_the_document_written_meanwhile() {
+    use fs2::FileExt as _;
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let vex_path = attested_then_reinstalled(cwd);
+    let day1 = std::fs::read_to_string(&vex_path).unwrap();
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(cwd.join(".socket/apply.lock"))
+        .expect("open lock file");
+    lock_file.try_lock_exclusive().expect("hold the lock");
+
+    let waiting = cli()
+        .args(["apply", "--cwd", cwd.to_str().unwrap(), "--offline"])
+        .args(["--lock-timeout", "60"])
+        .args(["--vex", vex_path.to_str().unwrap()])
+        .args(["--vex-product", "pkg:npm/my-app@1.0.0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn apply");
+    // Give the apply time to read the document it starts with and to
+    // begin its wait (it says nothing while it waits on a pipe). An apply
+    // that starts later than this reads the new document from the start,
+    // and must remove it all the same.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    // The run holding the lock writes its document, then lets go.
+    let newer = day1.replacen("\"version\": 1", "\"version\": 2", 1);
+    assert_ne!(newer, day1, "the fixture document carries a version");
+    std::fs::write(&vex_path, &newer).unwrap();
+    drop(lock_file);
+
+    let out = waiting.wait_with_output().expect("wait for apply");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "the apply fails: {said}");
+    assert!(!vex_path.exists(), "the document stayed: {said}");
+    assert_eq!(removal_reports(&out), 1, "{said}");
+}

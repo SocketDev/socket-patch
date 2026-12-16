@@ -60,7 +60,7 @@ pub(crate) fn acquire_with_status(
     dry_run: bool,
 ) -> Result<LockGuard, LockError> {
     let acquire = if dry_run { acquire_dry_run } else { acquire };
-    match acquire(socket_dir, Duration::ZERO) {
+    let result = match acquire(socket_dir, Duration::ZERO) {
         Err(LockError::Held) if timeout > Duration::ZERO => {
             let mut status = crate::ui::StatusLine::stderr(crate::ui::quiet(), false);
             status.set(waiting_message(&socket_dir.join("apply.lock"), timeout));
@@ -69,7 +69,18 @@ pub(crate) fn acquire_with_status(
             result
         }
         other => other,
+    };
+    if result.is_ok() {
+        // The run's first hold of the lock ([`tracking_lock`]).
+        let _ = RUN.try_with(|run| {
+            if !run.acquired.replace(true) {
+                if let Some(on_first_acquire) = &run.on_first_acquire {
+                    on_first_acquire();
+                }
+            }
+        });
     }
+    result
 }
 
 /// The remediation line under a human lock error (empty when there is no
@@ -138,33 +149,56 @@ fn waiting_message(lock_path: &Path, timeout: Duration) -> String {
 pub(crate) const HELD_RETRY_HINT: &str =
     "Wait for it to finish, or retry with --lock-timeout <secs> to wait for the lock.";
 
-tokio::task_local! {
-    /// Whether a lock site refused the command running in this scope the
-    /// apply lock ([`noting_refusals`]).
-    static REFUSED: std::cell::Cell<bool>;
+/// What a command's run tells its lock sites, and learns from them
+/// ([`tracking_lock`]).
+struct RunLock {
+    /// A lock site refused the run the apply lock.
+    refused: std::cell::Cell<bool>,
+    /// The run has taken the apply lock at least once.
+    acquired: std::cell::Cell<bool>,
+    /// Called once, when the run first takes the lock.
+    on_first_acquire: Option<Box<dyn Fn() + Send>>,
 }
 
-/// Run `command`, noting whether a lock site refuses it the apply lock:
-/// [`refused_in_this_run`] answers inside it. A refused run knows nothing
-/// of what the run holding the lock has written, so it must not clean up
-/// after that run (the previous document at `--vex`).
-pub(crate) async fn noting_refusals<F: std::future::Future>(command: F) -> F::Output {
-    REFUSED.scope(std::cell::Cell::new(false), command).await
+tokio::task_local! {
+    /// The lock state of the command running in this scope.
+    static RUN: RunLock;
+}
+
+/// Run `command`, tracking its use of the apply lock:
+///
+/// - `on_first_acquire` is called when the run first takes the lock, the
+///   point from which the project is the run's to change. What the run
+///   noted about the project before that (the previous document at
+///   `--vex`) may be stale by then, after a wait for another run.
+/// - [`refused_in_this_run`] says, inside `command`, whether a lock site
+///   refused the run the lock. A refused run knows nothing of what the
+///   run holding the lock has written, so it must not clean up after it.
+pub(crate) async fn tracking_lock<F: std::future::Future>(
+    on_first_acquire: Option<Box<dyn Fn() + Send>>,
+    command: F,
+) -> F::Output {
+    let run = RunLock {
+        refused: std::cell::Cell::new(false),
+        acquired: std::cell::Cell::new(false),
+        on_first_acquire,
+    };
+    RUN.scope(run, command).await
 }
 
 /// Whether a lock site refused this run the apply lock. False outside
-/// [`noting_refusals`].
+/// [`tracking_lock`].
 pub(crate) fn refused_in_this_run() -> bool {
-    REFUSED.try_with(std::cell::Cell::get).unwrap_or(false)
+    RUN.try_with(|run| run.refused.get()).unwrap_or(false)
 }
 
 /// The one `LockError` → (`errorCode`, message) mapping every lock site
 /// renders, so the error message cannot drift between commands. Every
 /// refusal that fails a run is rendered through it, so it is also where
-/// the refusal is noted ([`noting_refusals`]). A step the run goes on
+/// the refusal is noted ([`tracking_lock`]). A step the run goes on
 /// without renders [`lock_skip_reason`] instead.
 pub(crate) fn lock_failure(err: &LockError, timeout: Duration) -> (&'static str, String) {
-    let _ = REFUSED.try_with(|refused| refused.set(true));
+    let _ = RUN.try_with(|run| run.refused.set(true));
     lock_skip_reason(err, timeout)
 }
 
