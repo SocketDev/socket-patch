@@ -5066,6 +5066,25 @@ impl OwnGem<'_> {
     /// ([`rest_blocks_edit`]), and the keyword options the vendored line
     /// still shows.
     fn rewrite_refusal(&self, written: &str, original: &str) -> Option<&'static str> {
+        self.rewrite_refusal_of(written, original, true)
+    }
+
+    /// [`Self::rewrite_refusal`] of a recorded line that is the first of
+    /// a wrapped declaration (#2782): a patch update over one records that
+    /// line alone, so the keyword options stand on continuation lines the
+    /// ledger does not hold and are not compared. The restore of such a
+    /// statement takes its options from the Gemfile, never from
+    /// `original`.
+    fn wrapped_rewrite_refusal(&self, written: &str, original: &str) -> Option<&'static str> {
+        self.rewrite_refusal_of(written, original, false)
+    }
+
+    fn rewrite_refusal_of(
+        &self,
+        written: &str,
+        original: &str,
+        same_keywords: bool,
+    ) -> Option<&'static str> {
         let Some(vendored) = self
             .vendored_declaration(written)
             .filter(|_| is_one_line(written, true))
@@ -5076,7 +5095,8 @@ impl OwnGem<'_> {
             && gem_declaration(original, &self.name).is_some_and(|d| {
                 !d.paren
                     && rest_blocks_edit(d.rest).is_none()
-                    && kept_keywords(d.rest) == keywords_after_path(vendored.rest)
+                    && (!same_keywords
+                        || kept_keywords(d.rest) == keywords_after_path(vendored.rest))
             });
         (!restorable).then_some(
             "puts back Gemfile text that is not one plain declaration of this gem the vendored \
@@ -5511,14 +5531,19 @@ async fn revert_gemfile_record(
             let is_text = text_lines(text);
             // WIRED AS TEXT: a release before #2582 rewrote the line where
             // it stood, which was not code. Still restored.
+            // A wired line that ends in a comma is the first line of a
+            // wrapped declaration (a patch update repoints that line where
+            // it stands and records it): the statement is restored whole
+            // below (#2782), not this one line over its continuation.
             let wired = find_wired_gemfile_line(&lines, &is_text, written)
+                .filter(|i| !ends_in_comma(lines[*i]))
                 .or_else(|| wired_text_line(text, &lines, &is_text, written, own));
-            let (i, line) = match wired {
+            let (at, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
                         return Err(own.refused(w, why));
                     }
-                    (i, restore_gemfile_line(lines[i], written, original))
+                    (i..=i, restore_gemfile_line(lines[i], written, original))
                 }
                 None => match restore_edited_gemfile_line(text, written, original, own) {
                     // STILL WIRED, EDITED (#2338): restored around the
@@ -5542,7 +5567,7 @@ async fn revert_gemfile_record(
                     }
                 },
             };
-            lines[i] = &line;
+            lines.splice(at, [line.as_str()]);
             lines.join("\n")
         }
         WiringAction::Added => {
@@ -5723,6 +5748,81 @@ impl OwnGem<'_> {
         let (i, (line, _)) = declared.next()?;
         declared.next().is_none().then_some((i, line))
     }
+
+    /// [`Self::sole_declaration`] as the one statement it is (#2782): the
+    /// lines a formatter wrapped it over (`rubocop -a` breaks a line of
+    /// more than 120 characters after a comma) read as one. A line of the
+    /// statement that ends in a comma continues on the next, which is
+    /// joined on behind one space. `None` as well where the wrapped
+    /// statement is not plain arguments line after line: a comment behind
+    /// one of those commas, a comma inside a string or a bracket the line
+    /// leaves open (joining there would change the value), a blank line, a
+    /// comment line or text ([`text_lines`]) where the next argument
+    /// should stand, or no line left to end it. A break anywhere else
+    /// (behind `=>`, behind an opening bracket) is not joined, so the
+    /// first line is read alone and [`Self::edited_wired_line`] refuses
+    /// it.
+    fn sole_statement<'l>(&self, text: &'l str) -> Option<LiveDeclaration<'l>> {
+        let (first, line) = self.sole_declaration(text)?;
+        // The comment behind a line's trailing comma, where it has one.
+        fn continues(line: &str) -> Option<&str> {
+            let (code, comment) = split_line_comment(line);
+            code.trim_end().ends_with(',').then_some(comment)
+        }
+        // Whether the line closes every string and bracket it opens, so
+        // that its trailing comma stands between two arguments.
+        fn balanced(line: &str) -> bool {
+            let body = line.strip_suffix('\r').unwrap_or(line);
+            gemfile::code_of(body).is_some_and(|code| gemfile::split_args(code).is_some())
+        }
+        if continues(line).is_none() {
+            return Some(LiveDeclaration {
+                lines: first..=first,
+                line: line.into(),
+            });
+        }
+        let lines: Vec<&str> = text.split('\n').collect();
+        let is_text = text_lines(text);
+        let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
+        let mut joined = String::new();
+        let mut last = first;
+        while let Some(comment) = continues(lines[last]) {
+            let next = lines.get(last + 1)?.trim();
+            if !comment.is_empty()
+                || !balanced(lines[last])
+                || next.is_empty()
+                || next.starts_with('#')
+                || is_text[last + 1]
+            {
+                return None;
+            }
+            joined.push_str(if last == first {
+                body(last).trim_end()
+            } else {
+                body(last).trim()
+            });
+            joined.push(' ');
+            last += 1;
+        }
+        joined.push_str(body(last).trim());
+        // The joined line ends as the file's lines do.
+        if line.ends_with('\r') {
+            joined.push('\r');
+        }
+        Some(LiveDeclaration {
+            lines: first..=last,
+            line: joined.into(),
+        })
+    }
+}
+
+/// The Gemfile's one declaration of a gem ([`OwnGem::sole_statement`]).
+struct LiveDeclaration<'l> {
+    /// The indexes of the lines it stands on, among the Gemfile's lines
+    /// split at `\n`: one, or every line of a wrapped statement.
+    lines: std::ops::RangeInclusive<usize>,
+    /// The statement on one line, a wrapped one joined.
+    line: std::borrow::Cow<'l, str>,
 }
 
 /// Whether `code` holds `pat` outside its string literals.
@@ -5745,8 +5845,9 @@ fn outside_strings(code: &str, pat: &str) -> bool {
 
 /// The Gemfile's one declaration of `own`'s gem, when the user edited the
 /// code of the line vendor wrote and it still wires the gem to this
-/// patch's copy at the vendored version (#2338): its index in `lines` and
-/// the line to put there. Vendor reads such a line as wired, and so do
+/// patch's copy at the vendored version (#2338): the indexes of its lines
+/// in the Gemfile, more than one where a formatter wrapped it (#2782), and
+/// the one line to put there. Vendor reads such a line as wired, and so do
 /// `vendor --check` and bundler, so the revert does as well, and undoes
 /// only what vendor did:
 ///
@@ -5770,14 +5871,29 @@ fn restore_edited_gemfile_line(
     written: &str,
     original: &str,
     own: &OwnGem<'_>,
-) -> Option<(usize, String)> {
-    // The ledger's lines are held to the rule of an unedited restore.
-    if own.rewrite_refusal(written, original).is_some() {
+) -> Option<(std::ops::RangeInclusive<usize>, String)> {
+    let statement = own.sole_statement(text)?;
+    let live: &str = &statement.line;
+    // The ledger's lines are held to the rule of an unedited restore. A
+    // recorded line that ends in a comma is the first line of a wrapped
+    // declaration, which a patch update records alone (#2782): the
+    // options vendor kept are on continuation lines the ledger does not
+    // hold.
+    let recorded_wrapped = ends_in_comma(written);
+    let refusal = if recorded_wrapped {
+        own.wrapped_rewrite_refusal(written, original)
+    } else {
+        own.rewrite_refusal(written, original)
+    };
+    if refusal.is_some() {
         return None;
     }
-    let (i, live) = own.sole_declaration(text)?;
     let edited = own.edited_wired_line(live)?;
-    let line_start: usize = text.split('\n').take(i).map(|l| l.len() + 1).sum();
+    let line_start: usize = text
+        .split('\n')
+        .take(*statement.lines.start())
+        .map(|l| l.len() + 1)
+        .sum();
     if crate::formats::gem::ruby::block_stack(text, line_start)
         .iter()
         .any(|frame| frame.source.is_some())
@@ -5832,7 +5948,16 @@ fn restore_edited_gemfile_line(
         line.push_str(keyword);
     }
     let (live_code, live_comment) = split_line_comment(live);
-    let (_, written_comment) = split_line_comment(written);
+    // The comment vendor wrote. Behind a wrapped statement the ledger does
+    // not hold it, so it is read off the original as the rewrite does
+    // ([`split_kept_tail`]): the comment rides along with the tail the
+    // rewrite keeps, and one that trails quoted constraints alone goes.
+    let kept_tail = gemfile::trailing_options(original_decl.rest);
+    let written_comment = if recorded_wrapped {
+        split_kept_tail(&kept_tail).comment
+    } else {
+        split_line_comment(written).1
+    };
     if live_comment.trim() == written_comment.trim() {
         line.push_str(&original_body[split_line_comment(original).0.trim_end().len()..]);
     } else {
@@ -5854,30 +5979,34 @@ fn restore_edited_gemfile_line(
     if ends_cr {
         line.push('\r');
     }
-    Some((i, line))
+    Some((statement.lines, line))
 }
 
 /// The byte range of `own`'s managed block in the Gemfile `text`, when the
 /// user edited the declaration between its fences (#2338): the two fence
 /// lines around the Gemfile's one declaration of the gem, which still
 /// wires it to this patch's copy at the vendored version
-/// ([`EditedWiredLine`]). The block is vendor's own text and the gem had
-/// no declaration before it, so the whole of it goes, the user's option or
-/// comment on that line included. `None` leaves the block to the drift
-/// rule.
+/// ([`EditedWiredLine`]), on one line or wrapped over several (#2782).
+/// The block is vendor's own text and the gem had no declaration before
+/// it, so the whole of it goes, the user's option or comment on the
+/// declaration included. `None` leaves the block to the drift rule.
 fn edited_managed_block(text: &str, own: &OwnGem<'_>) -> Option<std::ops::Range<usize>> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let (i, live) = own.sole_declaration(text)?;
-    own.edited_wired_line(live)?;
+    let statement = own.sole_statement(text)?;
+    own.edited_wired_line(&statement.line)?;
+    let (first, last) = (*statement.lines.start(), *statement.lines.end());
     let fence = |at: Option<usize>, want: &str| {
         at.and_then(|at| lines.get(at))
             .is_some_and(|l| l.strip_suffix('\r').unwrap_or(l) == want)
     };
-    if !fence(i.checked_sub(1), MANAGED_OPEN) || !fence(Some(i + 1), MANAGED_CLOSE) {
+    if !fence(first.checked_sub(1), MANAGED_OPEN) || !fence(Some(last + 1), MANAGED_CLOSE) {
         return None;
     }
-    let start: usize = lines[..i - 1].iter().map(|l| l.len() + 1).sum();
-    let len: usize = lines[i - 1..=i + 1].iter().map(|l| l.len() + 1).sum();
+    let start: usize = lines[..first - 1].iter().map(|l| l.len() + 1).sum();
+    let len: usize = lines[first - 1..=last + 1]
+        .iter()
+        .map(|l| l.len() + 1)
+        .sum();
     Some(start..(start + len).min(text.len()))
 }
 
@@ -5895,14 +6024,18 @@ fn gemfile_left_without_our_line(text: &str, written: &str) -> RecordRevert {
     }) else {
         return RecordRevert::Drifted;
     };
-    let repointed = text
-        .split('\n')
+    // A wrapped declaration is read with the lines it continues on
+    // (#2782): the option that repoints it can stand on any of them.
+    let lines: Vec<&str> = text.split('\n').collect();
+    let repointed = lines
+        .iter()
         .zip(gem_call_lines(text))
-        .any(|(l, is_code)| {
+        .enumerate()
+        .any(|(i, (l, is_code))| {
             is_code
                 && gem_declaration(l.trim_start(), name).is_some_and(|d| {
-                    gem_line_path_value(d.rest).is_some()
-                        || gemfile::source_option(d.rest).is_some()
+                    let rest = with_continuation_lines(d.rest, &lines[i + 1..]);
+                    gem_line_path_value(&rest).is_some() || gemfile::source_option(&rest).is_some()
                 })
         });
     if text.contains(copy) || repointed {
@@ -5910,6 +6043,36 @@ fn gemfile_left_without_our_line(text: &str, written: &str) -> RecordRevert {
     } else {
         RecordRevert::Done
     }
+}
+
+/// Whether the code of a Gemfile line ends in a comma, so that its
+/// statement continues on the next line.
+fn ends_in_comma(line: &str) -> bool {
+    split_line_comment(line).0.trim_end().ends_with(',')
+}
+
+/// The argument tail `rest` of a declaration with the code of the lines it
+/// continues on behind it: while the code so far ends in a comma, the next
+/// of the `following` lines that is not blank or a comment. A wide reading,
+/// for looking a wrapped declaration over for an option; what the unwind
+/// rewrites is read by [`OwnGem::sole_statement`].
+fn with_continuation_lines<'a>(rest: &'a str, following: &[&str]) -> std::borrow::Cow<'a, str> {
+    if !ends_in_comma(rest) {
+        return rest.into();
+    }
+    let mut joined = split_line_comment(rest).0.trim_end().to_string();
+    for line in following {
+        let code = split_line_comment(line).0.trim();
+        if code.is_empty() {
+            continue;
+        }
+        joined.push(' ');
+        joined.push_str(code);
+        if !code.ends_with(',') {
+            break;
+        }
+    }
+    joined.into()
 }
 
 /// The pre-vendor `original` line to put back over `live`, the wired line
@@ -9384,6 +9547,443 @@ mod tests {
                 assert_eq!(left, gemfile, "{edited_line}");
                 assert_eq!(lock, LOCK_TRANSITIVE, "{edited_line}");
             }
+        }
+    }
+
+    /// #2782: `rubocop -a` wraps the over-long line of a managed block
+    /// onto the next one. The declaration still wires the gem to this
+    /// patch's copy at the vendored version, so the block goes whole, in
+    /// either line ending.
+    #[tokio::test]
+    async fn revert_wrapped_managed_block_removes_the_block() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let managed_line = format!("{rack_line}, require: false");
+        let cases = [
+            (
+                "rubocop -a: requoted, the last option wrapped",
+                format!(
+                    "{},\n                        require: false",
+                    rack_line.replace('"', "'")
+                ),
+            ),
+            (
+                "wrapped, an option added",
+                format!("{rack_line},\n  require: false, group: :web"),
+            ),
+            (
+                "one option per line",
+                format!("{rack_line},\n  require: false,\n  group: :web"),
+            ),
+            (
+                "wrapped, a comment after the last line",
+                format!("{rack_line},\n  require: false # managed, keep"),
+            ),
+            (
+                "wrapped and indented",
+                format!("  {rack_line},\n\trequire: false"),
+            ),
+        ];
+        for nl in ["\n", "\r\n"] {
+            let gemfile = GEMFILE_TRANSITIVE.replace('\n', nl);
+            for (what, edited_lines) in &cases {
+                let edited_lines = edited_lines.replace('\n', nl);
+                let (outcome, left, lock) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_TRANSITIVE, |wired| {
+                        assert!(wired.contains(&managed_line), "{wired}");
+                        wired.replace(&managed_line, &edited_lines)
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: {:?}",
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(left, gemfile, "{what}");
+                assert_eq!(lock, LOCK_TRANSITIVE, "{what}");
+            }
+        }
+    }
+
+    /// #2782: a rewritten declaration the user (or a formatter) wrapped is
+    /// restored as the one line it was, around the edit, in either line
+    /// ending.
+    #[tokio::test]
+    async fn revert_wrapped_wired_gemfile_line_restores_one_line() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let cases = [
+            (
+                "an option added on the next line",
+                format!("{rack_line},\n         require: false"),
+                "gem \"rack\", \"~> 3.1\", require: false".to_string(),
+            ),
+            (
+                "requoted, one option per line, a comment",
+                format!(
+                    "{},\n  require: false,\n  group: :web # lazy",
+                    rack_line.replace('"', "'")
+                ),
+                "gem 'rack', '~> 3.1', require: false, group: :web # lazy".to_string(),
+            ),
+            (
+                "moved into a group block and wrapped",
+                format!("group :test do\n  {rack_line},\n      require: false\nend"),
+                "group :test do\n  gem \"rack\", \"~> 3.1\", require: false\nend".to_string(),
+            ),
+        ];
+        for nl in ["\n", "\r\n"] {
+            let gemfile = GEMFILE_DIRECT.replace('\n', nl);
+            for (what, edited_lines, restored_lines) in &cases {
+                let edited_lines = edited_lines.replace('\n', nl);
+                let (outcome, left, lock) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_DIRECT, |wired| {
+                        assert!(wired.contains(&rack_line), "{wired}");
+                        wired.replace(&rack_line, &edited_lines)
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: {:?}",
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(
+                    left,
+                    gemfile.replace(
+                        "gem \"rack\", \"~> 3.1\"",
+                        &restored_lines.replace('\n', nl)
+                    ),
+                    "{what}"
+                );
+                assert_eq!(lock, LOCK_DIRECT, "{what}");
+            }
+        }
+    }
+
+    /// #2782: a patch update repoints the first line of a wrapped
+    /// declaration where it stands and records that line. The revert finds
+    /// it as written and still restores the statement whole: putting the
+    /// original over the first line alone would leave the continuation
+    /// behind as a line Ruby cannot parse.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_line_restores_the_statement() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (r1, e1, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(r1.success, "{:?}", r1.error);
+        let entry1 = e1.unwrap();
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        let wrapped = wired.replace(&rack_line, &format!("{rack_line},\n  require: false"));
+        assert_ne!(wrapped, wired, "test premise");
+        tokio::fs::write(root.join(GEMFILE), &wrapped)
+            .await
+            .unwrap();
+
+        let mut record2 = record.clone();
+        record2.uuid = UUID2.to_string();
+        let (r2, e2, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record2, false).await);
+        assert!(r2.success, "re-vendor must succeed: {:?}", r2.error);
+        let mut entry2 = e2.expect("re-vendor emits the new ledger entry");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            wrapped.replace(UUID, UUID2),
+            "the first line is repointed where it stands (test premise)"
+        );
+
+        carry_forward_originals(&entry1, &mut entry2);
+        let outcome = revert_gem(&entry2, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(
+            read_pair(&root).await,
+            (
+                GEMFILE_DIRECT.replace(
+                    "gem \"rack\", \"~> 3.1\"",
+                    "gem \"rack\", \"~> 3.1\", require: false"
+                ),
+                LOCK_DIRECT.to_string()
+            )
+        );
+    }
+
+    /// #2782: the same where the original line carried an option, which
+    /// the formatter moved onto the continuation line. The recorded first
+    /// line no longer shows it, and the original comes back byte for byte,
+    /// also after a re-checkout changed the file's line endings. An
+    /// option or a comment the user changed on the continuation line
+    /// since is kept.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_line_with_options() {
+        const ORIGINAL_LINE: &str = "gem \"rack\", \"~> 3.1\", require: false # web";
+        let gemfile = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{ORIGINAL_LINE}\n");
+        type Edit = fn(&str) -> String;
+        let cases: [(&str, Edit, String); 5] = [
+            ("wrapped only", |g| g.to_string(), gemfile.clone()),
+            (
+                "re-checked out with CRLF",
+                |g| g.replace('\n', "\r\n"),
+                gemfile.replace('\n', "\r\n"),
+            ),
+            (
+                "an option added",
+                |g| g.replace("require: false # web", "require: false, group: :web # web"),
+                gemfile.replace(
+                    ORIGINAL_LINE,
+                    "gem \"rack\", \"~> 3.1\", require: false, group: :web # web",
+                ),
+            ),
+            (
+                "the option taken off, the comment changed",
+                |g| g.replace("require: false # web", "group: :web  # edge"),
+                gemfile.replace(
+                    ORIGINAL_LINE,
+                    "gem \"rack\", \"~> 3.1\", group: :web  # edge",
+                ),
+            ),
+            (
+                "the comment removed",
+                |g| g.replace("require: false # web", "require: false"),
+                gemfile.replace(ORIGINAL_LINE, "gem \"rack\", \"~> 3.1\", require: false"),
+            ),
+        ];
+        for (what, edit, restored) in cases {
+            wrapped_patch_update_revert(&gemfile, what, edit, restored).await;
+        }
+    }
+
+    /// #2782: vendor carries the comment behind a positional argument it
+    /// drops (`VERSION`) with no option kept. After a patch update over
+    /// the wrapped line, a comment the user took off stays off, and an
+    /// untouched one comes back with the original.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_line_with_a_dropped_positional() {
+        const ORIGINAL_LINE: &str = "gem \"rack\", RACK_VERSION # web";
+        let gemfile = format!(
+            "source \"https://rubygems.org\"\n\nRACK_VERSION = \"~> 3.1\"\ngem \"puma\"\n{ORIGINAL_LINE}\n"
+        );
+        type Edit = fn(&str) -> String;
+        let cases: [(&str, Edit, String); 2] = [
+            (
+                "wrapped, an option added",
+                |g| g.to_string(),
+                gemfile.replace(
+                    ORIGINAL_LINE,
+                    "gem \"rack\", RACK_VERSION, require: false # web",
+                ),
+            ),
+            (
+                "the comment removed",
+                |g| g.replace("require: false # web", "require: false"),
+                gemfile.replace(ORIGINAL_LINE, "gem \"rack\", RACK_VERSION, require: false"),
+            ),
+        ];
+        for (what, edit, restored) in cases {
+            wrapped_patch_update_revert(&gemfile, what, edit, restored).await;
+        }
+    }
+
+    /// Vendor rack into `gemfile`, whose wired line ends in ` # web`,
+    /// wrap that line with `require: false` on the continuation (the
+    /// original's own, or else one the user adds), re-vendor
+    /// under a new patch uuid, let the user `edit` the Gemfile, and revert:
+    /// the Gemfile is `restored` and the lock [`LOCK_DIRECT`].
+    async fn wrapped_patch_update_revert(
+        gemfile: &str,
+        what: &str,
+        edit: fn(&str) -> String,
+        restored: String,
+    ) {
+        {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+            let (r1, e1, _) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(r1.success, "{what}: {:?}", r1.error);
+            let entry1 = e1.unwrap();
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            let wrapped = if wired.contains(", require: false # web") {
+                wired.replace(", require: false # web", ",\n  require: false # web")
+            } else {
+                wired.replace(" # web", ",\n  require: false # web")
+            };
+            assert_ne!(wrapped, wired, "test premise:\n{wired}");
+            tokio::fs::write(root.join(GEMFILE), &wrapped)
+                .await
+                .unwrap();
+
+            let mut record2 = record.clone();
+            record2.uuid = UUID2.to_string();
+            let (r2, e2, _) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record2, false).await);
+            assert!(r2.success, "{what}: re-vendor must succeed: {:?}", r2.error);
+            let mut entry2 = e2.expect("re-vendor emits the new ledger entry");
+            let rewired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            assert_eq!(
+                rewired,
+                wrapped.replace(UUID, UUID2),
+                "{what}: the first line is repointed where it stands (test premise)"
+            );
+            tokio::fs::write(root.join(GEMFILE), edit(&rewired))
+                .await
+                .unwrap();
+
+            carry_forward_originals(&entry1, &mut entry2);
+            let outcome = revert_gem(&entry2, &root, false).await;
+            assert!(outcome.success, "{what}: {:?}", outcome.error);
+            assert!(
+                outcome.warnings.is_empty(),
+                "{what}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(
+                read_pair(&root).await,
+                (restored, LOCK_DIRECT.to_string()),
+                "{what}"
+            );
+        }
+    }
+
+    /// #2782: a wrapped declaration the unwind cannot read as the one
+    /// statement vendor wrote stays drift, and neither file is written: a
+    /// comment or a blank line inside the statement, a statement modifier
+    /// on its last line, a string or a bracket left open across lines, a
+    /// line between the statement and the closing fence, or another
+    /// source named on a continuation line.
+    #[tokio::test]
+    async fn revert_wrapped_but_unreadable_gemfile_writes_neither_file() {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let managed_line = format!("{rack_line}, require: false");
+        let cases = [
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line}, # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n\n  require: false"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false if ENV[\"RACK\"]"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line}, platforms: [\n  :mri]"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false\ngem \"base64\""),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line},\n  require: false,"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line}, # ours\n  require: false"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line},\n  require: false if ENV[\"RACK\"]"),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line},\n  \">= 3\""),
+            ),
+            // A comma inside a string or a bracket is not the end of an
+            // argument: joining the lines would change the value.
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line}, require: \"a,\n  b\""),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                format!("{rack_line}, platforms: [:mri,\n  :jruby]"),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                format!("{rack_line}, platforms: [:mri,\n  :jruby]"),
+            ),
+            // Repointed at another source on a continuation line: the
+            // Gemfile has not converged, so the lock stays wired.
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                "gem \"rack\", \"3.2.6\",\n  git: \"https://example.com/rack.git\"".to_string(),
+            ),
+            (
+                GEMFILE_DIRECT,
+                LOCK_DIRECT,
+                &rack_line,
+                "gem \"rack\", \"3.2.6\", # pinned\n\n  path: \"../rack\"".to_string(),
+            ),
+            (
+                GEMFILE_TRANSITIVE,
+                LOCK_TRANSITIVE,
+                &managed_line,
+                "gem \"rack\", \"3.2.6\",\n  git: \"https://example.com/rack.git\"".to_string(),
+            ),
+        ];
+        for (gemfile, lock, wired_line, edited_lines) in cases {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, lock).await;
+            let (result, entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            let edited = wired.replace(wired_line.as_str(), &edited_lines);
+            assert_ne!(edited, wired, "{edited_lines}");
+            tokio::fs::write(root.join(GEMFILE), &edited).await.unwrap();
+            let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{edited_lines}: {:?}", outcome.error);
+            assert!(
+                outcome.drift_skipped(),
+                "{edited_lines}: {:?}",
+                outcome.warnings
+            );
+            assert!(outcome.kept_artifact, "{edited_lines}");
+            assert_eq!(
+                read_pair(&root).await,
+                (edited, wired_lock),
+                "{edited_lines}"
+            );
+            assert!(root.join(copy_rel()).exists(), "{edited_lines}");
         }
     }
 
