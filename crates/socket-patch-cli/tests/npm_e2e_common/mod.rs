@@ -161,9 +161,16 @@ pub fn modern_npm_writer() -> Option<OsString> {
     (out.status.success() && major >= 7).then_some(candidate)
 }
 
-/// Major of `npm_version()`.
+/// Keep the pinned version for reporting without running `npm --version` again.
+pub fn npm_version_and_major() -> Option<(String, u32)> {
+    let version = npm_version()?;
+    let major = version.split('.').next()?.parse().ok()?;
+    Some((version, major))
+}
+
+/// Major version of the npm executable used by the fixture.
 pub fn npm_major() -> Option<u32> {
-    npm_version()?.split('.').next()?.parse().ok()
+    npm_version_and_major().map(|(_, major)| major)
 }
 
 /// Skip (println) or, under `REQUIRED`, fail.
@@ -311,16 +318,18 @@ pub fn npm_pack_like(pkg_dir: &Path) -> Vec<u8> {
 
 /// `npm ci` against an empty cache.
 pub fn npm_ci(dir: &Path, cache: &Path) -> Output {
-    npm(
-        dir,
-        &[
-            "ci",
-            "--cache",
-            cache.to_str().unwrap(),
-            "--no-audit",
-            "--no-fund",
-        ],
-    )
+    npm_ci_with_args(dir, cache, &[])
+}
+
+/// Run the same isolated `npm ci` with additional arguments for this call.
+pub fn npm_ci_with_args(dir: &Path, cache: &Path, extra: &[&str]) -> Output {
+    npm_command(dir)
+        .args(["ci", "--cache"])
+        .arg(cache)
+        .args(["--no-audit", "--no-fund"])
+        .args(extra)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {:?}: {e}", npm_program()))
 }
 
 pub fn output_text(out: &Output) -> String {

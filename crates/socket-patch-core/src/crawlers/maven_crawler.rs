@@ -1723,7 +1723,7 @@ impl MavenCrawler {
         let chunk = chunk.max(1);
         let mut results = Vec::new();
         let mut poms: Vec<PathBuf> = Vec::new();
-        let mut walk = walkdir::WalkDir::new(repo_path)
+        let mut walk = crate::utils::fs::walk_dir(repo_path)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok());

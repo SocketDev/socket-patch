@@ -991,6 +991,60 @@ async fn scan_global_prune_keeps_a_copy_a_dependency_of_the_project_bundles() {
     assert_eq!(blob_count(&project), 2, "the kept record keeps its blobs");
 }
 
+/// The project's `requirements.txt` pins a release under another PEP 440
+/// spelling than its record (`==1.16` for the registry's `1.16.0`). pip
+/// installs the record's release for that pin, so a global prune keeps
+/// the record like any other lockfile-listed entry of the project; the
+/// record of a release the project moved off still goes (#2866).
+#[tokio::test]
+#[serial]
+async fn scan_global_prune_keeps_a_pypi_release_the_project_pins_under_another_spelling() {
+    let server = MockServer::start().await;
+    mock_batch_empty(&server).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    // An empty environment of the project's own: nothing is installed,
+    // and no interpreter of the machine stands in for it.
+    std::fs::create_dir_all(project.join(".venv").join(if cfg!(windows) {
+        "Lib/site-packages"
+    } else {
+        "lib/python3.11/site-packages"
+    }))
+    .unwrap();
+    std::fs::write(
+        project.join("requirements.txt"),
+        "socket-fixture-pin==1.16\nsocket-fixture-moved==2.0\n",
+    )
+    .unwrap();
+    write_record_with_blobs(
+        &project,
+        &[
+            "pkg:pypi/socket-fixture-pin@1.16.0",
+            "pkg:pypi/socket-fixture-moved@1.0.0",
+        ],
+    );
+    let global_root = tmp.path().join("global/lib");
+    write_npm_package(&global_root, "global-pkg", "2.0.0");
+    let global = global_root.join("node_modules");
+
+    for dry_run in [true, false] {
+        let mut args = default_args(&project);
+        args.common.api_url = Some(server.uri());
+        args.common.global_prefix = Some(global.clone());
+        args.common.dry_run = dry_run;
+        args.prune = true;
+        assert_eq!(run_scrubbed(args).await, 0);
+    }
+
+    assert_eq!(
+        manifest_purls(&project),
+        ["pkg:pypi/socket-fixture-pin@1.16.0"],
+        "a global prune keeps the release the project's requirements pin"
+    );
+    assert_eq!(blob_count(&project), 2, "the kept record keeps its blobs");
+}
+
 /// A prune whose manifest rewrite fails has pruned nothing: the manifest on
 /// disk still names every entry, so their blobs must survive the sweep.
 #[cfg(unix)]

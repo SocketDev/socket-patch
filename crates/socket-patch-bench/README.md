@@ -61,7 +61,13 @@ every run, on every machine, scans byte-identical projects.
 
 Per run the harness records wall time (spawn to exit), user+system CPU time
 and peak RSS (from `wait4`, for exactly that child), and the mock's request
-count per endpoint.
+count per endpoint. On Linux the harness starts a small worker for each
+invocation because a child's peak includes memory inherited before `exec`.
+This keeps the harness's fixture allocations out of the CLI's peak. The
+worker starts the timer just before spawning the CLI and stops it when the
+CLI exits. Worker startup and reporting are outside the timed interval.
+On Linux without `/proc/self/exe` the harness measures wall and CPU time
+directly and omits peak RSS because the inherited pages cannot be excluded.
 
 ### Making sure a timing means something
 
