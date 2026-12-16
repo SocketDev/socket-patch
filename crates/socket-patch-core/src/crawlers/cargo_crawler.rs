@@ -707,16 +707,17 @@ fn unpacked_crates_io_archive(
         // without proof is none it may read: it may be the pinned one.
         return unproven && !pins.only_elsewhere();
     };
+    let same = |pinned: &str| pinned.trim().eq_ignore_ascii_case(&own);
+    // crates.io never republishes a release, so the lock's pin settles
+    // it, also where another registry the lock names serves those bytes.
+    if let Some(pinned) = pins.crates_io {
+        return same(pinned);
+    }
     // The archive the lock pins to another registry is that registry's
     // crate: a hosted patch registry's patched copy must never be taken
     // for the record's, or an undo would put it back on unpatched files.
-    let same = |pinned: &str| pinned.trim().eq_ignore_ascii_case(&own);
     if pins.elsewhere.iter().any(|pinned| same(pinned)) {
         return false;
-    }
-    // crates.io never republishes a release, so the lock's pin settles it.
-    if let Some(pinned) = pins.crates_io {
-        return same(pinned);
     }
     let crates_io: Vec<Archive> = list_dir_sync(&cache)
         .iter()
@@ -2378,6 +2379,19 @@ version = "fake"
                     crates_io: None,
                     elsewhere: &elsewhere,
                 };
+                assert!(!unpacked_crates_io_archive(&hosted, pins, None, unproven));
+            }
+
+            // A lock can take the release from crates.io and from another
+            // registry that serves the same bytes. The crates.io pin
+            // settles it then: the copy is the crate's, byte for byte.
+            for unproven in [false, true] {
+                let both = [pin.clone()];
+                let pins = Pins {
+                    crates_io: Some(&pin),
+                    elsewhere: &both,
+                };
+                assert!(unpacked_crates_io_archive(&mirror, pins, None, unproven));
                 assert!(!unpacked_crates_io_archive(&hosted, pins, None, unproven));
             }
 
