@@ -153,20 +153,20 @@ fn top_level_values(rc: &str) -> Result<HashMap<String, RcSetting>, ()> {
     for event in Parser::new_from_str_with_options(rc, options) {
         let (event, _) = event.map_err(|_| ())?;
         match event {
-            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Comment(..) => {}
-            Event::DocumentStart(..) => {
+            Event::StreamStart { .. } | Event::StreamEnd { .. } | Event::DocumentEnd { .. } => {}
+            Event::DocumentStart { .. } => {
                 documents += 1;
                 if documents > 1 {
                     return Err(());
                 }
             }
-            Event::MappingStart(..) | Event::SequenceStart(..) => {
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => {
                 if depth == 0 {
-                    root_is_mapping = matches!(event, Event::MappingStart(..));
+                    root_is_mapping = matches!(event, Event::MappingStart { .. });
                 } else if depth == 1 && !at_key {
                     if let Some(key) = pending_key.take() {
                         if !root_is_mapping {
-                        } else if matches!(event, Event::SequenceStart(..)) {
+                        } else if matches!(event, Event::SequenceStart { .. }) {
                             list = Some((key, Vec::new()));
                         } else {
                             wrapped = Some(Wrapped::new(key));
@@ -178,11 +178,11 @@ fn top_level_values(rc: &str) -> Result<HashMap<String, RcSetting>, ()> {
                     pending_key = None;
                     at_key = false;
                 } else if let Some(w) = wrapped.as_mut() {
-                    w.nested(depth, matches!(event, Event::SequenceStart(..)));
+                    w.nested(depth, matches!(event, Event::SequenceStart { .. }));
                 }
                 depth += 1;
             }
-            Event::MappingEnd | Event::SequenceEnd => {
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                 depth = depth.saturating_sub(1);
                 if depth == 1 {
                     if let Some((key, items)) = list.take() {
@@ -198,7 +198,7 @@ fn top_level_values(rc: &str) -> Result<HashMap<String, RcSetting>, ()> {
                     }
                 }
             }
-            Event::Scalar(text, ..) if depth == 1 && root_is_mapping => {
+            Event::Scalar { value: text, .. } if depth == 1 && root_is_mapping => {
                 if at_key {
                     pending_key = Some(text.into_owned());
                     at_key = false;
@@ -209,17 +209,17 @@ fn top_level_values(rc: &str) -> Result<HashMap<String, RcSetting>, ()> {
                     at_key = true;
                 }
             }
-            Event::Scalar(text, ..) if depth == 2 && list.is_some() => {
+            Event::Scalar { value: text, .. } if depth == 2 && list.is_some() => {
                 if let Some((_, items)) = list.as_mut() {
                     items.push(text.into_owned());
                 }
             }
-            Event::Scalar(text, ..) if depth >= 2 => {
+            Event::Scalar { value: text, .. } if depth >= 2 => {
                 if let Some(w) = wrapped.as_mut() {
                     w.scalar(depth, text.into_owned());
                 }
             }
-            Event::Alias(_) if depth == 1 && root_is_mapping => {
+            Event::Alias { .. } if depth == 1 && root_is_mapping => {
                 if !at_key {
                     if let Some(key) = pending_key.take() {
                         out.insert(key, RcSetting::plain(RcValue::Other));
@@ -227,7 +227,7 @@ fn top_level_values(rc: &str) -> Result<HashMap<String, RcSetting>, ()> {
                 }
                 at_key = !at_key;
             }
-            Event::Alias(_) if depth == 2 => {
+            Event::Alias { .. } if depth == 2 => {
                 if let Some(w) = wrapped.as_mut() {
                     w.other_value();
                 }

@@ -51,7 +51,7 @@ pub(crate) enum NpmLockFlavor {
     YarnClassic,
     /// `yarn.lock` with a `__metadata:` key (yarn berry, node-modules linker).
     YarnBerry,
-    /// `pnpm-lock.yaml`, lockfileVersion 9.0 (pnpm >= 9).
+    /// `pnpm-lock.yaml`, lockfileVersion 9.0 or 13.0.
     Pnpm,
     /// `pnpm-lock.yaml`, the legacy grammars — lockfileVersion 5.4 (pnpm 7)
     /// or 6.0 (pnpm 8).
@@ -151,7 +151,7 @@ pub(crate) async fn detect_npm_lock_flavor(
 ///      `vendor_lockfile_version_unsupported` (the layout is not checked
 ///      here, so read-only consumers still read a pretty-printed lock);
 ///    - `bun.lock` or `bun.lockb` → Bun (text takes precedence);
-///    - `pnpm-lock.yaml` → head-sniff `lockfileVersion`: `'9.0'` → Pnpm;
+///    - `pnpm-lock.yaml` → project `lockfileVersion` 9.0 or 13.0 → Pnpm;
 ///      `5.4`/`'6.0'` (pnpm 7/8) → PnpmLegacy; anything else → Err
 ///      `vendor_lockfile_version_unsupported` (version-aware remedy);
 ///    - `yarn.lock` → head-sniff: column-0 `__metadata:` → YarnBerry
@@ -305,13 +305,13 @@ async fn sniff_family(
         // Bun's native backend accepts text and binary locks. Selection
         // inside the backend and inventory preserves bun.lock precedence.
         NpmLockFamily::Bun => Ok(NpmLockFlavor::Bun),
-        // lockfileVersion 9.0 routes to the v9 backend, the legacy grammars
+        // 9.0 and 13.0 route to the modern backend, the legacy grammars
         // 5.4 (pnpm 7) / 6.0 (pnpm 8) to the legacy backend; anything else
         // refuses with the sniff's version-aware remedy.
         NpmLockFamily::Pnpm => {
             let text = read_lock(view, PNPM_LOCK).await?;
             match crate::formats::pnpm::sniff_lock_grammar(&text) {
-                Ok(PnpmLockGrammar::V9) => Ok(NpmLockFlavor::Pnpm),
+                Ok(PnpmLockGrammar::V9 | PnpmLockGrammar::V13) => Ok(NpmLockFlavor::Pnpm),
                 Ok(PnpmLockGrammar::V54 | PnpmLockGrammar::V60) => Ok(NpmLockFlavor::PnpmLegacy),
                 Err(detail) => Err(("vendor_lockfile_version_unsupported", detail)),
             }
@@ -1931,21 +1931,26 @@ mod tests {
             ("{\"nodes\": {}}", "has no lockfileVersion (vlt ≤ 0.0.0-18)"),
             (
                 "{\"lockfileVersion\": 2}",
-                "lockfileVersion 2; update socket-patch",
+                "lockfileVersion 2; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "{\"lockfileVersion\": 1e0}",
-                "lockfileVersion 1e0; update socket-patch",
+                "lockfileVersion 1e0; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "\u{feff}{\"lockfileVersion\": 1}",
-                "re-save vlt-lock.json with `vlt install`",
+                "save the file without the byte-order mark",
             ),
             (
                 "{\"lockfileVersion\": 1",
-                "re-save vlt-lock.json with `vlt install`",
+                "is not a JSON object; restore it from version control",
             ),
-            ("[1]", "re-save vlt-lock.json with `vlt install`"),
+            (
+                "[1]",
+                "is not a JSON object; restore it from version control",
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             touch(tmp.path(), "vlt-lock.json", lock).await;

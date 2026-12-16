@@ -43,6 +43,7 @@ use super::vlt_lock_text::{
     parse_vendored_dir_path, render_entry_line, render_tuple_with_slots, section_value_span,
     sniff_lock, split_dep_id, split_lines, top_level_value_spans, vendored_dir_rel, vlt_collate,
     vlt_edge_cmp, DepIdEra, DepIdKind, EdgeSortKey, LockSniff, ParsedLock, SectionSpan,
+    OTHER_VERSION_REMEDY, REMOVE_BOM_REMEDY, RESAVE_LOCK_REMEDY, RESTORE_LOCK_REMEDY,
 };
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 
@@ -56,8 +57,12 @@ const KIND_LOCK_EDGE: &str = "vlt_lock_edge";
 const PACKAGE_JSON: &str = "package.json";
 const UNSUPPORTED: &str = "vendor_lock_entry_unsupported";
 const OUT_OF_SYNC: &str = "vendor_vlt_lock_out_of_sync";
-const NOT_CANONICAL: &str =
-    "vlt-lock.json is not in vlt's canonical layout; re-save it with `vlt install`";
+
+/// `vendor_lockfile_version_unsupported` for a lock outside vlt's
+/// one-entry-per-line layout.
+fn not_canonical() -> String {
+    format!("vlt-lock.json is not in vlt's canonical layout; {RESAVE_LOCK_REMEDY}")
+}
 
 /// A refusal: a stable code and its detail.
 pub type Refusal = (&'static str, String);
@@ -72,16 +77,15 @@ pub(crate) fn sniff_vendor_lock(text: &str) -> Result<ParsedLock, String> {
                 .to_string(),
         ),
         LockSniff::UnsupportedVersion(raw) => Err(format!(
-            "vlt-lock.json has lockfileVersion {raw}; update socket-patch"
+            "vlt-lock.json has lockfileVersion {raw}; {OTHER_VERSION_REMEDY}"
         )),
-        LockSniff::Bom => Err(
-            "vlt-lock.json starts with a byte-order mark; re-save vlt-lock.json with `vlt install`"
-                .to_string(),
-        ),
-        LockSniff::NotJsonObject => Err(
-            "vlt-lock.json is not a JSON object; re-save vlt-lock.json with `vlt install`"
-                .to_string(),
-        ),
+        LockSniff::Bom => Err(format!(
+            "vlt-lock.json starts with a byte-order mark, which vlt cannot read; \
+             {REMOVE_BOM_REMEDY}"
+        )),
+        LockSniff::NotJsonObject => Err(format!(
+            "vlt-lock.json is not a JSON object; {RESTORE_LOCK_REMEDY}"
+        )),
     }
 }
 
@@ -183,12 +187,7 @@ fn parse_block(
 fn parse_doc(text: &str) -> Result<LockDoc, Refusal> {
     let parsed = sniff_vendor_lock(text).map_err(|d| ("vendor_lockfile_version_unsupported", d))?;
     let lines = split_lines(text);
-    let not_canonical = || {
-        (
-            "vendor_lockfile_version_unsupported",
-            NOT_CANONICAL.to_string(),
-        )
-    };
+    let not_canonical = || ("vendor_lockfile_version_unsupported", not_canonical());
     let node_count = parsed.nodes().map_or(0, |n| n.len());
     let edge_count = parsed.edges().map_or(0, |e| e.len());
     let nodes =
@@ -500,36 +499,38 @@ fn linked_importer(project_root: &Path, pkg_rel: &str) -> Option<String> {
 fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refusal> {
     let options = doc.options();
     let mut defaults = Vec::new();
-    let mut foreign = Vec::new();
+    let mut foreign = None;
     let mut ours = Vec::new();
-    let mut outside = Vec::new();
+    let mut outside = None;
+    // parse_doc checked that every entry has a unique literal key in
+    // the top-level nodes object. Reuse its decoded package name.
+    let nodes = doc.parsed.nodes();
+    let node_name = |key: &str| nodes?.get(key)?.get(1)?.as_str();
     for (i, e) in doc.nodes.entries.iter().enumerate() {
         let Some(dep_id) = split_dep_id(&e.key) else {
             continue;
         };
-        let slot1 = parse_node_entry_text(&e.text()).and_then(|n| n.name());
-        if slot1
-            .as_deref()
-            .is_some_and(|slot1| installs_outside_registry(&dep_id, slot1, name, version))
-        {
-            outside.push(i);
-        }
         match dep_id.kind {
             DepIdKind::Registry if dep_id.registry_identity() == Some((name, version)) => {
                 if is_default_registry(&dep_id.first, options) {
                     let variant = dep_id.extra.is_some() && !dep_id.has_peer_extra_only();
                     defaults.push((i, variant));
                 } else {
-                    foreign.push(i);
+                    foreign.get_or_insert(i);
                 }
             }
-            DepIdKind::File => {
-                let named = parse_node_entry_text(&e.text())
-                    .and_then(|n| n.name())
-                    .is_some_and(|n| n == name);
-                let vendored = parse_vendored_dir_path(&dep_id.first)
-                    .is_some_and(|p| p.name == name && p.version == version);
-                if named && vendored {
+            DepIdKind::Git | DepIdKind::Remote | DepIdKind::File => {
+                let Some(slot1) = node_name(&e.key) else {
+                    continue;
+                };
+                if installs_outside_registry(&dep_id, slot1, name, version) {
+                    outside.get_or_insert(i);
+                }
+                if dep_id.kind == DepIdKind::File
+                    && slot1 == name
+                    && parse_vendored_dir_path(&dep_id.first)
+                        .is_some_and(|p| p.name == name && p.version == version)
+                {
                     ours.push(i);
                 }
             }
@@ -537,7 +538,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
         }
     }
     let key = |i: usize| doc.nodes.entries[i].key.clone();
-    if let Some(&i) = foreign.first() {
+    if let Some(i) = foreign {
         return Err((
             UNSUPPORTED,
             format!(
@@ -547,7 +548,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
             ),
         ));
     }
-    if let Some(&i) = outside.first() {
+    if let Some(i) = outside {
         return Err((
             UNSUPPORTED,
             format!(
@@ -972,12 +973,8 @@ fn plan_wiring(
     let file_id = file_dep_id(rel, doc.era);
     let node = &doc.nodes.entries[target.index];
     let node_text = node.text();
-    let node_entry = parse_node_entry_text(&node_text).ok_or_else(|| {
-        (
-            "vendor_lockfile_version_unsupported",
-            NOT_CANONICAL.to_string(),
-        )
-    })?;
+    let node_entry = parse_node_entry_text(&node_text)
+        .ok_or_else(|| ("vendor_lockfile_version_unsupported", not_canonical()))?;
     let rel_slot = json_string(rel);
     let file_tuple = render_tuple_with_slots(
         &node_entry.elems,
@@ -2877,6 +2874,23 @@ mod tests {
         assert!(!fx.root.join(".socket").exists());
     }
 
+    #[test]
+    fn target_analysis_decodes_names_and_preserves_refusal_order() {
+        let file = r#""file~first": [0,"left\u002dpad"]"#;
+        let git = r#""git~github_cfoo+left-pad~v1.3.0": [0,"left-pad"]"#;
+        let other = r#""file~unrelated": [0,"other"]"#;
+        let foreign = r#""~acme~left-pad@1.3.0": [0,"left-pad"]"#;
+        let reason = |nodes: &[&str]| {
+            let doc = parse_doc(&render(1, nodes, &[])).unwrap();
+            let (code, detail) = find_target(&doc, "left-pad", "1.3.0").unwrap_err();
+            assert_eq!(code, UNSUPPORTED);
+            detail
+        };
+        assert!(reason(&[other, file, git, REG_NODE]).contains("from file~first,"));
+        assert!(reason(&[other, git, file, REG_NODE]).contains("from git~github_cfoo"));
+        assert!(reason(&[file, git, foreign, REG_NODE]).contains("as ~acme~left-pad@1.3.0,"));
+    }
+
     #[tokio::test]
     async fn target_analysis_refusals() {
         let url_node = r#""~npm~left-pad@1.3.0~peer.1": [0,"left-pad","sha512-P=="]"#;
@@ -2960,13 +2974,13 @@ mod tests {
                 serde_json::to_string_pretty(&serde_json::from_str::<Value>(&basic_lock()).unwrap()).unwrap(),
                 ROOT_PKG,
                 "vendor_lockfile_version_unsupported",
-                "canonical layout",
+                "canonical layout; re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)",
             ),
             (
                 format!("\u{feff}{}", basic_lock()),
                 ROOT_PKG,
                 "vendor_lockfile_version_unsupported",
-                "byte-order mark",
+                "byte-order mark, which vlt cannot read; save the file without the byte-order mark",
             ),
         ];
         for (lock, pkg, code, needle) in cases {
@@ -4669,7 +4683,7 @@ mod tests {
             let fx = fx(&lock, &[(PACKAGE_JSON, pkg)]).await;
             let (code, detail) = refusal(run(&fx, UUID, dry_run).await);
             assert_eq!(code, "vendor_lockfile_version_unsupported", "{detail}");
-            assert_eq!(detail, NOT_CANONICAL);
+            assert_eq!(detail, not_canonical());
             assert_eq!(
                 preflight_packages(&fx.root, &[(PURL, &record(UUID))]).await,
                 [Err("vendor_lockfile_version_unsupported")]
@@ -4689,7 +4703,7 @@ mod tests {
         for dry_run in [true, false] {
             let out = revert_vlt_opts(&entry, &fx.root, RevertOpts::new(dry_run)).await;
             assert!(!out.success, "{out:?}");
-            assert_eq!(out.error.as_deref(), Some(NOT_CANONICAL));
+            assert_eq!(out.error, Some(not_canonical()));
             assert_eq!(read(&fx, VLT_LOCK).await, vendored);
             assert!(fx.root.join(&entry.artifact.path).exists());
         }

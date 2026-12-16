@@ -604,7 +604,10 @@ pub(crate) async fn service_preflight(
     // `service_archive_copy` checks the archive's members against the
     // afterHashes before writing it verbatim.
     Some(crate::api::client::PlannedDownload {
-        stage: Some(super::prestage::PrestageRecipe::verify_zip(&record.files)),
+        stage: Some(super::prestage::PrestageRecipe::verify_zip(
+            super::common::ZipKind::Nupkg,
+            &record.files,
+        )),
         ..crate::api::client::PlannedDownload::archive(record.uuid.clone())
     })
 }
@@ -1382,7 +1385,15 @@ async fn materialise_patched_nupkg(
     config_wired: bool,
     warnings: &mut Vec<VendorWarning>,
 ) -> Result<(Vec<u8>, ApplyResult), Box<VendorOutcome>> {
-    match service_archive_copy(service, record, name, ".nupkg", warnings).await {
+    match service_archive_copy(
+        service,
+        record,
+        name,
+        super::common::ZipKind::Nupkg,
+        warnings,
+    )
+    .await
+    {
         Ok(bytes) => {
             let unwind = || async {
                 if !config_wired {

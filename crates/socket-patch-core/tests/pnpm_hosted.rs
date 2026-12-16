@@ -68,7 +68,52 @@ fn captured_locks_from_every_pnpm_major_roundtrip_in_lf_and_crlf() {
             cases += 1;
         }
     }
-    assert_eq!(cases, 12, "every pinned major needs a real captured lock");
+    assert_eq!(cases, 13, "every pinned major needs a real captured lock");
+}
+
+#[test]
+fn v13_refuses_ambiguous_siblings_and_unrecognized_resolutions_across_the_set() {
+    let clean = include_str!("fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml");
+    for bad in [
+        clean.replace("13.0", "13.1"),
+        clean.replace("\"integrity\":", "\"integrity\":\"first\",\"integrity\":"),
+        clean.replace("\"integrity\":", "\"resolution\":{\"directory\":\"local\"}, \"integrity\":"),
+        clean.replace("\"integrity\":", "\"revision\":\"1\", \"integrity\":"),
+        clean.replace("\"integrity\":", "\"resolution\":{\"tarball\":\"https://some.example/t.tgz\", \"extra\":true}, \"integrity\":"),
+        clean.replace("\"settings\": {", "\"settings\": {\"integrityTarget\":\"future\","),
+        format!("{clean}---\n{clean}"),
+        clean.trim_end().trim_end_matches('}').to_owned(),
+    ] {
+        let files = BTreeMap::from([
+            ("pnpm-lock.yaml".into(),clean.to_string()),
+            ("child/pnpm-lock.yaml".into(),bad.clone()),
+        ]);
+        let result = rewrite_registry_redirect(&files,&[dep("left-pad")]);
+        assert!(result.files.is_empty() && result.edits.is_empty(),"{bad}: partial rewrite");
+        assert!(warning_codes(&result).contains(&"redirect_pnpm_unsupported_lock_key"),"{bad}: {:?}", result.warnings);
+    }
+}
+
+#[test]
+fn v13_uses_each_locks_integrity_target_without_mixing_archive_hashes() {
+    let clean = include_str!("fixtures/pnpm-hosted/13.0.0-alpha.0/pnpm-lock.yaml");
+    let tar = clean.replace(
+        "\"settings\": {",
+        "\"settings\": {\"integrityTarget\":\"tar\",",
+    );
+    let files = BTreeMap::from([
+        ("pnpm-lock.yaml".into(), clean.to_string()),
+        ("child/pnpm-lock.yaml".into(), tar.clone()),
+    ]);
+    let mut target = dep("left-pad");
+    let missing = rewrite_registry_redirect(&files, std::slice::from_ref(&target));
+    assert!(missing.files.is_empty() && missing.edits.is_empty());
+    assert_eq!(warning_codes(&missing), ["redirect_pnpm_missing_sha512"]);
+    target.integrity.pnpm_tar_sha512 = Some("sha512-TAR==".into());
+    let result = rewrite_registry_redirect(&files, std::slice::from_ref(&target));
+    assert!(result.files["pnpm-lock.yaml"].contains("sha512-PATCHED=="));
+    assert!(result.files["child/pnpm-lock.yaml"].contains("sha512-TAR=="));
+    roundtrip("pnpm-lock.yaml", &tar, &target, 1);
 }
 
 #[test]

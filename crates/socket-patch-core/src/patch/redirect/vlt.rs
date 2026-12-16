@@ -8,7 +8,7 @@
 //! commas and re-lays flags and trailing slots on later saves, so the
 //! revert ([`revert_vlt_slots`]) works slot by slot.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -18,8 +18,10 @@ use crate::formats::governing_locks::{npm_locks_outside, NpmLockFamily};
 use crate::vendor::vlt_lock_text::{
     entry_line_key, entry_text, has_brotli_flag, installs_outside_registry, is_brotli_artifact,
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
-    parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
-    split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan, NODE_FLAG_BROTLI,
+    parse_vendored_path, registry_name_version, render_entry_line, render_tuple_with_slots,
+    sniff_lock, split_dep_id, split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock,
+    SectionSpan, NODE_FLAG_BROTLI, OTHER_VERSION_REMEDY, REMOVE_BOM_REMEDY, RESAVE_LOCK_REMEDY,
+    RESTORE_LOCK_REMEDY,
 };
 
 /// The ledger kind of a hosted vlt node splice.
@@ -45,13 +47,12 @@ pub fn vlt_drives(files: &BTreeMap<String, String>, bun_lockb_present: bool) -> 
             || sibling_locks(files, bun_lockb_present).is_empty())
 }
 
-fn lock_unsupported(detail: &str) -> RewriteWarning {
+/// `redirect_vlt_lock_unsupported`: what the lock is, and a remedy that
+/// works on that lock. A plain `vlt install` is never one (#2889).
+fn lock_unsupported(what: &str, remedy: &str) -> RewriteWarning {
     RewriteWarning {
         code: "redirect_vlt_lock_unsupported".into(),
-        detail: format!(
-            "vlt-lock.json {detail}; re-save it with a current vlt (`vlt install`) or update \
-             socket-patch"
-        ),
+        detail: format!("vlt-lock.json {what}; {remedy}"),
     }
 }
 
@@ -65,73 +66,92 @@ struct HostedLock<'a> {
     index: NodeIndex,
 }
 
-/// A node whose id splits.
-struct IndexedNode {
+/// A default-registry ID and its raw peer or modifier suffix.
+struct RegistryNode {
     id: String,
-    dep_id: DepId,
+    extra: Option<String>,
 }
 
-/// The lock's nodes with their ids split once per scan rather than once per
-/// override (#1570). Positions point into `nodes`, which keeps the lock's
-/// key order; a node whose id does not split is left out, as it matches no
-/// override.
+#[derive(Default)]
+struct ReleaseNodes {
+    defaults: Vec<RegistryNode>,
+    foreign: Vec<String>,
+}
+
+/// Keep matching nodes in lock order. Unrequested releases still count
+/// toward the warning for old locks using the default registry.
 #[derive(Default)]
 struct NodeIndex {
-    nodes: Vec<IndexedNode>,
-    /// Requested releases from any registry. Lock-level warnings still see every ID.
-    registry: HashMap<(String, String), Vec<usize>>,
+    /// Registry nodes by their decoded `name@version` field.
+    registry: HashMap<String, ReleaseNodes>,
     /// Git, file and remote nodes by slot [1].
-    non_registry: HashMap<String, Vec<usize>>,
+    non_registry: HashMap<String, Vec<(String, DepId)>>,
+    legacy_default: bool,
 }
 
 impl NodeIndex {
-    fn new(nodes: &Map<String, Value>, requested: &HashSet<(&str, &str)>) -> Self {
+    fn new(parsed: &ParsedLock, requested: &HashSet<(&str, &str)>) -> Self {
+        let Some(nodes) = parsed.nodes() else {
+            return Self::default();
+        };
         let mut index = Self {
-            nodes: Vec::with_capacity(nodes.len()),
+            registry: HashMap::with_capacity(requested.len().min(nodes.len())),
             ..Self::default()
         };
+        let options = parsed.options();
         for (id, tuple) in nodes {
             let Some(dep_id) = split_dep_id(id) else {
                 continue;
             };
-            let at = index.nodes.len();
             match dep_id.kind {
                 DepIdKind::Registry => {
-                    if let Some((name, version)) = dep_id
-                        .registry_identity()
-                        .filter(|key| requested.contains(key))
-                    {
-                        let key = (name.to_string(), version.to_string());
-                        index.registry.entry(key).or_default().push(at);
+                    if parsed.version != Some(1) && !index.legacy_default {
+                        index.legacy_default = is_legacy_default(&dep_id, options);
+                    }
+                    let Some(key) = dep_id.second.filter(|key| {
+                        key.rsplit_once('@')
+                            .is_some_and(|pair| requested.contains(&pair))
+                    }) else {
+                        continue;
+                    };
+                    let release = index.registry.entry(key).or_default();
+                    if is_default_registry(&dep_id.first, options) {
+                        release.defaults.push(RegistryNode {
+                            id: id.clone(),
+                            extra: dep_id.extra,
+                        });
+                    } else {
+                        release.foreign.push(id.clone());
                     }
                 }
                 DepIdKind::Git | DepIdKind::File | DepIdKind::Remote => {
-                    if let Some(slot1) = tuple.get(1).and_then(Value::as_str) {
-                        let entry = index.non_registry.entry(slot1.to_string());
-                        entry.or_default().push(at);
+                    if let Some(name) = tuple.get(1).and_then(Value::as_str) {
+                        index
+                            .non_registry
+                            .entry(name.to_owned())
+                            .or_insert_with(|| Vec::with_capacity(1))
+                            .push((id.clone(), dep_id));
                     }
                 }
                 DepIdKind::Workspace => {}
             }
-            index.nodes.push(IndexedNode {
-                id: id.clone(),
-                dep_id,
-            });
         }
         index
     }
 
-    fn at<'a>(&'a self, map: Option<&'a Vec<usize>>) -> impl Iterator<Item = &'a IndexedNode> {
-        map.into_iter().flatten().map(|&i| &self.nodes[i])
+    fn registry(&self, name: &str, version: &str) -> (&[RegistryNode], &[String]) {
+        // Check npm's name and version rules once per lookup. Compare the
+        // pair as well, since a malformed request can format to the same key.
+        let key = [name, "@", version].concat();
+        self.registry
+            .get(&key)
+            .filter(|_| registry_name_version(&key) == Some((name, version)))
+            .map(|nodes| (nodes.defaults.as_slice(), nodes.foreign.as_slice()))
+            .unwrap_or_default()
     }
 
-    fn registry(&self, name: &str, version: &str) -> impl Iterator<Item = &IndexedNode> {
-        self.at(self.registry.get(&(name.to_string(), version.to_string())))
-    }
-
-    /// The git, file and remote nodes whose slot [1] is `name`.
-    fn non_registry(&self, name: &str) -> impl Iterator<Item = &IndexedNode> {
-        self.at(self.non_registry.get(name))
+    fn non_registry(&self, name: &str) -> impl Iterator<Item = &(String, DepId)> {
+        self.non_registry.get(name).into_iter().flatten()
     }
 }
 
@@ -144,11 +164,20 @@ fn parse_hosted_lock<'a>(
         LockSniff::Bom => {
             return Err(lock_unsupported(
                 "starts with a UTF-8 BOM, which vlt cannot read",
+                REMOVE_BOM_REMEDY,
             ))
         }
-        LockSniff::NotJsonObject => return Err(lock_unsupported("is not a JSON object")),
+        LockSniff::NotJsonObject => {
+            return Err(lock_unsupported(
+                "is not a JSON object",
+                RESTORE_LOCK_REMEDY,
+            ))
+        }
         LockSniff::UnsupportedVersion(raw) => {
-            return Err(lock_unsupported(&format!("has lockfileVersion {raw}")))
+            return Err(lock_unsupported(
+                &format!("has lockfileVersion {raw}"),
+                OTHER_VERSION_REMEDY,
+            ))
         }
     };
     let lines = split_lines(text);
@@ -162,6 +191,7 @@ fn parse_hosted_lock<'a>(
     if !one_node_per_line && parsed.nodes().is_some_and(|n| !n.is_empty()) {
         return Err(lock_unsupported(
             "nodes section is not in vlt's canonical layout",
+            RESAVE_LOCK_REMEDY,
         ));
     }
     let entries = nodes.map(SectionSpan::entry_lines).unwrap_or_default();
@@ -174,10 +204,7 @@ fn parse_hosted_lock<'a>(
                 .or_insert(Some(i));
         }
     }
-    let index = parsed
-        .nodes()
-        .map(|nodes| NodeIndex::new(nodes, requested))
-        .unwrap_or_default();
+    let index = NodeIndex::new(&parsed, requested);
     Ok(HostedLock {
         parsed,
         lines,
@@ -186,34 +213,14 @@ fn parse_hosted_lock<'a>(
     })
 }
 
-/// The default-registry nodes and foreign registry IDs of
-/// `name@version`, in the lock's key order.
-fn partition_instances<'a>(
-    lock: &'a HostedLock,
-    name: &str,
-    version: &str,
-) -> (Vec<&'a IndexedNode>, Vec<&'a str>) {
-    let options = lock.parsed.options();
-    let mut defaults = Vec::new();
-    let mut foreign = Vec::new();
-    for node in lock.index.registry(name, version) {
-        if is_default_registry(&node.dep_id.first, options) {
-            defaults.push(node);
-        } else {
-            foreign.push(node.id.as_str());
-        }
-    }
-    (defaults, foreign)
-}
-
 /// The git, remote and local-directory node ids that also install
 /// `name@version`, in the lock's key order.
 fn outside_instances<'a>(lock: &'a HostedLock, name: &str, version: &str) -> Vec<&'a str> {
     // `non_registry(name)` holds only nodes whose slot [1] is `name`.
     lock.index
         .non_registry(name)
-        .filter(|node| installs_outside_registry(&node.dep_id, name, name, version))
-        .map(|node| node.id.as_str())
+        .filter(|(_, dep)| installs_outside_registry(dep, name, name, version))
+        .map(|(id, _)| id.as_str())
         .collect()
 }
 
@@ -230,26 +237,18 @@ const VERSION_MISSING: &str = "redirect_vlt_lockfile_version_missing";
 const OLD_LOCKFILE_IGNORED: &str = "redirect_vlt_old_lockfile_ignored";
 const SCALAR_REGISTRY_IGNORED: &str = "redirect_vlt_scalar_registry_ignored";
 
-fn is_old_lockfile_ignored<'a>(
-    version: Option<u64>,
-    options: Option<&Map<String, Value>>,
-    mut ids: impl Iterator<Item = &'a DepId>,
-    vlt_config: Option<&str>,
-) -> bool {
-    if version == Some(1) {
-        return false;
-    }
-    let has_legacy_default = ids.any(|dep_id| {
-        dep_id.kind == DepIdKind::Registry
-            && (dep_id.first.is_empty() || is_registry_url_segment(&dep_id.first, options))
-    });
-    let declares_modifiers = vlt_config.is_some_and(|text| {
+pub(crate) fn is_legacy_default(id: &DepId, options: Option<&Map<String, Value>>) -> bool {
+    id.kind == DepIdKind::Registry
+        && (id.first.is_empty() || is_registry_url_segment(&id.first, options))
+}
+
+fn declares_modifiers(vlt_config: Option<&str>) -> bool {
+    vlt_config.is_some_and(|text| {
         serde_json::from_str::<Value>(crate::formats::text::strip_bom(text))
             .ok()
             .and_then(|v| v.as_object().map(|o| o.contains_key("modifiers")))
             .unwrap_or(false)
-    });
-    has_legacy_default && !declares_modifiers
+    })
 }
 
 fn is_scalar_registry_ignored(version: Option<u64>, options: Option<&Map<String, Value>>) -> bool {
@@ -263,20 +262,21 @@ fn is_scalar_registry_ignored(version: Option<u64>, options: Option<&Map<String,
     scalar && (version != Some(1) || !registries_npm)
 }
 
-/// Which of [`DISCARDING_LOCK_CODES`] hold, in that order, for a lock of
-/// `version` and `options` whose node ids are `ids`, given `vlt.json`'s
-/// text.
-pub(crate) fn discarding_lock_codes<'a>(
+/// Which of [`DISCARDING_LOCK_CODES`] hold, in that order.
+/// `legacy_default` is true only for a lock whose version is not 1 and
+/// which contains a node matching [`is_legacy_default`]. Both callers
+/// check the version first to avoid probing nodes in version 1 locks.
+pub(crate) fn discarding_lock_codes(
     version: Option<u64>,
     options: Option<&Map<String, Value>>,
-    ids: impl Iterator<Item = &'a DepId>,
+    legacy_default: bool,
     vlt_config: Option<&str>,
 ) -> Vec<&'static str> {
     let mut codes = Vec::new();
     if version.is_none() {
         codes.push(VERSION_MISSING);
     }
-    if is_old_lockfile_ignored(version, options, ids, vlt_config) {
+    if legacy_default && !declares_modifiers(vlt_config) {
         codes.push(OLD_LOCKFILE_IGNORED);
     }
     if is_scalar_registry_ignored(version, options) {
@@ -311,7 +311,7 @@ fn lock_level_warnings(
     let mut warnings: Vec<RewriteWarning> = discarding_lock_codes(
         lock.parsed.version,
         lock.parsed.options(),
-        lock.index.nodes.iter().map(|node| &node.dep_id),
+        lock.index.legacy_default,
         files.get(VLT_CONFIG).map(String::as_str),
     )
     .into_iter()
@@ -340,9 +340,9 @@ fn npm_purl(name: &str, version: &str) -> String {
 
 /// A `file` node of socket-patch's vendored vlt shape for `name@version`.
 fn has_vendored_node(lock: &HostedLock, name: &str, version: &str) -> bool {
-    lock.index.non_registry(name).any(|node| {
-        node.dep_id.kind == DepIdKind::File
-            && parse_vendored_path(&node.dep_id.first, name).is_some_and(|p| p.version == version)
+    lock.index.non_registry(name).any(|(_, dep)| {
+        dep.kind == DepIdKind::File
+            && parse_vendored_path(&dep.first, name).is_some_and(|p| p.version == version)
     })
 }
 
@@ -367,7 +367,7 @@ struct PinCheck<'a> {
     dep: &'a DepOverride,
     name: &'a str,
     brotli: bool,
-    instances: Vec<&'a IndexedNode>,
+    instances: &'a [RegistryNode],
     sha512: &'a str,
     splices: Vec<Splice>,
     warning_at: usize,
@@ -456,19 +456,25 @@ fn invalid_grants<'a>(npm: &'a [(&'a DepOverride, String)]) -> HashMap<ReleaseGr
 }
 
 /// Read only the requested tuples from an already sniffed lock with node
-/// lines re-rendered. Borrow the other values as raw JSON. As in a full
+/// lines re-rendered. Borrow unescaped node keys and raw values. As in a full
 /// parse, the last `nodes` object and the last duplicate key win.
 fn parse_nodes_of<'a>(
     text: &str,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Option<Map<String, Value>> {
+    use std::borrow::Cow;
+
     use serde_json::value::RawValue;
 
+    #[derive(serde::Deserialize, Eq, Hash, PartialEq)]
+    struct NodeKey<'a>(#[serde(borrow)] Cow<'a, str>);
+
     let lock: HashMap<String, &RawValue> = serde_json::from_str(text).ok()?;
-    let nodes: HashMap<String, &RawValue> = serde_json::from_str(lock.get("nodes")?.get()).ok()?;
+    let nodes: HashMap<NodeKey<'_>, &RawValue> =
+        serde_json::from_str(lock.get("nodes")?.get()).ok()?;
     let mut selected = Map::new();
     for id in ids {
-        if let Some(raw) = nodes.get(id) {
+        if let Some(raw) = nodes.get(&NodeKey(Cow::Borrowed(id))) {
             selected.insert(id.to_string(), serde_json::from_str(raw.get()).ok()?);
         }
     }
@@ -502,7 +508,7 @@ fn plan_dep<'a>(
 ) {
     let version = dep.version.as_str();
 
-    let (defaults, foreign) = partition_instances(lock, name, version);
+    let (defaults, foreign) = lock.index.registry(name, version);
     if !foreign.is_empty() {
         result.vlt_foreign_uuids.insert(dep.patch_uuid.clone());
         result.warnings.push(RewriteWarning {
@@ -569,7 +575,7 @@ fn plan_dep<'a>(
     // Match vlt's brotli bit to the replacement URL for every peer (#372).
     let brotli = is_brotli_artifact(&dep.artifact_url);
     let mut splices: Vec<Splice> = Vec::new();
-    for node in &defaults {
+    for node in defaults {
         let id = node.id.as_str();
         let Some((idx, line)) = instance_line(lock, id, name) else {
             result.warnings.push(unsupported_key(id));
@@ -593,7 +599,7 @@ fn plan_dep<'a>(
                 path: VLT_LOCK.into(),
                 kind: KIND.into(),
                 action: "rewritten".into(),
-                key: Some(ledger_key(name, version, node.dep_id.extra.as_deref())),
+                key: Some(ledger_key(name, version, node.extra.as_deref())),
                 original: Some(Value::String(line.entry.entry_text())),
                 new: Some(Value::String(new_text)),
             },
@@ -705,15 +711,6 @@ fn apply_pins(lock: &HostedLock<'_>, checks: Vec<PinCheck<'_>>, result: &mut Rew
     if checks.is_empty() {
         return;
     }
-    let select = |refused: &BTreeSet<String>| {
-        let mut winners = HashMap::new();
-        for (index, check) in checks.iter().enumerate() {
-            if !refused.contains(&check.dep.patch_uuid) {
-                winners.insert(check.first_id(), index);
-            }
-        }
-        winners
-    };
     let render = |winners: &HashMap<&str, usize>| {
         let mut output = None;
         for &index in winners.values() {
@@ -727,11 +724,15 @@ fn apply_pins(lock: &HostedLock<'_>, checks: Vec<PinCheck<'_>>, result: &mut Rew
     let mut last: Vec<_> = (0..checks.len()).rev().collect();
     let mut warnings = Vec::new();
     let (winners, rendered) = loop {
-        let winners = select(&result.refused_vlt_uuids);
+        last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
+        // The remaining checks run newest first. Keep the first eligible pin per release.
+        let mut winners = HashMap::with_capacity(last.len().min(lock.index.registry.len()));
+        for &i in &last {
+            winners.entry(checks[i].first_id()).or_insert(i);
+        }
         if winners.is_empty() {
             break (winners, None);
         }
-        last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
         let rendered = render(&winners);
         // With no edits the parsed lock already has the winning values,
         // including any shadowed keys. A failed reparse must still refuse.
@@ -998,6 +999,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unrequested_release_still_triggers_the_legacy_warning() {
+        let lock = "{\n  \"lockfileVersion\": 0,\n  \"nodes\": {\n    \"··other@1.0.0\": [0,\"other\"]\n  }\n}\n";
+        let hosted = parse_hosted_lock(lock, &HashSet::new()).unwrap();
+        assert!(hosted.index.registry.is_empty());
+        let warnings = lock_level_warnings(&hosted, &files(&[(VLT_LOCK, lock)]), false);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, OLD_LOCKFILE_IGNORED);
+    }
+
+    #[test]
     fn old_lockfile_ignored_counts_only_empty_and_registry_url_segments() {
         let r = "https://registry.example.com/";
         let v0 = |options: &str, id: &str| {
@@ -1101,6 +1112,10 @@ mod tests {
                 format!("\"file~.socket+vendor+npm+{uuid}+left-pad-1.3.0+node__modules+left-pad\": [0,\"left-pad\"]"),
                 format!("\"file~.socket+vendor+npm+{uuid}+ms-2.1.3+node__modules+ms\": [0,\"ms\"]"),
                 "\"workspace~left-pad\": [0,\"left-pad\"]".into(),
+                "\"~npm~unrequested@1.0.0\": [0,\"unrequested\"]".into(),
+                "\"~npm~@scope+pkg@1.0.0\": [0,\"@scope/pkg\"]".into(),
+                "\"~npm~ms@1\": [0,\"ms\"]".into(),
+                "\"~npm~.bad@1.0.0\": [0,\".bad\"]".into(),
                 "\"not-a-dep-id\": [0,\"left-pad\"]".into(),
             ]
             .map(|line| format!("    {line}"))
@@ -1111,6 +1126,10 @@ mod tests {
             ("left-pad", "1.2.0"),
             ("ms", "2.1.3"),
             ("absent", "1.0.0"),
+            ("@scope/pkg", "1.0.0"),
+            ("", "scope/pkg@1.0.0"),
+            ("ms", "1"),
+            (".bad", "1.0.0"),
         ];
         let hosted = parse_hosted_lock(&lock, &HashSet::from(requested)).unwrap();
         let nodes = hosted.parsed.nodes().unwrap();
@@ -1143,14 +1162,14 @@ mod tests {
             (defaults, foreign, outside, vendored)
         };
         let indexed = |name: &str, version: &str| {
-            let (defaults, foreign) = partition_instances(&hosted, name, version);
+            let (defaults, foreign) = hosted.index.registry(name, version);
             let outside = outside_instances(&hosted, name, version);
             (
                 defaults
                     .iter()
                     .map(|node| node.id.as_str())
                     .collect::<Vec<_>>(),
-                foreign,
+                foreign.iter().map(String::as_str).collect::<Vec<_>>(),
                 outside,
                 has_vendored_node(&hosted, name, version),
             )
@@ -1170,7 +1189,8 @@ mod tests {
         assert_eq!(foreign, ["~corp~left-pad@1.3.0"]);
         assert_eq!(outside.len(), 3, "{outside:?}");
         assert!(vendored);
-        assert_eq!(hosted.index.nodes.len(), nodes.len() - 1);
+        assert_eq!(indexed("@scope/pkg", "1.0.0").0.len(), 1);
+        assert!(!hosted.index.registry.contains_key("unrequested@1.0.0"));
     }
 
     /// The gate's skipping parse reads exactly the nodes a full
@@ -1194,6 +1214,9 @@ mod tests {
             r#"{"lockfileVersion": 1, "options": {"x": [1.5, -2, null, true, {"y": "z"}]}, "nodes": {"a": [0, "a"]}, "edges": {"e": "f"}}"#,
             r#"{"nodes": {"a": [0, "old"]}, "nodes": {"a": [0, "new"]}}"#,
             r#"{"nodes": {"a": [0, "first"], "a": [0, "last"]}}"#,
+            r#"{"nodes": {"a": [0, "first"], "\u0061": [0, "last"]}}"#,
+            r#"{"nodes": {"\u0062": [0, "first"], "b": [0, "last"]}}"#,
+            r#"{"nodes": {"\u0061": 1, "\u0062": 2, "\u0063": 3}}"#,
             r#"{"nodes": {"a": [0, "a"]}, "nodes": []}"#,
             r#"{"nodes": [], "nodes": {"b": [0, "b"]}}"#,
             r#"{"nodes": {"a": [0, "a"]}}"#,
@@ -1861,6 +1884,39 @@ mod tests {
             "{{\n  \"lockfileVersion\": 1,\n  \"nodes\": {{\n    \"{ID}\": [\n      0,\n      \"left-pad\"\n    ]\n  }}\n}}\n"
         );
         assert!(refused(&pretty).contains("canonical layout"));
+        // Each refusal names a remedy that works on that lock (#2889).
+        // `vlt install` keeps an installed project's lock byte for byte,
+        // and vlt reads neither a BOM nor a lock that is not an object.
+        for (lock, remedy) in [
+            (
+                pretty.as_str(),
+                "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)",
+            ),
+            ("\u{feff}{}", "save the file without the byte-order mark"),
+            (
+                "[]",
+                "is not a JSON object; restore it from version control",
+            ),
+            (
+                "{\"lockfileVersion\": 2}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
+            (
+                "{\"lockfileVersion\": 1.0}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
+        ] {
+            let detail = refused(lock);
+            // The remedy closes the detail: no alternative follows it that
+            // would leave the refusal in place.
+            assert!(detail.ends_with(remedy), "{lock}: {detail}");
+            // No vlt command re-saves a lock vlt cannot read as written.
+            if !detail.contains("canonical layout") {
+                assert!(!detail.contains("`vlt "), "{lock}: {detail}");
+            }
+        }
         assert!(lock_level_refusal(&files(&[])).is_ok());
         assert!(lock_level_refusal(&files(&[(VLT_LOCK, "{\"nodes\": {}}")])).is_ok());
         let ok = lock_with(&[&registry_entry()]);
