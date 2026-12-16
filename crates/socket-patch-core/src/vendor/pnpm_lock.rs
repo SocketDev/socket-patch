@@ -2351,8 +2351,13 @@ fn check_rewritable_refs_with(
                 continue;
             }
             if line.starts_with("    ") {
+                let remedy = if ours {
+                    ". Revert the vendored patch before normalizing the entry"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line"
+                    "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line{remedy}"
                 ));
             }
             if !line.trim_start().starts_with('#') {
@@ -3163,6 +3168,25 @@ pub(super) fn edit_legacy_overrides(
     )
 }
 
+/// Pass the leading sections, including comments between their fields.
+/// A heading comment stays with the next section.
+fn overrides_anchor(lines: &[String], leading: &[&str]) -> usize {
+    let mut heading = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            heading.get_or_insert(i);
+        } else if line.starts_with(' ') || leading.contains(&line.split(':').next().unwrap_or("")) {
+            heading = None;
+        } else {
+            return heading.unwrap_or(i);
+        }
+    }
+    heading.unwrap_or(lines.len())
+}
+
 fn edit_lock_overrides<L: EditLines>(
     lines: &mut L,
     plan: &PnpmOverrides,
@@ -3189,21 +3213,15 @@ fn edit_lock_overrides<L: EditLines>(
                 .ok_or("no importers: section to anchor on")?
                 .0
         }
-        PnpmDialect::Legacy => lines
-            .read()
-            .iter()
-            .position(|line| {
-                !line.is_empty()
-                    && !line.starts_with([' ', '#'])
-                    && ![
-                        "lockfileVersion",
-                        "settings",
-                        "neverBuiltDependencies",
-                        "onlyBuiltDependencies",
-                    ]
-                    .contains(&line.split(':').next().unwrap_or(""))
-            })
-            .unwrap_or(lines.read().len()),
+        PnpmDialect::Legacy => overrides_anchor(
+            lines.read(),
+            &[
+                "lockfileVersion",
+                "settings",
+                "neverBuiltDependencies",
+                "onlyBuiltDependencies",
+            ],
+        ),
     };
     let entries = plan.keys().map(|key| {
         wiring.push(overrides_record(key, spec, WiringAction::Added, None));
@@ -3397,6 +3415,9 @@ fn edit_packages<L: EditLines>(
                 // deprecated: dropped (pnpm drops it for file: entries),
                 // with the lines of a block scalar under it. version:
                 // re-inserted canonically after resolution.
+                // An older writer may have left this field outside
+                // its recorded fragment. Preserve it on a refresh.
+                Some("deprecated") if is_ours_key => new_lines.extend(lines.iter().cloned()),
                 Some("deprecated" | "version") => new_lines.extend(field_comments(lines)),
                 _ => new_lines.extend(lines.iter().cloned()),
             }
@@ -3407,6 +3428,7 @@ fn edit_packages<L: EditLines>(
                 block.key
             ));
         }
+        keep_comments_in_entry(&mut new_lines);
         check_rebuilt_entry(
             &original_lines,
             &new_lines,
@@ -4180,6 +4202,47 @@ fn revert_lock_record(
     }
 }
 
+fn split_leading_section(lines: &[String], start: usize, end: usize) -> bool {
+    let [blank, comment, rest @ ..] = &lines[start + 2..end] else {
+        return false;
+    };
+    if !blank.is_empty() || !comment.starts_with('#') {
+        return false;
+    }
+    let header = lines[..start]
+        .iter()
+        .rev()
+        .find(|line| !line.is_empty() && !line.starts_with([' ', '#']))
+        .map(String::as_str);
+    let mut continuation = false;
+    for line in rest {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if header == Some("catalogs:") && line.starts_with("    ") {
+            continue;
+        }
+        let Some((name, _, value)) = parse_key_line(line, 2) else {
+            return false;
+        };
+        match header {
+            Some("settings:")
+                if match name {
+                    "autoInstallPeers" | "excludeLinksFromLockfile" | "injectWorkspacePackages" => {
+                        matches!(value, "true" | "false")
+                    }
+                    "peersSuffixMaxLength" => value.parse::<u64>().is_ok(),
+                    "integrityTarget" => matches!(value, "tar" | "files"),
+                    _ => false,
+                } => {}
+            Some("catalogs:") if value.is_empty() => {}
+            _ => return false,
+        }
+        continuation = true;
+    }
+    continuation
+}
+
 pub(super) fn revert_overrides_line(
     lines: &mut Vec<String>,
     rec: &WiringRecord,
@@ -4243,9 +4306,14 @@ pub(super) fn revert_overrides_line(
         *dirty = true;
         return;
     }
+    // Older legacy and Rush writers could insert the entire section
+    // inside settings or catalogs, just before a column-zero comment.
+    // The continuation belongs to that earlier section. An arbitrary
+    // commented override below a blank line must keep its header.
+    let split = idx == start + 1 && split_leading_section(lines, start, end);
     lines.remove(idx);
     *dirty = true;
-    if others == 0 {
+    if others == 0 || split {
         // Ours was the last entry: drop the section header (and its blank
         // separator) too — pnpm never emits an empty overrides section.
         lines.remove(start);
@@ -4428,10 +4496,8 @@ pub(super) fn revert_block(
             )));
             return;
         };
-        // Older ledgers ended the entry at a comment between fields.
-        // Only the recorded prefix belongs to that edit. For a legacy
-        // move the old writer left the section trailer in place.
-        let recorded = recorded_prefix(live, &new_lines);
+        let saved = owned_fragment(&original, &new_lines);
+        let recorded = recorded_prefix(live, saved);
         let restored = merge_live_dep_refs(&original, &new_lines, recorded);
         let stop = block.header + recorded.len();
         // Legacy's bare `file:` rekey moved the block across the `/` vs
@@ -4753,13 +4819,60 @@ fn merge_live_dep_refs(original: &[String], new: &[String], live: &[String]) -> 
     merged
 }
 
+fn low_comment(line: &str) -> bool {
+    !line.starts_with("    ") && line.trim_start().starts_with('#')
+}
+
+/// Dropping a final field can strand its low-indented heading outside
+/// the rebuilt entry. Keep those comments inside, above our version,
+/// so the next block scan includes them exactly once.
+pub(super) fn keep_comments_in_entry(lines: &mut [String]) {
+    let trailing = lines
+        .iter()
+        .rev()
+        .take_while(|line| low_comment(line))
+        .count();
+    if trailing != 0 {
+        if let Some(at) = lines
+            .iter()
+            .position(|line| line.starts_with("    version: "))
+        {
+            lines[at..].rotate_right(trailing);
+        }
+    }
+}
+
+/// A second patch can see fields after a comment where the first
+/// writer stopped. Its new key still restores the first original.
+/// A comment above a field the original includes was added later:
+/// cutting there would duplicate the field on revert.
+fn owned_fragment<'a>(original: &[String], saved: &'a [String]) -> &'a [String] {
+    let Some(at) = saved.iter().position(|line| low_comment(line)) else {
+        return saved;
+    };
+    if original.iter().any(|line| low_comment(line)) {
+        return saved;
+    }
+    fn field(line: &str) -> Option<&str> {
+        parse_key_line(line, 4).map(|(name, _, _)| name)
+    }
+    let original_fields: std::collections::HashSet<_> =
+        original.iter().filter_map(|line| field(line)).collect();
+    if saved[at..]
+        .iter()
+        .filter_map(|line| field(line))
+        .any(|name| matches!(name, "resolution" | "version") || original_fields.contains(name))
+    {
+        return saved;
+    }
+    &saved[..at]
+}
+
 /// A comment less indented than a field stopped the old block reader.
 /// Match the entire saved fragment, allowing only refs moved by another
 /// package, so a reflowed current entry still reverts as a whole.
 fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
-    if live
-        .get(saved.len())
-        .is_some_and(|line| !line.starts_with("    ") && line.trim_start().starts_with('#'))
+    if live.get(saved.len()).is_some_and(|line| low_comment(line))
         && same_modulo_dep_refs(&live[..saved.len()], saved)
     {
         &live[..saved.len()]
@@ -7130,6 +7243,57 @@ snapshots:
         assert!(outcome.success, "{outcome:?}");
         assert!(outcome.warnings.is_empty(), "{outcome:?}");
         assert_eq!(fx.read(PNPM_LOCK).await, with_tails(&before));
+    }
+
+    #[test]
+    fn a_comment_added_above_an_owned_field_does_not_duplicate_it() {
+        let original = split_lines("  a@1:\n    resolution: {}\n    engines: {}\n");
+        let second = split_lines(
+            "  a@file:pkg:\n    resolution: {}\n    version: 1\n  # node\n    engines: {}\n",
+        );
+        assert_eq!(owned_fragment(&original, &second), second);
+    }
+
+    #[tokio::test]
+    async fn v9_old_fragment_survives_a_second_patch() {
+        let before = P1_BEFORE_LOCK.replace("  left-pad@1.3.0: {}", "  left-pad@1.3.0:");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let suffix = |text: &str| {
+            let lock = text.replace(
+                "\n\nsnapshots:",
+                "\n  # note\n    engines: {node: '>=4'}\n\nsnapshots:",
+            );
+            format!("{lock}# keep\n    dependencies:\n      left-pad: 1.2.0\n")
+        };
+        std::fs::write(fx.root().join(PNPM_LOCK), suffix(&fx.read(PNPM_LOCK).await)).unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, suffix(&before));
+    }
+
+    #[tokio::test]
+    async fn v9_comment_before_the_last_dropped_field_round_trips() {
+        let before = P1_BEFORE_LOCK.replace(
+            "    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+            "  # note\n    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+        );
+        assert_ne!(before, P1_BEFORE_LOCK);
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
     }
 
     #[tokio::test]

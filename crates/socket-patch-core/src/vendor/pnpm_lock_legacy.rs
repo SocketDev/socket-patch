@@ -735,6 +735,9 @@ fn edit_packages(
                 }
                 // Re-emitted canonically after resolution / dropped
                 // (pnpm drops `deprecated:` for file: entries — captured).
+                // An older writer may have left this field outside
+                // its recorded fragment. Preserve it on a refresh.
+                Some("deprecated") if is_ours_key => new_lines.extend(lines.iter().cloned()),
                 Some("name" | "version" | "deprecated") => new_lines.extend(field_comments(lines)),
                 _ => new_lines.extend(lines.iter().cloned()),
             }
@@ -745,6 +748,7 @@ fn edit_packages(
                 block.key
             ));
         }
+        super::pnpm_lock::keep_comments_in_entry(&mut new_lines);
         check_rebuilt_entry(
             &original_lines,
             &new_lines,
@@ -1176,6 +1180,74 @@ mod tests {
         let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
         assert!(result.success, "{result:?}");
         assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn legacy_override_before_a_settings_comment_reverts() {
+        let (fx, entry) = vendored(T8_BEFORE_LOCK).await;
+        let lock = fx.read(PNPM_LOCK).await;
+        let start = lock.find("overrides:\n").unwrap();
+        let end = lock.find("dependencies:\n").unwrap();
+        let before = T8_BEFORE_LOCK.replace("  excludeLinks", "# settings note\n  excludeLinks");
+        let older = format!("{}{}", &lock[..start], &lock[end..]).replace(
+            "  excludeLinks",
+            &format!("{}# settings note\n  excludeLinks", &lock[start..end]),
+        );
+        std::fs::write(fx.root().join(PNPM_LOCK), older).unwrap();
+        let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+        assert!(result.success && result.warnings.is_empty(), "{result:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn legacy_override_keeps_genuine_user_entries_below_a_comment() {
+        let (fx, entry) = vendored(T8_BEFORE_LOCK).await;
+        let tail = "# other packages\n  autoInstallPeers: 1.2.3\n\ndependencies:\n";
+        let live = fx
+            .read(PNPM_LOCK)
+            .await
+            .replace("\ndependencies:\n", &format!("\n{tail}"));
+        std::fs::write(fx.root().join(PNPM_LOCK), live).unwrap();
+        let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+        assert!(result.success && result.warnings.is_empty(), "{result:?}");
+        assert_eq!(
+            fx.read(PNPM_LOCK).await,
+            T8_BEFORE_LOCK.replace("\ndependencies:\n", &format!("\noverrides:\n\n{tail}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_overrides_go_before_the_heading_comment() {
+        let before = T8_BEFORE_LOCK.replace("\ndependencies:\n", "\n# direct\ndependencies:\n");
+        let (fx, entry) = vendored(&before).await;
+        assert!(fx
+            .read(PNPM_LOCK)
+            .await
+            .contains("# direct\ndependencies:\n"));
+        let result = revert_pnpm_legacy(&entry, fx.root(), false).await;
+        assert!(result.success, "{result:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn legacy_old_fragment_survives_a_second_patch() {
+        for (before, sibling) in [(T7_BEFORE_LOCK, "/z/2.0.0"), (T8_BEFORE_LOCK, "/z@2.0.0")] {
+            let before = before.replace("  file:consumer:\n", &format!("  {sibling}:\n"));
+            let (mut fx, prev) = vendored(&before).await;
+            let tail = "  # end note: keep\n    extra: true\n";
+            std::fs::write(
+                fx.root().join(PNPM_LOCK),
+                format!("{}{tail}", fx.read(PNPM_LOCK).await),
+            )
+            .unwrap();
+            fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let mut merged = entry.unwrap();
+            super::super::state::carry_forward_wiring(&prev, &mut merged);
+            let result = revert_pnpm_legacy(&merged, fx.root(), false).await;
+            assert!(result.success && result.warnings.is_empty(), "{result:?}");
+            assert_eq!(fx.read(PNPM_LOCK).await, format!("{before}{tail}"));
+        }
     }
 
     #[tokio::test]

@@ -836,15 +836,8 @@ fn edit_overrides(
                 // pnpm's root key order: after `settings` / `catalogs`,
                 // ahead of the checksums, `patchedDependencies` and
                 // `importers`.
-                let at = lines
-                    .iter()
-                    .position(|line| {
-                        !line.is_empty()
-                            && !line.starts_with([' ', '#'])
-                            && !["lockfileVersion", "settings", "catalogs"]
-                                .contains(&line.split(':').next().unwrap_or(""))
-                    })
-                    .unwrap_or(lines.len());
+                let at =
+                    super::overrides_anchor(lines, &["lockfileVersion", "settings", "catalogs"]);
                 lines.splice(at..at, ["overrides:".to_string(), entry, String::new()]);
             }
         }
