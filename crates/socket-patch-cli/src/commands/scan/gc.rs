@@ -407,7 +407,7 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
     let ctx = crate::commands::context::ProjectContext::new(&project);
     let mut accounted = ctx.lock_resolved().await;
     accounted.extend(installed.iter().map(|pkg| PurlKey::new(&pkg.purl)));
-    prunable.retain(|purl| !accounted.contains(&PurlKey::new(purl)));
+    prunable.retain(|purl| !PurlKey::new(purl).held_by(&accounted));
 }
 
 /// Drop from `prunable` every npm entry the lockfile of a project directory
@@ -914,6 +914,10 @@ impl GcSummary {
 /// encoded (`pkg:npm/%40scope/x@1`) and mixed-case (`pkg:nuget/Newtonsoft.Json`)
 /// where crawler purls are literal (the NuGet global cache is lowercase).
 /// Otherwise `--prune`/`--sync` would GC the very patches it just downloaded.
+/// A PyPI release the scan found under another PEP 440 spelling (a
+/// `six==1.16` pin for the record's `1.16.0`) is present too
+/// ([`PurlKey::held_by`]): the stale rule calls no such record stale, and
+/// a prune takes none.
 ///
 /// `vendored` (the ledger's purl-key set) is always exempt: a vendored
 /// package is consumed from the committed `.socket/vendor/` artifact, so
@@ -936,7 +940,7 @@ fn detect_prunable(
         .keys()
         .filter(|p| {
             let key = PurlKey::new(p);
-            !scanned.contains(&key)
+            !key.held_by(&scanned)
                 && !vendored.contains(&key)
                 && crate::ecosystem_dispatch::crawl_covers_purl(p.as_str())
         })
@@ -1094,6 +1098,53 @@ mod tests {
         let mut all: Vec<String> = m.patches.keys().cloned().collect();
         all.sort();
         assert_eq!(gone, all);
+    }
+
+    /// A PyPI record stays while the scan found its release under another
+    /// PEP 440 spelling (`six==1.16` in a hand-written `requirements.txt`
+    /// for the registry's `1.16.0`, #2866). The stale rule, given the same
+    /// two inputs, already reads them as one release; another release of
+    /// the package still prunes.
+    #[test]
+    fn detect_prunable_keeps_a_pypi_release_pinned_under_another_spelling() {
+        use crate::commands::stale_patch::{classify, Evidence};
+        let mut pruned = Vec::new();
+        for (record, pins) in [
+            ("1.16.0", &["1.16.0", "1.16", "1.16.0.0", "01.16.0"][..]),
+            ("1.16", &["1.16.0"][..]),
+            (
+                "1.16.0rc1",
+                &["1.16.0RC1", "1.16rc1", "1.16.0-rc.1", "1.16.0c1"][..],
+            ),
+            ("1.16.0.post1", &["1.16.0-1", "1.16.post1"][..]),
+            ("1!1.16.0", &["1!1.16"][..]),
+            ("1.16.0+local.1", &["1.16.0+LOCAL-1"][..]),
+        ] {
+            let m = manifest_with(&[(&format!("pkg:pypi/six@{record}"), "uuid-a")]);
+            for pin in pins {
+                let lock = format!("pkg:pypi/Six@{pin}");
+                let (out, scanned_keys) = detect_prunable(&m, &scanned(&[&lock]), &no_vendored());
+                let (stale, _) = classify(&out, &scanned_keys, Evidence::Project);
+                assert!(stale.is_empty(), "{record} under =={pin}: {stale:?}");
+                if !out.is_empty() {
+                    pruned.push(format!("{record} under =={pin}"));
+                }
+            }
+        }
+        assert!(pruned.is_empty(), "pruned: {pruned:?}");
+
+        // Another release, and the same version of another package, prune.
+        let m = manifest_with(&[("pkg:pypi/six@1.16.0", "uuid-a")]);
+        for other in [
+            "pkg:pypi/six@1.15.0",
+            "pkg:pypi/six@1.16.0rc1",
+            "pkg:pypi/six@1.16.0.post1",
+            "pkg:pypi/sixer@1.16",
+            "pkg:npm/six@1.16",
+        ] {
+            let (out, _) = detect_prunable(&m, &scanned(&[other]), &no_vendored());
+            assert_eq!(out, vec!["pkg:pypi/six@1.16.0".to_string()], "{other}");
+        }
     }
 
     /// Only ecosystems this build crawls are judged: a `pkg:<type>/` with
