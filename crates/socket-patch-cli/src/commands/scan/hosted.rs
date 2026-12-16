@@ -6072,11 +6072,7 @@ mod tests {
     /// from it — so the probe must read it, or a stale materialization
     /// there never warns and the purl stays in the same-run `--vex`
     /// `assume_applied` set.
-    ///
-    /// Serial: it reads `.bundle/config`, which tests that set
-    /// `BUNDLE_IGNORE_CONFIG` for the process switch off.
     #[tokio::test]
-    #[serial_test::serial]
     async fn gem_stale_probe_reads_refused_out_of_tree_config_path() {
         let proj = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -6449,11 +6445,7 @@ mod tests {
     /// installs from, so it warns standalone (fresh checkout, no installed
     /// dir) and joins a stale install's delete list (folded) — and the
     /// default `vendor/cache`, which bundler no longer reads, is ignored.
-    ///
-    /// Serial: it reads `.bundle/config`, which tests that set
-    /// `BUNDLE_IGNORE_CONFIG` for the process switch off.
     #[tokio::test]
-    #[serial_test::serial]
     async fn gem_stale_probe_follows_the_configured_bundle_cache_path() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".bundle")).unwrap();

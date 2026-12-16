@@ -3475,12 +3475,7 @@ mod tests {
     /// loads. The record of the platform gem itself keeps that copy, and
     /// so does a gem home outside the project's path, which plain
     /// RubyGems and other projects load from.
-    ///
-    /// Serial: it reads the project's Bundler settings, and tests that set
-    /// `BUNDLE_GEMFILE` for the process (the gem takeover and refresh
-    /// tests) would point it at another manifest.
     #[tokio::test]
-    #[serial_test::serial]
     async fn a_prebuild_bundler_never_loads_is_dropped_only_in_the_projects_bundle_path() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
