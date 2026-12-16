@@ -1196,6 +1196,60 @@ async fn agent_mode_behind_a_mirror_leaves_another_registrys_crate_alone() {
     );
 }
 
+/// A project behind a mirror moved the crate from its agent-mode patch to
+/// a hosted pin: the lock now takes the release from the patch registry,
+/// whose copy holds the record's patched bytes. In a trimmed cache nothing
+/// but the lock says whose copy that is, and the lock holds no crates.io
+/// package of the release, so the build reads no mirror's copy of it. An
+/// undo of the old record must never put the pinned copy back on unpatched
+/// files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_behind_a_mirror_never_writes_a_hosted_pins_copy_whose_archive_is_gone() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, _mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_PATCHED);
+    let hosted = fake_registry_crate(
+        &root.join(".cargo/registry/src/patch.registry.example-1111111111111111"),
+        "cfg-if",
+        "1.0.0",
+        MIRROR_PATCHED,
+    );
+    let lock = std::fs::read_to_string(proj.join("Cargo.lock")).unwrap();
+    let pinned = lock
+        .replace(
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "sparse+https://patch.registry.example/cargo/index/",
+        )
+        .replace(
+            &common::sha256_hex(MIRROR_ARCHIVE),
+            &common::sha256_hex(b"the patched crate's archive"),
+        );
+    assert_ne!(pinned, lock);
+    std::fs::write(proj.join("Cargo.lock"), pinned).unwrap();
+    std::fs::remove_dir_all(root.join(".cargo/registry/cache")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&hosted),
+        MIRROR_PATCHED,
+        "rollback (exit {:?}) wrote the copy the lock pins to another registry\n{stdout}",
+        out.status.code()
+    );
+    assert_eq!(
+        lib_of(&crates_io),
+        MIRROR_ORIG,
+        "rollback left the crates.io copy patched\n{stdout}"
+    );
+}
+
 /// A local registry (`cargo local-registry`) keeps its archives in its own
 /// directory and cargo unpacks them under `registry/src/-<hash>`. That
 /// copy is the one the project builds, with or without a crates.io copy

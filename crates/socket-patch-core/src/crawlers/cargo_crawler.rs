@@ -646,6 +646,14 @@ struct Pins<'a> {
     elsewhere: &'a [String],
 }
 
+impl Pins<'_> {
+    /// Whether the lock takes the release from another registry and
+    /// locks no crates.io package of it.
+    fn only_elsewhere(&self) -> bool {
+        self.crates_io.is_none() && !self.elsewhere.is_empty()
+    }
+}
+
 /// [`CratesIoMirror::unpacked_crates_io_crate`], given what the lock pins
 /// for the release, the project's local registry and whether a copy whose
 /// archive says nothing counts. Blocking file reads.
@@ -681,7 +689,11 @@ fn unpacked_crates_io_archive(
         own => own,
     };
     let Archive::Sha256(own) = own else {
-        return unproven;
+        // Only the lock is left to ask. Where it takes the release from
+        // another registry and locks no crates.io package of it, the
+        // build reads that registry's copy and no mirror's, so a copy
+        // without proof is none it may read: it may be the pinned one.
+        return unproven && !pins.only_elsewhere();
     };
     // The archive the lock pins to another registry is that registry's
     // crate: a hosted patch registry's patched copy must never be taken
@@ -2355,6 +2367,28 @@ version = "fake"
                     elsewhere: &elsewhere,
                 };
                 assert!(!unpacked_crates_io_archive(&hosted, pins, None, unproven));
+            }
+
+            // With that copy's archive gone, only the lock says whose it
+            // is. A lock that takes the release from another registry and
+            // locks no crates.io package of it builds no mirror's copy,
+            // so a copy without proof is none the build may read. Where
+            // the crates.io package is locked as well, it may be.
+            let trimmed = unpacked(home, "patch.example-2222222222222222", None);
+            for unproven in [false, true] {
+                let pins = Pins {
+                    crates_io: None,
+                    elsewhere: &elsewhere,
+                };
+                assert!(!unpacked_crates_io_archive(&trimmed, pins, None, unproven));
+                let pins = Pins {
+                    crates_io: Some(&pin),
+                    elsewhere: &elsewhere,
+                };
+                assert_eq!(
+                    unpacked_crates_io_archive(&trimmed, pins, None, unproven),
+                    unproven
+                );
             }
         }
 
