@@ -3303,11 +3303,11 @@ fn gem_hosted_ref_is_attested_beside_a_leftover_platform_dir_with_no_gemspec() {
 /// `rails-7.0.0-x86_64-linux/` of an earlier install alone. That copy is
 /// a complete install (its gemspec is there), but Bundler never loads it,
 /// so `vex` attests the gem under each way of forcing the platform: the
-/// app config, the environment, and the gem's own Gemfile line. A lock
-/// that lists a specific platform has Bundler take the exact build it
-/// names, the ruby gem, as well. Where nothing forces it, or the Gemfile
-/// leaves the choice unclear, Bundler may load the prebuild and `vex`
-/// refuses.
+/// app config, the environment, and the gem's own Gemfile line. Where
+/// nothing forces it, the Gemfile leaves the choice unclear, or something
+/// else may still load the prebuild (an old Bundler or JRuby under a
+/// lock that only lists a platform, another lock of the project, a
+/// standalone setup file), `vex` refuses.
 #[test]
 fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_loads() {
     const U: &str = "77777777-7777-7777-7777-777777777777";
@@ -3388,13 +3388,12 @@ fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_l
             attested: true,
             ..base
         },
+        base,
         Case {
-            what: "the lock's platform",
+            what: "a specific platform in the lock, which an old Bundler ignores",
             lock: &platform_lock,
-            attested: true,
             ..base
         },
-        base,
         Case {
             what: "an unclear Gemfile line",
             gemfile: &unclear_gemfile,

@@ -2744,19 +2744,19 @@ pub struct RubyGemLoads {
 ///
 /// - the lock Bundler loads names the gem as its ruby gem alone
 ///   (`nokogiri (1.18.10)`, with no `nokogiri (1.18.10-<platform>)`
-///   beside it);
-/// - Bundler takes that entry as written. It does under its
-///   `force_ruby_platform` setting, under one unconditional
-///   `force_ruby_platform: true` on the gem in the active manifest, and
-///   when `PLATFORMS` lists a platform more specific than the generic
-///   one of the Ruby that runs. That last rule is used only for a lock
-///   that lists no `java` platform: on JRuby the generic platform is
-///   `java`, and for a lock whose most specific platform is `java`
-///   Bundler still picks the best installed build.
+///   beside it). A lock Bundler would refuse (a merge conflict) names
+///   nothing;
+/// - the ruby platform is forced: by Bundler's `force_ruby_platform`
+///   setting, or by one unconditional `force_ruby_platform: true` on the
+///   gem in the active manifest.
 ///
-/// Everything else is `false`: with only `PLATFORMS ruby` and nothing
+/// Everything else is `false`. With only `PLATFORMS ruby` and nothing
 /// forced, Bundler loads the machine's precompiled build where one is
-/// installed, and an unclear declaration settles nothing. This is
+/// installed, and an unclear declaration settles nothing. A specific
+/// platform under `PLATFORMS` is not counted either: a current Bundler
+/// then takes the exact build the lock names, but Bundler 2.1 and earlier
+/// pick the best installed build, and so does JRuby under a `java`
+/// platform, and the lock does not say which Bundler runs. This is
 /// stricter than [`bundler_ruby_platforms`], which a scan asks before it
 /// replaces a copy and so reads every doubt as "leave the prebuild
 /// alone".
@@ -2793,6 +2793,9 @@ pub async fn gems_loaded_as_ruby_gem_with_env(
     let Ok(text) = view.read_text(lock).await else {
         return loads;
     };
+    if crate::formats::gem::locked_versions(&text).is_none() {
+        return loads;
+    }
     loads.lock = Some(lock);
     let alone: Vec<bool> = crate::formats::gem::locked_gem_builds(&text, purls)
         .iter()
@@ -2801,18 +2804,14 @@ pub async fn gems_loaded_as_ruby_gem_with_env(
     if !alone.contains(&true) {
         return loads;
     }
-    let platforms = crate::formats::gem::locked_platforms(&text);
-    let exact =
-        platforms.iter().any(|p| *p != "ruby") && !platforms.iter().any(|p| p.contains("java"));
-    if exact
-        || bundler_forces_ruby_platform_with_env(
-            root,
-            setting_env,
-            app_config_env,
-            ignore_config,
-            global_config,
-        )
-        .await
+    if bundler_forces_ruby_platform_with_env(
+        root,
+        setting_env,
+        app_config_env,
+        ignore_config,
+        global_config,
+    )
+    .await
     {
         loads.ruby = alone;
         return loads;
@@ -7293,10 +7292,10 @@ mod tests {
 
     /// #2892: a check drops a prebuild only where Bundler is certain to
     /// load the ruby gem. The lock must name the gem as its ruby gem
-    /// alone, and the setting, the gem's own declaration or a specific
-    /// locked platform must make Bundler take that entry as written.
+    /// alone, and the setting or the gem's own declaration must force
+    /// the ruby platform.
     #[tokio::test]
-    async fn the_ruby_gem_is_loaded_only_where_bundler_takes_the_entry_as_written() {
+    async fn the_ruby_gem_is_loaded_only_where_the_ruby_platform_is_forced() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let purls = [
@@ -7367,21 +7366,13 @@ mod tests {
             assert_eq!(ask(None).await, none, "{unclear}");
         }
 
-        // A specific locked platform, beside `ruby` or not.
+        // A specific locked platform settles nothing by itself: an old
+        // Bundler, or JRuby under `java`, still picks an installed build.
+        // The setting and the gem's own declaration hold there too.
         for platforms in [
             "  x86_64-linux",
             "  ruby\n  arm64-darwin",
-            "  x64-mingw-ucrt",
-        ] {
-            write(plain, platforms);
-            assert_eq!(ask(None).await, ffi, "{platforms}");
-        }
-        // Not where the lock lists a `java` platform: that is JRuby's
-        // generic platform, under which Bundler still picks a build. The
-        // setting and the gem's own declaration hold there too.
-        for platforms in [
             "  java",
-            "  ruby\n  java",
             "  universal-java-17\n  x86_64-linux",
         ] {
             write(plain, platforms);
@@ -7390,6 +7381,25 @@ mod tests {
             write("gem 'ffi', force_ruby_platform: true\n", platforms);
             assert_eq!(ask(None).await, ffi, "{platforms}");
         }
+
+        // A lock Bundler would refuse does not say what it names: the
+        // other side of a conflict may add a platform build.
+        write(plain, "  ruby");
+        let conflicted = lock("  ruby").replace(
+            "    nokogiri (1.18.10)\n",
+            "<<<<<<< ours\n    nokogiri (1.18.10)\n=======\n    ffi (1.17.2-x86_64-linux)\n>>>>>>> theirs\n",
+        );
+        std::fs::write(root.join("Gemfile.lock"), conflicted).unwrap();
+        let loads = gems_loaded_as_ruby_gem_with_env(
+            root,
+            purls,
+            Some(OsStr::new("true")),
+            None,
+            false,
+            None,
+        )
+        .await;
+        assert_eq!((loads.lock, loads.ruby), (None, none.to_vec()));
 
         // No lock Bundler loads: nothing says which build is the project's.
         std::fs::remove_file(root.join("Gemfile.lock")).unwrap();
