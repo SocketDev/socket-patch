@@ -1936,7 +1936,23 @@ the model is **not uniform** today:
   stays a copy when no copy of the version in its home has a gemspec (so a gem never loses its
   last copy in a home this way), when its own gemspec cannot be probed, and when a standalone
   bundle's `bundler/setup.rb` names it. `apply` and `rollback` write and restore it like any
-  other dir. PyPI follows the every-copy rule too: when the crawler resolves
+  other dir. `vex` and `apply --check` also leave out a precompiled build beside the installed
+  `ruby` platform build, in a Bundler path of the project's own, when Bundler is certain to load
+  the `ruby` one: the lock names the gem as its ruby gem alone, and either Bundler's
+  `force_ruby_platform` setting is on or the active manifest declares the gem with one
+  unconditional `force_ruby_platform: true`. A hosted scan leaves that build alone (it is the one
+  `bundle install` kept from before the project moved to the ruby platform), so it no longer
+  withholds the `vex` statement (#2892); `bundle clean` removes it. The build stays a copy on any
+  doubt: an unclear choice (a computed or conditional option); a forcing declaration in a group
+  or with a `group`, `platforms` or `install_if` option, which Bundler can leave out while the gem
+  still loads as a dependency; a lock that names a platform build
+  of the gem, or that Bundler would refuse; a lock that only lists a specific platform, which
+  Bundler 2.1 and earlier and JRuby under a `java` platform do not take as the exact build; the
+  record of that platform's own gem (`?platform=`); no `ruby` platform build in that gem home; a
+  gem home that is not the project's own path (a shared one, or one `GEM_HOME` / `GEM_PATH` also
+  names, which plain RubyGems loads from); a standalone bundle whose `bundler/setup.rb` names the
+  build; and another Bundler lock of the project that lists the version (or one that cannot be
+  read). `apply` and `rollback` still write and restore such a build like any other dir. PyPI follows the every-copy rule too: when the crawler resolves
   one release in several site-packages dirs (a Pipenv WORKON_HOME venv beside an auto-detected
   `./.venv`, or the user site beside a system dir in global scope), agent `apply` patches **every**
   copy, one summary event per copy, because any of them may be the one the interpreter imports.

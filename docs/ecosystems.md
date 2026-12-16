@@ -6044,6 +6044,14 @@ app setting disables it even if the environment or global config enables it.
 A single unconditional `force_ruby_platform: true` in the active manifest or a literal
 `eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
 do not force the ruby platform. Conflicting declarations leave the choice uncertain.
+`vex` and `apply --check` leave such a copy out too, in a narrower case: the ruby platform
+is forced (the setting, or the gem's own `force_ruby_platform: true`), the lock names the gem
+as its ruby gem alone, the ruby gem is installed, and the copy sits beside it in the project's
+own Bundler path (`bundle config set --local path vendor/bundle`). A precompiled copy of that
+version left there by an earlier install then does not withhold the gem's statement.
+`bundle clean` removes it. The copy is still checked in a gem home other projects or plain
+RubyGems load from, when a standalone bundle or another lock of the project may load it, and
+when only a specific platform in the lock rules it out.
 
 The scan may be unable to determine which gem Bundler loads if an argument is
 incomplete, options are computed or the manifest evaluates additional Ruby code.
