@@ -20,6 +20,7 @@ use crate::vendor::vlt_lock_text::{
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
     parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
     split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan, NODE_FLAG_BROTLI,
+    OTHER_VERSION_REMEDY, REMOVE_BOM_REMEDY, RESAVE_LOCK_REMEDY, RESTORE_LOCK_REMEDY,
 };
 
 /// The ledger kind of a hosted vlt node splice.
@@ -45,13 +46,12 @@ pub fn vlt_drives(files: &BTreeMap<String, String>, bun_lockb_present: bool) -> 
             || sibling_locks(files, bun_lockb_present).is_empty())
 }
 
-fn lock_unsupported(detail: &str) -> RewriteWarning {
+/// `redirect_vlt_lock_unsupported`: what the lock is, and a remedy that
+/// works on that lock. A plain `vlt install` is never one (#2889).
+fn lock_unsupported(what: &str, remedy: &str) -> RewriteWarning {
     RewriteWarning {
         code: "redirect_vlt_lock_unsupported".into(),
-        detail: format!(
-            "vlt-lock.json {detail}; re-save it with a current vlt (`vlt install`) or update \
-             socket-patch"
-        ),
+        detail: format!("vlt-lock.json {what}; {remedy}"),
     }
 }
 
@@ -144,11 +144,20 @@ fn parse_hosted_lock<'a>(
         LockSniff::Bom => {
             return Err(lock_unsupported(
                 "starts with a UTF-8 BOM, which vlt cannot read",
+                REMOVE_BOM_REMEDY,
             ))
         }
-        LockSniff::NotJsonObject => return Err(lock_unsupported("is not a JSON object")),
+        LockSniff::NotJsonObject => {
+            return Err(lock_unsupported(
+                "is not a JSON object",
+                RESTORE_LOCK_REMEDY,
+            ))
+        }
         LockSniff::UnsupportedVersion(raw) => {
-            return Err(lock_unsupported(&format!("has lockfileVersion {raw}")))
+            return Err(lock_unsupported(
+                &format!("has lockfileVersion {raw}"),
+                OTHER_VERSION_REMEDY,
+            ))
         }
     };
     let lines = split_lines(text);
@@ -162,6 +171,7 @@ fn parse_hosted_lock<'a>(
     if !one_node_per_line && parsed.nodes().is_some_and(|n| !n.is_empty()) {
         return Err(lock_unsupported(
             "nodes section is not in vlt's canonical layout",
+            RESAVE_LOCK_REMEDY,
         ));
     }
     let entries = nodes.map(SectionSpan::entry_lines).unwrap_or_default();
@@ -1861,6 +1871,39 @@ mod tests {
             "{{\n  \"lockfileVersion\": 1,\n  \"nodes\": {{\n    \"{ID}\": [\n      0,\n      \"left-pad\"\n    ]\n  }}\n}}\n"
         );
         assert!(refused(&pretty).contains("canonical layout"));
+        // Each refusal names a remedy that works on that lock (#2889).
+        // `vlt install` keeps an installed project's lock byte for byte,
+        // and vlt reads neither a BOM nor a lock that is not an object.
+        for (lock, remedy) in [
+            (
+                pretty.as_str(),
+                "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)",
+            ),
+            ("\u{feff}{}", "save the file without the byte-order mark"),
+            (
+                "[]",
+                "is not a JSON object; restore it from version control",
+            ),
+            (
+                "{\"lockfileVersion\": 2}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
+            (
+                "{\"lockfileVersion\": 1.0}",
+                "update socket-patch if a newer vlt wrote it, otherwise restore the lock from \
+                 version control",
+            ),
+        ] {
+            let detail = refused(lock);
+            // The remedy closes the detail: no alternative follows it that
+            // would leave the refusal in place.
+            assert!(detail.ends_with(remedy), "{lock}: {detail}");
+            // No vlt command re-saves a lock vlt cannot read as written.
+            if !detail.contains("canonical layout") {
+                assert!(!detail.contains("`vlt "), "{lock}: {detail}");
+            }
+        }
         assert!(lock_level_refusal(&files(&[])).is_ok());
         assert!(lock_level_refusal(&files(&[(VLT_LOCK, "{\"nodes\": {}}")])).is_ok());
         let ok = lock_with(&[&registry_entry()]);

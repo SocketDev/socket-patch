@@ -1931,21 +1931,26 @@ mod tests {
             ("{\"nodes\": {}}", "has no lockfileVersion (vlt ≤ 0.0.0-18)"),
             (
                 "{\"lockfileVersion\": 2}",
-                "lockfileVersion 2; update socket-patch",
+                "lockfileVersion 2; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "{\"lockfileVersion\": 1e0}",
-                "lockfileVersion 1e0; update socket-patch",
+                "lockfileVersion 1e0; update socket-patch if a newer vlt wrote it, otherwise \
+                 restore the lock from version control",
             ),
             (
                 "\u{feff}{\"lockfileVersion\": 1}",
-                "re-save vlt-lock.json with `vlt install`",
+                "save the file without the byte-order mark",
             ),
             (
                 "{\"lockfileVersion\": 1",
-                "re-save vlt-lock.json with `vlt install`",
+                "is not a JSON object; restore it from version control",
             ),
-            ("[1]", "re-save vlt-lock.json with `vlt install`"),
+            (
+                "[1]",
+                "is not a JSON object; restore it from version control",
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             touch(tmp.path(), "vlt-lock.json", lock).await;
