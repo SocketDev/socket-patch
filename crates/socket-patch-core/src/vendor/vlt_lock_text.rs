@@ -348,7 +348,7 @@ pub(crate) enum OutsideVersion<'a> {
 }
 
 /// Which versions this node may install outside the registry and
-/// socket-patch's vendored directories. Slot 1 holds the package name.
+/// socket-patch's vendored directories. The package name comes from slot [1].
 pub(crate) fn outside_registry_version<'a>(
     dep_id: &'a DepId,
     name: &str,
@@ -663,6 +663,34 @@ impl ParsedLock {
         DepIdEra::for_lockfile_version(self.version)
     }
 }
+
+/// The remedy for a lock whose `nodes` are not laid out one per line (a
+/// formatter re-flowed them). `vlt ci` installs the locked graph and writes
+/// the lock afresh. From 0.0.0-19 a plain `vlt install` over an installed
+/// `node_modules` keeps an unchanged lock byte for byte (#2889). Earlier
+/// releases have no `vlt ci`, hence the second form, which works on all.
+pub(crate) const RESAVE_LOCK_REMEDY: &str =
+    "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)";
+
+/// The remedy for a lock that starts with a byte-order mark. vlt cannot
+/// parse it either: `vlt ci` fails on it, and `vlt install` leaves it in
+/// place or resolves the project again without it.
+pub(crate) const REMOVE_BOM_REMEDY: &str = "save the file without the byte-order mark";
+
+/// The remedy for a lock that is not a JSON object (a merge conflict, a
+/// truncated file), which `vlt ci` refuses. Deleting the lock to have vlt
+/// write a new one is not offered: vlt then resolves the project again, on
+/// some releases writes no lock over an installed `node_modules`, and on
+/// some cannot resolve a vendored `file:` dependency without a lock.
+pub(crate) const RESTORE_LOCK_REMEDY: &str = "restore it from version control";
+
+/// The remedy for a `lockfileVersion` other than `0` or `1`. A greater
+/// integer is a newer vlt's lock. Any other spelling (`1.0`, `"1"`) is an
+/// edit: whether a vlt release reads it, and whether `vlt ci` re-saves it,
+/// differs by release, so the committed lock is the remedy.
+pub(crate) const OTHER_VERSION_REMEDY: &str =
+    "update socket-patch if a newer vlt wrote it, otherwise restore the lock from version \
+     control";
 
 /// What reading a `vlt-lock.json` found. vlt itself cannot read a BOM or a
 /// non-object, and fails on any version but `0` and `1`, so none of those

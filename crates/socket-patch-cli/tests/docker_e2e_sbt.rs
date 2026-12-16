@@ -91,10 +91,7 @@ fn hex_of<D: Digest>(bytes: &[u8]) -> String {
 /// [`CENTRAL_JAR_SHA1`]) and the patched one: every member copied raw, plus
 /// [`MARKER`].
 async fn jars() -> (Vec<u8>, Vec<u8>) {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .expect("reqwest client");
+    let client = socket_patch_core::utils::test_http_client();
     let pristine = fetch_from_central(&client, CENTRAL_JAR_PATH).await;
     assert_eq!(hex_of::<Sha1>(&pristine), CENTRAL_JAR_SHA1, "Central sha1");
 
@@ -142,7 +139,12 @@ async fn fetch_from_central(client: &reqwest::Client, path: &str) -> Vec<u8> {
             eprintln!("{path}: attempt {} failed ({last}); retrying", attempt - 1);
             tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 2).min(3))).await;
         }
-        let resp = match client.get(&url).send().await {
+        let resp = match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 last = format!("{url}: {e:?}");

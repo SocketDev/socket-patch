@@ -26,16 +26,25 @@ use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureSc
 pub fn client_builder() -> reqwest::ClientBuilder {
     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
     let config = CONFIG.get_or_init(|| tls_config(Box::new(load_configured_roots)));
-    reqwest::Client::builder().use_preconfigured_tls(config.clone())
+    reqwest::Client::builder().tls_backend_preconfigured(config.clone())
 }
 
 type RootLoader = Box<dyn Fn() -> Vec<CertificateDer<'static>> + Send + Sync>;
 
-/// The rustls config every client shares: ring (the provider reqwest's
-/// `rustls-tls` already builds), TLS 1.2 and 1.3, HTTP/1.1 ALPN (reqwest is
-/// built without HTTP/2), and the [`BundledThenPlatform`] verifier.
+/// Keep the release builds on ring and avoid installing a process-wide
+/// provider in hosts loading the Node addon.
+fn tls_provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "ring lacks post-quantum support but supports our cross-build targets"
+    )]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// TLS 1.2 and 1.3, HTTP/1.1 ALPN (reqwest is built without HTTP/2),
+/// and the [`BundledThenPlatform`] verifier.
 fn tls_config(platform_roots: RootLoader) -> rustls::ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = tls_provider();
     let verifier = BundledThenPlatform::new(provider.clone(), platform_roots);
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -505,7 +514,7 @@ mod tests {
             let _ = tcp.write_all(raw).await;
             let _ = tcp.shutdown().await;
         });
-        reqwest::Client::builder()
+        client_builder()
             .no_proxy()
             .build()
             .unwrap()
@@ -611,6 +620,63 @@ mod tests {
         out
     }
 
+    #[test]
+    fn bundled_roots_exclude_the_removed_emsign_cas() {
+        for name in [
+            "emSign ECC Root CA - G3",
+            "emSign Root CA - C1",
+            "emSign ECC Root CA - C3",
+        ] {
+            assert!(
+                !webpki_roots::TLS_SERVER_ROOTS.iter().any(|root| root
+                    .subject
+                    .as_ref()
+                    .windows(name.len())
+                    .any(|s| s == name.as_bytes())),
+                "bundled roots still contain {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn platform_trust_cannot_override_a_distrusted_emsign_key() {
+        use base64::Engine as _;
+
+        // Model a platform anchor with our fixture issuer's name and the
+        // public key from rustls-webpki's EMDVTLSCAG3B.spki.der. The exact
+        // error matters here: ordinary signature failure would also reject
+        // this leaf, even without the RUSTSEC-2026-0382 blocklist.
+        let cert = |pem| CertificateDer::from(pem_blocks(pem).remove(0));
+        let ca = cert(include_str!("../../tests/tls-ca/ca.pem"));
+        let leaf = cert(include_str!("../../tests/tls-ca/leaf.pem"));
+        let mut roots = RootCertStore::empty();
+        roots.add(ca).unwrap();
+        roots.roots[0].subject_public_key_info = base64::engine::general_purpose::STANDARD
+            .decode(concat!(
+                "MBAGByqGSM49AgEGBSuBBAAiA2IABOee2cBKl3PEc15RER2oWsK9XmSrN0uA4Sy8",
+                "IDjsHk8OO4EvyYWeHmevsE4vi8l/dIW6ZaqRHuik5Fti1cwD1WvmeLPDjLTck3yi",
+                "Rg4jhFPIkpNdKdRPkeFWBrY8ztq0aA=="
+            ))
+            .unwrap()
+            .into();
+        let verifier = BundledThenPlatform::new(tls_provider(), Box::new(Vec::new));
+        verifier
+            .platform
+            .set(verifier_for(roots, &verifier.provider))
+            .unwrap();
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let err = verifier
+            .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+            .unwrap_err();
+        let rustls::Error::InvalidCertificate(CertificateError::Other(ref cause)) = err else {
+            panic!("expected a distrusted public key, got {err:?}");
+        };
+        assert_eq!(
+            cause.0.downcast_ref::<webpki::Error>(),
+            Some(&webpki::Error::CertDistrusted)
+        );
+    }
+
     /// Serve `ok` over TLS with the CA-signed leaf on 127.0.0.1; returns
     /// the base URL.
     async fn spawn_tls_server() -> String {
@@ -625,14 +691,12 @@ mod tests {
             .collect::<Vec<_>>();
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(pem_blocks(&read("leaf.key")).remove(0).into());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -695,7 +759,7 @@ mod tests {
         }));
         // `no_proxy`: a sandbox HTTPS_PROXY must not intercept loopback.
         reqwest::Client::builder()
-            .use_preconfigured_tls(config)
+            .tls_backend_preconfigured(config)
             .no_proxy()
             .build()
             .unwrap()
@@ -778,7 +842,7 @@ mod tests {
     fn no_client_is_built_outside_client_builder() {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let forbidden = regex::Regex::new(
-            r"(^|[^A-Za-z0-9_])(Client::builder|Client::new|ClientBuilder::new)\(",
+            r"(^|[^A-Za-z0-9_])(Client::builder|Client::new|ClientBuilder::new|reqwest::get)\(",
         )
         .unwrap();
         let mut offenders = Vec::new();

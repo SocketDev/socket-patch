@@ -653,20 +653,37 @@ fn capped(size: u64, entry: &mut impl std::io::Read, most: u64) -> Option<Vec<u8
 /// what keeps the result identical to reading every entry: the name path only ever admits an entry whose hash IS one of
 /// the wanted ones, and the scan then supplies every hash still outstanding.
 fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String, Vec<u8>> {
-    use crate::hash::git_sha256::compute_git_sha256_from_bytes;
-
-    let mut out: HashMap<String, Vec<u8>> = HashMap::new();
-    // The caller's metadata gate already refused a non-regular path; the
-    // guarded opener refuses one swapped in since, so a FIFO planted between
-    // the two can never wedge the blocking pool in `open(2)`.
+    // Guard the open against a non-regular file swapped in after
+    // the caller's metadata check.
     let Ok(bytes) = crate::utils::fs::read_regular_to_bytes_sync(path) else {
-        return out;
+        return HashMap::new();
     };
     let most = member_cap(bytes.len() as u64);
-    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
-        return out;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+    {
+        // The JVM reader can find the directory behind more trailing
+        // data than a plain ZIP reader searches.
+        let Ok(jar) = crate::patch::jar_members::Jar::of_bytes(&bytes) else {
+            return HashMap::new();
+        };
+        return harvest_members(jar.into_archive_for_harvest(), wanted, most);
+    }
+    let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+        return HashMap::new();
     };
+    harvest_members(archive, wanted, most)
+}
 
+fn harvest_members<R: std::io::Read + std::io::Seek>(
+    mut archive: zip::ZipArchive<R>,
+    wanted: &[(String, String)],
+    most: u64,
+) -> HashMap<String, Vec<u8>> {
+    use crate::hash::git_sha256::compute_git_sha256_from_bytes;
+
+    let mut out = HashMap::new();
     let mut remaining: HashSet<&str> = wanted.iter().map(|(_, hash)| hash.as_str()).collect();
     for (file_name, hash) in wanted {
         if !remaining.contains(hash.as_str()) {
@@ -680,7 +697,13 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
             if names[..i].contains(name) {
                 continue;
             }
-            let Ok(mut entry) = archive.by_name(name) else {
+            // The name is a hint, including for an alias in a ZIP
+            // extra field. Only the requested content hash admits a
+            // blob, just as in the exhaustive scan below.
+            let Some(index) = archive.index_for_name_raw(name.as_bytes()) else {
+                continue;
+            };
+            let Ok(mut entry) = archive.by_index(index) else {
                 continue;
             };
             if entry.is_dir() {
@@ -1453,6 +1476,28 @@ mod harvest_tests {
         assert_eq!(member_cap(1024 * 1024), 100 * 1024 * 1024);
         assert_eq!(member_cap(0), MAX_FILE_BYTES);
         assert_eq!(member_cap(u64::MAX), 1024 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn a_trailed_jar_yields_the_same_after_blob_as_the_jar_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let purl = "pkg:maven/g/a@1.0";
+        let rel = format!(".socket/vendor/maven/{UUID}/a-1.0.jar");
+        let path = tmp.path().join(&rel);
+        write_zip(&path, "lib/Thing.class", PATCHED);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(bytes.len() + 70_000, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        write_ledger(tmp.path(), purl, UUID, &rel);
+        let mut jar = crate::patch::jar_members::Jar::of_bytes(&bytes).unwrap();
+        let hash = jar.member_git_sha256("lib/Thing.class").unwrap().unwrap();
+        // The recorded name can also require the exhaustive fallback.
+        for key in ["lib/Thing.class", "Old.class"] {
+            let (k, r) = record(purl, UUID, key, PATCHED);
+            let patches = HashMap::from([(k, r)]);
+            let mem = harvest_artifact_blobs(tmp.path(), &patches).await;
+            assert_eq!(mem.get(&hash).map(Vec::as_slice), Some(PATCHED), "{key}");
+        }
     }
 
     #[tokio::test]
