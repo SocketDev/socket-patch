@@ -1827,8 +1827,9 @@ fn is_own_source(item: &Item, uuid: &str) -> bool {
 
 /// The pyproject `text` without the `[tool.uv.sources]` entry vendoring
 /// wrote for `canon` at the patch `uuid`, found in the parsed document the
-/// way [`check_target_guards`] finds it, and whether the entry was a dotted
-/// key of its parent table. For an entry whose line is no longer the
+/// way [`check_target_guards`] finds it, and whether the sources table was
+/// folded into its parent's section (a dotted key or an inline table, with
+/// no header of its own). For an entry whose line is no longer the
 /// recorded text but still means the same to uv: a formatter folded the
 /// table into `sources.<pkg> = …` under `[tool.uv]`, respaced or requoted
 /// the value, put a comment after it, or split it into a sub-table. Every
@@ -1837,13 +1838,13 @@ fn is_own_source(item: &Item, uuid: &str) -> bool {
 /// means is the user's.
 fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String, bool)> {
     let mut doc = text.parse::<DocumentMut>().ok()?;
-    let sources_item = doc
+    let uv = doc
         .get_mut("tool")?
         .as_table_like_mut()?
         .get_mut("uv")?
-        .as_table_like_mut()?
-        .get_mut("sources")?;
-    let folded = sources_item.as_table().is_some_and(Table::is_dotted);
+        .as_table_like_mut()?;
+    let sources_item = uv.get_mut("sources")?;
+    let folded = sources_item.as_table().is_none_or(Table::is_dotted);
     let sources = sources_item.as_table_like_mut()?;
     let key = {
         let mut named = sources
@@ -1856,6 +1857,11 @@ fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String,
         key.to_string()
     };
     sources.remove(&key);
+    // A folded table left empty is `sources = {}` at most: the entry was
+    // all that kept the key.
+    if folded && sources.is_empty() {
+        uv.remove("sources");
+    }
     Some((preserve_each_line_ending(text, doc.to_string()), folded))
 }
 
@@ -5978,7 +5984,7 @@ wheels = [
     async fn revert_restores_a_sources_line_respelled_without_a_change_of_meaning() {
         let line = format!("six = {{ path = \"{REL_WHEEL}\" }}");
         let table = format!("[tool.uv.sources]\n{line}");
-        let respellings: [(&str, &str, String); 8] = [
+        let respellings: [(&str, &str, String); 9] = [
             (
                 "folded into a dotted key",
                 &table,
@@ -6014,6 +6020,11 @@ wheels = [
                 "folded, with CRLF line endings",
                 &table,
                 format!("[tool.uv]\r\nsources.{line}"),
+            ),
+            (
+                "folded into an inline table",
+                &table,
+                format!("[tool.uv]\nsources = {{ {line} }}"),
             ),
         ];
         let mut failures = Vec::new();
