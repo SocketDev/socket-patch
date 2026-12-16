@@ -47,3 +47,11 @@ pub mod uri;
 pub(crate) mod uv_workspace;
 pub(crate) mod workspace_globs;
 pub(crate) mod zip_entry;
+
+/// Build test clients with the same explicit TLS provider as production.
+/// With reqwest's `rustls-no-provider`, even a plain HTTP request made
+/// with `Client::new` would require a process-wide provider.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn test_http_client() -> reqwest::Client {
+    http::client_builder().build().expect("test HTTP client")
+}
