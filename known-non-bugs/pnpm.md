@@ -130,3 +130,5 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - `vex` in a Rush repo (no root package.json) refuses with `product_undetected` and names `--product`; documented detection, remedy works (2026-12-14).
 - Code check (2026-12-14): vendored only carries an `onlyBuiltDependencies` entry the user already has; neither mode writes or suggests it unprompted, so pnpm 13's removal of the setting doesn't bite through socket-patch.
 - Vendored `--revert` over a Prettier-formatted lock writes the restored entry in pnpm's one-line spelling; it installs fine and pnpm writes that spelling itself (cosmetic, run 69).
+- Vendored e2e legs written for pnpm 10 (GVS-free paths, YAML lock text, `onlyBuiltDependencies`) fail when `SOCKET_PATCH_PNPM_E2E_BIN` forces pnpm 12 / 13: harness artefact, not a socket-patch bug (2026-12-16).
+- pnpm 13 `--frozen-lockfile` after bumping `packageManager` from 12 fails on `packageManagerDependencies` (lock written by 12), with or without socket-patch (2026-12-16).
