@@ -333,7 +333,6 @@ pub(crate) async fn service_archive_copy(
     let noun = match kind {
         ZipKind::Jar => ".jar",
         ZipKind::Nupkg => ".nupkg",
-        ZipKind::Wheel => ".whl",
     };
     // The maven/nuget flows have no earlier guard, so the fail-closed
     // `--vendor-source=service` refusals (`--offline`, no API client) live

@@ -9,8 +9,8 @@
 //! a small blocking pool, as the download lands — so when the loop reaches
 //! the package its tree is already on disk and the backend only renames it
 //! into place ([`PrestagedTree::claim_into`]). The single-file backends
-//! (maven, nuget) and pypi's wheel get the one pure step they run on the
-//! archive bytes instead: the afterHash check of the patched members.
+//! (Maven and NuGet) check the patched members' afterHashes here.
+//! PyPI checks them as part of its own distribution read.
 //!
 //! Nothing observable may change, so every decision stays the backend's:
 //!

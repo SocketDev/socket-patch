@@ -305,7 +305,6 @@ async fn read_zip_artifact_capped(archive_path: &Path, cap: u64) -> Option<Vec<u
 pub(crate) enum ZipKind {
     Jar,
     Nupkg,
-    Wheel,
 }
 
 impl ZipKind {
@@ -325,7 +324,7 @@ impl ZipKind {
                         && matches!(jar.member_git_sha256(name), Ok(Some(hash)) if hash == info.after_hash)
                 })
             }
-            Self::Nupkg | Self::Wheel => zip_bytes_match_after_hashes(bytes, files),
+            Self::Nupkg => zip_bytes_match_after_hashes(bytes, files),
         }
     }
 }
@@ -1204,7 +1203,7 @@ mod tests {
         let recipe = PrestageRecipe::verify_zip(ZipKind::Jar, &files);
         let (_, staged) = run(&recipe, bytes).await;
         assert_eq!(staged.zip_verdict(ZipKind::Jar, &files), Some(true));
-        assert_eq!(staged.zip_verdict(ZipKind::Wheel, &files), None);
+        assert_eq!(staged.zip_verdict(ZipKind::Nupkg, &files), None);
     }
 
     #[test]

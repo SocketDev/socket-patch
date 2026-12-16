@@ -2077,15 +2077,11 @@ pub(crate) async fn service_preflight(
     .await
     .ok()
     .filter(|p| p.reused_wheel.is_none())?;
-    // `try_pypi_service_wheel` checks the wheel's members against the
-    // afterHashes before pinning the lockfile to it.
-    Some(crate::api::client::PlannedDownload {
-        stage: Some(super::prestage::PrestageRecipe::verify_zip(
-            super::common::ZipKind::Wheel,
-            &record.files,
-        )),
-        ..crate::api::client::PlannedDownload::archive(record.uuid.clone())
-    })
+    // `try_pypi_service_wheel` must read the distribution to verify
+    // and pin it. A separate ZIP verdict here would go unused.
+    Some(crate::api::client::PlannedDownload::archive(
+        record.uuid.clone(),
+    ))
 }
 
 /// The refusals a vendor of each `(purl, uuid)` candidate would raise

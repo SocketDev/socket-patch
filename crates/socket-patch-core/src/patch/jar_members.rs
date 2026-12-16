@@ -179,6 +179,12 @@ impl<R: Read + Seek> Jar<R> {
         })
     }
 
+    /// Blob recovery uses the same directory and end record as the
+    /// verifier. Its own per-member cap applies during the fallback scan.
+    pub(crate) fn into_archive_for_harvest(self) -> zip::ZipArchive<Veiled<R>> {
+        self.zip
+    }
+
     /// The index of the member `name`, matched on the raw bytes of the
     /// central directory, which is what a JVM matches on and what
     /// [`Self::content_digests`] keys by. The names the zip reader hands
