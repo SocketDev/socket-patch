@@ -380,7 +380,9 @@ requires `--output` so the document and command result do not share stdout.
 
 `scan`, `apply`, and `vendor` accept `--vex <path>`. Generation is skipped for
 `--dry-run`; an attestation failure makes the command fail even if patching
-succeeded. See the [VEX contract](../crates/socket-patch-cli/CLI_CONTRACT.md#embedded-vex-apply---vex--scan---vex--vendor---vex)
+succeeded. A run that fails, in the command or in the attestation, removes the
+document a previous run left at the path, so a stale `not_affected` is never
+read after a failure. See the [VEX contract](../crates/socket-patch-cli/CLI_CONTRACT.md#embedded-vex-apply---vex--scan---vex--vendor---vex)
 for options, output, and empty-project behavior.
 
 ## Agent mode

@@ -449,7 +449,14 @@ async fn embed_vex_into_json(
     env: &mut Envelope,
     hosted: bool,
 ) -> i32 {
-    if vex_args.vex.is_none() || base_code != 0 {
+    if base_code != 0 {
+        // A failed scan attests nothing: the document a previous run left
+        // at `--vex` goes (#2315).
+        env.warnings
+            .extend(vex_args.remove_unattested_doc(common).await);
+        return base_code;
+    }
+    if vex_args.vex.is_none() {
         return base_code;
     }
     // A dry run is a non-mutating preview: generating here would verify the
@@ -511,7 +518,12 @@ async fn embed_vex_human(
     base_code: i32,
     hosted: bool,
 ) -> i32 {
-    if vex_args.vex.is_none() || base_code != 0 {
+    if base_code != 0 {
+        // The twin of the JSON terminal: the advisory prints to stderr.
+        vex_args.remove_unattested_doc(common).await;
+        return base_code;
+    }
+    if vex_args.vex.is_none() {
         return base_code;
     }
     // Dry-run twin of the JSON guard above: no generation, no file write.
@@ -1801,11 +1813,15 @@ fn count_by_ecosystem<'a>(
 }
 
 pub async fn run(args: ScanArgs) -> i32 {
+    // A run that fails without reaching its VEX step leaves no previous
+    // document at `--vex` (#2315).
+    let previous_vex = args.vex.watch(&args.common, true).await;
     // One report per invocation: every project directory's run adds to
     // it, and the totals print once, under the last of them.
     let mut report = report::Run::new(&args.common);
     let code = Box::pin(run_scan(args, None, true, None, &mut report)).await;
     report.finish().await;
+    previous_vex.settle(code).await;
     code
 }
 

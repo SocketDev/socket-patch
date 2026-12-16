@@ -1151,6 +1151,23 @@ fn warning_codes(envelope: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+/// How many times a run said it removed the previous document: on stderr,
+/// and in the `warnings[]` of a `--json` envelope on stdout.
+fn removal_reports(out: &std::process::Output) -> usize {
+    let on_stderr = String::from_utf8_lossy(&out.stderr)
+        .matches("Removed the previous VEX document at")
+        .count();
+    let in_envelope = serde_json::from_slice::<Value>(&out.stdout)
+        .map(|envelope| {
+            warning_codes(&envelope)
+                .iter()
+                .filter(|code| **code == "vex_stale_doc_removed")
+                .count()
+        })
+        .unwrap_or(0);
+    on_stderr + in_envelope
+}
+
 /// `apply_vex_failure_removes_stale_openvex_doc` with the failure in the
 /// apply itself: the document says `not_affected` for a package this run
 /// reports as not patched, so it must not stay at the path.
@@ -1306,11 +1323,14 @@ fn failed_scan_removes_the_previous_vex_document() {
                 !vex_path.exists(),
                 "{mode} (json: {json}): the document stayed"
             );
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Said once: on stderr, or in the envelope's `warnings[]` when
+            // the run got as far as its report.
             assert_eq!(
-                stderr.contains("Removed the previous VEX document at"),
-                !json,
-                "{mode} (json: {json}): {stderr}"
+                removal_reports(&out),
+                1,
+                "{mode} (json: {json}): {}\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
             );
         }
     }
@@ -1362,11 +1382,12 @@ fn failed_vendor_removes_the_previous_vex_document() {
             .expect("invoke vendor");
         assert_ne!(out.status.code(), Some(0), "{form:?}: the run fails");
         assert_eq!(!vex_path.exists(), removed, "{form:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
-            stderr.contains("Removed the previous VEX document at"),
-            removed && form.is_empty(),
-            "{form:?}: {stderr}"
+            removal_reports(&out),
+            usize::from(removed),
+            "{form:?}: {}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }

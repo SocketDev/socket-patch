@@ -1742,6 +1742,16 @@ fn refuse_yarn_pnp_with_skips(args: &ApplyArgs, skipped: &[PatchEvent]) -> i32 {
 }
 
 pub async fn run(args: ApplyArgs) -> i32 {
+    // A run that fails without reaching its VEX step leaves no previous
+    // document at `--vex` (#2315). `--check` never writes one.
+    let previous_vex = args.vex.watch(&args.common, !args.check).await;
+    let code = run_apply(args).await;
+    previous_vex.settle(code).await;
+    code
+}
+
+/// [`run`], which settles the `--vex` path on the way out.
+async fn run_apply(args: ApplyArgs) -> i32 {
     apply_env_toggles(&args.common);
     // `--vex` attests the manifest's project but this run patches `--cwd`'s
     // installed copies: refuse a manifest in another project before
@@ -2628,6 +2638,13 @@ pub(crate) async fn run_locked(
                 None
             };
             let vex_failed = matches!(vex_result, Some(Err(_)));
+            // A failed apply attests nothing: the document a previous run
+            // left at `--vex` goes, while the lock is still held (#2315).
+            let stale_vex_removed = if success {
+                None
+            } else {
+                args.vex.remove_unattested_doc(&args.common).await
+            };
             // Every mutation — the patches and the VEX attestation — is
             // done: release the lock before output and telemetry.
             lock.release();
@@ -2750,6 +2767,7 @@ pub(crate) async fn run_locked(
                         .get()
                         .and_then(crate::commands::vex_sources::api_auth_fallback_warning),
                 );
+                env.warnings.extend(stale_vex_removed);
                 if !success {
                     env.mark_partial_failure();
                 }

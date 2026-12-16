@@ -1271,6 +1271,19 @@ fn global_scope_conflict(args: &VendorArgs) -> Option<String> {
 }
 
 pub async fn run(args: VendorArgs) -> i32 {
+    // A run that fails without reaching its VEX step leaves no previous
+    // document at `--vex` (#2315). `--check` and `--revert` never write one.
+    let previous_vex = args
+        .vex
+        .watch(&args.common, !args.check && !args.revert)
+        .await;
+    let code = run_vendor_command(args).await;
+    previous_vex.settle(code).await;
+    code
+}
+
+/// [`run`], which settles the `--vex` path on the way out.
+async fn run_vendor_command(args: VendorArgs) -> i32 {
     // Usage errors exit 2, like scan's and get's global mode guard. Checked
     // before anything reads or locks the project.
     if let Some(message) = global_scope_conflict(&args) {
@@ -1608,6 +1621,13 @@ pub async fn run(args: VendorArgs) -> i32 {
                 }
             }
         }
+    }
+
+    // A failed vendor run attests nothing: the document a previous run left
+    // at `--vex` goes, while the lock is still held (#2315).
+    if exit != 0 && !args.revert {
+        env.warnings
+            .extend(args.vex.remove_unattested_doc(&args.common).await);
     }
 
     note_classic_migration_risk(&mut env, &args.common.cwd, &args.common);
