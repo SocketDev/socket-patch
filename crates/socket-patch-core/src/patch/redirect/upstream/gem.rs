@@ -4069,6 +4069,43 @@ mod tests {
             "{why}"
         );
 
+        // A gem the nested Gemfile wires itself is this run's, in the
+        // same run that leaves the root's gem alone.
+        const PUMA: &str = "88888888-8888-8888-8888-888888888888";
+        let puma_idx = IDX.replace(UUID, PUMA);
+        let own_gemfile =
+            format!("eval_gemfile \"../../Gemfile\"\n\ngem \"puma\", source: \"{puma_idx}\"\n");
+        let (_tmp, nested) = stage(&own_gemfile, &root_pair, true);
+        let both_lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n\nGEM\n  remote: {puma_idx}\n  \
+             specs:\n    puma (6.0.0)\n\nGEM\n  remote: {IDX}\n  specs:\n    rails (7.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma!\n  rails (= 7.0.0)!\n\n\
+             BUNDLED WITH\n   2.5.23\n"
+        );
+        std::fs::write(nested.join("Gemfile.lock"), &both_lock).unwrap();
+        let both = [
+            pins[0].clone(),
+            HostedPin {
+                purl: "pkg:gem/puma@6.0.0".into(),
+                uuid: PUMA.into(),
+                files: vec!["Gemfile".into(), "Gemfile.lock".into()],
+            },
+        ];
+        let outcome = restore_upstream_with(&nested, &both, &opts, async |_| {}).await;
+        assert!(refusal(&outcome).contains("gives rails its patch source"));
+        assert_eq!(outcome.pins[1].status, PinStatus::Restored);
+        let [gemfile, lock] = nested_files(&nested);
+        assert_eq!(gemfile, "eval_gemfile \"../../Gemfile\"\n\ngem \"puma\"\n");
+        assert_eq!(
+            lock,
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n\nGEM\n  \
+                 remote: {IDX}\n  specs:\n    rails (7.0.0)\n\nPLATFORMS\n  ruby\n\n\
+                 DEPENDENCIES\n  puma\n  rails (= 7.0.0)!\n\nBUNDLED WITH\n   2.5.23\n"
+            ),
+            "puma is back upstream and the rails section is as it was"
+        );
+
         // Once the root project's rollback took the source out of the
         // root Gemfile, the nested lock is this run's to restore. So is
         // one whose loaded manifest cannot be read (no checkout around
