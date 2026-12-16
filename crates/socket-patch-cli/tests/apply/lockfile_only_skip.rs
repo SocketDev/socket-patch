@@ -690,6 +690,55 @@ fn a_pypi_copy_installed_under_another_spelling_is_patched() {
     }
 }
 
+/// A record can list a file inside the wheel's metadata directory, under
+/// the name the wheel gives it (`six-1.16.0.dist-info/`). A copy whose
+/// build named its own otherwise has no such directory, and a file the
+/// record adds there would start a second one beside the copy's, with no
+/// `METADATA`, which pip and the next crawl read as another distribution.
+/// `apply` writes nothing of such a record and fails the run; the same
+/// record over a copy whose directory is named as the wheel's is applied.
+#[test]
+fn a_pypi_record_does_not_start_a_second_metadata_directory() {
+    for (installed, refused) in [("1.16", true), ("1.16.0", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pinned_six_project(tmp.path(), "1.16.0");
+        let notice: &[u8] = b"a notice\n";
+        let mut files = super::apply_fixture::one_file("six.py", MM_BEFORE, MM_AFTER);
+        files["six-1.16.0.dist-info/NOTICE"] =
+            json!({ "beforeHash": "", "afterHash": git_sha256(notice) });
+        write_manifest(
+            tmp.path(),
+            json!({ SIX: super::apply_fixture::patch_record(
+                "40340340-0000-4000-8000-000000002899",
+                files,
+            )}),
+        );
+        stage_blob(tmp.path(), &git_sha256(MM_AFTER), MM_AFTER);
+        stage_blob(tmp.path(), &git_sha256(notice), notice);
+        let (site, _) = install_six(tmp.path(), installed);
+
+        let (code, stdout, stderr) = run_six_apply(tmp.path());
+        let v = parse_json_envelope(&stdout);
+        let second = site.join("six-1.16.0.dist-info/NOTICE");
+        if refused {
+            assert_eq!(code, 1, "{installed}: {v}\n{stderr}");
+            let ev = event_for(&v, SIX);
+            assert_eq!(ev["action"], "failed", "{installed}: {ev}");
+            assert!(
+                ev.to_string()
+                    .contains("has no six-1.16.0.dist-info directory"),
+                "{installed}: {ev}"
+            );
+            assert!(!second.exists(), "{installed}: a second metadata directory");
+            assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
+        } else {
+            assert_eq!(code, 0, "{installed}: {v}\n{stderr}");
+            assert_eq!(std::fs::read(&second).unwrap(), notice, "{installed}");
+            assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_AFTER);
+        }
+    }
+}
+
 /// A local build is not its public release: `1.16.0+local` (the shape
 /// of `torch==2.1` installed as `2.1.0+cu118`) is unequal to `1.16.0`
 /// under PEP 440, so no copy matches the record and `apply` patches

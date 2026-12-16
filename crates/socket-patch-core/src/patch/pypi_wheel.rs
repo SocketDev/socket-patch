@@ -217,6 +217,45 @@ async fn installed_wheel(
     InstalledWheel::of(&wheel)
 }
 
+/// The file the PyPI record `key` adds inside a `.dist-info` directory
+/// that `site_packages` does not hold, with that directory's name.
+///
+/// A record lists a wheel's metadata files under the directory as the
+/// wheel names it (`six-1.16.0.dist-info/`). A copy's build can name its
+/// own otherwise: another spelling of the version (`six-1.16.dist-info`
+/// for `Version: 1.16`) or of the name (`Six-1.16.0.dist-info`). Writing
+/// the added file would create a second metadata directory beside the
+/// copy's, one with no `METADATA`, which pip and the crawler then read as
+/// another installed distribution. A file the record replaces there is
+/// not found, and fails the record as any missing file does.
+pub(crate) async fn adds_metadata_directory<'f>(
+    key: &str,
+    site_packages: &Path,
+    files: &'f HashMap<String, PatchFileInfo>,
+) -> Option<(&'f str, &'f str)> {
+    if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) {
+        return None;
+    }
+    for (file, info) in crate::patch::apply::files_in_order(files) {
+        if !info.before_hash.is_empty() {
+            continue;
+        }
+        let Some((dir, rest)) = file.split_once(['/', '\\']) else {
+            continue;
+        };
+        if rest.is_empty() || !dir.to_ascii_lowercase().ends_with(".dist-info") {
+            continue;
+        }
+        let absent = tokio::fs::symlink_metadata(site_packages.join(dir))
+            .await
+            .is_err_and(|e| crate::patch::apply::is_missing_path(&e));
+        if absent {
+            return Some((file.as_str(), dir));
+        }
+    }
+    None
+}
+
 /// Of the manifest records `keys` (the purls of one PyPI release), the one
 /// made from the wheel the copy in `site_packages` came from: the record
 /// that is the copy's own. `None`: the copy names no wheel, or no record
@@ -534,6 +573,58 @@ mod tests {
             mode: None,
         };
         (path.to_string(), info)
+    }
+
+    /// A record lists a wheel's metadata files under the directory as the
+    /// wheel names it. On a copy whose build named its own otherwise (the
+    /// version or the name spelled another way) a file the record adds
+    /// there would start a second metadata directory, so it is named, and
+    /// `apply` refuses the record. A file it replaces there is left to the
+    /// missing-file check, and one it adds anywhere else is written.
+    #[tokio::test]
+    async fn a_record_that_would_start_a_second_metadata_directory_is_named() {
+        const KEY: &str = "pkg:pypi/six@1.16.0";
+        let named = |dir: &Path, files: &[(String, PatchFileInfo)]| {
+            let (dir, files) = (dir.to_path_buf(), HashMap::from_iter(files.iter().cloned()));
+            async move {
+                adds_metadata_directory(KEY, &dir, &files)
+                    .await
+                    .map(|(file, dir)| (file.to_string(), dir.to_string()))
+            }
+        };
+        let notice = added("six-1.16.0.dist-info/NOTICE", "a");
+        let refused = Some((
+            "six-1.16.0.dist-info/NOTICE".to_string(),
+            "six-1.16.0.dist-info".to_string(),
+        ));
+
+        // The version respelled by the build, then the name.
+        for (name, version) in [("six", "1.16"), ("Six", "1.16.0.0")] {
+            let dir = site(name, version, None);
+            assert_eq!(
+                named(dir.path(), std::slice::from_ref(&notice)).await,
+                refused,
+                "{name}-{version}"
+            );
+            // Not a file it replaces, and not a file outside the directory.
+            let others = [
+                other_build("six-1.16.0.dist-info/METADATA"),
+                added("six_extra/NOTICE", "a"),
+                added("six-1.16.0.dist-info", "a"),
+            ];
+            assert_eq!(named(dir.path(), &others).await, None);
+        }
+
+        // The directory as the record names it: the file is written.
+        let dir = site("six", "1.16.0", None);
+        assert_eq!(named(dir.path(), std::slice::from_ref(&notice)).await, None);
+        // Another ecosystem's record is not asked.
+        let files = HashMap::from([notice]);
+        let dir = site("six", "1.16", None);
+        assert_eq!(
+            adds_metadata_directory("pkg:npm/six@1.16.0", dir.path(), &files).await,
+            None
+        );
     }
 
     /// The records the patch service has for `urllib3` 2.2.2, on an
