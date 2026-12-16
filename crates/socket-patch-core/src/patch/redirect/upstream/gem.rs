@@ -3866,4 +3866,123 @@ mod tests {
             ]
         );
     }
+
+    /// #2907: a nested project's Gemfile loads the root one with
+    /// `eval_gemfile`, the root Gemfile gives the gem its patch source and
+    /// the nested lock follows it. The unwind in the nested project leaves
+    /// the gem alone while a loaded manifest still names a patch source for
+    /// it: a lock moved back on its own contradicts the manifest Bundler
+    /// evaluates, and a frozen install fails. The refusal says where the
+    /// rollback belongs and names no checkout.
+    #[tokio::test]
+    async fn a_gem_a_loaded_manifest_still_wires_is_left_alone() {
+        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
+        const LOADS_ROOT: &str = "eval_gemfile \"../../Gemfile\"\n\ngem \"tilt\"\n";
+        let hosted = hosted_pair(false, "");
+        let upstream_manifest = "source \"https://rubygems.org\"\n\ngem \"rails\", \"7.0.0\"\n";
+        let pins = [HostedPin {
+            purl: "pkg:gem/rails@7.0.0".into(),
+            uuid: UUID.into(),
+            files: vec!["Gemfile.lock".into()],
+        }];
+        let opts = RestoreOptions {
+            offline: true,
+            ..RestoreOptions::default()
+        };
+        // A checkout whose nested project loads `loads`, with the files
+        // of `above` beside the root.
+        let stage = |nested_gemfile: &str, above: &[(&str, &str)], checkout: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let nested = repo.join("services/api");
+            std::fs::create_dir_all(&nested).unwrap();
+            if checkout {
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+                std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            }
+            for (rel, text) in above {
+                std::fs::write(repo.join(rel), text).unwrap();
+            }
+            std::fs::write(nested.join("Gemfile"), nested_gemfile).unwrap();
+            std::fs::write(nested.join("Gemfile.lock"), &hosted["Gemfile.lock"]).unwrap();
+            (tmp, nested)
+        };
+        let nested_files = |nested: &std::path::Path| {
+            ["Gemfile", "Gemfile.lock"].map(|rel| std::fs::read_to_string(nested.join(rel)).unwrap())
+        };
+        let refusal = |outcome: &super::super::RestoreOutcome| match &outcome.pins[0].status {
+            PinStatus::Refused(why) => why.clone(),
+            other => panic!("the gem is left alone, got {other:?}"),
+        };
+
+        // The root Gemfile wires the gem: nothing here is written.
+        let root_pair = [
+            ("Gemfile", hosted["Gemfile"].as_str()),
+            ("Gemfile.lock", hosted["Gemfile.lock"].as_str()),
+        ];
+        let (_tmp, nested) = stage(LOADS_ROOT, &root_pair, true);
+        let before = nested_files(&nested);
+        let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
+        let why = refusal(&outcome);
+        assert_eq!(nested_files(&nested), before, "{why}");
+        assert!(outcome.reverted_files.is_empty(), "{outcome:?}");
+        assert!(
+            why.starts_with(
+                "cannot restore pkg:gem/rails@7.0.0 to its upstream registry entry: \
+                 Gemfile loads ../../Gemfile with `eval_gemfile`, which gives rails its \
+                 patch source"
+            ) && why.ends_with(
+                "Run `socket-patch rollback pkg:gem/rails@7.0.0` in the project of \
+                 ../../Gemfile, then `bundle install` here, and commit Gemfile.lock"
+            ),
+            "{why}"
+        );
+        assert!(!why.contains("git checkout"), "{why}");
+
+        // A file the Gemfile loads that loads the root one, and a loaded
+        // file that is no project's manifest: the same rule.
+        let common = [
+            root_pair[0],
+            root_pair[1],
+            ("Gemfile.common", "eval_gemfile \"Gemfile\"\n"),
+        ];
+        let via_common = "eval_gemfile \"../../Gemfile.common\"\n";
+        let (_tmp, nested) = stage(via_common, &common, true);
+        let before = nested_files(&nested);
+        let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
+        let why = refusal(&outcome);
+        assert_eq!(nested_files(&nested), before, "{why}");
+        assert!(why.contains("in the project of ../../Gemfile, then"), "{why}");
+        let shared = [("shared.rb", hosted["Gemfile"].as_str())];
+        let (_tmp, nested) = stage("eval_gemfile \"../../shared.rb\"\n", &shared, true);
+        let before = nested_files(&nested);
+        let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
+        let why = refusal(&outcome);
+        assert_eq!(nested_files(&nested), before, "{why}");
+        assert!(
+            why.ends_with(
+                "Take the patch source off rails in ../../shared.rb, then run \
+                 `bundle install` here, and commit Gemfile.lock"
+            ) && !why.contains("git checkout"),
+            "{why}"
+        );
+
+        // Once the root project's rollback took the source out of the
+        // root Gemfile, the nested lock is this run's to restore. So is
+        // one whose loaded manifest cannot be read (no checkout around
+        // the project: a file above it is not read).
+        let unwired = [("Gemfile", upstream_manifest)];
+        for (above, checkout) in [(&unwired[..], true), (&root_pair[..], false)] {
+            let (_tmp, nested) = stage(LOADS_ROOT, above, checkout);
+            let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
+            assert_eq!(
+                outcome.pins[0].status,
+                PinStatus::Restored,
+                "checkout {checkout}"
+            );
+            let [gemfile, lock] = nested_files(&nested);
+            assert_eq!(gemfile, LOADS_ROOT);
+            assert!(!lock.contains(IDX), "checkout {checkout}: {lock}");
+        }
+    }
 }

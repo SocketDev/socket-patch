@@ -186,6 +186,23 @@ pub(crate) fn project_lock(manifest: &str) -> Option<String> {
     Some(format!("{dir}{lock}"))
 }
 
+/// The path of a file an `eval_gemfile` call in a manifest of directory
+/// `dir` loads, relative to the project root as the calls spell it once
+/// `.` and inner `..` are folded: `../../Gemfile` stays as written.
+/// Bundler reads a relative path against the directory of the file that
+/// makes the call.
+pub(crate) fn loaded_path(dir: &str, path: &str) -> String {
+    use crate::utils::relpath::normalize_lexically_keeping_escapes;
+    let joined = normalize_lexically_keeping_escapes(&Path::new(dir).join(path));
+    joined.to_string_lossy().replace('\\', "/")
+}
+
+/// The directory of the manifest at `rel`, as [`loaded_path`] takes it.
+pub(crate) fn manifest_dir(rel: &str) -> String {
+    rel.rsplit_once('/')
+        .map_or(String::new(), |(dir, _)| dir.into())
+}
+
 /// Hand the loaded projects to the gem rewriter.
 pub(crate) fn record(files: &mut BTreeMap<String, String>, projects: &[LoadedProject]) {
     if let Ok(json) = serde_json::to_string(projects) {

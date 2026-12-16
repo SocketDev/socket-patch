@@ -823,6 +823,9 @@ pub(crate) struct FormatResult {
     /// Pins (by uuid) this format found wired and restored in the view.
     pub handled: BTreeSet<String>,
     pub warnings: Vec<(&'static str, String)>,
+    /// The refused pins (by uuid) whose reason names its own remedy
+    /// ([`Self::refuse_with_remedy`]): the driver appends none.
+    pub remedied: BTreeSet<String>,
 }
 
 impl FormatResult {
@@ -837,8 +840,21 @@ impl FormatResult {
             .or_insert_with(|| crate::utils::redact::redact_message(why.into()));
     }
 
+    /// [`Self::refuse`] for a pin the project's files are right to keep:
+    /// `why` ends with what to do instead, and the checkout remedy the
+    /// driver appends to a refusal would restore nothing.
+    pub(crate) fn refuse_with_remedy(&mut self, uuid: &str, why: impl Into<String>) {
+        if !self.refused.contains_key(uuid) {
+            self.remedied.insert(uuid.to_string());
+        }
+        self.refuse(uuid, why);
+    }
+
     fn merge(&mut self, other: FormatResult) {
         for (uuid, why) in other.refused {
+            if !self.refused.contains_key(&uuid) && other.remedied.contains(&uuid) {
+                self.remedied.insert(uuid.clone());
+            }
             self.refused.entry(uuid).or_insert(why);
         }
         self.handled.extend(other.handled);
@@ -1062,6 +1078,8 @@ pub async fn restore_upstream_with(
     // yet refused over a FRESH view; a pass that refuses a new pin is rerun
     // without it, so the final view restores exactly the surviving set.
     let mut refused: BTreeMap<String, String> = BTreeMap::new();
+    // The refused pins whose reason names its own remedy.
+    let mut remedied: BTreeSet<String> = BTreeSet::new();
     let (mut view, result) = loop {
         let active: Vec<&HostedPin> = pins
             .iter()
@@ -1073,6 +1091,9 @@ pub async fn restore_upstream_with(
         for (uuid, why) in &result.refused {
             if !refused.contains_key(uuid) {
                 refused.insert(uuid.clone(), why.clone());
+                if result.remedied.contains(uuid) {
+                    remedied.insert(uuid.clone());
+                }
                 grew = true;
             }
         }
@@ -1137,6 +1158,10 @@ pub async fn restore_upstream_with(
     let mut pins_out = Vec::with_capacity(pins.len());
     for pin in pins {
         let status = match refused.get(&pin.uuid) {
+            Some(why) if remedied.contains(&pin.uuid) => PinStatus::Refused(format!(
+                "cannot restore {} to its upstream registry entry: {why}",
+                pin.purl
+            )),
             Some(why) => PinStatus::Refused(format!(
                 "cannot restore {} to its upstream registry entry: {why}; {}",
                 pin.purl,
