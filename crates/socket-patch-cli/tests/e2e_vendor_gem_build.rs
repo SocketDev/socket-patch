@@ -2758,6 +2758,153 @@ fn gem_vendor_edited_gemfile_line_is_undone_by_every_undo_command() {
     }
 }
 
+/// #2782: `rubocop -a` requotes the declaration the vendored scan wrote
+/// and, when it is over 120 characters, wraps its last option onto the
+/// next line. Bundler takes the wrapped pair as it is, with the lock
+/// unchanged, and `vendor --check` passes. Each undo command then reverts
+/// the gem. The managed block of a transitive gem goes whole and the
+/// Gemfile is the pre-vendor one byte for byte; a declared gem's line gets
+/// its requirement back on one line with the option kept. The lock is the
+/// pre-vendor one, the copy and its ledger record go, and a frozen install
+/// passes.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_wrapped_gemfile_line_is_undone_by_every_undo_command() {
+    const DECLARED: &str = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n";
+    const TRANSITIVE: &str = "source \"https://rubygems.org\"\n\ngem \"rack-test\"\n";
+    // What `rubocop -a` leaves of the wired line.
+    let wrap = |line: &str| {
+        let code = line.strip_suffix(", require: false").unwrap_or(line);
+        format!(
+            "{},\n                      require: false",
+            code.replace('"', "'")
+        )
+    };
+    let cases: [(&str, &str, &[&str]); 6] = [
+        (TRANSITIVE, "\n", &["rollback"]),
+        (TRANSITIVE, "\r\n", &["remove", "--yes"]),
+        (TRANSITIVE, "\n", &["vendor", "--revert"]),
+        (DECLARED, "\r\n", &["rollback"]),
+        (DECLARED, "\n", &["remove", "--yes"]),
+        (DECLARED, "\n", &["vendor", "--revert"]),
+    ];
+    for (gemfile, nl, undo) in cases {
+        let transitive = gemfile == TRANSITIVE;
+        let gemfile = gemfile.replace('\n', nl);
+        let what = format!(
+            "{} gem, {nl:?} lines, then `{}`",
+            if transitive { "transitive" } else { "declared" },
+            undo.join(" ")
+        );
+        let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("wrapped line") else {
+            return;
+        };
+        let cwd = proj.to_str().unwrap();
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        let relock = bundle(&proj, &["install"], false);
+        assert!(
+            relock.status.success(),
+            "{what}: installs before vendor (test premise):\n{}",
+            String::from_utf8_lossy(&relock.stderr)
+        );
+        let original_lock = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+        let (code, stdout, stderr) =
+            run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+        assert_eq!(code, 0, "{what}: vendor failed.\n{stdout}\n{stderr}");
+        let uuid_dir = proj.join(".socket/vendor/gem").join(UUID);
+        assert!(uuid_dir.is_dir(), "{what}: vendored copy written");
+        let vendored_lock = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+
+        // The formatter's edit: bundler takes the pair as it is.
+        let wired = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+        let wired_line = wired
+            .lines()
+            .find(|l| l.contains("path:"))
+            .expect("the wired line");
+        assert_eq!(
+            wired_line.ends_with(", require: false"),
+            transitive,
+            "{what}: the line vendor writes (test premise):\n{wired}"
+        );
+        let edited = wired.replace(wired_line, &wrap(wired_line).replace('\n', nl));
+        assert_eq!(
+            edited.lines().count(),
+            wired.lines().count() + 1,
+            "{what}: the declaration is wrapped (test premise):\n{edited}"
+        );
+        std::fs::write(proj.join("Gemfile"), &edited).unwrap();
+        for frozen in [false, true] {
+            let install = bundle(&proj, &["install"], frozen);
+            assert!(
+                install.status.success(),
+                "{what}: bundler accepts the wrapped pair (test premise, frozen: {frozen}):\n{}",
+                String::from_utf8_lossy(&install.stderr)
+            );
+        }
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            vendored_lock,
+            "{what}: the edit leaves the lock as vendor wrote it (test premise)"
+        );
+        let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--check", "--cwd", cwd]);
+        assert_eq!(
+            code, 0,
+            "{what}: vendor --check takes the wrapped line as wired.\n{stdout}\n{stderr}"
+        );
+
+        // The undo.
+        let mut args: Vec<&str> = undo.to_vec();
+        if undo[0] != "vendor" {
+            args.push(&purl);
+        }
+        args.extend(["--json", "--cwd", cwd]);
+        let (code, stdout, stderr) = run_socket(&proj, &args);
+        assert_eq!(
+            code, 0,
+            "{what}: failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["status"], "success", "{what}: {env}");
+        let all = format!("{stdout}{stderr}");
+        assert!(
+            !all.contains("drift"),
+            "{what}: a still-wired declaration is not reported as drift:\n{all}"
+        );
+
+        assert!(!uuid_dir.exists(), "{what}: the copy is removed");
+        let state = proj.join(".socket/vendor/state.json");
+        assert!(
+            !state.exists() || !std::fs::read_to_string(&state).unwrap().contains(UUID),
+            "{what}: the ledger record is dropped"
+        );
+        let restored = if transitive {
+            gemfile.clone()
+        } else {
+            gemfile.replace(
+                "gem \"rack\", \"~> 3.1\"",
+                "gem 'rack', '~> 3.1', require: false",
+            )
+        };
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            restored,
+            "{what}: the Gemfile no longer names the copy"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            original_lock,
+            "{what}: the lock is the pre-vendor one"
+        );
+        let install = bundle(&proj, &["install"], true);
+        assert!(
+            install.status.success(),
+            "{what}: a frozen install passes after the undo:\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+    }
+}
+
 /// #1821: vendoring over a CRLF Gemfile keeps every line CRLF (the rewired
 /// `gem` line used to end in a bare LF), a real frozen install accepts the
 /// result, and revert restores the Gemfile byte for byte.

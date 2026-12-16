@@ -790,6 +790,73 @@ async fn vlt_pinned_matrix_hosted_crlf_lock() {
     fx.leg.ran();
 }
 
+/// A formatter re-flowed the lock's nodes (#2889). The scan refuses the
+/// lock and leaves it alone, and each form of the remedy it prints makes
+/// vlt write the lock afresh in its own layout. The plain `vlt install` the
+/// refusal used to name keeps the re-flowed lock from 0.0.0-19.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real vlt: SOCKET_PATCH_VLT_E2E_JS"]
+async fn vlt_pinned_matrix_hosted_reformatted_lock_remedy() {
+    let Some(leg) = hosted_leg("reformatted_lock_remedy") else {
+        return;
+    };
+    let shape = Shape {
+        warm: true,
+        ..Shape::left_pad()
+    };
+    let fx = Fixture::build(leg, shape).await;
+    let lock = fx.proj.join(VLT_LOCK);
+    let pretty = serde_json::to_string_pretty(&read_lock(&fx.proj)).unwrap() + "\n";
+    assert_ne!(
+        pretty.as_bytes(),
+        fx.lock_before,
+        "the tuples are re-flowed"
+    );
+    let refused = || {
+        let detail = warning_detail(&fx.scan(&[]), "redirect_vlt_lock_unsupported");
+        assert!(
+            detail.contains(
+                "re-save it with `vlt ci` (or delete `node_modules` and run `vlt install`)"
+            ),
+            "{detail}"
+        );
+        assert_eq!(lock_bytes(&fx.proj), pretty.as_bytes(), "nothing rewritten");
+    };
+
+    std::fs::write(&lock, &pretty).unwrap();
+    refused();
+    fx.vlt_ok(&fx.proj, &["install"]);
+    if fx.leg.at_least(HAS_CI_FROM) {
+        assert_eq!(
+            lock_bytes(&fx.proj),
+            pretty.as_bytes(),
+            "a plain install over the installed tree keeps the lock"
+        );
+        refused();
+    } else {
+        // Before 0.0.0-19 every install writes the lock.
+        assert_eq!(lock_bytes(&fx.proj), fx.lock_before, "vlt's own layout");
+        std::fs::write(&lock, &pretty).unwrap();
+    }
+
+    // The form every release has.
+    remove_tree(&fx.proj);
+    fx.vlt_ok(&fx.proj, &["install"]);
+    assert_eq!(lock_bytes(&fx.proj), fx.lock_before, "vlt's own layout");
+
+    if fx.leg.at_least(HAS_CI_FROM) {
+        std::fs::write(&lock, &pretty).unwrap();
+        refused();
+        fx.vlt_ok(&fx.proj, &["ci"]);
+        assert_eq!(lock_bytes(&fx.proj), fx.lock_before, "vlt's own layout");
+    }
+
+    fx.scan(&[]);
+    assert_pinned(&fx.proj, &fx.svc, fx.t());
+    fx.assert_fresh_locked_install("fresh-resaved");
+    fx.leg.ran();
+}
+
 // ── registry shapes ───────────────────────────────────────────────────────
 
 /// `registries.npm` pointing at a mirror (≥ rc.33): `~npm~` DepIDs with

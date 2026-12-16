@@ -156,7 +156,7 @@ fn extract_zip_member(archive: &[u8], member: &str) -> Result<Vec<u8>, UpdateErr
     let cursor = std::io::Cursor::new(archive);
     let mut zip = zip::ZipArchive::new(cursor)
         .map_err(|e| UpdateError::VerifyFailed(format!("unreadable zip archive: {e}")))?;
-    let file = zip.by_name(member).map_err(|_| {
+    let file = crate::utils::zip_entry::by_exact_name(&mut zip, member).map_err(|_| {
         UpdateError::VerifyFailed(format!("archive does not contain a {member} entry"))
     })?;
     if file.size() > MAX_BINARY_BYTES {
@@ -672,18 +672,11 @@ mod tests {
         assert!(err.to_string().contains("exceeds the"), "{err}");
     }
 
-    /// The zip path's post-read backstop: a LYING header. The zip crate's
-    /// Deflated decompressor does not bound its output at the declared
-    /// uncompressed size (verified against the vendored zip 8.6.0 source:
-    /// only the LZMA/legacy decoders consume `uncompressed_size`, and
-    /// `Crc32Reader` validates only at stream EOF), so a zip whose size
-    /// fields are byte-patched down sails past the declared-size check and
-    /// must be caught by the byte count after reading. If a future zip
-    /// crate starts enforcing the declared size on read, this becomes a
-    /// read error instead — keep the rejection assertion but re-audit the
-    /// post-read branch's reachability then.
+    /// An understated size passes our header check. The zip reader now
+    /// rejects the first excess output during the read, before our own
+    /// bounded read and post-read byte count would reject the entry.
     #[test]
-    fn zip_lying_size_fields_hit_post_read_cap() {
+    fn zip_lying_size_fields_are_rejected_during_read() {
         let mut archive = zip_with_zero_member(MAX_BINARY_BYTES + 1);
         let lie = 64u32.to_le_bytes();
         // Local file header (PK\x03\x04 at 0): uncompressed size at +22.
@@ -699,7 +692,7 @@ mod tests {
         archive[cd + 24..cd + 28].copy_from_slice(&lie);
         // Anti-vacuity: prove the patch landed — the entry now DECLARES 64
         // bytes, so the declared-size check at the top of the extraction
-        // cannot be the branch that rejects; only the post-read cap can.
+        // cannot be the branch that rejects it.
         {
             let mut probe = zip::ZipArchive::new(std::io::Cursor::new(&archive[..])).unwrap();
             assert_eq!(
@@ -709,7 +702,11 @@ mod tests {
             );
         }
         let err = extract_binary("socket-patch-x.zip", &archive).unwrap_err();
-        assert!(err.to_string().contains("exceeds the"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("larger than its declared uncompressed size"),
+            "{err}"
+        );
     }
 
     /// Non-EACCES open failures must stay `SwapFailed` — only the
