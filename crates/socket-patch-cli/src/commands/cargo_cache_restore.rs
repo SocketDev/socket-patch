@@ -11,9 +11,12 @@
 //! Check crates.io indexes and a configured directory source. A ledger
 //! record cannot identify a mirror by its cache directory. When no
 //! crates.io copy exists, check other registries for matching bytes but
-//! never write to them. Only an identified copy that
-//! holds the record's patched bytes is written, and a before-blob that is
-//! not in `.socket/blobs` is downloaded. The bytes are the whole test: a
+//! never write to them. Behind a registry mirror, the copy agent mode
+//! patches beside the crates.io ones (the crates.io crate by its archive)
+//! is checked the same way, whatever else the cache holds. Only an
+//! identified copy that holds the record's patched bytes is written, and a
+//! before-blob that is not in `.socket/blobs` is downloaded. The bytes are
+//! the whole test: a
 //! copy another project's agent run patched with the same patch is restored
 //! too, as that project's own `rollback` would restore it for this one.
 
@@ -40,7 +43,8 @@ pub(crate) const RESTORED: &str = "cargo_cache_copy_restored";
 pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 
 /// Which copies in another registry's directory of the cache [`restore`]
-/// judges, when no crates.io copy of the crate exists.
+/// judges, when no crates.io copy of the crate exists. (With or without
+/// one, it judges the copy a project behind a registry mirror builds.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OtherRegistries {
     /// Every one: a copy that holds the record's patched bytes blocks the
@@ -256,11 +260,24 @@ async fn recorded_copies(
     }
     // Agent mode can pick the first registry match if no crates.io
     // copy exists. Listing order cannot tell us which copy it chose.
-    if !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await {
+    let first_found =
+        !copies.iter().any(|c| matches!(c.source, Source::Registry)) && others.judged(common).await;
+    // Behind a registry mirror it also patches the copy that is the
+    // crates.io crate by its archive, beside any crates.io copy (#2909).
+    let mirror = crawler.crates_io_mirror(&common.crawler_options()).await;
+    if first_found || mirror.is_some() {
         for root in other_indexes {
             // A copy that cannot be read is no proof that the patch is
             // gone, here as in the crates.io directories above.
-            if let Some(path) = crawler.recorded_copy(&root, purl).await? {
+            let Some(path) = crawler.recorded_copy(&root, purl).await? else {
+                continue;
+            };
+            let agent_patches = first_found
+                || match &mirror {
+                    Some(mirror) => mirror.unpacked_crates_io_crate(purl, &path).await,
+                    None => false,
+                };
+            if agent_patches {
                 copies.push(CargoCopy {
                     path,
                     source: Source::UnverifiedRegistry,

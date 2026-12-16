@@ -2587,6 +2587,9 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
 ///   records the patch on a patched copy: the entry stays.
 /// * A lone mirror with matching bytes is ambiguous. Retain the entry
 ///   without writing to the mirror.
+/// * Behind a registry mirror, agent mode patches the mirror's copy of the
+///   crate beside any crates.io copy (#2909). A pristine crates.io copy
+///   does not make that copy's patch go away: the entry stays here too.
 #[tokio::test(flavor = "multi_thread")]
 async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
     for case in [
@@ -2594,6 +2597,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         "unsafe before-hash",
         "unreadable manifest",
         "mirror",
+        "mirror beside crates.io",
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
@@ -2602,7 +2606,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         let purl = format!("pkg:cargo/{DEP}@{version}");
         let mut lib = crate_dir.join("src/lib.rs");
         let server = MockServer::start().await;
-        let (_, patched) =
+        let (orig, patched) =
             agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
                 .await;
         std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
@@ -2610,6 +2614,37 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         std::fs::write(&sentinel, "not a blob").unwrap();
         let mut expect_copy = patched.clone();
         match case {
+            "mirror beside crates.io" => {
+                // The mirror's copy, beside the archive cargo unpacked it
+                // from (crates.io's own bytes), holds the patch. The
+                // crates.io copy is as cargo unpacks it.
+                let registry = cargo_home.join("registry");
+                let index = crate_dir.parent().unwrap().file_name().unwrap();
+                let leaf = crate_dir.file_name().unwrap().to_str().unwrap();
+                let mirror = "mirror.corp.example-1234567890abcdef";
+                let copy = registry.join("src").join(mirror).join(leaf);
+                std::fs::create_dir_all(copy.join("src")).unwrap();
+                for file in ["Cargo.toml", "src/lib.rs"] {
+                    std::fs::copy(crate_dir.join(file), copy.join(file)).unwrap();
+                }
+                std::fs::write(&lib, &orig).unwrap();
+                let archive = format!("{leaf}.crate");
+                std::fs::create_dir_all(registry.join("cache").join(mirror)).unwrap();
+                std::fs::copy(
+                    registry.join("cache").join(index).join(&archive),
+                    registry.join("cache").join(mirror).join(&archive),
+                )
+                .unwrap();
+                std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+                let config = proj.join(".cargo/config.toml");
+                let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+                text.push_str(
+                    "\n[source.crates-io]\nreplace-with = \"mirror\"\n\n[source.mirror]\n\
+                     registry = \"sparse+http://127.0.0.1:9/mirror/\"\n",
+                );
+                std::fs::write(&config, text).unwrap();
+                lib = copy.join("src/lib.rs");
+            }
             "mirror" => {
                 let mirror = cargo_home.join("registry/src/mirror-1234567890abcdef");
                 std::fs::rename(crate_dir.parent().unwrap(), &mirror).unwrap();
@@ -2651,7 +2686,7 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                 "{case}: the wiring stays"
             );
             assert!(
-                out.contains(if case == "mirror" {
+                out.contains(if case.starts_with("mirror") {
                     "unverified Cargo registry"
                 } else {
                     "still carries the patch"
