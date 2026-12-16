@@ -56,7 +56,7 @@ pub(crate) fn copy_tree_blocking(
     std::fs::create_dir_all(dst)?;
     // Depth of the outermost skipped directory the walk is inside.
     let mut skipped_dir_depth: Option<usize> = None;
-    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+    for entry in crate::utils::fs::walk_dir(src).follow_links(false) {
         let entry = entry.map_err(to_io)?;
         let rel = entry.path().strip_prefix(src).map_err(to_io)?;
         if rel.as_os_str().is_empty() {
@@ -164,7 +164,7 @@ pub(crate) fn force_remove_dir_all(dir: &Path) -> std::io::Result<()> {
                 // would otherwise be followed and the external target tree
                 // chmod'd. Disabled, a symlink root is yielded as a symlink
                 // and hits the skip below.
-                for entry in walkdir::WalkDir::new(dir)
+                for entry in crate::utils::fs::walk_dir(dir)
                     .follow_root_links(false)
                     .into_iter()
                     .flatten()

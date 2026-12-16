@@ -299,7 +299,7 @@ pub(super) async fn sweep(
                 Some(guard)
             }
             Err(err) => {
-                let (_, message) = crate::commands::lock_cli::lock_failure(&err, timeout);
+                let (_, message) = crate::commands::lock_cli::lock_skip_reason(&err, timeout);
                 for (pin, _, why) in &gone {
                     out.warn(
                         common,

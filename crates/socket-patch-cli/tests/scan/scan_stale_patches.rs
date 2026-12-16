@@ -431,3 +431,63 @@ async fn a_pruning_scan_keeps_a_record_of_a_copy_a_dependency_bundles() {
     assert!(stdout.contains("GC: pruned 1 manifest entry"), "{stdout}");
     assert!(read_manifest(tmp.path())["patches"][BUNDLED].is_null());
 }
+
+const SIX: &str = "pkg:pypi/six@1.16.0";
+
+/// A Python project before its install: `requirements.txt` pins `six` as
+/// `pin` spells it, an empty `.venv` keeps the crawl off the machine's
+/// interpreter, and the manifest records a patch for `six@1.16.0`, the
+/// spelling the registry publishes.
+fn pinned_six_project(pin: &str) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("requirements.txt"), format!("six=={pin}\n")).unwrap();
+    let venv = tmp.path().join(".venv");
+    std::fs::create_dir_all(venv.join(if cfg!(windows) {
+        "Lib/site-packages"
+    } else {
+        "lib/python3.11/site-packages"
+    }))
+    .unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "version = 3.11.0\n").unwrap();
+    seed_manifest(tmp.path(), &[(SIX, STALE_UUID)]);
+    tmp
+}
+
+/// pip installs 1.16.0 for `six==1.16`, `==1.16.0.0` and `==01.16.0`: the
+/// pin and the record are one release (#2866). Before the install, a scan
+/// does not call the record stale and a pruning scan keeps it, wet and
+/// dry, as both do when the pin is spelled `1.16.0`. A pin of another
+/// release is stale, and pruned.
+#[tokio::test]
+async fn a_pruning_scan_keeps_a_pypi_record_pinned_under_another_spelling() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+
+    for pin in ["1.16.0", "1.16", "1.16.0.0", "01.16.0"] {
+        let tmp = pinned_six_project(pin);
+        let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--json"]);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "six=={pin}: {v}\n{stderr}");
+        assert!(stale_warnings(&v).is_empty(), "six=={pin}: {v}");
+
+        for flags in [&["--prune", "--dry-run"][..], &["--prune", "--yes"]] {
+            let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), flags);
+            assert_eq!(code, 0, "six=={pin} {flags:?}: {stdout}\n{stderr}");
+            assert!(!stdout.contains("GC"), "six=={pin} {flags:?}: {stdout}");
+            assert!(
+                read_manifest(tmp.path())["patches"][SIX].is_object(),
+                "six=={pin} {flags:?}: requirements.txt pins six 1.16.0"
+            );
+        }
+    }
+
+    let tmp = pinned_six_project("1.15.0");
+    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(stale_warnings(&v).len(), 1, "{v}");
+    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--prune", "--yes"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("GC: pruned 1 manifest entry"), "{stdout}");
+    assert!(read_manifest(tmp.path())["patches"][SIX].is_null());
+}

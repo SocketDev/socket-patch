@@ -832,7 +832,13 @@ fn maven_config_repo_local(project: &Path, lookup: &dyn Fn(&str) -> Option<Strin
     {
         return ConfigRepo::Unset;
     }
-    let Some(root) = project.ancestors().find(|dir| dir.join(".mvn").is_dir()) else {
+    // The real parents: the lexical parent of a path that ends in `..`
+    // (`--cwd ..`) is the working directory, which is below the project
+    // (#2859). `project` keeps its spelling, so the repository a relative
+    // value names stays under `--cwd` as given.
+    let Some(root) =
+        crate::utils::relpath::real_ancestors(&project).find(|dir| dir.join(".mvn").is_dir())
+    else {
         return ConfigRepo::Unset;
     };
     let read = |rel: &str| {
@@ -1723,7 +1729,7 @@ impl MavenCrawler {
         let chunk = chunk.max(1);
         let mut results = Vec::new();
         let mut poms: Vec<PathBuf> = Vec::new();
-        let mut walk = walkdir::WalkDir::new(repo_path)
+        let mut walk = crate::utils::fs::walk_dir(repo_path)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok());

@@ -679,7 +679,7 @@ fn urllib3_patched(site: &Path) -> bool {
 /// UUIDs published for `purl`, or an `Err` describing a transport failure.
 async fn published_uuids(purl: &str) -> Result<Vec<String>, String> {
     let url = format!("{PROXY}/patch/by-package/{}", urlencode(purl));
-    let resp = reqwest::Client::new()
+    let resp = socket_patch_core::utils::test_http_client()
         .get(&url)
         .header("Accept", "application/json")
         .send()

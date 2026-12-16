@@ -40,6 +40,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Internal worker for the Linux benchmark.
+    #[cfg(target_os = "linux")]
+    #[command(name = "__measure", hide = true)]
+    Measure {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        capture: PathBuf,
+        bin: PathBuf,
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// List the scenarios.
     List,
     /// Time one binary on every selected scenario.
@@ -245,6 +256,25 @@ fn compare_result(s: &ScenarioResult, gate: Gate, rss_gate: Gate) -> Option<Scen
 fn main_inner() -> Result<i32, String> {
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Cmd::Measure {
+            cwd,
+            capture,
+            bin,
+            args,
+        } => {
+            let mut cmd = std::process::Command::new(bin);
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            cmd.env_remove("LLVM_PROFILE_FILE").args(args);
+            let result = process::measure(cmd, &capture).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&result).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
         Cmd::List => {
             for s in scenarios::all() {
                 let size = s.size(1.0);
