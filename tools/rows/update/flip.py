@@ -8,6 +8,10 @@ host. The mode file holds one word, read on every request:
   flip   every patch has another uuid (the first hex digit XOR 1): a pin
          of the plain run is `not_found`, and a replacement is on offer
   gone   every pinned uuid is `withdrawn` and no patch is on offer
+  newer  the plain uuid is still granted and its flip is on offer
+  flipb, newerb  as flip and newer, and the flipped patch carries other
+         digests: every hash string of a flipped JSON answer has its first
+         digit changed (`beforeHash` and `afterHash` are left alone)
 
 The artifact host's address in a response is rewritten to this proxy's, in
 every mode, so a pin written in one mode names the same host in another.
@@ -36,6 +40,39 @@ def flip(text):
     return SUFFIX.sub(lambda m: m.group(1) + flip_hex(m.group(2)), text)
 
 
+HASHKEY = re.compile(r"sha|hash|cksum|checksum|h1$|integrity", re.I)
+PREFIX = re.compile(r"^(sha\d+[-:=]|h1:)?(.)(.*)$", re.S)
+
+
+def other_digest(v):
+    m = PREFIX.match(v)
+    if not m:
+        return v
+    pre, first, rest = m.group(1) or "", m.group(2), m.group(3)
+    if re.fullmatch(r"[0-9a-f]*", rest) and first in "0123456789abcdef":
+        return pre + "%x" % (int(first, 16) ^ 1) + rest
+    return pre + ("B" if first == "A" else "A") + rest
+
+
+def other_bytes(node, inside=False):
+    if isinstance(node, dict):
+        return {k: (v if k in ("beforeHash", "afterHash") else
+                    other_bytes(v, inside or bool(HASHKEY.search(k))))
+                for k, v in node.items()}
+    if isinstance(node, list):
+        return [other_bytes(v, inside) for v in node]
+    if inside and isinstance(node, str):
+        return other_digest(node)
+    return node
+
+
+def other_bytes_text(text):
+    try:
+        return json.dumps(other_bytes(json.loads(text)))
+    except ValueError:
+        return text
+
+
 def mode():
     try:
         return open(MODE_FILE).read().strip() or "plain"
@@ -53,6 +90,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self, method):
         m = mode()
+        bytes_too = m in ("flipb", "newerb")
+        m = {"flipb": "flip", "newerb": "newer"}.get(m, m)
         length = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(length) if length else b""
         path = self.path
@@ -86,6 +125,8 @@ class Handler(BaseHTTPRequestHandler):
                     text = r.read().decode().replace(UP_PATCH, f"http://127.0.0.1:{PATCH_PORT}")
                 if flipped:
                     text = flip(text)
+                    if bytes_too:
+                        text = other_bytes_text(text)
                 for u, ans in json.loads(text)["results"].items():
                     if ans.get("status") != "not_found" or u not in results:
                         results[u] = ans
@@ -100,6 +141,18 @@ class Handler(BaseHTTPRequestHandler):
                 except urllib.error.HTTPError as e:
                     last = e
             return self.reply(last.code, "text/plain", b"")
+        if m == "newer" and self.upstream == UP_API and UUID.search(path.split("?")[0]):
+            # A request that names one patch (its view): the plain uuid as
+            # asked, else the flipped one.
+            hdrs = {k: v for k, v in self.headers.items()
+                    if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
+            req = urllib.request.Request(self.upstream + path, data=body or None, method=method, headers=hdrs)
+            try:
+                with OPENER.open(req, timeout=30) as r:
+                    text = r.read().decode().replace(UP_PATCH, f"http://127.0.0.1:{PATCH_PORT}")
+                    return self.reply(r.status, r.headers.get("content-type", ""), text.encode())
+            except urllib.error.HTTPError:
+                pass
         if m in ("flip", "newer"):
             path = flip(path)
             if body:
@@ -118,6 +171,8 @@ class Handler(BaseHTTPRequestHandler):
             text = text.replace(UP_PATCH, f"http://127.0.0.1:{PATCH_PORT}")
             if m in ("flip", "newer"):
                 text = flip(text)
+                if bytes_too and "json" in ctype and self.upstream == UP_API:
+                    text = other_bytes_text(text)
             out = text.encode()
         self.reply(status, ctype or "application/octet-stream", out)
 

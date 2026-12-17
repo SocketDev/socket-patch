@@ -1,0 +1,73 @@
+--- a/crates/socket-patch-cli/tests/hosted_nuget_patch_update.rs
++++ b/crates/socket-patch-cli/tests/hosted_nuget_patch_update.rs
+@@ -467,3 +467,70 @@
+     let (code, _) = project.run(&server, &["rollback"]);
+     println!("rollback: exit {code:?}");
+ }
++
++// ── 2026-12-17 15Z: `get` as the updater, and the way back ──────────────
++
++/// The patch API with both patches on offer and a view for each, so
++/// `get --id` can name either.
++async fn both_api() -> MockServer {
++    patch_api(
++        &[NEW, OLD],
++        serde_json::json!({ OLD: grant(OLD, OLD_SRI), NEW: grant(NEW, NEW_SRI) }),
++    )
++    .await
++}
++
++/// `get --id <newer>` over a pin of the older patch must leave what a first
++/// scan against the newer patch leaves, as `scan` must.
++#[tokio::test]
++async fn get_of_a_newer_patch_replaces_the_old_patchs_source() {
++    let project = Project::new(Some(OWN_CONFIG));
++    let (code, envelope) = project.scan(&first_api().await);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    let (code, envelope) = project.run(&both_api().await, &["get", "--id", NEW, "--yes"]);
++    project.dump("after get --id <newer>");
++    assert_eq!(code, Some(0), "{envelope:#}");
++    let expected = fresh(Some(OWN_CONFIG)).await;
++    assert_eq!(
++        project.files(),
++        expected.files(),
++        "get must leave the files a first scan against the newer patch writes"
++    );
++}
++
++/// The control for the next test: over a pin that was never updated,
++/// `get --id <other patch>` is accepted.
++#[tokio::test]
++async fn get_of_another_patch_over_a_first_pin_is_applied() {
++    let project = fresh(Some(OWN_CONFIG)).await;
++    let (code, envelope) = project.run(&both_api().await, &["get", "--id", OLD, "--yes"]);
++    project.dump("after get --id <older> over a first pin of the newer");
++    assert_eq!(code, Some(0), "{envelope:#}");
++    assert_eq!(events(&envelope), vec![format!("applied:{OLD}:-")]);
++}
++
++/// After an update, the user asks for the older patch again. The pin must
++/// move back, and the files must be those of a first scan against it.
++#[tokio::test]
++async fn get_of_the_older_patch_after_an_update_moves_the_pin_back() {
++    let (project, _server, _) = updated(Some(OWN_CONFIG)).await;
++    let stuck = project.files();
++    let (code, envelope) = project.run(&both_api().await, &["get", "--id", OLD, "--yes"]);
++    project.dump("after get --id <older>");
++    println!("{:#}", envelope["events"]);
++    println!("get changed the files: {}", project.files() != stuck);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    assert_eq!(
++        events(&envelope),
++        vec![format!("applied:{OLD}:-")],
++        "the older patch must be pinned again: {envelope:#}"
++    );
++    let first = Project::new(Some(OWN_CONFIG));
++    let (code, envelope) = first.scan(&first_api().await);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    assert_eq!(
++        project.files(),
++        first.files(),
++        "the files must be those of a first scan against the older patch"
++    );
++}

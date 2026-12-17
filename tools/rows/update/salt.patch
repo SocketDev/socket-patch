@@ -1,0 +1,52 @@
+diff --git a/crates/socket-patch-bench/src/fixtures/npm.rs b/crates/socket-patch-bench/src/fixtures/npm.rs
+index 8c62608..7bdb828 100644
+--- a/crates/socket-patch-bench/src/fixtures/npm.rs
++++ b/crates/socket-patch-bench/src/fixtures/npm.rs
+@@ -251,8 +251,10 @@ fn manifest_json(p: &Pkg) -> Value {
+ pub fn artifact_bytes(p: &Pkg) -> Vec<u8> {
+     let manifest = serde_json::to_string_pretty(&manifest_json(p)).unwrap();
+     let index = format!(
+-        "// patched {}@{}\nmodule.exports = {{}};\n",
+-        p.name, p.version
++        "// patched {}@{}{}\nmodule.exports = {{}};\n",
++        p.name,
++        p.version,
++        std::env::var("BENCH_PATCH_SALT").unwrap_or_default()
+     );
+     gen::gzip(&gen::tar(&[
+         ("package/package.json", manifest.as_bytes()),
+diff --git a/crates/socket-patch-bench/src/fixtures/other.rs b/crates/socket-patch-bench/src/fixtures/other.rs
+index 9107118..bc0e074 100644
+--- a/crates/socket-patch-bench/src/fixtures/other.rs
++++ b/crates/socket-patch-bench/src/fixtures/other.rs
+@@ -202,7 +202,14 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
+             let artifact = format!("/patch/gem/{}/{}/{token}/{uuid}/{leaf}", g.name, g.version);
+             let url = format!("{PATCH_HOST}{artifact}");
+             let index = format!("/patch-registry/gem/{token}/{uuid}/");
+-            let patched = gem_files(g, format!("# patched {}\n", g.name));
++            let patched = gem_files(
++                g,
++                format!(
++                    "# patched {}{}\n",
++                    g.name,
++                    std::env::var("BENCH_PATCH_SALT").unwrap_or_default()
++                ),
++            );
+             let (file, body) = &patched[0];
+             let gem = gem_archive(g, &patched);
+             let sha = hex::encode(sha2::Sha256::digest(&gem));
+diff --git a/crates/socket-patch-bench/src/fixtures/pypi.rs b/crates/socket-patch-bench/src/fixtures/pypi.rs
+index e2be685..8908308 100644
+--- a/crates/socket-patch-bench/src/fixtures/pypi.rs
++++ b/crates/socket-patch-bench/src/fixtures/pypi.rs
+@@ -136,7 +136,9 @@ pub fn wheel_bytes(d: &Dist) -> Vec<u8> {
+     let di = format!("{}-{}.dist-info", d.dist(), d.version);
+     w.start_file(format!("{}/__init__.py", d.dist()), opts)
+         .unwrap();
+-    w.write_all(b"# patched\n").unwrap();
++    let salt = std::env::var("BENCH_PATCH_SALT").unwrap_or_default();
++    w.write_all(format!("# patched{salt}\n").as_bytes())
++        .unwrap();
+     w.start_file(format!("{di}/METADATA"), opts).unwrap();
+     write!(
+         w,
