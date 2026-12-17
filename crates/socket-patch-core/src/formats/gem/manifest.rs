@@ -416,19 +416,29 @@ pub fn gemfile_lockfile(contents: &str) -> Option<GemfileLockfile> {
     found
 }
 
+/// One literal `eval_gemfile` call.
+pub(crate) struct EvalGemfileCall {
+    /// Byte offset in the manifest of the line the call is on, for a
+    /// reader that asks which block the call sits in.
+    pub(crate) line_start: usize,
+    /// The path, as written.
+    pub(crate) path: String,
+    /// Nothing follows the path on its line: no modifier (`… if cond`),
+    /// no further argument.
+    pub(crate) plain: bool,
+}
+
 /// The literal paths a Gemfile hands to `eval_gemfile`, as written
 /// (bundler reads a relative one against the evaluating file's directory).
 /// A computed path is left out. The flag records whether every include
 /// could be read by following literal paths alone.
 pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
     let (calls, complete) = eval_gemfile_calls(contents);
-    (calls.into_iter().map(|(_, path)| path).collect(), complete)
+    (calls.into_iter().map(|call| call.path).collect(), complete)
 }
 
-/// [`eval_gemfile_paths`], each path with the byte offset in `contents`
-/// of the line its call is on, for a reader that asks which block the
-/// call sits in.
-pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<(usize, String)>, bool) {
+/// [`eval_gemfile_paths`], each path with where and how its call is made.
+pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool) {
     let mut out = Vec::new();
     let mut complete = !evaluates_ruby_source(contents);
     for (_, line, code) in code_lines(contents) {
@@ -438,8 +448,13 @@ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<(usize, String)>, bool)
             let arg = code[at + "eval_gemfile".len()..].trim_start();
             let arg = arg.strip_prefix('(').map(str::trim_start).unwrap_or(arg);
             if let Some((value, after)) = plain_literal(arg) {
-                out.push((line_start, value.to_string()));
-                complete &= matches!(after.trim(), "" | ")");
+                let plain = matches!(after.trim(), "" | ")");
+                out.push(EvalGemfileCall {
+                    line_start,
+                    path: value.to_string(),
+                    plain,
+                });
+                complete &= plain;
             } else {
                 complete = false;
             }

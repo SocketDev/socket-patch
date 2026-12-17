@@ -5927,10 +5927,15 @@ takes the patched gem from the lock.
 lock names its patch source and the patched gem is installed there. It reads
 the `Gemfile` the way Bundler does: the root `Gemfile` it loads with a literal
 `eval_gemfile` path is part of it, so the `source:` the root scan wrote there
-is the nested project's declaration too. Every declaration of the gem, in the
-nested `Gemfile` and in each file it loads, has to name the patch source. A
-file loaded with a path that Ruby computes, or from inside a `source ... do`
-block, isn't read that way, and a gem declared only there gets no statement.
+is the nested project's declaration too. This holds for a gem the nested
+`Gemfile` doesn't declare itself; one it declares is judged by its own lines,
+as in any project.
+
+`vex` follows an `eval_gemfile` call only when Bundler is sure to make it: a
+literal path, nothing after it on the line, and not inside a conditional or a
+`source ... do` block (a `group` block is fine). A gem declared only in a file
+loaded any other way gets no statement, and neither does one declared in a
+root `Gemfile` that names its lock with `lockfile`.
 
 ### The nested project's own vendored run
 

@@ -49,16 +49,25 @@
 //! (`eval_gemfile "../../Gemfile"`) while each keeps a lock of its own,
 //! and the scan of the root project gives a gem its patch source there
 //! ([`crate::formats::gem::loaded_project`]); the nested lock follows with
-//! `bundle install`. So the declarations asked are those of the manifest
-//! beside the lock and of every manifest it loads with a literal path,
-//! and the ones those load, read against the directory of the file that
-//! makes the call, as bundler does, and only inside the repository
-//! (#2908). The rule is the same over all of them: every declaration of
-//! the gem gives it the lock's source, and there is one. A `path:` in a
-//! loaded manifest is read against that manifest's directory. A manifest
-//! loaded from inside a `source … do` (or `path`, `git`) block settles
-//! nothing for the gems it declares. A path the call computes is not
-//! followed, so a gem declared only there stays unattested.
+//! `bundle install` (#2908). So for a gem the manifest beside the lock
+//! does not declare itself, the declarations asked are those of every
+//! manifest it loads with a literal path, and of the ones those load,
+//! each path read against the directory of the file that makes the call,
+//! as bundler does, and only inside the repository. The rule is the same:
+//! every declaration of the gem gives it the lock's source, and there is
+//! one. A `path:` in a loaded manifest is read against that manifest's
+//! directory.
+//!
+//! The loaded manifests only ever add a confirmation. A gem the manifest
+//! beside the lock declares is decided by those declarations alone, as
+//! before. A call is followed only when bundler is sure to make it and
+//! nothing around it changes what the loaded declarations mean: not
+//! under a modifier (`… if cond`), not inside a conditional or a
+//! `source … do` block (a `group` block is fine), not with a path the
+//! call computes. A loaded manifest above the project that makes a
+//! `lockfile` call confirms nothing: the lock bundler loads is chosen
+//! from the project's own files. In each of these cases a gem declared
+//! only in the loaded manifest stays unattested.
 //!
 //! The manifest is read ONLY to confirm lock wiring, and only when the lock
 //! has a Socket-wired section. It never makes a ref: a Gemfile-only wiring
@@ -313,7 +322,11 @@ async fn extract_file(ctx: &DiscoverCtx<'_>, file: &str, confirm: bool, out: &mu
     // `(source URL, gem name)` for every `gem` the manifest gives a source
     // of its own ([`parse_source_blocks`]; see "Merged sections").
     let blocks = match manifest.text.as_deref() {
-        Some(text) if merged => parse_source_blocks(text),
+        Some(text) if merged => {
+            let mut blocks = parse_source_blocks(text);
+            blocks.extend(manifest.loaded_source_blocks());
+            blocks
+        }
         _ => Vec::new(),
     };
     extract_lock(ctx, file, &lock, &blocks, &manifest, out);
@@ -342,11 +355,6 @@ struct LoadedManifest {
     rel: String,
     text: String,
     decls: declarations::Declarations,
-    /// The call that loads it, or one on the way to it, sits in a block
-    /// that picks its gems' source (`source … do`, `path … do`, `git … do`):
-    /// where its declarations take their gems from is not settled by its
-    /// own text.
-    scoped: bool,
 }
 
 impl LoadedManifest {
@@ -370,51 +378,54 @@ fn spelled_from(dir: &str, path: &str) -> String {
 }
 
 /// The manifests `text` (the manifest `rel`) loads with a literal
-/// `eval_gemfile`, breadth first, each read once and quietly: a path the
-/// call computes, an absolute one, a file that is missing, unreadable or
-/// outside the repository is not followed.
+/// `eval_gemfile`, breadth first, each read once and quietly. Only a call
+/// bundler is sure to make, with nothing around it that changes what the
+/// loaded declarations mean, is followed: not one under a modifier
+/// (`… if cond`) or inside any construct but a `group` block (a
+/// conditional, a `source … do` block), nor a path the call computes, an
+/// absolute one, or a file that is missing, unreadable or outside the
+/// repository.
 async fn loaded_manifests(ctx: &DiscoverCtx<'_>, rel: &str, text: &str) -> Vec<LoadedManifest> {
     use crate::formats::gem::manifest::eval_gemfile_calls;
     use crate::formats::gem::ruby::block_stack;
 
     let mut seen: BTreeSet<String> = BTreeSet::from([rel.to_string()]);
     let mut loaded: Vec<LoadedManifest> = Vec::new();
-    // (directory, text, scoped) of each manifest whose calls are still to
-    // be read; `None` is the manifest beside the lock.
+    // The manifest whose calls are read next; `None` is the one beside
+    // the lock.
     let mut next: Option<usize> = None;
     loop {
-        let (dir, text, scoped) = match next {
-            None => ("", text, false),
+        let (dir, text) = match next {
+            None => ("", text),
             Some(i) => match loaded.get(i) {
-                Some(m) => (m.dir(), m.text.as_str(), m.scoped),
+                Some(m) => (m.dir(), m.text.as_str()),
                 None => break,
             },
         };
         let mut found = Vec::new();
-        for (line_start, path) in eval_gemfile_calls(text).0 {
-            if path.starts_with(['/', '~']) || std::path::Path::new(&path).is_absolute() {
+        for call in eval_gemfile_calls(text).0 {
+            let path = call.path.as_str();
+            if !call.plain
+                || path.starts_with(['/', '~'])
+                || std::path::Path::new(path).is_absolute()
+                || block_stack(text, call.line_start)
+                    .iter()
+                    .any(|frame| !frame.group)
+            {
                 continue;
             }
-            let rel = spelled_from(dir, &path);
+            let rel = spelled_from(dir, path);
             if seen.len() > LOADED_MANIFESTS || !seen.insert(rel.clone()) {
                 continue;
             }
-            let in_block = block_stack(text, line_start)
-                .iter()
-                .any(|frame| frame.source.is_some());
-            found.push((rel, scoped || in_block));
+            found.push(rel);
         }
-        for (rel, scoped) in found {
+        for rel in found {
             let Ok(text) = ctx.view.read_text(&rel).await else {
                 continue;
             };
             let decls = declarations::declarations(&text);
-            loaded.push(LoadedManifest {
-                rel,
-                text,
-                decls,
-                scoped,
-            });
+            loaded.push(LoadedManifest { rel, text, decls });
         }
         next = Some(next.map_or(0, |i| i + 1));
     }
@@ -510,6 +521,34 @@ impl ManifestSources {
         }
     }
 
+    /// Why the declarations of the loaded manifest `manifest` confirm
+    /// nothing: it is above the project and makes a `lockfile` call
+    /// (bundler 4), which the choice of the lock bundler loads here did
+    /// not see ([`bundler_loaded_lock_in`] reads the project's files).
+    fn other_lock(&self, manifest: &LoadedManifest) -> Option<String> {
+        use crate::formats::gem::manifest::gemfile_lockfile;
+        let outside = manifest.rel.starts_with("../");
+        (outside && gemfile_lockfile(&manifest.text).is_some()).then(|| {
+            format!(
+                "{} (which {} loads) names a lock with `lockfile`, so which lock bundler \
+                 loads here is not settled",
+                manifest.rel, self.rel
+            )
+        })
+    }
+
+    /// `(source URL, gem name)` of the loaded manifests, as
+    /// [`parse_source_blocks`] reads them, for the gems the manifest
+    /// beside the lock does not declare itself.
+    fn loaded_source_blocks(&self) -> Vec<(String, String)> {
+        let loaded = self.loaded.iter();
+        let loaded = loaded.filter(|manifest| self.other_lock(manifest).is_none());
+        loaded
+            .flat_map(|manifest| parse_source_blocks(&manifest.text))
+            .filter(|(_, name)| self.decls.of(name).next().is_none())
+            .collect()
+    }
+
     /// The loaded manifest with a declaration whose `path:` is the lock's
     /// `remote`, a directory outside this project: bundler reads the
     /// option against that manifest's directory and writes the lock's
@@ -528,15 +567,16 @@ impl ManifestSources {
         };
         self.loaded
             .iter()
-            .filter(|manifest| !manifest.scoped && !manifest.dir().is_empty())
+            .filter(|manifest| !manifest.dir().is_empty())
             .find(|manifest| declares(manifest))
             .map(|manifest| manifest.rel.as_str())
     }
 
     /// `Err(why)` unless every declaration of `name` gives it the source
     /// `wiring` resolves it from, and there is one. The declarations are
-    /// those of the manifest beside the lock and of every manifest it
-    /// loads.
+    /// those of the manifest beside the lock, and, when it has none of
+    /// the gem, those of the manifests it loads (module docs, "Loaded
+    /// manifests").
     fn gives(&self, name: &str, wiring: &Wiring<'_>) -> Result<(), String> {
         if !self.confirm {
             return Ok(());
@@ -552,18 +592,22 @@ impl ManifestSources {
             Wiring::Vendored(vref) => format!("`path: \"{}\"`", vref.artifact_rel),
         };
         let own = self.decls.of(name).map(|decl| (None, text, decl));
-        let loaded = self.loaded.iter().flat_map(|manifest| {
+        // The loaded manifests are asked only for a gem the manifest
+        // beside the lock does not declare itself.
+        let ask_loaded = self.decls.of(name).next().is_none();
+        let loaded = self.loaded.iter().filter(|_| ask_loaded);
+        let loaded = loaded.flat_map(|manifest| {
             let text = manifest.text.as_str();
             let decls = manifest.decls.of(name);
             decls.map(move |decl| (Some(manifest), text, decl))
         });
         let mut declared = false;
         for (manifest, text, decl) in own.chain(loaded) {
+            if let Some(why) = manifest.and_then(|m| self.other_lock(m)) {
+                return Err(why);
+            }
             declared = true;
-            let given = match manifest {
-                Some(manifest) if manifest.scoped => Given::Other,
-                _ => Self::given(text, decl),
-            };
+            let given = Self::given(text, decl);
             let ours = match (&given, wiring) {
                 (Given::Source(url), Wiring::Hosted { remote, .. })
                 | (Given::Source(url), Wiring::Archive { remote, .. }) => same_remote(url, remote),
@@ -3013,6 +3057,11 @@ mod tests {
                 ],
             ),
             (
+                "a call inside a group block",
+                "group :web do\n  eval_gemfile '../../Gemfile'\nend\n\ngem 'tilt'\n",
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
                 "a shared file inside the project",
                 "eval_gemfile 'gems/shared.rb'\n\ngem 'tilt'\n",
                 vec![("gems/shared.rb", root.clone())],
@@ -3109,9 +3158,24 @@ mod tests {
                 vec![("../../Gemfile", manifest(&[hosted_decl("rack", UUID_B)]))],
             ),
             (
-                "the nested manifest declares it again with no source",
+                "the nested manifest declares it with no source",
                 format!("{load}gem 'rack', '2.2.3'\n"),
                 vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call is under a modifier",
+                "eval_gemfile '../../Gemfile' if ENV['MONO']\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call is inside a conditional",
+                "if ENV['MONO']\n  eval_gemfile '../../Gemfile'\nend\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the loaded manifest above the project names a lock",
+                load.into(),
+                vec![("../../Gemfile", format!("lockfile \"custom.lock\"\n{root}"))],
             ),
             (
                 "a second loaded manifest declares it with no source",
@@ -3166,6 +3230,92 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// The loaded manifests only add a confirmation: a gem the manifest
+    /// beside the lock declares is decided by those declarations alone,
+    /// as it was before loaded manifests were read. So the states the
+    /// nested scan and the vendored run name a way out of (a line or a
+    /// managed block of an earlier run in the nested Gemfile, beside the
+    /// root project's) keep their refs for `rollback` and `vendor --check`.
+    #[tokio::test]
+    async fn a_gem_the_manifest_declares_is_not_asked_of_loaded_manifests() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        let load = "eval_gemfile '../../Gemfile'\n";
+        // Hosted: the nested line names the lock's source, the root's
+        // names another patch (a rotated or newer one), or none.
+        for theirs in [
+            hosted_decl("rack", UUID_B),
+            "gem \"rack\", \"2.2.3\"".to_string(),
+        ] {
+            let p = Project::nested("services/api");
+            p.write(
+                "Gemfile",
+                format!("{load}{}\n", hosted_decl("rack", UUID_A)),
+            );
+            p.write(
+                "../../Gemfile",
+                manifest(&["gem \"sinatra\"".into(), theirs.clone()]),
+            );
+            p.write("Gemfile.lock", hosted_rack_lock(direct));
+            let out = run(&p).await;
+            assert_refs(&out, &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Hosted)]);
+            assert!(
+                out.diagnostics.is_empty(),
+                "{theirs}: {:#?}",
+                out.diagnostics
+            );
+        }
+        // Vendored: both manifests hold a managed block with the same
+        // `path:` text, each read against its own directory.
+        let rel = vendored_rel(UUID_A, "rack-2.2.3");
+        let block = vendored_decl("rack", "2.2.3", &rel);
+        let p = Project::nested("services/api");
+        p.write("Gemfile", format!("{load}{block}\n"));
+        p.write(
+            "../../Gemfile",
+            manifest(&["gem \"sinatra\"".into(), block.clone()]),
+        );
+        p.write("Gemfile.lock", vendored_rack_lock(direct));
+        let out = run(&p).await;
+        assert_refs(
+            &out,
+            &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Vendored)],
+        );
+    }
+
+    /// A merged section (bundler <= 2.1) of a nested lock is attributed
+    /// through the source the loaded manifest gives the gem, as through
+    /// the manifest's own.
+    #[tokio::test]
+    async fn merged_section_is_attributed_through_a_loaded_manifest() {
+        let load = "eval_gemfile '../../Gemfile'\n";
+        let decl = format!(
+            "source \"https://rubygems.org\"\n\ngem \"vuln-gem\", \"1.0.0\", source: \"{}\"\n",
+            index(UUID_A)
+        );
+        for root in [decl, block_gemfile(&index(UUID_A))] {
+            let p = Project::nested("services/api");
+            p.write("Gemfile", load);
+            p.write("../../Gemfile", &root);
+            p.write("Gemfile.lock", merged_lock(&index(UUID_A), "!"));
+            let out = run(&p).await;
+            assert_refs(
+                &out,
+                &[("pkg:gem/vuln-gem@1.0.0", UUID_A, WiringMode::Hosted)],
+            );
+            assert!(out.diagnostics.is_empty(), "{root}: {:#?}", out.diagnostics);
+        }
+        // A declaration of the nested manifest's own decides, as before.
+        let p = Project::nested("services/api");
+        p.write(
+            "Gemfile",
+            format!("{load}source \"https://gems.corp.example/\" do\n  gem \"vuln-gem\"\nend\n"),
+        );
+        p.write("../../Gemfile", block_gemfile(&index(UUID_A)));
+        p.write("Gemfile.lock", merged_lock(&index(UUID_A), "!"));
+        let out = run(&p).await;
+        assert!(out.refs.is_empty(), "{:#?}", out.refs);
     }
 
     /// The message names the manifest that holds the declaration, and
