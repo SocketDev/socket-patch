@@ -5973,15 +5973,16 @@ doesn't update or remove it, and the skip names the command that does,
 `socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
 followed by the vendored run in the root project and `bundle install`.
 
+The same command comes first when the nested `Gemfile` holds a line a hosted
+scan added for the gem: the gem stays in hosted mode until that line is taken
+out. A plain `socket-patch vendor` that would move the nested project's hosted
+gems to vendored mode is refused whole while such a gem is among them.
+
 `socket-patch vex` in the nested project doesn't attest the root project's
 vendored copy: the copy is outside the nested project, and `vex` in the root
 project is the one that checks it. The nested run says so
 (`patched_ref_invalid`, "the copy belongs to the project of ../../Gemfile")
 and attests the gems the nested project vendors itself.
-The same command comes first when the nested `Gemfile` holds a line a hosted
-scan added for the gem: the gem stays in hosted mode until that line is taken
-out. A plain `socket-patch vendor` that would move the nested project's hosted
-gems to vendored mode is refused whole while such a gem is among them.
 
 After `bundle install`, the nested `Gemfile.lock` names the root project's
 copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy
