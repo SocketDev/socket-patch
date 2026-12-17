@@ -2109,23 +2109,26 @@ pub(crate) async fn restore_pnpm_locks(
         }
         let specifier = |importer: &str, name: &str| manifests.get(importer)?.get(name).cloned();
         // uuid → the routed release it pins here.
-        let mut aliased: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut aliased = BTreeMap::new();
         if let Some((lock, held)) = &routed {
-            let held: BTreeSet<_> = held.iter().map(|pin| (&pin.name, &pin.version)).collect();
+            // Keep all aliases of each release in lock order, just as unpin does.
+            let mut by_release = BTreeMap::new();
+            for pin in held {
+                by_release
+                    .entry((&pin.name, &pin.version))
+                    .or_insert_with(Vec::new)
+                    .push(pin);
+            }
             for (uuid, name, version) in &wanted {
-                if !held.contains(&(name, version)) {
+                let Some(pins) = by_release.get(&(name, version)) else {
                     continue;
-                }
-                let mut probe = lock.clone();
-                let moved = probe
-                    .unpin(
-                        &|pin| pin.name == *name && pin.version == *version,
-                        &specifier,
-                    )
-                    .and_then(|_| probe.finish());
+                };
+                let moved = lock
+                    .unpinned(pins.iter().copied(), &specifier)
+                    .and_then(|mut probe| probe.finish());
                 match moved {
                     Ok(()) => {
-                        aliased.insert(uuid.clone(), (name.clone(), version.clone()));
+                        aliased.insert(uuid, (name, version));
                     }
                     Err(why) => result.refuse(uuid, format!("{rel} {why}")),
                 }
@@ -2211,14 +2214,14 @@ pub(crate) async fn restore_pnpm_locks(
             restored.push(uuid);
         }
         out.push_str(&text[cursor..]);
-        let unpin: BTreeSet<&(String, String)> = restored
+        let unpin: BTreeSet<_> = restored
             .iter()
-            .filter_map(|uuid| aliased.get(uuid))
+            .filter_map(|uuid| aliased.get(uuid).copied())
             .collect();
         if !unpin.is_empty() {
             let unpinned = OverrideLock::parse(&out, &owned).and_then(|mut lock| {
                 lock.unpin(
-                    &|pin| unpin.contains(&(pin.name.clone(), pin.version.clone())),
+                    &|pin| unpin.contains(&(&pin.name, &pin.version)),
                     &specifier,
                 )?;
                 lock.finish()?;

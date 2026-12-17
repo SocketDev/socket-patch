@@ -589,11 +589,21 @@ impl OverrideLock {
             .into_iter()
             .filter(|pin| moves(pin))
             .collect();
-        if moved.is_empty() {
-            return Ok(moved);
+        if !moved.is_empty() {
+            *self = self.unpinned(&moved, specifier)?;
         }
+        Ok(moved)
+    }
+
+    /// Try removing already selected aliases on one copy of the lock.
+    /// Use the entries from [`Self::aliased`] in their original order.
+    pub(crate) fn unpinned<'a>(
+        &self,
+        pins: impl IntoIterator<Item = &'a HostedOverride>,
+        specifier: &dyn Fn(&str, &str) -> Option<String>,
+    ) -> Result<Self, String> {
         let mut edited = self.clone();
-        for pin in &moved {
+        for pin in pins {
             if let Some(graph) = &mut edited.graph {
                 let from = pin.value();
                 let key = format!("{}@{from}", pin.name);
@@ -622,8 +632,7 @@ impl OverrideLock {
                 &Specifier::Manifest(specifier),
             )?;
         }
-        *self = edited;
-        Ok(moved)
+        Ok(edited)
     }
 
     /// Whether routing `name@version` (now spelled `from`) is a plain
@@ -708,6 +717,14 @@ impl OverrideLock {
                 };
                 if patched(key) {
                     return Err(format!("holds a patched copy of {release} (`{key}`)"));
+                }
+                // A peer can still have a plain package entry alongside
+                // the routed release. Restoring the alias would overwrite
+                // its key. Refuse the trial copy just as pin_in_place does.
+                if *name_of_section == "packages" && token == to && suffix.is_empty() {
+                    return Err(format!(
+                        "locks {release} under more than one `packages:` key"
+                    ));
                 }
                 if token == from {
                     self.rekey(section, header, &format!("{name}@{to}{suffix}"));
@@ -1711,6 +1728,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unpin_preserves_the_lock_when_the_plain_package_key_already_exists() {
+        let case = "peers-both";
+        let text = fixtures::read(case, "expected/pnpm-lock.yaml")
+            .unwrap()
+            .replacen(
+                "packages:\n",
+                "packages:\n  host@1.0.0:\n    resolution: {integrity: sha512-AAAA}\n",
+                1,
+            );
+        let mut lock = OverrideLock::parse(&text, &fixtures::owned(case)).unwrap();
+        let before = lock.aliased();
+        let error = lock
+            .unpin(&|pin| pin.name == "host", &|_, _| Some("1.0.0".to_string()))
+            .unwrap_err();
+        assert!(error.contains("host@1.0.0"), "{error}");
+        lock.finish().unwrap();
+        assert_eq!(lock.aliased(), before);
+        assert_eq!(lock.render(), None);
+    }
+
+    #[test]
+    fn refusing_a_later_unpin_preserves_the_first_release_and_its_peers() {
+        let case = "peers-both";
+        let text = fixtures::read(case, "expected/pnpm-lock.yaml").unwrap();
+        let mut lock = OverrideLock::parse(&text, &fixtures::owned(case)).unwrap();
+        let before = lock.aliased();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let error = lock
+            .unpin(&|_| true, &|_, name| {
+                asked.borrow_mut().push(name.to_string());
+                (name == "host").then(|| "1.0.0".to_string())
+            })
+            .unwrap_err();
+        assert_eq!(asked.into_inner(), ["host", "peer-user"]);
+        assert!(error.contains("peer-user@1.0.0"), "{error}");
+        lock.finish().unwrap();
+        assert_eq!(lock.aliased(), before);
+        assert_eq!(lock.render(), None);
     }
 
     /// One release at a time comes back out, leaving the others' edits.
