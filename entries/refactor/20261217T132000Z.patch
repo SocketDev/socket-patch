@@ -1,0 +1,522 @@
+diff --git a/crates/socket-patch-cli/tests/hosted_nuget_patch_update.rs b/crates/socket-patch-cli/tests/hosted_nuget_patch_update.rs
+new file mode 100644
+index 00000000..06c433b1
+--- /dev/null
++++ b/crates/socket-patch-cli/tests/hosted_nuget_patch_update.rs
+@@ -0,0 +1,469 @@
++//! Scratch tests of the architecture refactor routine (2026-12-17 13Z), red
++//! on 7b4cb80: a `scan --mode hosted` that moves a NuGet pin to a newer
++//! patch keeps the old patch's source in `nuget.config` and comments the
++//! old patch's own mapping out as a competing one, and from then on
++//! `rollback` and `remove` exit 1 and undo nothing. Each test wires a
++//! project through the built binary against a wiremock patch API.
++
++#[path = "common/hermetic.rs"]
++mod hermetic;
++
++use std::path::{Path, PathBuf};
++
++use serde_json::Value;
++use wiremock::matchers::{method, path, path_regex};
++use wiremock::{Mock, MockServer, ResponseTemplate};
++
++const ORG: &str = "test-org";
++const TOKEN: &str = "11111111-1111-4111-8111-111111111111";
++const PURL: &str = "pkg:nuget/Newtonsoft.Json@13.0.3";
++const OLD: &str = "c3c3c3c3-c3c3-4c3c-8c3c-c3c3c3c3c3c3";
++const NEW: &str = "e5e5e5e5-e5e5-4e5e-8e5e-e5e5e5e5e5e5";
++const UPSTREAM_HASH: &str = "UPSTREAMnugetHASHupstream==";
++const OLD_SRI: &str = "sha512-NUGETPATCHEDcontenthashbase64NUGETPATCHEDcontenthashAA==";
++const NEW_SRI: &str = "sha512-REPLACEMENTcontenthashbase64REPLACEMENTcontenthashAA==";
++const FILES: &[&str] = &["nuget.config", "packages.lock.json"];
++
++fn offer(uuid: &str) -> Value {
++    serde_json::json!({
++        "uuid": uuid, "purl": PURL, "tier": "free",
++        "cveIds": [], "ghsaIds": [], "severity": "high",
++        "title": "nuget update fixture"
++    })
++}
++
++/// A patch API that offers `offers` for the package and answers the
++/// reference lookup with `references`.
++async fn patch_api(offers: &[&str], references: Value) -> MockServer {
++    let server = MockServer::start().await;
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "packages": [{
++                "purl": PURL,
++                "patches": offers.iter().map(|u| offer(u)).collect::<Vec<_>>(),
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(&server)
++        .await;
++    let records: Vec<Value> = offers
++        .iter()
++        .map(|u| {
++            serde_json::json!({
++                "uuid": u, "purl": PURL,
++                "publishedAt": "2024-01-01T00:00:00Z",
++                "description": "x", "license": "MIT", "tier": "free",
++                "vulnerabilities": {}
++            })
++        })
++        .collect();
++    Mock::given(method("GET"))
++        .and(path_regex(format!("^/v0/orgs/{ORG}/patches/by-package/.+$")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "patches": records,
++            "canAccessPaidPatches": false,
++        })))
++        .mount(&server)
++        .await;
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
++        .respond_with(
++            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": references })),
++        )
++        .mount(&server)
++        .await;
++    for uuid in offers {
++        Mock::given(method("GET"))
++            .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
++            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++                "uuid": uuid, "purl": PURL,
++                "publishedAt": "2024-01-01T00:00:00Z",
++                "files": { "package/payload.txt": {
++                    "beforeHash": "a".repeat(64), "afterHash": "b".repeat(64),
++                } },
++                "vulnerabilities": {},
++                "description": "x", "license": "MIT", "tier": "free"
++            })))
++            .mount(&server)
++            .await;
++    }
++    // nuget.org's flat container: an empty zip archive stands for the
++    // package (the upstream restore hashes it).
++    let mut empty_zip = vec![0x50, 0x4b, 0x05, 0x06];
++    empty_zip.extend_from_slice(&[0u8; 18]);
++    Mock::given(method("GET"))
++        .and(path(
++            "/nuget-org/v3-flatcontainer/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg",
++        ))
++        .respond_with(ResponseTemplate::new(200).set_body_bytes(empty_zip))
++        .mount(&server)
++        .await;
++    server
++}
++
++fn grant(uuid: &str, sri: &str) -> Value {
++    let index_url = format!("https://patch.test/patch-registry/nuget/{TOKEN}/{uuid}/index.json");
++    let url = format!(
++        "https://patch.test/patch-registry/nuget/{TOKEN}/{uuid}/flat/newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg"
++    );
++    serde_json::json!({
++        "status": "granted",
++        "url": url,
++        "purl": PURL,
++        "artifacts": [{ "kind": "tarball", "url": url, "integrity": { "sha512": sri } }],
++        "registryOverride": {
++            "kind": "nuget-v3",
++            "indexUrl": index_url,
++            "identifiers": {
++                "name": "Newtonsoft.Json",
++                "version": "13.0.3",
++                "nugetIdLower": "newtonsoft.json",
++                "nugetVersionNorm": "13.0.3",
++            }
++        }
++    })
++}
++
++/// A project directory inside a temp dir, with the global packages folder
++/// a scan discovers the installed package in beside it.
++struct Project(tempfile::TempDir);
++impl Project {
++    /// `config`: the project's own `nuget.config`, if it has one.
++    fn new(config: Option<&str>) -> Self {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path().join("proj");
++        std::fs::create_dir(&root).unwrap();
++        std::fs::write(
++            root.join("App.csproj"),
++            r#"<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <TargetFramework>net6.0</TargetFramework>
++    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
++  </PropertyGroup>
++  <ItemGroup>
++    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
++  </ItemGroup>
++</Project>
++"#,
++        )
++        .unwrap();
++        std::fs::write(
++            root.join("packages.lock.json"),
++            format!(
++                r#"{{
++  "version": 1,
++  "dependencies": {{
++    "net6.0": {{
++      "Newtonsoft.Json": {{
++        "type": "Direct",
++        "requested": "[13.0.3, )",
++        "resolved": "13.0.3",
++        "contentHash": "{UPSTREAM_HASH}"
++      }}
++    }}
++  }}
++}}
++"#
++            ),
++        )
++        .unwrap();
++        if let Some(config) = config {
++            std::fs::write(root.join("nuget.config"), config).unwrap();
++        }
++        let store = tmp.path().join("nuget/newtonsoft.json/13.0.3");
++        std::fs::create_dir_all(&store).unwrap();
++        std::fs::write(store.join("newtonsoft.json.nuspec"), "<package/>").unwrap();
++        Project(tmp)
++    }
++    fn root(&self) -> PathBuf {
++        self.0.path().join("proj")
++    }
++    fn read(&self, rel: &str) -> Option<String> {
++        std::fs::read_to_string(self.root().join(rel)).ok()
++    }
++    fn files(&self) -> Vec<(String, Option<String>)> {
++        FILES
++            .iter()
++            .map(|rel| (rel.to_string(), self.read(rel)))
++            .collect()
++    }
++    fn dump(&self, label: &str) {
++        for (rel, text) in self.files() {
++            match text {
++                Some(text) => println!("--- {label}: {rel}\n{text}"),
++                None => println!("--- {label}: {rel}: absent"),
++            }
++        }
++    }
++
++    /// Run the built binary on the project: `(exit code, envelope)`.
++    fn run(&self, server: &MockServer, command: &[&str]) -> (Option<i32>, Value) {
++        let root = self.root();
++        let out = hermetic::binary_command()
++            .env("SOCKET_NUGET_URL", format!("{}/nuget-org", server.uri()))
++            .env("NUGET_PACKAGES", self.0.path().join("nuget"))
++            .args(command)
++            .args([
++                "--json",
++                "--org",
++                ORG,
++                "--api-token",
++                "fake",
++                "--api-url",
++                &server.uri(),
++                "--patch-server-url",
++                "https://patch.test",
++                "--cwd",
++                root.to_str().unwrap(),
++            ])
++            .output()
++            .expect("run socket-patch");
++        let envelope: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
++            panic!(
++                "stdout must be a JSON envelope: {e}\nstdout:\n{}\nstderr:\n{}",
++                String::from_utf8_lossy(&out.stdout),
++                String::from_utf8_lossy(&out.stderr),
++            )
++        });
++        println!(
++            "{command:?}: exit {:?}, events {:?}, warnings {:?}, error {}",
++            out.status.code(),
++            events(&envelope),
++            warning_codes(&envelope),
++            envelope["error"]
++        );
++        (out.status.code(), envelope)
++    }
++
++    fn scan(&self, server: &MockServer) -> (Option<i32>, Value) {
++        self.run(server, &["scan", "--yes", "--mode", "hosted"])
++    }
++}
++
++fn warning_codes(envelope: &Value) -> Vec<String> {
++    envelope["warnings"]
++        .as_array()
++        .map(|a| {
++            a.iter()
++                .filter_map(|w| w["code"].as_str().map(str::to_string))
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++fn events(envelope: &Value) -> Vec<String> {
++    envelope["events"]
++        .as_array()
++        .map(|a| {
++            a.iter()
++                .map(|e| {
++                    format!(
++                        "{}:{}:{}",
++                        e["action"].as_str().unwrap_or("?"),
++                        e["uuid"].as_str().unwrap_or("-"),
++                        e["errorCode"].as_str().unwrap_or("-")
++                    )
++                })
++                .collect()
++        })
++        .unwrap_or_default()
++}
++
++/// The patch API while [`OLD`] is the package's patch.
++async fn first_api() -> MockServer {
++    patch_api(&[OLD], serde_json::json!({ OLD: grant(OLD, OLD_SRI) })).await
++}
++
++/// The patch API once [`NEW`] is on offer. [`OLD`] is still granted: it
++/// was superseded, not withdrawn.
++async fn second_api() -> MockServer {
++    patch_api(
++        &[NEW],
++        serde_json::json!({ OLD: grant(OLD, OLD_SRI), NEW: grant(NEW, NEW_SRI) }),
++    )
++    .await
++}
++
++/// A project pinned to [`OLD`], then scanned again with [`NEW`] on offer.
++async fn updated(config: Option<&str>) -> (Project, MockServer, Value) {
++    let project = Project::new(config);
++    let (code, envelope) = project.scan(&first_api().await);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    let wired = project.read("nuget.config").unwrap_or_default();
++    assert!(
++        wired.contains(&format!("socket-patch-{OLD}")),
++        "the first scan must wire the patch: {envelope:#}"
++    );
++    project.dump("pinned to the first patch");
++    let server = second_api().await;
++    let (code, envelope) = project.scan(&server);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    project.dump("after the newer patch");
++    (project, server, envelope)
++}
++
++/// What a project that never saw [`OLD`] looks like once pinned to [`NEW`].
++async fn fresh(config: Option<&str>) -> Project {
++    let project = Project::new(config);
++    let (code, envelope) = project.scan(&second_api().await);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    project
++}
++
++const OWN_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
++<configuration>
++  <packageSources>
++    <clear />
++    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
++  </packageSources>
++</configuration>
++"#;
++
++/// The update leaves the project as a first scan against the newer patch
++/// leaves it, as it does for every other package manager hosted mode
++/// supports: one Socket source, one mapping, no trace of the old patch.
++async fn update_equals_a_fresh_pin(config: Option<&str>) {
++    let (project, _server, envelope) = updated(config).await;
++    let expected = fresh(config).await;
++    let lock = project.read("packages.lock.json").unwrap();
++    assert!(
++        lock.contains(NEW_SRI.trim_start_matches("sha512-")),
++        "the lock must take the newer patch's hash:\n{lock}"
++    );
++    let now = project.read("nuget.config").unwrap();
++    assert!(
++        now.contains(&format!("socket-patch-{NEW}")),
++        "the newer patch must be wired:\n{now}"
++    );
++    assert!(
++        !warning_codes(&envelope).contains(&"redirect_nuget_mapping_set_aside".to_string()),
++        "the mapping that names the package is the old patch's own, not a competing one \
++         the user wrote: {:#}",
++        envelope["warnings"]
++    );
++    assert_eq!(
++        project.files(),
++        expected.files(),
++        "an update must leave the files a first scan against the newer patch writes"
++    );
++}
++
++#[tokio::test]
++async fn a_newer_patch_replaces_the_old_patchs_source() {
++    update_equals_a_fresh_pin(None).await;
++}
++
++#[tokio::test]
++async fn a_newer_patch_replaces_the_old_patchs_source_in_the_projects_own_config() {
++    update_equals_a_fresh_pin(Some(OWN_CONFIG)).await;
++}
++
++/// The control: `rollback` straight after the first scan restores the
++/// project.
++#[tokio::test]
++async fn rollback_after_a_first_scan_restores_the_project() {
++    let project = Project::new(Some(OWN_CONFIG));
++    let before = project.files();
++    let server = first_api().await;
++    let (code, envelope) = project.scan(&server);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    let (code, envelope) = project.run(&server, &["rollback"]);
++    project.dump("after rollback");
++    assert_eq!(code, Some(0), "{envelope:#}");
++    assert_eq!(
++        project.read("nuget.config"),
++        before[0].1,
++        "nuget.config is restored"
++    );
++    assert!(!project.read("packages.lock.json").unwrap().contains("PATCHED"));
++}
++
++/// After an update, `rollback` must still restore the project.
++#[tokio::test]
++async fn rollback_after_a_newer_patch_restores_the_project() {
++    let (project, server, _) = updated(Some(OWN_CONFIG)).await;
++    let (code, envelope) = project.run(&server, &["rollback"]);
++    project.dump("after rollback");
++    assert_eq!(
++        code,
++        Some(0),
++        "rollback must undo a pin that was updated once: {envelope:#}"
++    );
++    assert_eq!(
++        project.read("nuget.config").as_deref(),
++        Some(OWN_CONFIG),
++        "nuget.config is restored"
++    );
++    let lock = project.read("packages.lock.json").unwrap();
++    assert!(
++        !lock.contains("REPLACEMENT") && !lock.contains("PATCHED"),
++        "the lock is back on an upstream hash:\n{lock}"
++    );
++}
++
++/// After an update, `remove <purl>` must still restore the project.
++#[tokio::test]
++async fn remove_after_a_newer_patch_restores_the_project() {
++    let (project, server, _) = updated(Some(OWN_CONFIG)).await;
++    let (code, envelope) = project.run(&server, &["remove", PURL]);
++    project.dump("after remove");
++    assert_eq!(
++        code,
++        Some(0),
++        "remove must undo a pin that was updated once: {envelope:#}"
++    );
++    assert_eq!(
++        project.read("nuget.config").as_deref(),
++        Some(OWN_CONFIG),
++        "nuget.config is restored"
++    );
++}
++
++/// What the commands the refusals name do to the stuck project: printed,
++/// not asserted.
++#[tokio::test]
++async fn row_the_named_remedies() {
++    let (project, server, _) = updated(Some(OWN_CONFIG)).await;
++    let stuck = project.files();
++    let (code, envelope) = project.run(&server, &["rollback"]);
++    println!("rollback: exit {code:?}\n{:#}\n{:#}", envelope["events"], envelope["error"]);
++    println!("rollback changed the files: {}", project.files() != stuck);
++    let (code, envelope) = project.scan(&server);
++    println!(
++        "the scan the refusal names: exit {code:?}, rewritten {}, warnings {:#}",
++        envelope["redirect"]["rewrittenFiles"], envelope["warnings"]
++    );
++    println!("that scan changed the files: {}", project.files() != stuck);
++    let (code, _) = project.run(&server, &["rollback"]);
++    println!("rollback after that scan: exit {code:?}");
++}
++
++const THIRD: &str = "f6f6f6f6-f6f6-4f6f-8f6f-f6f6f6f6f6f6";
++const THIRD_SRI: &str = "sha512-THIRDcontenthashbase64THIRDcontenthashTHIRDcontenthashAA==";
++
++/// A third patch after the second: printed, not asserted.
++#[tokio::test]
++async fn row_a_third_patch() {
++    let (project, _server, _) = updated(Some(OWN_CONFIG)).await;
++    let server = patch_api(
++        &[THIRD],
++        serde_json::json!({
++            OLD: grant(OLD, OLD_SRI),
++            NEW: grant(NEW, NEW_SRI),
++            THIRD: grant(THIRD, THIRD_SRI),
++        }),
++    )
++    .await;
++    let (code, envelope) = project.scan(&server);
++    println!("third patch: exit {code:?}, warnings {:#}", envelope["warnings"]);
++    project.dump("after the third patch");
++    let config = project.read("nuget.config").unwrap();
++    println!(
++        "Socket sources defined: {}; set-aside comments: {}",
++        config.matches("<add key=\"socket-patch-").count(),
++        config.matches(" moved: ").count()
++    );
++    let (code, _) = project.run(&server, &["rollback"]);
++    println!("rollback: exit {code:?}");
++}
+diff --git a/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs b/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
+index e79520f4..fb7b1bcf 100644
+--- a/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
++++ b/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
+@@ -862,3 +862,42 @@ async fn a_pending_build_answer_is_asked_again() {
+         vec![vec![UUID.to_string()], vec![UUID.to_string()]],
+     );
+ }
++
++/// Scratch test of the architecture refactor routine (2026-12-17 13Z), red
++/// on 7b4cb80. The upstream restore of a withdrawn pin fails (the registry
++/// does not answer) and a replacement is on offer: the rewrite pins the
++/// replacement in place, so the run ends with no withdrawn pin, and
++/// nothing may tell the user to restore the lock from version control.
++#[tokio::test]
++#[serial]
++async fn a_failed_restore_of_a_pin_the_run_then_replaces_names_no_remedy() {
++    let tmp = tempfile::tempdir().unwrap();
++    wired_project(tmp.path()).await;
++
++    let server = MockServer::start().await;
++    mock_search(&server, &[UUID2]).await;
++    mock_references(
++        &server,
++        serde_json::json!({
++            UUID: { "status": "withdrawn" },
++            UUID2: granted(HOSTED_URL2, PATCHED_SHA512_2),
++        }),
++    )
++    .await;
++    mock_view(&server, UUID2).await;
++    // No npm registry is mounted: the restore's lookup answers 404.
++    let (code, envelope) = scan_binary(tmp.path(), &server, &[]);
++    println!("{:#}\n{:#}\n{:#}", envelope["events"], envelope["warnings"], envelope["updates"]);
++
++    assert_eq!(code, Some(0), "{envelope:#}");
++    let after = lock(tmp.path());
++    assert!(
++        after.contains(HOSTED_URL2) && after.contains(PATCHED_SHA512_2) && !after.contains(UUID),
++        "the replacement is pinned and nothing names the withdrawn patch:\n{after}"
++    );
++    assert_eq!(
++        restore_failed_warnings(&envelope),
++        Vec::<&str>::new(),
++        "the lock ends the run pinned to the replacement, so no pin is left to restore"
++    );
++}
