@@ -2784,6 +2784,331 @@ mod tests {
         assert_refs(&out, &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Hosted)]);
     }
 
+    /// The files a case writes beside its lock: `(root-relative path, text)`.
+    type Files = Vec<(&'static str, String)>;
+
+    /// The root manifest a nested project's Gemfile loads, as the hosted
+    /// scan of the root project leaves it: `sinatra` with the option on
+    /// the user's declaration, and the line the scan adds for `rack`,
+    /// which only `sinatra` depends on.
+    fn loaded_root_gemfile() -> String {
+        format!(
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\n{}\n",
+            crate::formats::gem::declarations::added_line("rack", "2.2.3", &index(UUID_A))
+        )
+    }
+
+    /// A manifest that a Gemfile loads with a literal `eval_gemfile` is
+    /// part of that Gemfile: bundler evaluates it in the same DSL, so the
+    /// source the loaded manifest gives a gem is the one the nested
+    /// project's declaration names (#2908). Bundler 4.1.2 and 2.6.9: a
+    /// frozen install of such a nested project passes and loads the
+    /// patched gem.
+    #[tokio::test]
+    async fn a_hosted_section_a_loaded_manifest_names_is_a_ref() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        // (what, the nested manifest, the files beside or above it)
+        let root = loaded_root_gemfile();
+        let cases: Vec<(&str, &str, Files)> = vec![
+            (
+                "the root Gemfile, loaded directly",
+                "eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n",
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "a parenthesized call, with double quotes",
+                "eval_gemfile(\"../../Gemfile\")\n\ngem 'tilt'\n",
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "through a file that loads the root one from its own directory",
+                "eval_gemfile '../Gemfile.common'\n\ngem 'tilt'\n",
+                vec![
+                    ("../Gemfile.common", "eval_gemfile '../Gemfile'\n".into()),
+                    ("../../Gemfile", root.clone()),
+                ],
+            ),
+            (
+                "a shared file inside the project",
+                "eval_gemfile 'gems/shared.rb'\n\ngem 'tilt'\n",
+                vec![("gems/shared.rb", root.clone())],
+            ),
+        ];
+        for (what, nested, files) in cases {
+            for crlf in [false, true] {
+                let eol = |text: &str| {
+                    if crlf {
+                        text.replace('\n', "\r\n")
+                    } else {
+                        text.to_string()
+                    }
+                };
+                for (gemfile, lock) in [("Gemfile", "Gemfile.lock"), ("gems.rb", "gems.locked")] {
+                    let p = Project::nested("services/api");
+                    p.write(gemfile, eol(nested));
+                    for (rel, text) in &files {
+                        p.write(rel, eol(text));
+                    }
+                    p.write(lock, eol(&hosted_rack_lock(direct)));
+                    let out = run(&p).await;
+                    assert_refs(&out, &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Hosted)]);
+                    assert!(
+                        out.diagnostics.is_empty(),
+                        "{what} ({gemfile}, crlf {crlf}): {:#?}",
+                        out.diagnostics
+                    );
+                }
+            }
+        }
+    }
+
+    /// Two manifests that load each other, and a chain longer than the
+    /// bound: bundler never returns from the first, and the read does,
+    /// each file read once.
+    #[tokio::test]
+    async fn loaded_manifests_are_read_once_and_bounded() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        let p = Project::nested("services/api");
+        p.write("Gemfile", "eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n");
+        p.write(
+            "../../Gemfile",
+            format!(
+                "{}eval_gemfile 'services/api/Gemfile'\n",
+                loaded_root_gemfile()
+            ),
+        );
+        p.write("Gemfile.lock", hosted_rack_lock(direct));
+        let out = run(&p).await;
+        assert_refs(&out, &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Hosted)]);
+
+        // The declaration is at the end of a chain past the bound: it is
+        // not reached, and the gem is withheld, not attested on a guess.
+        let p = Project::new();
+        p.write("Gemfile", "eval_gemfile 'g0.rb'\n\ngem 'tilt'\n");
+        for i in 0..40 {
+            p.write(
+                &format!("g{i}.rb"),
+                format!("eval_gemfile 'g{}.rb'\n", i + 1),
+            );
+        }
+        p.write("g40.rb", loaded_root_gemfile());
+        p.write("Gemfile.lock", hosted_rack_lock(direct));
+        let out = run(&p).await;
+        assert_manifest_withholds(&out, "a chain past the bound");
+    }
+
+    /// A loaded manifest is read for what it says, never taken on trust:
+    /// every declaration bundler sees has to give the gem the lock's
+    /// source, wherever it is written.
+    #[tokio::test]
+    async fn a_hosted_section_no_loaded_manifest_names_is_not_a_ref() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        let root = loaded_root_gemfile();
+        let load = "eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n";
+        let cases: Vec<(&str, String, Files)> = vec![
+            (
+                "the loaded manifest declares it with no source",
+                load.into(),
+                vec![(
+                    "../../Gemfile",
+                    manifest(&["gem \"sinatra\"".into(), "gem \"rack\", \"2.2.3\"".into()]),
+                )],
+            ),
+            (
+                "the loaded manifest does not declare it",
+                load.into(),
+                vec![("../../Gemfile", manifest(&["gem \"sinatra\"".into()]))],
+            ),
+            (
+                "the loaded manifest gives it another patch's registry",
+                load.into(),
+                vec![("../../Gemfile", manifest(&[hosted_decl("rack", UUID_B)]))],
+            ),
+            (
+                "the nested manifest declares it again with no source",
+                format!("{load}gem 'rack', '2.2.3'\n"),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "a second loaded manifest declares it with no source",
+                format!("{load}eval_gemfile 'more.rb'\n"),
+                vec![
+                    ("../../Gemfile", root.clone()),
+                    ("more.rb", "gem 'rack'\n".into()),
+                ],
+            ),
+            ("the loaded manifest is not there", load.into(), vec![]),
+            (
+                "the call is commented out",
+                "# eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the path is computed",
+                "eval_gemfile File.expand_path('../../Gemfile', __dir__)\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call sits in a block that gives its gems another source",
+                "source \"https://gems.corp.example/\" do\n  eval_gemfile '../../Gemfile'\nend\n\n\
+                 gem 'tilt'\n"
+                    .into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the loaded manifest is above the repository",
+                "eval_gemfile '../../../Gemfile'\n\ngem 'tilt'\n".into(),
+                vec![("../../../Gemfile", root.clone())],
+            ),
+        ];
+        for (what, nested, files) in cases {
+            // One directory deeper, so `../../../Gemfile` stays inside the
+            // throwaway directory while it is outside the repository.
+            let p = Project::nested("repo/services/api");
+            std::fs::create_dir_all(p.root().join("../../.git")).unwrap();
+            p.write("Gemfile", nested);
+            for (rel, text) in &files {
+                p.write(rel, text);
+            }
+            p.write("Gemfile.lock", hosted_rack_lock(direct));
+            let out = run(&p).await;
+            assert_manifest_withholds(&out, what);
+            assert_eq!(
+                out.shadowed
+                    .iter()
+                    .map(|r| (r.purl.as_str(), r.uuid.as_str(), r.mode))
+                    .collect::<Vec<_>>(),
+                [("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Hosted)],
+                "{what}"
+            );
+        }
+    }
+
+    /// The message names the manifest that holds the declaration, and
+    /// says which manifests were read when none declares the gem.
+    #[tokio::test]
+    async fn the_withheld_message_names_the_loaded_manifest() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        let detail = |out: &Discovery| {
+            let found = out
+                .diagnostics
+                .iter()
+                .find(|d| d.code == DIAG_REF_UNATTRIBUTABLE)
+                .unwrap_or_else(|| panic!("{:#?}", out.diagnostics));
+            found.detail.clone()
+        };
+        let p = Project::nested("services/api");
+        p.write("Gemfile", "eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n");
+        p.write(
+            "../../Gemfile",
+            manifest(&["gem \"sinatra\"".into(), "gem \"rack\", \"2.2.3\"".into()]),
+        );
+        p.write("Gemfile.lock", hosted_rack_lock(direct));
+        let text = detail(&run(&p).await);
+        assert!(
+            text.contains("../../Gemfile (which Gemfile loads) declares rack with no source"),
+            "{text}"
+        );
+
+        p.write("../../Gemfile", manifest(&["gem \"sinatra\"".into()]));
+        let text = detail(&run(&p).await);
+        assert!(
+            text.contains("neither Gemfile nor ../../Gemfile, which it loads, declares rack"),
+            "{text}"
+        );
+    }
+
+    /// The vendored twin of the nested layout (#2908): the root project's
+    /// managed block is part of the nested Gemfile, bundler reads its
+    /// `path:` against the root Gemfile's directory, and the nested lock
+    /// names the root's copy. The copy is the root project's, outside
+    /// this one, so it is not attested here, and the message says whose
+    /// it is and does not call the lock broken.
+    #[tokio::test]
+    async fn a_loaded_projects_vendored_copy_is_named_as_that_projects() {
+        let rel = vendored_rel(UUID_A, "rack-2.2.3");
+        let remote = format!("../../{rel}");
+        let lock = format!(
+            "PATH\n  remote: {remote}\n  specs:\n    rack (2.2.3)\n\nGEM\n  remote: \
+             https://rubygems.org/\n  specs:\n    sinatra (2.1.0)\n      rack (~> 2.2)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (= 2.2.3)!\n  sinatra\n\nBUNDLED WITH\n   \
+             2.5.23\n"
+        );
+        let invalid = |out: &Discovery| {
+            assert!(out.refs.is_empty(), "{:#?}", out.refs);
+            let found: Vec<&str> = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DIAG_REF_INVALID)
+                .map(|d| d.detail.as_str())
+                .collect();
+            assert_eq!(found.len(), 1, "{:#?}", out.diagnostics);
+            found[0].to_string()
+        };
+        let p = Project::nested("services/api");
+        p.write("Gemfile", "eval_gemfile '../../Gemfile'\n\ngem 'tilt'\n");
+        p.write(
+            "../../Gemfile",
+            manifest(&[
+                "gem \"sinatra\"".into(),
+                vendored_decl("rack", "2.2.3", &rel),
+            ]),
+        );
+        p.write("Gemfile.lock", &lock);
+        let detail = invalid(&run(&p).await);
+        assert!(
+            detail.contains("is the vendored copy that ../../Gemfile declares")
+                && detail.contains("Gemfile loads ../../Gemfile with `eval_gemfile`")
+                && detail.contains("run `socket-patch vex` in that project"),
+            "{detail}"
+        );
+        assert!(!detail.contains("inside the project"), "{detail}");
+
+        // No loaded manifest declares that path: the message is the one
+        // for a remote that is no vendored dir of this project.
+        p.write("../../Gemfile", manifest(&["gem \"sinatra\"".into()]));
+        let detail = invalid(&run(&p).await);
+        assert!(detail.contains("inside the project"), "{detail}");
+        let p = Project::nested("services/api");
+        p.write("Gemfile", manifest(&["gem \"sinatra\"".into()]));
+        p.write("Gemfile.lock", &lock);
+        let detail = invalid(&run(&p).await);
+        assert!(detail.contains("inside the project"), "{detail}");
+    }
+
+    /// A `path:` in a loaded manifest is read against that manifest's
+    /// directory. A shared file at the project root names the project's
+    /// own copy; one in another directory names another directory.
+    #[tokio::test]
+    async fn a_vendored_path_in_a_loaded_manifest_is_read_from_its_directory() {
+        let rel = vendored_rel(UUID_A, "rack-2.2.3");
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n";
+        let block = format!("{}\n", vendored_decl("rack", "2.2.3", &rel));
+
+        let p = Project::new();
+        p.write(
+            "Gemfile",
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\neval_gemfile \"Gemfile.common\"\n",
+        );
+        p.write("Gemfile.common", &block);
+        p.write("Gemfile.lock", vendored_rack_lock(direct));
+        let out = run(&p).await;
+        assert_refs(
+            &out,
+            &[("pkg:gem/rack@2.2.3", UUID_A, WiringMode::Vendored)],
+        );
+
+        let p = Project::new();
+        p.write(
+            "Gemfile",
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\neval_gemfile \"shared/gems.rb\"\n",
+        );
+        p.write("shared/gems.rb", &block);
+        p.write("Gemfile.lock", vendored_rack_lock(direct));
+        let out = run(&p).await;
+        assert_manifest_withholds(&out, "the path is under shared/");
+    }
+
     /// The vendored twin: a `PATH` section the Gemfile's `path:` does not
     /// name is not what bundler installs (same real-bundler result as the
     /// hosted pairs). Unattributable, so the prune GC keeps the artifact.

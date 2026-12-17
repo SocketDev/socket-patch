@@ -9005,6 +9005,85 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         "the updated nested lock resolves both gems from their patch sources:\n{nested_lock}"
     );
 
+    // #2908: standalone `vex` in the nested project of a fresh checkout,
+    // as CI has it. The nested lock names the two patch sources and the
+    // nested Gemfile declares them through the root one it loads, so a
+    // frozen install passes and both gems are attested from the nested
+    // project's own installed copies, as the root project's are. Nothing
+    // says the lock is out of step. (The gem homes above still hold the
+    // copies installed before the scan, which is #2921.)
+    let checkout = fx.tmp.path().join("checkout");
+    let checkout_nested = checkout.join(NESTED);
+    for (from, to) in [(&mono, &checkout), (&nested, &checkout_nested)] {
+        std::fs::create_dir_all(to).unwrap();
+        for file in ["Gemfile", "Gemfile.lock"] {
+            std::fs::copy(from.join(file), to.join(file)).unwrap();
+        }
+        copy_dir_recursive(&from.join(".bundle"), &to.join(".bundle"));
+    }
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&checkout)
+        .output()
+        .expect("failed to run git init");
+    assert!(init.status.success(), "git init: {}", text(&init));
+    for dir in [&checkout, &checkout_nested] {
+        let what = dir.strip_prefix(&checkout).unwrap().display().to_string();
+        let install = bundle_env(dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(
+            install.status.success(),
+            "frozen install in the fresh checkout, {what:?}:\n{}",
+            text(&install)
+        );
+        let doc_path = dir.join("doc.json");
+        let (code, stdout, stderr) = run_socket(
+            dir,
+            &[
+                "vex",
+                "--output",
+                doc_path.to_str().unwrap(),
+                "--product",
+                PRODUCT,
+                "--cwd",
+                dir.to_str().unwrap(),
+                "--patch-server-url",
+                &api,
+                "--api-url",
+                &api,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+            ],
+        );
+        assert_eq!(code, 0, "vex in {what:?}:\n{stdout}\n{stderr}");
+        assert!(
+            !stderr.contains("not attested") && !stderr.contains("a frozen install fails"),
+            "vex in {what:?} withholds nothing:\n{stderr}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&doc_path).unwrap()).unwrap();
+        let mut attested: Vec<String> = doc["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|stmt| {
+                assert_eq!(stmt["status"], "not_affected", "{doc}");
+                let subs = stmt["products"][0]["subcomponents"].as_array().unwrap();
+                subs.iter()
+                    .map(|sub| sub["@id"].as_str().unwrap().to_string())
+            })
+            .collect();
+        attested.sort();
+        attested.dedup();
+        assert_eq!(
+            attested,
+            [tiny_purl.clone(), format!("pkg:gem/{DEP}@{DEP_VERSION}")],
+            "vex in {what:?} attests both gems: {doc}"
+        );
+        std::fs::remove_file(&doc_path).unwrap();
+    }
+
     // A scan of the updated monorepo changes nothing and names no lock.
     let pairs = || -> Vec<Vec<u8>> {
         [&mono, &nested]
