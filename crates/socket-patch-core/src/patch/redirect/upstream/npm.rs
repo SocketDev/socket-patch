@@ -723,7 +723,12 @@ async fn restore_berry(
         None => String::new(),
     };
     let yarnrc_rel = format!("{dir_prefix}.yarnrc.yml");
-    let yarnrc = view.read(&yarnrc_rel).await.ok().flatten();
+    let yarnrc_read = view.read(&yarnrc_rel).await;
+    // A file that is there and cannot be read hides what it declares
+    // (catalogs, `packageExtensions`): no descriptor is dropped from a
+    // restored key then.
+    let yarnrc_unreadable = yarnrc_read.is_err();
+    let yarnrc = yarnrc_read.ok().flatten();
     // The root manifest: a hosted pin keyed by its tarball URL keeps the
     // descriptors it replaced only as `resolutions` selectors routed there.
     // Read before the gates: a mixed one is refused like a mixed lock.
@@ -865,9 +870,10 @@ async fn restore_berry(
                 );
                 (declared, rc_declared)
             });
-            if descriptors
-                .iter()
-                .any(|d| berry_prune::descriptor_declared(declared, d))
+            if !yarnrc_unreadable
+                && descriptors
+                    .iter()
+                    .any(|d| berry_prune::descriptor_declared(declared, d))
             {
                 descriptors.retain(|d| {
                     berry_prune::descriptor_declared(declared, d)

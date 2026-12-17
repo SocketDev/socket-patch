@@ -987,14 +987,17 @@ pub async fn revert_yarn_berry_opts(
                     // What `.yarnrc.yml` declares besides: what a
                     // `catalog:` dependency expands to, and the
                     // `packageExtensions` dependencies (#2935).
-                    let yarnrc = read_regular_to_string(&project_root.join(YARNRC))
-                        .await
-                        .ok();
-                    let rc_declared =
-                        rc_declared_descriptors(&declared, &doc.stanzas, yarnrc.as_deref());
+                    // A file that is there and cannot be read hides what
+                    // it declares: no descriptor is dropped then.
+                    let rc_declared = match read_regular_to_string(&project_root.join(YARNRC)).await
+                    {
+                        Ok(rc) => Some(rc_declared_descriptors(&declared, &doc.stanzas, Some(&rc))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
+                        Err(_) => None,
+                    };
                     let rekey = Rekey {
                         declared: &declared,
-                        rc_declared: &rc_declared,
+                        rc_declared: rc_declared.as_ref(),
                         user_routed: &user_routed,
                     };
                     let mixed = LineEndings::of(&text) == LineEndings::Mixed;
@@ -1755,8 +1758,9 @@ struct Rekey<'a> {
     /// [`declared_descriptors`] of the restored lock.
     declared: &'a BTreeSet<String>,
     /// [`rc_declared_descriptors`]: descriptors `.yarnrc.yml` declares,
-    /// which stay in a key that carries them.
-    rc_declared: &'a BTreeSet<String>,
+    /// which stay in a key that carries them. `None` when the file is
+    /// there and cannot be read: every descriptor stays.
+    rc_declared: Option<&'a BTreeSet<String>>,
     /// Packages a `resolutions` selector of the user's routes (one still
     /// in `package.json`, or a pin vendoring took over and the revert puts
     /// back): yarn keys their entry by the selector's range, which no
@@ -1814,7 +1818,9 @@ fn rekeyed(
         .filter(|p| {
             !registry(p)
                 || descriptor_declared(declared, p)
-                || descriptor_declared(rekey.rc_declared, p)
+                || rekey
+                    .rc_declared
+                    .is_none_or(|rc| descriptor_declared(rc, p))
         })
         .cloned()
         .collect();
@@ -3669,6 +3675,37 @@ __metadata:
         let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
         assert!(outcome.success, "{:?}", outcome.error);
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(
+            tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
+            before
+        );
+    }
+
+    /// #2935 review: a `.yarnrc.yml` that is there and cannot be read
+    /// (not UTF-8) hides its catalogs, so it is not read as declaring
+    /// none: the revert keeps every descriptor of the recorded key.
+    #[tokio::test]
+    async fn issue_2935_an_unreadable_yarnrc_drops_no_descriptor() {
+        let before = ws_lock("left-pad@npm:1.3.0, left-pad@npm:^1.3.0", Some("^1.3.0")).replace(
+            "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"npm:^1.3.0\"",
+            "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"catalog:\"",
+        );
+        let pkg = WS_PKG.replace("\"left-pad\": \"^1.3.0\"", "\"left-pad\": \"catalog:\"");
+        let fx = fixture_with(&pkg, &before).await;
+        tokio::fs::write(
+            fx.root().join(YARNRC),
+            format!("{YARNRC_DEFAULT}catalog:\n  left-pad: 1.3.0\n"),
+        )
+        .await
+        .unwrap();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let entry = entry.unwrap();
+        tokio::fs::write(fx.root().join(YARNRC), [0xff, 0xfe, b'\n'])
+            .await
+            .unwrap();
+
+        let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
         assert_eq!(
             tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
             before

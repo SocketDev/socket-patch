@@ -6092,6 +6092,14 @@ async fn yarn_berry_unwind_keeps_the_descriptor_a_catalog_expands_to() {
             range.as_str(),
             format!("catalog:\n  {NAME}: {VERSION}\n"),
         ),
+        // The catalog file is there at undo time and cannot be read (not
+        // UTF-8): it is not read as declaring nothing.
+        (
+            "an unreadable .yarnrc.yml",
+            "catalog:",
+            range.as_str(),
+            format!("catalog:\n  {NAME}: {VERSION}\n"),
+        ),
         (
             "member on the default catalog",
             range.as_str(),
@@ -6158,6 +6166,9 @@ async fn yarn_berry_unwind_keeps_the_descriptor_a_catalog_expands_to() {
                 "{label}: the entry is keyed by the tarball descriptor: {pinned}"
             );
 
+            if label.ends_with("an unreadable .yarnrc.yml") {
+                std::fs::write(tmp.path().join(".yarnrc.yml"), [0xff, 0xfe, b'\n']).unwrap();
+            }
             let args: &[&str] = if command == "rollback" {
                 &["rollback"]
             } else {
