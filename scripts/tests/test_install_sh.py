@@ -271,7 +271,8 @@ class InstallShTest(Harness):
             self.assertTrue(path.startswith("/releases/latest/download/"), path)
 
     def test_redirect_with_an_escape_or_stray_character_is_not_a_tag(self):
-        for location in ("/releases/tag/v1.2.3\\n/../../elsewhere",
+        for location in ("/releases/tag/v1.2.3\\nfoo",
+                         "/releases/tag/v1.2.3\\n/../../elsewhere",
                          "/releases/tag/v1.2.3%0Av9.9.9",
                          "/releases/tag/v1.2.3;x"):
             with self.subTest(location=location):
@@ -299,6 +300,12 @@ class InstallShTest(Harness):
         run = self.install(PATH=path, SOCKET_PATCH_RETRY_DELAY="90")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual((front / "log").read_text().split(), ["90", "90"])
+        (front / "log").unlink()
+        self.origin.failures["/releases/latest"] = [503] * 5
+        run = self.install(PATH=path, SOCKET_PATCH_DOWNLOAD_ATTEMPTS="6",
+                           SOCKET_PATCH_RETRY_DELAY="20")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual((front / "log").read_text().split(), ["20", "40", "60", "60", "60"])
 
     def test_latest_lookup_is_not_retried_on_a_final_status(self):
         self.origin.failures["/releases/latest"] = [403]
