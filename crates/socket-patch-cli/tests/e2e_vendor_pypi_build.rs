@@ -1092,6 +1092,189 @@ fn uv_vendor_revert_sub_table_sources() {
     );
 }
 
+/// A newer patch of six 1.16.0 than [`UUID`]'s.
+const NEWER_UUID: &str = "5e6f7081-92a3-4b2c-9d3e-123456789abc";
+
+/// Restage the manifest [`stage_patch`] wrote as patch `uuid` whose
+/// patched `six.py` ends in `suffix`, with its blob.
+fn restage_patch(proj: &Path, installed_six: &Path, uuid: &str, suffix: &str) {
+    let orig = std::fs::read(installed_six).expect("installed six.py");
+    let patched: Vec<u8> = [orig.as_slice(), suffix.as_bytes()].concat();
+    let socket = proj.join(".socket");
+    std::fs::create_dir_all(socket.join("blobs")).unwrap();
+    stage_patch(proj, installed_six);
+    let manifest_path = socket.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let record = &mut manifest["patches"][PURL];
+    record["uuid"] = uuid.into();
+    record["files"]["six.py"]["afterHash"] = git_sha256(&patched).into();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(socket.join("blobs").join(git_sha256(&patched)), &patched).unwrap();
+}
+
+/// #2905: a formatter respells the `pyproject.toml` lines vendor wrote
+/// without changing what uv reads (`fold`: pyproject-fmt's defaults fold
+/// `[tool.uv.sources]` into `sources.<pkg> = …` under `[tool.uv]` and
+/// space array brackets). On a REAL uv project the respelled pair must
+/// still take a newer patch, and each undo command must put both files
+/// back byte for byte. Before the fix the update and all three undos kept
+/// the package as `vendor_lock_entry_drifted`.
+fn uv_respelled_wiring_updates_and_undoes(
+    tag: &str,
+    pyproject: &str,
+    fold: &dyn Fn(&str) -> String,
+) {
+    let Some((uv, python)) = capstone_uv(tag) else {
+        return;
+    };
+    bake_leak_guards();
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let cache = tmp.path().join("uv-cache");
+    let mut cache_env: Vec<(&str, &str)> = vec![("UV_CACHE_DIR", cache.to_str().unwrap())];
+    if let Some(py) = python.as_deref() {
+        cache_env.push(("UV_PYTHON", py));
+    }
+    std::fs::write(proj.join("pyproject.toml"), pyproject).unwrap();
+    for step in [&["lock", "-q"][..], &["sync", "-q"][..]] {
+        let out = tool(&uv, &proj, step, &cache_env);
+        if !out.status.success() {
+            println!(
+                "SKIP e2e_vendor_pypi_build({tag}): `uv {}` failed (PyPI unreachable?):\n{}",
+                step[0],
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+    }
+    let installed_six = site_packages(&proj.join(".venv")).join("six.py");
+    let pyproject_before = std::fs::read_to_string(proj.join("pyproject.toml")).unwrap();
+    let uvlock_before = std::fs::read_to_string(proj.join("uv.lock")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    // Vendor the staged patch, then respell the lines it wrote. uv must
+    // read the respelled pair as it read the wired one.
+    let vendor_and_fold = |uuid: &str, suffix: &str, what: &str| {
+        restage_patch(&proj, &installed_six, uuid, suffix);
+        let (code, stdout, stderr) = run_vendored(&VendorDriver::VendorOffline, &proj);
+        assert_eq!(
+            code, 0,
+            "{what}: vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_vendored_applied(&parse_envelope(&stdout));
+        let wired = std::fs::read_to_string(proj.join("pyproject.toml")).unwrap();
+        assert!(
+            wired.contains(&format!(".socket/vendor/pypi/{uuid}/")),
+            "{what}: wired to patch {uuid}:\n{wired}"
+        );
+        let folded = fold(&wired);
+        assert_ne!(folded, wired, "{what}: the fold must respell the file");
+        std::fs::write(proj.join("pyproject.toml"), &folded).unwrap();
+        let check = tool(&uv, &proj, &["lock", "--check"], &cache_env);
+        assert_tool_ok(
+            &check,
+            &format!("{what}: `uv lock --check` on the respelled pair"),
+        );
+    };
+
+    vendor_and_fold(UUID, PATCH_SUFFIX, "first patch");
+    // The respelled wiring is this patch's own to a second run.
+    let (code, stdout, stderr) = run_vendored(&VendorDriver::VendorOffline, &proj);
+    assert_eq!(
+        code, 0,
+        "vendor over the respelled wiring.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("already_vendored"), "{stdout}");
+
+    // A newer patch of the same release is vendored over it.
+    let newer_suffix = format!("{PATCH_SUFFIX}SOCKET_PATCH_GENERATION = 2\n");
+    vendor_and_fold(NEWER_UUID, &newer_suffix, "newer patch");
+    for file in ["pyproject.toml", "uv.lock"] {
+        let text = std::fs::read_to_string(proj.join(file)).unwrap();
+        assert!(
+            !text.contains(UUID),
+            "{file} must not name the superseded patch:\n{text}"
+        );
+    }
+
+    let purl_undo = |command: &'static str| -> Vec<&str> {
+        vec![command, PURL, "--yes", "--json", "--offline", "--cwd", cwd]
+    };
+    let undos: [(&str, Vec<&str>); 3] = [
+        (
+            "vendor --revert",
+            vec!["vendor", "--revert", "--json", "--cwd", cwd],
+        ),
+        ("rollback", purl_undo("rollback")),
+        ("remove", purl_undo("remove")),
+    ];
+    for (round, (what, args)) in undos.iter().enumerate() {
+        if round > 0 {
+            vendor_and_fold(NEWER_UUID, &newer_suffix, what);
+        }
+        let (code, stdout, stderr) = run_socket(&proj, args);
+        assert_eq!(
+            code, 0,
+            "{what} failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("vendor_lock_entry_drifted") && !stdout.contains("vendor_revert_kept"),
+            "{what}: a respelled line is not drift: {stdout}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("pyproject.toml")).unwrap(),
+            pyproject_before,
+            "{what} must restore pyproject.toml byte-identical"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("uv.lock")).unwrap(),
+            uvlock_before,
+            "{what} must restore uv.lock byte-identical"
+        );
+        let check = tool(&uv, &proj, &["lock", "--check"], &cache_env);
+        assert_tool_ok(&check, &format!("`uv lock --check` after {what}"));
+        assert!(
+            !proj.join(".socket/vendor").exists(),
+            "{what}: .socket/vendor must be fully removed"
+        );
+    }
+}
+
+/// A declared package: the `[tool.uv.sources]` table folded into
+/// `[tool.uv]`.
+#[test]
+#[serial_test::serial]
+fn uv_vendor_respelled_sources_table_updates_and_undoes() {
+    uv_respelled_wiring_updates_and_undoes(
+        "uv-respelled-sources",
+        "[project]\nname = \"vendor-capstone\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [ \"six==1.16.0\" ]\n",
+        &|wired| wired.replace("[tool.uv.sources]\nsix = ", "[tool.uv]\nsources.six = "),
+    );
+}
+
+/// A transitive package: the table folded beside the override array, and
+/// the array's brackets spaced.
+#[test]
+#[serial_test::serial]
+fn uv_vendor_respelled_override_array_updates_and_undoes() {
+    uv_respelled_wiring_updates_and_undoes(
+        "uv-respelled-override",
+        "[project]\nname = \"vendor-capstone\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [ \"python-dateutil==2.8.2\" ]\n\n[tool.uv]\nconstraint-dependencies = [ \"six==1.16.0\" ]\n",
+        &|wired| {
+            wired.replace(
+                "override-dependencies = [\"six==1.16.0\"]\n\n[tool.uv.sources]\nsix = ",
+                "override-dependencies = [ \"six==1.16.0\" ]\nsources.six = ",
+            )
+        },
+    );
+}
+
 /// Vendor six on a REAL uv project, run `relock` (a uv command the user
 /// runs after vendoring that re-serializes a lock array around our
 /// element), then `vendor --revert`. The revert must recognise our element

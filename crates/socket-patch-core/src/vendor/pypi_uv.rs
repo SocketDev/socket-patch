@@ -419,11 +419,12 @@ pub(super) fn check_target_guards(
             if canonicalize_pypi_name(key) != canon_name {
                 continue;
             }
+            // An inline table, or the `[tool.uv.sources.<pkg>]` sub-table a
+            // formatter may split it into: the same entry to uv.
             let path = item
-                .as_value()
-                .and_then(Value::as_inline_table)
+                .as_table_like()
                 .and_then(|t| t.get("path"))
-                .and_then(Value::as_str)
+                .and_then(Item::as_str)
                 .unwrap_or("");
             // Ours at the SAME patch generation: in sync — the sources and
             // override entries are our own first-run edits, expected here.
@@ -1168,20 +1169,31 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
                     warnings.push(drifted("pyproject.toml"));
                     continue;
                 };
-                match remove_exact_line(&pyproject_text, new) {
-                    Some(t) => {
+                // The recorded line, or the same entry under another
+                // spelling (`folded`: now a dotted key of its parent table).
+                let removed = remove_exact_line(&pyproject_text, new)
+                    .map(|t| (t, false))
+                    .or_else(|| drop_respelled_source(&pyproject_text, &canon, &entry.uuid));
+                match removed {
+                    Some((t, folded)) => {
                         pyproject_text = t;
                         if created_sources_table {
                             pyproject_text =
                                 remove_table_if_empty(&pyproject_text, "[tool.uv.sources]");
+                        }
+                        // The table vendor created, folded into `[tool.uv]`:
+                        // that header exists for this entry alone.
+                        if created_sources_table && folded {
+                            pyproject_text = remove_table_if_empty(&pyproject_text, "[tool.uv]");
                         }
                     }
                     None => {
                         // ALREADY CONVERGED: the added sources line's
                         // reverted state is "no line" — the pyproject no
                         // longer referencing this entry's uuid dir satisfies
-                        // it (a hand-restored pyproject). A reshaped line
-                        // still routing through the artifact stays drift.
+                        // it (a hand-restored pyproject). An entry edited
+                        // into something else that still routes through the
+                        // artifact stays drift.
                         if !probe.found_in(&pyproject_text) {
                             continue;
                         }
@@ -1195,7 +1207,13 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
                         warnings.push(drifted("pyproject.toml"));
                         continue;
                     };
-                    match remove_exact_line(&pyproject_text, new) {
+                    // The recorded line, or the same one-element array
+                    // under another layout.
+                    let removed = remove_exact_line(&pyproject_text, new).or_else(|| {
+                        let (_, wrote) = new.split_once('=')?;
+                        restore_respelled_override(&pyproject_text, wrote, None)
+                    });
+                    match removed {
                         Some(t) => {
                             // Drop a now-empty [tool.uv] only when we created
                             // the whole structure (the sources entry above
@@ -1207,9 +1225,10 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
                             // reverted state is "no override array" — the
                             // whole `override-dependencies` key being gone
                             // satisfies it (a hand-restored pyproject). An
-                            // array that still exists in ANY form stays
-                            // drift, fail-closed (a user-edited spec, or
-                            // user-authored overrides we must not touch).
+                            // array that holds anything but what vendor
+                            // wrote stays drift, fail-closed (a user-edited
+                            // spec, or user-authored overrides we must not
+                            // touch).
                             if !pyproject_text.contains("override-dependencies") {
                                 continue;
                             }
@@ -1218,7 +1237,18 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
                     }
                 }
                 WiringAction::Rewritten => {
-                    match replace_fragment(&pyproject_text, new_text, original_text) {
+                    // The recorded array, or the same elements under
+                    // another layout (which also covers one already back
+                    // to the recorded original).
+                    let restored = replace_fragment(&pyproject_text, new_text, original_text)
+                        .or_else(|| {
+                            restore_respelled_override(
+                                &pyproject_text,
+                                new_text?,
+                                Some(original_text?),
+                            )
+                        });
+                    match restored {
                         Some(t) => pyproject_text = t,
                         None => {
                             // ALREADY CONVERGED: see the package-unit arm.
@@ -1778,6 +1808,197 @@ fn locate_lock_array(
 /// any write (uv itself writes through a link; the atomic rename would
 /// replace it) and re-verified against the pre-flight snapshot.
 pub(super) const UV_PAIR: [&str; 2] = ["pyproject.toml", "uv.lock"];
+
+/// Whether a `[tool.uv.sources]` item is the entry vendoring writes for
+/// the patch `uuid`: a table (inline, or a `[tool.uv.sources.<pkg>]`
+/// sub-table) holding a `path` into that patch's vendor directory and
+/// nothing else. One that gained a key (`editable`, a marker) no longer
+/// means what vendor wrote.
+fn is_own_source(item: &Item, uuid: &str) -> bool {
+    item.as_table_like().is_some_and(|table| {
+        table.len() == 1
+            && table
+                .get("path")
+                .and_then(Item::as_str)
+                .and_then(super::path::parse_vendor_path)
+                .is_some_and(|parts| parts.eco == "pypi" && parts.uuid == uuid)
+    })
+}
+
+/// The pyproject `text` without the `[tool.uv.sources]` entry vendoring
+/// wrote for `canon` at the patch `uuid`, found in the parsed document the
+/// way [`check_target_guards`] finds it, and whether the sources table was
+/// folded into its parent's section (a dotted key or an inline table, with
+/// no header of its own). For an entry whose line is no longer the
+/// recorded text but still means the same to uv: a formatter folded the
+/// table into `sources.<pkg> = …` under `[tool.uv]`, respaced or requoted
+/// the value, put a comment after it, or split it into a sub-table. Every
+/// other line keeps its bytes. `None` unless the package has exactly one
+/// entry and it [`is_own_source`]: an edit that changes what the entry
+/// means is the user's. `None` as well when the removal [`loses_a_comment`].
+fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String, bool)> {
+    let mut doc = text.parse::<DocumentMut>().ok()?;
+    let uv = doc
+        .get_mut("tool")?
+        .as_table_like_mut()?
+        .get_mut("uv")?
+        .as_table_like_mut()?;
+    let sources_item = uv.get_mut("sources")?;
+    let folded = sources_item.as_table().is_none_or(Table::is_dotted);
+    let sources = sources_item.as_table_like_mut()?;
+    let key = {
+        let mut named = sources
+            .iter()
+            .filter(|(key, _)| canonicalize_pypi_name(key) == canon);
+        let (key, item) = named.next()?;
+        if named.next().is_some() || !is_own_source(item, uuid) {
+            return None;
+        }
+        key.to_string()
+    };
+    sources.remove(&key);
+    // A folded table left empty is `sources = {}` at most: the entry was
+    // all that kept the key.
+    if folded && sources.is_empty() {
+        uv.remove("sources");
+    }
+    let rendered = preserve_each_line_ending(text, doc.to_string());
+    (!loses_a_comment(text, &rendered, &[uuid])).then_some((rendered, folded))
+}
+
+/// Whether rewriting `before` into `after` dropped a comment that is not
+/// on the removed entry's own line: a line of `before` that carries a `#`
+/// and is no longer a line of `after`, unless it holds one of `own` (what
+/// the removed entry itself spells) ahead of the comment. A comment line
+/// is never the entry's, whatever it mentions. A TOML comment belongs to
+/// whatever follows it, so taking an entry out of the parsed document
+/// takes along the comment lines above it and a comment ending the line
+/// before it. Those are the user's, and a rewrite that would lose one is
+/// not made.
+fn loses_a_comment(before: &str, after: &str, own: &[&str]) -> bool {
+    let mut kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in after.lines() {
+        *kept.entry(line.trim_end()).or_default() += 1;
+    }
+    before
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let Some(hash) = line.find('#') else {
+                return false;
+            };
+            // Only what the line spells ahead of its comment is the
+            // entry's: a comment that names it is still the user's.
+            let code = &line[..hash];
+            code.trim_start().is_empty() || !own.iter().any(|own| code.contains(own))
+        })
+        .any(|line| match kept.get_mut(line) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
+}
+
+/// The strings of the TOML array `text` (`["a", "b"]`, in any layout);
+/// `None` unless it is an array of strings.
+fn array_strings(text: &str) -> Option<Vec<String>> {
+    let value: Value = text.trim().parse().ok()?;
+    value
+        .as_array()?
+        .iter()
+        .map(|element| element.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The pyproject `text` with `[tool.uv] override-dependencies` back to what
+/// it held before vendoring, for an array whose text is no longer the
+/// recorded one but which holds the same requirements: a formatter spaced
+/// its brackets, put one element per line or sorted it. `wrote` is the
+/// array vendoring left and `original` the one it found (`None` when
+/// vendoring added the key, which then goes). Only the elements vendoring
+/// added are removed; the rest of the array keeps its layout. An array
+/// already holding the `original` elements comes back unchanged. `None`
+/// when it holds anything else (an edited requirement is the user's), or
+/// when the removal [`loses_a_comment`].
+fn restore_respelled_override(text: &str, wrote: &str, original: Option<&str>) -> Option<String> {
+    let sorted = |mut strings: Vec<String>| {
+        strings.sort();
+        strings
+    };
+    let wrote = sorted(array_strings(wrote)?);
+    let mut kept = match original {
+        Some(original) => array_strings(original)?,
+        None => Vec::new(),
+    };
+    let mut doc = text.parse::<DocumentMut>().ok()?;
+    let uv = doc
+        .get_mut("tool")?
+        .as_table_like_mut()?
+        .get_mut("uv")?
+        .as_table_like_mut()?;
+    let array = uv.get_mut("override-dependencies")?.as_array_mut()?;
+    let held = sorted(
+        array
+            .iter()
+            .map(|element| element.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+    );
+    if original.is_some() && held == sorted(kept.clone()) {
+        return Some(text.to_string());
+    }
+    if held != wrote {
+        return None;
+    }
+    let mut own: Vec<String> = Vec::new();
+    for index in (0..array.len()).rev() {
+        let element = array.get(index)?.as_str()?;
+        if let Some(at) = kept.iter().position(|keep| keep == element) {
+            kept.swap_remove(at);
+            continue;
+        }
+        own.push(element.to_string());
+        let removed = array.remove(index);
+        // The brackets keep the spacing the outermost elements gave them.
+        // Only spacing is handed over: a comment stays with the element it
+        // was written by, or goes with the removed one and is then missed
+        // by `loses_a_comment`.
+        let spacing = |raw: Option<&toml_edit::RawString>| {
+            raw.and_then(|raw| raw.as_str())
+                .filter(|raw| !raw.contains('#'))
+                .map(str::to_string)
+        };
+        if index == 0 {
+            if let Some(first) = array.get_mut(0) {
+                let own = spacing(first.decor().prefix());
+                if let (Some(_), Some(prefix)) = (own, spacing(removed.decor().prefix())) {
+                    first.decor_mut().set_prefix(prefix);
+                }
+            }
+        }
+        if index == array.len() {
+            if let Some(last) = index.checked_sub(1).and_then(|last| array.get_mut(last)) {
+                // A comment on the removed element's own line goes with
+                // it; the line break before the bracket stays.
+                let suffix = removed.decor().suffix().and_then(|raw| raw.as_str());
+                let suffix = suffix.map(|raw| match raw.rfind('\n') {
+                    Some(at) if raw.contains('#') => &raw[at..],
+                    _ => raw,
+                });
+                if let Some(suffix) = suffix.filter(|raw| !raw.contains('#')) {
+                    last.decor_mut().set_suffix(suffix);
+                }
+            }
+        }
+    }
+    if original.is_none() {
+        uv.remove("override-dependencies");
+    }
+    let rendered = preserve_each_line_ending(text, doc.to_string());
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    (!loses_a_comment(text, &rendered, &own)).then_some(rendered)
+}
 
 /// Whether a header for this `[tool.uv…]` table would be socket-patch's own
 /// bytes once a key is added: the table is absent, or exists only
@@ -5759,6 +5980,449 @@ wheels = [
             "PAIR GATE: the lock stays wired with its drift-kept pyproject"
         );
         assert!(lock.contains(REL_WHEEL), "{lock}");
+    }
+
+    /// Wire six 1.16.0 into `pyproject` + `lock`, rewrite the wired
+    /// pyproject with `respell` (which must change it), and revert. Returns
+    /// the guard's answer for the respelled pair, the revert's warnings and
+    /// the two files as the revert left them.
+    async fn revert_after_respelling(
+        pyproject: &str,
+        lock: &str,
+        respell: impl FnOnce(&str) -> String,
+    ) -> (
+        Result<UvTarget, (&'static str, String)>,
+        Vec<String>,
+        String,
+        String,
+    ) {
+        let tmp = write_pair(pyproject, lock).await;
+        let p = load_uv_project(tmp.path()).await.unwrap();
+        let (wiring, meta, _) = wire_uv(
+            &p,
+            tmp.path(),
+            "six",
+            "1.16.0",
+            REL_WHEEL,
+            WHEEL_NAME,
+            WHEEL_SHA,
+            UUID,
+        )
+        .await
+        .unwrap();
+        let (wired_py, _) = read_pair(tmp.path()).await;
+        let respelled = respell(&wired_py);
+        assert_ne!(respelled, wired_py, "the respelling must change the file");
+        tokio::fs::write(tmp.path().join("pyproject.toml"), &respelled)
+            .await
+            .unwrap();
+        let guard = match load_uv_project(tmp.path()).await {
+            Ok(p) => check_target_guards(&p, "six", "1.16.0", UUID),
+            Err(e) => Err(e),
+        };
+        let outcome = revert_uv(&entry_for(wiring, meta), tmp.path(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        let warnings = outcome
+            .warnings
+            .iter()
+            .map(|w| format!("{}: {}", w.code, w.detail))
+            .collect();
+        let (py, lock) = read_pair(tmp.path()).await;
+        (guard, warnings, py, lock)
+    }
+
+    /// The `[tool.uv.sources]` line vendor wrote, respelled without a change
+    /// of meaning: folded into a dotted key under `[tool.uv]` (what
+    /// pyproject-fmt's default `table_format = "short"` does to the table),
+    /// respaced, requoted, commented, or split into a sub-table. The guard a
+    /// second `vendor` run asks reads each as this patch's own entry, in
+    /// sync; the revert must read it the same way and restore the pair
+    /// byte for byte (#2905).
+    #[tokio::test]
+    async fn revert_restores_a_sources_line_respelled_without_a_change_of_meaning() {
+        let line = format!("six = {{ path = \"{REL_WHEEL}\" }}");
+        let table = format!("[tool.uv.sources]\n{line}");
+        let respellings: [(&str, &str, String); 9] = [
+            (
+                "folded into a dotted key",
+                &table,
+                format!("[tool.uv]\nsources.{line}"),
+            ),
+            (
+                "inner spaces dropped",
+                &line,
+                format!("six = {{path = \"{REL_WHEEL}\"}}"),
+            ),
+            (
+                "a literal string",
+                &line,
+                format!("six = {{ path = '{REL_WHEEL}' }}"),
+            ),
+            (
+                "an aligned =",
+                &line,
+                format!("six    = {{ path = \"{REL_WHEEL}\" }}"),
+            ),
+            ("a comment after it", &line, format!("{line}  # vendored")),
+            (
+                "a ./ in front of the path",
+                &line,
+                format!("six = {{ path = \"./{REL_WHEEL}\" }}"),
+            ),
+            (
+                "a sub-table",
+                &table,
+                format!("[tool.uv.sources.six]\npath = \"{REL_WHEEL}\""),
+            ),
+            (
+                "folded, with CRLF line endings",
+                &table,
+                format!("[tool.uv]\r\nsources.{line}"),
+            ),
+            (
+                "folded into an inline table",
+                &table,
+                format!("[tool.uv]\nsources = {{ {line} }}"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (what, from, to) in respellings {
+            let crlf = to.contains('\r');
+            let original = if crlf {
+                DIRECT_REGISTRY_PYPROJECT.replace('\n', "\r\n")
+            } else {
+                DIRECT_REGISTRY_PYPROJECT.to_string()
+            };
+            let (guard, warnings, py, lock) =
+                revert_after_respelling(&original, DIRECT_REGISTRY_LOCK, |wired| {
+                    if crlf {
+                        wired.replace(&from.replace('\n', "\r\n"), &to)
+                    } else {
+                        wired.replace(from, &to)
+                    }
+                })
+                .await;
+            assert_eq!(
+                guard,
+                Ok(UvTarget::InSync),
+                "{what}: the wire guard reads the respelled entry as this patch's own"
+            );
+            if !warnings.is_empty() || lock != DIRECT_REGISTRY_LOCK || py != original {
+                failures.push(format!(
+                    "{what}: warnings {warnings:?}; lock restored: {}; pyproject: {py:?}",
+                    lock == DIRECT_REGISTRY_LOCK,
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the revert left a respelled entry in place:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// A respelled entry is removed and nothing else: the user's own
+    /// source, its comments and the file's CRLF endings keep their bytes.
+    #[tokio::test]
+    async fn revert_of_a_respelled_sources_line_keeps_every_other_line() {
+        for ending in ["\n", "\r\n"] {
+            let original = format!(
+                "{DIRECT_REGISTRY_PYPROJECT}\n[tool.uv]\n# local forks\nsources.localpkg = {{ path = \"./localpkg\" }}  # mine\n\n[tool.ruff]\nline-length = 100\n"
+            )
+            .replace('\n', ending);
+            let (guard, warnings, py, lock) =
+                revert_after_respelling(&original, DIRECT_REGISTRY_LOCK, |wired| {
+                    wired.replace(
+                        &format!("sources.six = {{ path = \"{REL_WHEEL}\" }}"),
+                        &format!("sources.six = {{path = \"{REL_WHEEL}\"}}  # patched"),
+                    )
+                })
+                .await;
+            assert_eq!(guard, Ok(UvTarget::InSync), "{ending:?}");
+            assert!(warnings.is_empty(), "{ending:?}: {warnings:?}");
+            assert_eq!(py, original, "{ending:?}: only vendor's entry is removed");
+            assert_eq!(lock, DIRECT_REGISTRY_LOCK, "{ending:?}");
+        }
+    }
+
+    /// The `override-dependencies` array vendor added for a transitive
+    /// package, laid out another way (pyproject-fmt spaces the brackets; a
+    /// long array goes one element per line), with or without the sources
+    /// table folded beside it: still vendor's own, and the revert restores
+    /// the pair byte for byte (#2905).
+    #[tokio::test]
+    async fn revert_restores_an_added_override_array_laid_out_another_way() {
+        let array = "override-dependencies = [\"six==1.16.0\"]";
+        let source = format!("six = {{ path = \"{REL_WHEEL}\" }}");
+        let tail = format!("[tool.uv]\n{array}\n\n[tool.uv.sources]\n{source}");
+        let respellings: [(&str, &str, String); 4] = [
+            (
+                "spaced brackets",
+                array,
+                "override-dependencies = [ \"six==1.16.0\" ]".to_string(),
+            ),
+            (
+                "one element per line",
+                array,
+                "override-dependencies = [\n  \"six==1.16.0\",\n]".to_string(),
+            ),
+            (
+                "the table folded, the array as written",
+                &tail,
+                format!("[tool.uv]\n{array}\nsources.{source}"),
+            ),
+            (
+                "the table folded, spaced brackets",
+                &tail,
+                format!("[tool.uv]\noverride-dependencies = [ \"six==1.16.0\" ]\nsources.{source}"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (what, from, to) in respellings {
+            let (guard, warnings, py, lock) = revert_after_respelling(
+                TRANSITIVE_REGISTRY_PYPROJECT,
+                TRANSITIVE_REGISTRY_LOCK,
+                |wired| wired.replace(from, &to),
+            )
+            .await;
+            assert_eq!(guard, Ok(UvTarget::InSync), "{what}");
+            if !warnings.is_empty()
+                || lock != TRANSITIVE_REGISTRY_LOCK
+                || py != TRANSITIVE_REGISTRY_PYPROJECT
+            {
+                failures.push(format!(
+                    "{what}: warnings {warnings:?}; lock restored: {}; pyproject: {py:?}",
+                    lock == TRANSITIVE_REGISTRY_LOCK,
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "the revert left a respelled override in place:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The user's `override-dependencies` array that vendor appended to,
+    /// laid out another way or sorted: vendor's element goes, the user's
+    /// stay in the layout the file has now, and the lock is restored. An
+    /// array already back to the user's elements under another layout is
+    /// convergence (#2905).
+    #[tokio::test]
+    async fn revert_removes_its_element_from_an_extended_override_array_laid_out_another_way() {
+        let pyproject = format!(
+            "{TRANSITIVE_REGISTRY_PYPROJECT}\n[tool.uv]\noverride-dependencies = [\"attrs==23.1.0\"]\n"
+        );
+        let wrote = "[\"attrs==23.1.0\", \"six==1.16.0\"]";
+        let layouts = [
+            (
+                "spaced brackets",
+                "[ \"attrs==23.1.0\", \"six==1.16.0\" ]",
+                "[ \"attrs==23.1.0\" ]",
+            ),
+            (
+                "one element per line",
+                "[\n  \"attrs==23.1.0\",\n  \"six==1.16.0\",\n]",
+                "[\n  \"attrs==23.1.0\",\n]",
+            ),
+            (
+                "vendor's element sorted first",
+                "[\"six==1.16.0\", \"attrs==23.1.0\"]",
+                "[\"attrs==23.1.0\"]",
+            ),
+            (
+                "one per line, vendor's element first",
+                "[\n  \"six==1.16.0\",\n  \"attrs==23.1.0\",\n]",
+                "[\n  \"attrs==23.1.0\",\n]",
+            ),
+            (
+                "a comment on vendor's own line",
+                "[\n  \"attrs==23.1.0\",\n  \"six==1.16.0\"  # the patched one\n]",
+                "[\n  \"attrs==23.1.0\"\n]",
+            ),
+        ];
+        for (what, to, left) in layouts {
+            let (_, warnings, py, lock) =
+                revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                    wired.replace(wrote, to)
+                })
+                .await;
+            assert!(warnings.is_empty(), "{what}: {warnings:?}");
+            assert_eq!(
+                py,
+                pyproject.replace("[\"attrs==23.1.0\"]", left),
+                "{what}: vendor's element and its sources entry go, the user's layout stays"
+            );
+            assert_eq!(lock, TRANSITIVE_REGISTRY_LOCK, "{what}");
+        }
+
+        // The element and the sources entry taken out by hand, the array
+        // left in the formatter's layout: nothing to restore, not drift.
+        let source = format!("\n[tool.uv.sources]\nsix = {{ path = \"{REL_WHEEL}\" }}\n");
+        let (_, warnings, py, lock) =
+            revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                wired
+                    .replace(wrote, "[ \"attrs==23.1.0\" ]")
+                    .replace(&source, "")
+            })
+            .await;
+        assert!(warnings.is_empty(), "hand-restored: {warnings:?}");
+        assert_eq!(
+            py,
+            pyproject.replace("[\"attrs==23.1.0\"]", "[ \"attrs==23.1.0\" ]")
+        );
+        assert_eq!(lock, TRANSITIVE_REGISTRY_LOCK);
+    }
+
+    /// A TOML comment belongs to what follows it, so removing an entry
+    /// from the parsed document would take along a comment line above it
+    /// or a comment ending the line before it. Those are the user's: a
+    /// respelled entry whose removal would lose one stays drift with both
+    /// files kept, and a comment the removal leaves alone is no obstacle.
+    #[tokio::test]
+    async fn revert_never_takes_a_users_comment_with_a_respelled_entry() {
+        let pyproject = format!(
+            "{TRANSITIVE_REGISTRY_PYPROJECT}\n[tool.uv]\noverride-dependencies = [\"attrs==23.1.0\"]\n"
+        );
+        let wrote = "[\"attrs==23.1.0\", \"six==1.16.0\"]";
+        let kept: [(&str, &str); 5] = [
+            (
+                "a comment ending the line before vendor's element",
+                "[\n  \"attrs==23.1.0\",  # pinned for CVE-1\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment ending the line before it that names the requirement",
+                "[\n  \"attrs==23.1.0\",  # bump with six==1.16.0\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above vendor's element",
+                "[\n  \"attrs==23.1.0\",\n  # reviewed 2026-12\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above it that names the requirement",
+                "[\n  \"attrs==23.1.0\",\n  # six==1.16.0 carries the fix\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above vendor's element, sorted first",
+                "[\n  # reviewed 2026-12\n  \"six==1.16.0\",\n  \"attrs==23.1.0\",\n]",
+            ),
+        ];
+        for (what, layout) in kept {
+            let mut respelled = String::new();
+            let (_, warnings, py, lock) =
+                revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                    respelled = wired.replace(wrote, layout);
+                    respelled.clone()
+                })
+                .await;
+            assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+                "{what}: {warnings:?}"
+            );
+            assert_eq!(py, respelled, "{what}: the pyproject is left alone");
+            assert!(lock.contains(REL_WHEEL), "{what}: PAIR GATE");
+        }
+
+        // The comment sits above the user's own element, after vendor's:
+        // nothing of it hangs off the element that goes.
+        let (_, warnings, py, lock) =
+            revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                wired.replace(
+                    wrote,
+                    "[\n  \"six==1.16.0\",\n  # pinned for CVE-1\n  \"attrs==23.1.0\",\n]",
+                )
+            })
+            .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            py,
+            pyproject.replace(
+                "[\"attrs==23.1.0\"]",
+                "[\n  # pinned for CVE-1\n  \"attrs==23.1.0\",\n]"
+            ),
+            "vendor's element goes, the user's comment stays"
+        );
+        assert_eq!(lock, TRANSITIVE_REGISTRY_LOCK);
+
+        // A comment line above the folded sources entry.
+        let source = format!("six = {{ path = \"{REL_WHEEL}\" }}");
+        let mut respelled = String::new();
+        let (_, warnings, py, lock) =
+            revert_after_respelling(DIRECT_REGISTRY_PYPROJECT, DIRECT_REGISTRY_LOCK, |wired| {
+                respelled = wired.replace(
+                    &format!("[tool.uv.sources]\n{source}"),
+                    &format!("[tool.uv]\n# see SEC-123\nsources.{source}"),
+                );
+                respelled.clone()
+            })
+            .await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+            "{warnings:?}"
+        );
+        assert_eq!(py, respelled, "the pyproject is left alone");
+        assert!(lock.contains(REL_WHEEL), "PAIR GATE");
+    }
+
+    /// A respelling that also changes what the wiring means is the user's
+    /// edit: drift, with both files kept as they are.
+    #[tokio::test]
+    async fn revert_keeps_a_respelled_entry_whose_meaning_changed() {
+        let source = format!("six = {{ path = \"{REL_WHEEL}\" }}");
+        let table = format!("[tool.uv.sources]\n{source}");
+        let direct: [(&str, &str, String); 2] = [
+            (
+                "a sub-table with another key",
+                &table,
+                format!("[tool.uv.sources.six]\npath = \"{REL_WHEEL}\"\neditable = false"),
+            ),
+            (
+                "folded, with another key",
+                &table,
+                format!("[tool.uv]\nsources.six = {{ path = \"{REL_WHEEL}\", editable = false }}"),
+            ),
+        ];
+        for (what, from, to) in direct {
+            let mut respelled = String::new();
+            let (_, warnings, py, lock) =
+                revert_after_respelling(DIRECT_REGISTRY_PYPROJECT, DIRECT_REGISTRY_LOCK, |wired| {
+                    respelled = wired.replace(from, &to);
+                    respelled.clone()
+                })
+                .await;
+            assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+                "{what}: {warnings:?}"
+            );
+            assert_eq!(py, respelled, "{what}: the pyproject is left alone");
+            assert!(lock.contains(REL_WHEEL), "{what}: PAIR GATE");
+        }
+
+        // An added override array that gained the user's own element, in
+        // another layout: the array is no longer what vendor wrote.
+        let mut respelled = String::new();
+        let (_, warnings, py, lock) = revert_after_respelling(
+            TRANSITIVE_REGISTRY_PYPROJECT,
+            TRANSITIVE_REGISTRY_LOCK,
+            |wired| {
+                respelled = wired.replace(
+                    "[\"six==1.16.0\"]",
+                    "[ \"six==1.16.0\", \"attrs==23.1.0\" ]",
+                );
+                respelled.clone()
+            },
+        )
+        .await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+            "{warnings:?}"
+        );
+        assert_eq!(py, respelled, "the user's array is left alone");
+        assert!(lock.contains(REL_WHEEL), "PAIR GATE");
     }
 
     /// LIVENESS CONTRACT (vendor/mod.rs): a hand-restored pair — the user
