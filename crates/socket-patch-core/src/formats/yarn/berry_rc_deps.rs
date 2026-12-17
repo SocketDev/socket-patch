@@ -16,9 +16,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::berry_prune::dependency_descriptors;
+use super::blocks::berry_field;
 use super::patterns::{split_berry_key_patterns, split_pattern};
-use super::stanzas::stanza_key;
+use super::stanzas::{stanza_key, stanza_lines};
 use crate::formats::text::strip_bom;
+use crate::utils::npm_range::npm_range_admits;
 
 type Table = BTreeMap<String, Option<String>>;
 
@@ -112,11 +115,51 @@ impl BerryCatalogs {
     }
 }
 
-/// The `(extended package, descriptor)` pairs of the `dependencies` a
-/// `.yarnrc.yml`'s `packageExtensions` add: the name of each extension's
-/// key (`host@<range>`) and the `name@npm:<range>` it gives that package.
-/// A file that is not YAML, or a table of another shape, has none.
-fn extension_descriptors(yarnrc: &str) -> Vec<(String, String)> {
+/// One `dependencies` entry a `.yarnrc.yml` `packageExtensions` table
+/// adds to a package.
+struct ExtensionDependency {
+    /// The extended package: the name of the extension's key
+    /// (`host@<range>`).
+    host: String,
+    /// The versions of it the extension applies to: the key's range.
+    host_range: Option<String>,
+    /// The dependency's name, and its descriptor (`name@npm:<range>`).
+    name: String,
+    descriptor: String,
+}
+
+impl ExtensionDependency {
+    /// Whether the extension reaches the lock entry `stanza`, as far as
+    /// this can tell: the entry is the extended package at a version the
+    /// key's range admits (one this reader cannot decide counts), and it
+    /// does not declare the dependency itself, which yarn lets win.
+    fn applies_to(&self, stanza: &str) -> bool {
+        let named = stanza_key(stanza).is_some_and(|key| {
+            split_berry_key_patterns(key)
+                .iter()
+                .any(|p| split_pattern(p).is_some_and(|(name, _)| name == self.host))
+        });
+        if !named {
+            return false;
+        }
+        let version = berry_field(&stanza_lines(stanza), "version").map(str::to_string);
+        let admitted = match (&self.host_range, version) {
+            (Some(range), Some(version)) => {
+                let range = range.strip_prefix("npm:").unwrap_or(range);
+                npm_range_admits(range, &version) != Some(false)
+            }
+            _ => true,
+        };
+        admitted
+            && !dependency_descriptors(stanza)
+                .iter()
+                .any(|d| split_pattern(d).is_some_and(|(name, _)| name == self.name))
+    }
+}
+
+/// The `dependencies` a `.yarnrc.yml`'s `packageExtensions` add. A file
+/// that is not YAML, or a table of another shape, has none.
+fn extension_dependencies(yarnrc: &str) -> Vec<ExtensionDependency> {
     #[derive(serde::Deserialize, Default)]
     struct Extension {
         #[serde(default)]
@@ -139,10 +182,18 @@ fn extension_descriptors(yarnrc: &str) -> Vec<(String, String)> {
         let Some(table) = extension.and_then(|e| e.dependencies) else {
             continue;
         };
-        let host = split_pattern(&key).map_or(key.as_str(), |(name, _)| name);
+        let (host, host_range) = match split_pattern(&key) {
+            Some((name, range)) => (name, Some(range.to_string())),
+            None => (key.as_str(), None),
+        };
         for name in table.keys() {
             if let Some(range) = normalized_range(&table, name) {
-                out.push((host.to_string(), format!("{name}@{range}")));
+                out.push(ExtensionDependency {
+                    host: host.to_string(),
+                    host_range: host_range.clone(),
+                    name: name.clone(),
+                    descriptor: format!("{name}@{range}"),
+                });
             }
         }
     }
@@ -153,12 +204,13 @@ fn extension_descriptors(yarnrc: &str) -> Vec<(String, String)> {
 /// `stanzas`, which no dependency map of the lock names
 /// (`lock_declared`, `berry_prune::declared_descriptors`): what each
 /// `catalog:` reference expands to, and the `packageExtensions`
-/// dependencies of a package the lock holds.
+/// dependencies of an entry the lock holds
+/// ([`ExtensionDependency::applies_to`]).
 ///
 /// Only for keeping a descriptor a restored key already carries. Yarn
 /// declares more than is read here (its built-in extensions, an rc file
-/// in a parent or home directory, an extension's version range), so this
-/// set never proves a descriptor unused and never adds one to a key.
+/// in a parent or home directory), so this set never proves a descriptor
+/// unused and never adds one to a key.
 pub(crate) fn rc_declared_descriptors(
     lock_declared: &BTreeSet<String>,
     stanzas: &[String],
@@ -168,17 +220,11 @@ pub(crate) fn rc_declared_descriptors(
     let Some(rc) = yarnrc else {
         return out;
     };
-    let locked: BTreeSet<String> = stanzas
-        .iter()
-        .filter_map(|s| stanza_key(s))
-        .flat_map(split_berry_key_patterns)
-        .filter_map(|p| split_pattern(&p).map(|(name, _)| name.to_string()))
-        .collect();
     out.extend(
-        extension_descriptors(rc)
+        extension_dependencies(rc)
             .into_iter()
-            .filter(|(host, _)| locked.contains(host))
-            .map(|(_, descriptor)| descriptor),
+            .filter(|dep| stanzas.iter().any(|s| dep.applies_to(s)))
+            .map(|dep| dep.descriptor),
     );
     let catalogs = BerryCatalogs::parse(Some(rc));
     let expanded: Vec<String> = lock_declared
@@ -224,10 +270,7 @@ mod tests {
 
     fn rc_declared(lock_declared: &[&str], keys: &[&str], rc: Option<&str>) -> Vec<String> {
         let declared = lock_declared.iter().map(|d| d.to_string()).collect();
-        let stanzas: Vec<String> = keys
-            .iter()
-            .map(|k| format!("\"{k}\":\n  version: 1.0.0"))
-            .collect();
+        let stanzas: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
         rc_declared_descriptors(&declared, &stanzas, rc)
             .into_iter()
             .collect()
@@ -250,12 +293,10 @@ mod tests {
                   peer:\n        optional: true\n  \"@scope/other@1\":\n    dependencies:\n      \
                   cataloged: \"catalog:\"\n      left-pad: 1.10\n  absent@*:\n    \
                   dependencies:\n      left-pad: ^1.0.0\n  bare@2:\n";
+        let host = "\"host@npm:^1, host@npm:^1.1\":\n  version: 1.1.0";
+        let other = "\"@scope/other@npm:1.0.0\":\n  version: 1.0.0";
         assert_eq!(
-            rc_declared(
-                &[],
-                &["host@npm:^1, host@npm:^1.1", "@scope/other@npm:1.0.0"],
-                Some(rc)
-            ),
+            rc_declared(&[], &[host, other], Some(rc)),
             [
                 "@scope/pkg@npm:2",
                 "cataloged@catalog:",
@@ -267,10 +308,54 @@ mod tests {
              holds, with an extension's own catalog reference expanded"
         );
         assert_eq!(
-            rc_declared(&[], &["left-pad@npm:^1.0.0"], Some(rc)),
+            rc_declared(
+                &[],
+                &["\"left-pad@npm:^1.0.0\":\n  version: 1.3.0"],
+                Some(rc)
+            ),
             Vec::<String>::new(),
             "an extension of a package the lock does not hold declares nothing"
         );
+    }
+
+    #[test]
+    fn a_package_extension_counts_only_where_yarn_applies_it() {
+        let rc = |key: &str| {
+            format!("packageExtensions:\n  \"{key}\":\n    dependencies:\n      left-pad: ^1.3.0\n")
+        };
+        let host = "\"host@npm:^1\":\n  version: 1.4.0\n  resolution: \"host@npm:1.4.0\"";
+        for (key, stanza, declared) in [
+            ("host@*", host.to_string(), true),
+            ("host@^1.2.0", host.to_string(), true),
+            ("host@npm:1.4.0", host.to_string(), true),
+            // A range this reader cannot decide counts.
+            ("host@latest", host.to_string(), true),
+            ("host", host.to_string(), true),
+            // Another version of the package.
+            ("host@^2", host.to_string(), false),
+            ("host@1.3.x", host.to_string(), false),
+            // The package declares the dependency itself, which wins.
+            (
+                "host@*",
+                format!("{host}\n  dependencies:\n    left-pad: \"npm:^1.1.0\""),
+                false,
+            ),
+            (
+                "host@*",
+                format!("{host}\n  dependencies:\n    other: \"npm:^1.1.0\""),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                rc_declared(&[], &[&stanza], Some(&rc(key))),
+                if declared {
+                    vec!["left-pad@npm:^1.3.0".to_string()]
+                } else {
+                    Vec::new()
+                },
+                "{key} over {stanza:?}"
+            );
+        }
     }
 
     #[test]
@@ -287,7 +372,11 @@ mod tests {
                 "{rc:?}"
             );
             assert_eq!(
-                rc_declared(&["left-pad@catalog:"], &["host@npm:1.0.0"], rc),
+                rc_declared(
+                    &["left-pad@catalog:"],
+                    &["\"host@npm:1.0.0\":\n  version: 1.0.0"],
+                    rc
+                ),
                 Vec::<String>::new(),
                 "{rc:?}"
             );
