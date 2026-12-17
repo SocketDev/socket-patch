@@ -110,7 +110,8 @@ use socket_patch_core::utils::target::is_uuid_shaped;
         Socket service\n  \
         agent     Patches are recorded in .socket/ and written into installed packages;\n            \
         run `socket-patch apply` after every install\n\n\
-        Use 'socket-patch <command> -h' for common options, or '--help' for all options."
+        Use 'socket-patch <command> -h' for common options, or '--help' for all options.\n\n\
+        Socket Patch is part of Socket Zero: https://socket.dev/features/zero"
 )]
 pub struct Cli {
     #[command(subcommand)]

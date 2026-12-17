@@ -223,6 +223,23 @@ fn root_command_list_leads_with_the_v5_workflow() {
     assert!(!text.contains("older agent-mode"), "{text}");
 }
 
+/// Both help pages end by naming the product and where to read about it.
+#[test]
+fn root_help_links_to_socket_zero() {
+    let mut cmd = Cli::command();
+    cmd.build();
+    for text in [
+        cmd.render_help().to_string(),
+        cmd.render_long_help().to_string(),
+    ] {
+        assert!(
+            text.trim_end()
+                .ends_with("Socket Patch is part of Socket Zero: https://socket.dev/features/zero"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn vendor_and_repair_summaries_read_as_one_line() {
     let text = long_help(&[]);
