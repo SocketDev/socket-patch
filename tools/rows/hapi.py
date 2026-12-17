@@ -12,7 +12,11 @@ The patched tarball is the registry's (`npm pack`) with a marker line
 prepended to the named file (default index.js). HAPI_SEED=<n> serves another
 patch (uuid, bytes, a later publishedAt) for the same releases: restart with
 it for a newer patch. A fresh checkout of a project is its files without
-node_modules and .git."""
+node_modules and .git. HAPI_BERRY=<path to yarn.js> adds the Yarn Berry
+cache checksum of each patched tarball (asked of that yarn), which vendored
+and hosted mode need on a berry lock, and the upstream record
+(`/upstream/npm/<uuid>.json`) a hosted berry undo asks for. Berry refuses
+plain http: give the project `unsafeHttpWhitelist: ["127.0.0.1"]`."""
 import base64, gzip, hashlib, io, json, subprocess, sys, tarfile, tempfile, os, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile = int(sys.argv[1]), sys.argv[2]
@@ -21,7 +25,7 @@ TOKEN = "22222222-2222-4222-8222-222222222222"
 SEED = int(os.environ.get("HAPI_SEED", "0"))
 MARKER = b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED
 def git_sha256(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
-P = {}
+P = {}; UP = {}
 for i, arg in enumerate(sys.argv[3:]):
     spec, _, member = arg.partition("=")
     member = member or "index.js"
@@ -44,7 +48,32 @@ for i, arg in enumerate(sys.argv[3:]):
     sri = "sha512-" + base64.b64encode(hashlib.sha512(patched).digest()).decode()
     reg = f"/patch/npm/{name}/{version}/{TOKEN}/{uuid}/"
     base = name.rsplit("/", 1)[-1]
-    P[uuid] = dict(name=name, version=version, purl=f"pkg:npm/{name}@{version}", uuid=uuid, tgz=patched, sri=sri,
+    berry = None
+    if os.environ.get("HAPI_BERRY"):
+        b = tempfile.mkdtemp(); open(os.path.join(b, "patched.tgz"), "wb").write(patched)
+        json.dump({"name": "boot", "version": "0.0.0", "private": True, "dependencies": {name: version},
+                   "resolutions": {name: "file:./patched.tgz"}}, open(os.path.join(b, "package.json"), "w"))
+        open(os.path.join(b, ".yarnrc.yml"), "w").write("nodeLinker: node-modules\nenableGlobalCache: false\nenableTelemetry: false\n")
+        open(os.path.join(b, "yarn.lock"), "w").close()
+        env = dict(os.environ); env.pop("CI", None); env["YARN_GLOBAL_FOLDER"] = os.path.join(b, "global")
+        r = subprocess.run(["node", os.environ["HAPI_BERRY"], "install", "--mode=skip-build"], cwd=b, env=env, capture_output=True, text=True)
+        lock = open(os.path.join(b, "yarn.lock")).read()
+        block = lock.split('"%s@file:./patched.tgz' % name, 1)[1].split("\n\n", 1)[0] if "@file:./patched.tgz" in lock else ""
+        for line in block.splitlines():
+            if line.strip().startswith("checksum:"): berry = line.split(":", 1)[1].strip()
+        assert berry, f"no berry checksum for {spec}: {r.stdout[-600:]}"
+        b = tempfile.mkdtemp()
+        json.dump({"name": "boot", "version": "0.0.0", "private": True, "dependencies": {name: version}}, open(os.path.join(b, "package.json"), "w"))
+        open(os.path.join(b, ".yarnrc.yml"), "w").write("nodeLinker: node-modules\nenableGlobalCache: false\nenableTelemetry: false\n")
+        open(os.path.join(b, "yarn.lock"), "w").close()
+        env["YARN_GLOBAL_FOLDER"] = os.path.join(b, "global")
+        r = subprocess.run(["node", os.environ["HAPI_BERRY"], "install", "--mode=skip-build"], cwd=b, env=env, capture_output=True, text=True)
+        lock = open(os.path.join(b, "yarn.lock")).read()
+        block = lock.split('"%s@npm:%s":' % (name, version), 1)[1].split("\n\n", 1)[0]
+        up_berry = [l.split(":", 1)[1].strip() for l in block.splitlines() if l.strip().startswith("checksum:")][0]
+        up_sri = "sha512-" + base64.b64encode(hashlib.sha512(open(tgz, "rb").read()).digest()).decode()
+        UP[uuid] = {"name": name, "version": version, "integrity": up_sri, "yarnBerry10c0": up_berry}
+    P[uuid] = dict(name=name, version=version, purl=f"pkg:npm/{name}@{version}", uuid=uuid, tgz=patched, sri=sri, berry=berry,
                    reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after)
     print(uuid, spec, sri[:24], flush=True)
 class H(BaseHTTPRequestHandler):
@@ -56,6 +85,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.unquote(self.path.split("?")[0])
         self._log(f"GET {path}")
+        for u, doc in UP.items():
+            if path == f"/upstream/npm/{u}.json": return self._send(200, json.dumps(doc).encode())
         for p in P.values():
             if path == p["tarball"]: return self._send(200, p["tgz"], "application/octet-stream")
             if path == p["reg"] + p["name"]:
@@ -85,7 +116,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"packages": pk, "canAccessPaidPatches": False}).encode())
         if path.endswith("/patches/package"):
             res = {p["uuid"]: {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
-                   "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": {"sha512": p["sri"]}}],
+                   "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": {"sha512": p["sri"]}}]
+                       + ([{"kind": "yarn-berry-zip", "integrity": {"yarnBerry10c0": p["berry"]}}] if p["berry"] else []),
                    "registryOverride": None, "npmRegistryUrl": ORIGIN + p["reg"]} for p in P.values()}
             return self._send(200, json.dumps({"results": res}).encode())
         self._send(404, b'{"error":"not found"}')
