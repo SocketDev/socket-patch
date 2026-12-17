@@ -151,9 +151,7 @@ pub fn git_sha256_file(path: &Path) -> String {
 /// Cargo sidecar which embeds plain digests in
 /// `.cargo-checksum.json`.
 pub fn sha256_hex(content: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content);
-    format!("{:x}", hasher.finalize())
+    hex::encode(Sha256::digest(content))
 }
 
 // ── Toolchain runners ─────────────────────────────────────────────────

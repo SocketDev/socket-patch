@@ -298,7 +298,38 @@ async fn read_zip_artifact_capped(archive_path: &Path, cap: u64) -> Option<Vec<u
     .flatten()
 }
 
-/// True when the committed archive (a plain zip: `.jar` / `.nupkg`) — its
+/// Use the same member rules for a pre-staged result as for a fresh
+/// download or a committed copy. In particular, the JVM reads UTF-8
+/// names regardless of the ZIP encoding flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZipKind {
+    Jar,
+    Nupkg,
+}
+
+impl ZipKind {
+    pub(crate) fn matches_after_hashes(
+        self,
+        bytes: &[u8],
+        files: &HashMap<String, PatchFileInfo>,
+    ) -> bool {
+        match self {
+            Self::Jar => {
+                let Ok(mut jar) = crate::patch::jar_members::Jar::of_bytes(bytes) else {
+                    return false;
+                };
+                files.iter().all(|(name, info)| {
+                    let name = normalize_file_path(name);
+                    is_safe_relative_subpath(name)
+                        && matches!(jar.member_git_sha256(name), Ok(Some(hash)) if hash == info.after_hash)
+                })
+            }
+            Self::Nupkg => zip_bytes_match_after_hashes(bytes, files),
+        }
+    }
+}
+
+/// True when the committed package zip — its
 /// bytes read once through [`read_zip_artifact`] — has every patched file
 /// already hashing to its `afterHash` (the zip twin of
 /// [`copy_matches_after_hashes`], reading the archive's entries).
@@ -309,7 +340,8 @@ pub(crate) fn zip_bytes_match_after_hashes(
     files: &HashMap<String, PatchFileInfo>,
 ) -> bool {
     use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
-    let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+    let Ok(mut archive) = crate::utils::zip_entry::package_archive(std::io::Cursor::new(bytes))
+    else {
         return false;
     };
     for (file_name, info) in files {
@@ -319,7 +351,8 @@ pub(crate) fn zip_bytes_match_after_hashes(
         if !is_safe_relative_subpath(normalized) {
             return false;
         }
-        let Ok(entry) = archive.by_name(normalized) else {
+        // A decoded CP437 alias must not satisfy a different manifest key.
+        let Ok(entry) = crate::utils::zip_entry::by_exact_name(&mut archive, normalized) else {
             return false;
         };
         if !compute_git_sha256_from_std_reader(entry.size(), entry)
@@ -1148,6 +1181,53 @@ mod tests {
             zip_matches_after_hashes(&jar, &files).await,
             "an archive matching every afterHash must read as in-sync"
         );
+    }
+
+    #[tokio::test]
+    async fn a_jar_uses_utf8_for_unflagged_members_before_and_after_prestaging() {
+        use crate::patch::jar_members::testing::without_utf8_flag;
+        use crate::utils::zip_entry::testing::named_with_unicode_path;
+        use crate::vendor::prestage::{run, PrestageRecipe};
+        let name = "café.class";
+        let bytes = without_utf8_flag(named_with_unicode_path(name, name.as_bytes(), false));
+        let files = HashMap::from([(
+            name.to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: compute_git_sha256_from_bytes(b"notes"),
+                mode: None,
+            },
+        )]);
+        assert!(ZipKind::Jar.matches_after_hashes(&bytes, &files));
+        assert!(!ZipKind::Nupkg.matches_after_hashes(&bytes, &files));
+        let recipe = PrestageRecipe::verify_zip(ZipKind::Jar, &files);
+        let (_, staged) = run(&recipe, bytes).await;
+        assert_eq!(staged.zip_verdict(ZipKind::Jar, &files), Some(true));
+        assert_eq!(staged.zip_verdict(ZipKind::Nupkg, &files), None);
+    }
+
+    #[test]
+    fn zip_matches_after_hashes_requires_the_manifest_name_bytes() {
+        use crate::patch::jar_members::testing::rename_raw;
+
+        // 0x82 decodes to é in CP437. Both archives have the right content,
+        // but only the UTF-8 entry has the bytes in the manifest key.
+        let name = "lib/é.js";
+        let files = HashMap::from([(
+            name.to_string(),
+            PatchFileInfo {
+                before_hash: "before".into(),
+                after_hash: compute_git_sha256_from_bytes(b"patched"),
+                mode: None,
+            },
+        )]);
+        let deflated = |path: &str| {
+            write_zip_entries(&[(path.to_string(), b"patched".to_vec(), 0o644)]).unwrap()
+        };
+        let utf8 = deflated(name);
+        let cp437 = rename_raw(deflated("lib/e.js"), "lib/e.js", b"lib/\x82.js");
+        assert!(zip_bytes_match_after_hashes(&utf8, &files));
+        assert!(!zip_bytes_match_after_hashes(&cp437, &files));
     }
 
     #[test]

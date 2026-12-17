@@ -74,8 +74,9 @@ pub struct Expect {
     pub rescan_extra_scanned: usize,
 }
 
-/// Bodies the artifact host serves: `(URL path, bytes, content type)`.
-pub type Served = Vec<(String, Vec<u8>, &'static str)>;
+/// A body the artifact host serves, with its URL path and content type.
+pub type ServedFile = (String, Vec<u8>, &'static str);
+pub type Served = Vec<ServedFile>;
 
 /// A generated project.
 #[derive(Debug, Clone)]
@@ -347,6 +348,37 @@ mod tests {
                     "{}",
                     pm.name
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn served_npm_tarballs_match_every_advertised_digest() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+
+        for build in [npm::build_yarn_classic, npm::build_vlt] {
+            let tmp = tempfile::tempdir().unwrap();
+            let fixture = build(
+                &mut gen::Tree::new(tmp.path()).unwrap(),
+                Size::scaled(40, 4, 1.0),
+            )
+            .unwrap();
+            assert_eq!(fixture.files.len(), 4);
+            for patch in &fixture.patches {
+                let artifact = &patch.reference["artifacts"][0];
+                let path = artifact["url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix(PATCH_HOST)
+                    .unwrap();
+                let (_, bytes, _) = fixture.files.iter().find(|(p, _, _)| p == path).unwrap();
+                let hashes = &artifact["integrity"];
+                assert_eq!(hashes["sha1"], hex::encode(sha1::Sha1::digest(bytes)));
+                assert_eq!(hashes["sha256"], hex::encode(sha2::Sha256::digest(bytes)));
+                let sri =
+                    base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes));
+                assert_eq!(hashes["sha512"], format!("sha512-{sri}"));
             }
         }
     }

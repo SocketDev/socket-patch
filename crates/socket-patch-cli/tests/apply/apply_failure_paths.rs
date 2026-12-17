@@ -352,6 +352,96 @@ fn corrupt_manifest_under_pnp_layout_reports_manifest_error_not_refusal() {
     }
 }
 
+/// The yarn-PnP gate asks for the project's `nodeLinker` however `--cwd`
+/// spells the project. A folder inside it with its own `.yarnrc.yml` is
+/// not the project: from that folder `--cwd ..` refuses like the absolute
+/// path (#2859). Past the gate `--check` reads the patch as not installed
+/// and reports the project in sync.
+#[test]
+fn pnp_refusal_holds_under_every_cwd_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    let nested = app.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    write_pnp_npm_project(&app);
+    std::fs::write(nested.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+
+    let absolute = app.to_str().unwrap();
+    let mut rows = Vec::new();
+    for (from, cwd) in [
+        (tmp.path(), absolute),
+        (tmp.path(), "app"),
+        (app.as_path(), "."),
+        (nested.as_path(), ".."),
+    ] {
+        for extra in [None, Some("--check")] {
+            let mut args = vec!["--offline", "--json", "--cwd", cwd];
+            args.extend(extra);
+            let (code, stdout, _) = run_apply(from, &args, &[]);
+            let env = parse_json_envelope(stdout.trim());
+            let refused = envelope_error_code(&env) == Some("yarn_pnp_unsupported");
+            rows.push((cwd == absolute, cwd, extra, code, refused));
+        }
+    }
+    for (is_absolute, cwd, extra, code, refused) in rows {
+        let cwd = if is_absolute { "<absolute>" } else { cwd };
+        assert_eq!((code, refused), (1, true), "--cwd {cwd} {extra:?}");
+    }
+}
+
+/// A workspace member that is a git checkout of its own (a submodule, a
+/// repository cloned inside another) links `node_modules/<name>` into the
+/// relocated pnpm-linker store of the Yarn project above it. A run
+/// started in the member reads nothing above its repository root, so
+/// that store is not admitted: the link is refused as first-party source
+/// and the copy in the outer checkout's store is not written (from the
+/// review of #2887).
+#[cfg(unix)]
+#[test]
+fn yarn_store_above_a_nested_checkout_is_not_written_from_the_member() {
+    for cwd in [None, Some(".")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("packages").join("a");
+        let entry = ws
+            .join(".cache")
+            .join(".store")
+            .join("left-pad-npm-1.0.0-0123456789")
+            .join("package");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::create_dir_all(member.join("node_modules")).unwrap();
+        std::fs::create_dir(ws.join(".git")).unwrap();
+        std::fs::create_dir(member.join(".git")).unwrap();
+        std::fs::write(ws.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+        std::fs::write(
+            ws.join(".yarnrc.yml"),
+            "nodeLinker: pnpm\npnpmStoreFolder: .cache/.store\n",
+        )
+        .unwrap();
+        std::fs::write(
+            entry.join("package.json"),
+            r#"{"name":"left-pad","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(entry.join("index.js"), MM_BEFORE).unwrap();
+        link_dir(&entry, &member.join("node_modules").join("left-pad"));
+        write_npm_patch(&member, "left-pad", "72727272-7272-4272-8272-727272727272");
+
+        let mut argv = vec!["--offline", "--json"];
+        argv.extend(cwd.iter().flat_map(|cwd| ["--cwd", cwd]));
+        let (code, stdout, _) = run_apply(&member, &argv, &[]);
+        let written = std::fs::read(entry.join("index.js")).unwrap() != MM_BEFORE;
+        let status = json_string(&parse_json_envelope(stdout.trim()), "status")
+            .unwrap_or("?")
+            .to_string();
+        assert_eq!(
+            (code, written, status.as_str()),
+            (1, false, "partialFailure"),
+            "--cwd {cwd:?}: {stdout}"
+        );
+    }
+}
+
 // ═══════════ 4. apply-loop wiring ═══════════
 
 /// A vendored release-variant base WITH its installed tree present must be

@@ -24,7 +24,8 @@
 //!    copy);
 //! 5. a gem version the project's `Gemfile.lock` doesn't
 //!    resolve (`vendor_gem_version_not_locked`, which the callers report
-//!    as a skip);
+//!    as a skip), and a gem left to the project whose manifest the
+//!    `Gemfile` loads (`vendor_gem_loaded_project_owns_gem`, a skip too);
 //! 6. a Maven version no module of the build selects
 //!    (`vendor_maven_version_not_selected`, a skip too);
 //! 7. what rests on the Bazel workspace of the project
@@ -81,6 +82,9 @@ pub fn refusal_is_benign(code: &str) -> bool {
         // A gem version another project (or Ruby) put in the shared gem
         // home: this project doesn't lock it, so there is nothing to wire.
         || code == gem::GEM_VERSION_NOT_LOCKED
+        // A gem the project of a manifest the Gemfile loads wires: a block
+        // here would declare it a second time.
+        || code == gem::GEM_LOADED_PROJECT_OWNS
         // A gem vendored mode cannot vendor that already holds the patch
         // in the mode its refusal names.
         || code == gem::GEM_PATCHED_IN_OTHER_MODE
