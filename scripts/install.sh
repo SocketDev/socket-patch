@@ -108,18 +108,34 @@ esac
 # the answer is a redirect. It prints nothing when the downloader cannot be
 # told not to follow.
 if command -v curl >/dev/null 2>&1; then
+  # A curl config that sets `fail` turns an HTTP error into exit status 22.
+  # The response was complete, so the status curl printed still stands.
   fetch_once() {
-    if fo_status="$(curl -sSL -o "$1" -w '%{http_code}' "$2" 2>"$1.err")"; then
+    fo_exit=0
+    fo_status="$(curl -sSL -o "$1" -w '%{http_code}' "$2" 2>"$1.err")" || fo_exit=$?
+    if [ "$fo_exit" -eq 0 ]; then
       # A transfer that is not HTTP, such as a file:// base, has no status.
       if [ "$fo_status" = 000 ]; then fo_status=200; fi
+    elif [ "$fo_exit" -eq 22 ]; then
+      case "$fo_status" in
+        [4-9][0-9][0-9]) ;;
+        *) fo_status=000 ;;
+      esac
     else
       fo_status=000
     fi
     printf '%s\n' "$fo_status"
   }
   probe_redirect() {
+    pr_exit=0
     pr_answer="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$1" 2>/dev/null)" \
-      || pr_answer=000
+      || pr_exit=$?
+    if [ "$pr_exit" -ne 0 ]; then
+      case "$pr_exit:$pr_answer" in
+        22:[4-9][0-9][0-9]\ *) ;;
+        *) pr_answer=000 ;;
+      esac
+    fi
     printf '%s\n' "$pr_answer"
   }
 elif command -v wget >/dev/null 2>&1; then

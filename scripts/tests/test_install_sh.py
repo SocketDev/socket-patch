@@ -387,6 +387,24 @@ class InstallShTest(Harness):
         self.assertIn(f"{self.base}/download/v9.9.9/socket-patch-", run.stderr)
         self.assertIn("returned HTTP 404", run.stderr)
 
+    def test_curl_config_that_fails_on_http_errors_keeps_the_status(self):
+        (self.tmp / ".curlrc").write_text("fail\n")
+        run = self.install(SOCKET_PATCH_VERSION="9.9.9")
+        self.assert_not_installed(run)
+        self.assertEqual(self.origin.count(".tar.gz"), 1)
+        self.assertIn("returned HTTP 404", run.stderr)
+        self.origin.requests.clear()
+        self.origin.failures["/releases/latest"] = [403]
+        run = self.install()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.origin.count("/releases/latest"), 1)
+        self.assertNotIn("retrying", run.stderr)
+        self.origin.requests.clear()
+        self.origin.failures["/releases/latest"] = [503]
+        run = self.install()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.origin.count("/releases/latest"), 2)
+
     def test_origin_that_does_not_answer_is_retried_then_reported(self):
         self.server.shutdown()
         self.server.server_close()
