@@ -1,0 +1,391 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
+index 29221a9..a000a05 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
+@@ -9027,3 +9027,281 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
+         "an updated nested lock is not warned about: {env}"
+     );
+ }
++
++/// SCRATCH (L840): a dual boot's second lock across a hosted -> vendored
++/// takeover.
++#[cfg(unix)]
++#[tokio::test(flavor = "multi_thread")]
++#[ignore = "scratch"]
++async fn scratch_l840_second_lock_across_a_mode_switch() {
++    let Some(fx) = redirect_scanned_project(
++        "scratch-l840",
++        Spelling::Gemfile,
++        false,
++        true,
++        None,
++        Driver::ScanVex,
++    )
++    .await
++    else {
++        return;
++    };
++    mount_vendored_grant(&fx).await;
++    const NEXT: [(&str, &str); 1] = [("BUNDLE_GEMFILE", "Gemfile.next")];
++    const FROZEN_NEXT: [(&str, &str); 2] = [
++        ("BUNDLE_GEMFILE", "Gemfile.next"),
++        ("BUNDLE_FROZEN", "true"),
++    ];
++    let api = fx._server.uri();
++    let text = |out: &Output| {
++        format!(
++            "{}{}",
++            String::from_utf8_lossy(&out.stdout),
++            String::from_utf8_lossy(&out.stderr)
++        )
++    };
++    let dir = stage_fresh_checkout(&fx, "scratch-l840");
++    std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
++    std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
++    let install = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
++    println!("ROW hosted frozen own: {}", install.status.success());
++    let update = bundle_env(&dir, &["install"], &NEXT);
++    println!("ROW hosted update next: {}", update.status.success());
++    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
++    println!("ROW hosted frozen next: {}", fixed.status.success());
++    let (code, stdout, _stderr) = run_hosted_scan(&dir, &api);
++    let env: serde_json::Value = serde_json::from_str(&stdout).unwrap();
++    println!(
++        "ROW hosted re-scan exit {code} other-lock warnings: {:?}",
++        other_lock_warnings(&env)
++    );
++    println!(
++        "NEXT LOCK (hosted):\n{}",
++        std::fs::read_to_string(dir.join("Gemfile.next.lock")).unwrap()
++    );
++
++    // The takeover.
++    let upstream = format!("{api}/upstream");
++    let cwd = dir.to_str().expect("utf8 tmp path");
++    let common = [
++        "--json",
++        "--cwd",
++        cwd,
++        "--api-url",
++        &api,
++        "--org",
++        ORG,
++        "--api-token",
++        "fake",
++        "--patch-server-url",
++        &api,
++    ];
++    let envs = [("SOCKET_RUBYGEMS_URL", upstream.as_str())];
++    let mut takeover = vec!["get", UUID, "--mode", "vendored", "--yes"];
++    takeover.extend(common);
++    let (code, stdout, stderr) = run_socket_env(&dir, &takeover, &envs);
++    println!("ROW takeover exit {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
++    println!(
++        "GEMFILE (vendored):\n{}",
++        std::fs::read_to_string(dir.join("Gemfile")).unwrap()
++    );
++    println!(
++        "OWN LOCK (vendored):\n{}",
++        std::fs::read_to_string(dir.join("Gemfile.lock")).unwrap()
++    );
++    let own = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
++    println!(
++        "ROW vendored frozen own: {}\n{}",
++        own.status.success(),
++        text(&own)
++    );
++    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
++    println!(
++        "ROW vendored frozen next: {}\n{}",
++        broken.status.success(),
++        text(&broken)
++    );
++    // A second vendored run: still quiet?
++    let mut again = vec!["scan", "--mode", "vendored", "--yes"];
++    again.extend(common);
++    let (code, stdout, stderr) = run_socket_env(&dir, &again, &envs);
++    println!("ROW vendored re-scan exit {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
++    let mut check = vec!["vendor", "--check"];
++    check.extend(common);
++    let (code, stdout, stderr) = run_socket_env(&dir, &check, &envs);
++    println!("ROW vendor --check exit {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
++    // What the command would have done.
++    let update = bundle_env(&dir, &["install"], &NEXT);
++    println!(
++        "ROW vendored update next: {}\n{}",
++        update.status.success(),
++        text(&update)
++    );
++    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
++    println!("ROW vendored frozen next after update: {}", fixed.status.success());
++    println!(
++        "NEXT LOCK (vendored):\n{}",
++        std::fs::read_to_string(dir.join("Gemfile.next.lock")).unwrap()
++    );
++    // And back: a hosted scan over the vendored project.
++    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
++    println!("ROW hosted scan over vendored exit {code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
++    println!(
++        "GEMFILE (after hosted scan):\n{}",
++        std::fs::read_to_string(dir.join("Gemfile")).unwrap()
++    );
++    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
++    println!(
++        "ROW after-hosted-scan frozen next: {}\n{}",
++        broken.status.success(),
++        text(&broken)
++    );
++}
++
++/// SCRATCH: run a shell command line with the suite's bundler environment.
++fn scratch_sh(cwd: &Path, line: &str, envs: &[(&str, &str)]) -> Output {
++    let mut cmd = Command::new("sh");
++    cmd.args(["-c", line]).current_dir(cwd);
++    hermetic::scrub_socket_vars(&mut cmd);
++    hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Bundle]);
++    cache_env::isolate(&mut cmd);
++    cmd.env("BUNDLE_APP_CONFIG", cwd.join(".bundle"));
++    cmd.env("BUNDLE_USER_HOME", cwd.join(".bundle-user-home"));
++    for (k, v) in envs {
++        cmd.env(k, v);
++    }
++    cmd.output().expect("failed to run sh")
++}
++
++/// SCRATCH: the command a warning names.
++fn scratch_named_command(detail: &str) -> String {
++    let start = detail.find("Run `").expect("a command") + 5;
++    let end = detail[start..].find('`').expect("its end") + start;
++    detail[start..end].to_string()
++}
++
++/// SCRATCH (L840 reverse, L841).
++#[cfg(unix)]
++#[tokio::test(flavor = "multi_thread")]
++#[ignore = "scratch"]
++async fn scratch_l841_rows() {
++    let Some(fx) = redirect_scanned_project(
++        "scratch-l841",
++        Spelling::Gemfile,
++        false,
++        true,
++        None,
++        Driver::ScanVex,
++    )
++    .await
++    else {
++        return;
++    };
++    mount_vendored_grant(&fx).await;
++    const NEXT: [(&str, &str); 1] = [("BUNDLE_GEMFILE", "Gemfile.next")];
++    const FROZEN_NEXT: [(&str, &str); 2] = [
++        ("BUNDLE_GEMFILE", "Gemfile.next"),
++        ("BUNDLE_FROZEN", "true"),
++    ];
++    let api = fx._server.uri();
++    let upstream = format!("{api}/upstream");
++    let text = |out: &Output| {
++        format!(
++            "{}{}",
++            String::from_utf8_lossy(&out.stdout),
++            String::from_utf8_lossy(&out.stderr)
++        )
++    };
++    let vendored_warnings = |stdout: &str| -> Vec<String> {
++        let env: serde_json::Value = serde_json::from_str(stdout).unwrap();
++        env["events"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter(|e| e["errorCode"] == "vendor_gem_other_lock_out_of_date")
++            .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
++            .collect()
++    };
++
++    // ---- Reverse direction: vendored, second lock updated, revert, hosted.
++    {
++        let dir = stage_fresh_checkout(&fx, "scratch-rev");
++        std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
++        std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
++        let cwd = dir.to_str().unwrap();
++        let common = [
++            "--json", "--cwd", cwd, "--api-url", &api, "--org", ORG, "--api-token", "fake",
++            "--patch-server-url", &api,
++        ];
++        let envs = [("SOCKET_RUBYGEMS_URL", upstream.as_str())];
++        let mut takeover = vec!["get", UUID, "--mode", "vendored", "--yes"];
++        takeover.extend(common);
++        let (code, stdout, _) = run_socket_env(&dir, &takeover, &envs);
++        println!("REV takeover (second lock pristine) exit {code} warnings: {:?}", vendored_warnings(&stdout));
++        let update = bundle_env(&dir, &["install"], &NEXT);
++        println!("REV update next under vendored: {}", update.status.success());
++        println!("REV frozen next: {}", bundle_env(&dir, &["install"], &FROZEN_NEXT).status.success());
++        let mut revert = vec!["vendor", "--revert", "--yes"];
++        revert.extend(common);
++        let (code, stdout, stderr) = run_socket_env(&dir, &revert, &envs);
++        println!("REV vendor --revert exit {code} warnings: {:?}\n{stderr}", vendored_warnings(&stdout));
++        println!("REV GEMFILE after revert:\n{}", std::fs::read_to_string(dir.join("Gemfile")).unwrap());
++        // The warning is not followed; the hosted scan runs.
++        let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
++        let env: serde_json::Value = serde_json::from_str(&stdout).unwrap();
++        println!(
++            "REV hosted scan exit {code} applied {} other-lock warnings: {:?}\n{stderr}",
++            env["summary"]["applied"],
++            other_lock_warnings(&env)
++        );
++        println!("REV GEMFILE after hosted scan:\n{}", std::fs::read_to_string(dir.join("Gemfile")).unwrap());
++        let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
++        println!("REV frozen next after hosted scan: {}\n{}", broken.status.success(), text(&broken));
++        println!("REV frozen own after hosted scan: {}", bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]).status.success());
++    }
++
++    // ---- L841: .bundle/config pins BUNDLE_GEMFILE; the --gemfile remedy.
++    {
++        let dir = stage_fresh_checkout(&fx, "scratch-pinned");
++        std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
++        std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
++        let config = dir.join(".bundle/config");
++        let before = std::fs::read_to_string(&config).unwrap_or_default();
++        println!("PIN config before:\n{before}");
++        let mut pinned = if before.is_empty() { "---\n".to_string() } else { before.clone() };
++        pinned.push_str("BUNDLE_GEMFILE: \"Gemfile\"\n");
++        std::fs::write(&config, &pinned).unwrap();
++        let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
++        let env: serde_json::Value = serde_json::from_str(&stdout).unwrap();
++        let warned = other_lock_warnings(&env);
++        println!("PIN hosted scan exit {code} warnings: {warned:?}\n{stderr}");
++        let own_before = std::fs::read(dir.join("Gemfile.lock")).unwrap();
++        // The env form the unpinned warning names: what it does here.
++        let envform = scratch_sh(&dir, "BUNDLE_GEMFILE=Gemfile.next bundle install", &[]);
++        println!("PIN env form: {}\n{}", envform.status.success(), text(&envform));
++        println!(
++            "PIN after env form: next lock pristine? {} own lock same? {}",
++            std::fs::read(dir.join("Gemfile.next.lock")).unwrap() == fx.pristine_lock,
++            std::fs::read(dir.join("Gemfile.lock")).unwrap() == own_before
++        );
++        if let Some(detail) = warned.first() {
++            let line = scratch_named_command(detail);
++            let out = scratch_sh(&dir, &line, &[]);
++            println!("PIN named `{line}`: {}\n{}", out.status.success(), text(&out));
++            println!(
++                "PIN after named: next lock pristine? {} own lock same? {}",
++                std::fs::read(dir.join("Gemfile.next.lock")).unwrap() == fx.pristine_lock,
++                std::fs::read(dir.join("Gemfile.lock")).unwrap() == own_before
++            );
++            println!("PIN config after:\n{}", std::fs::read_to_string(&config).unwrap());
++            let frozen = scratch_sh(&dir, "BUNDLE_FROZEN=true bundle install --gemfile=Gemfile.next", &[]);
++            println!("PIN frozen next (flag): {}\n{}", frozen.status.success(), text(&frozen));
++            let frozen = scratch_sh(&dir, "BUNDLE_FROZEN=true bundle install", &[]);
++            println!("PIN frozen own: {}", frozen.status.success());
++            let (code, stdout, _) = run_hosted_scan(&dir, &api);
++            let env: serde_json::Value = serde_json::from_str(&stdout).unwrap();
++            println!("PIN re-scan exit {code} warnings: {:?}", other_lock_warnings(&env));
++            println!("PIN NEXT LOCK:\n{}", std::fs::read_to_string(dir.join("Gemfile.next.lock")).unwrap());
++        }
++    }
++}
+diff --git a/crates/socket-patch-core/src/crawlers/gem_other_locks.rs b/crates/socket-patch-core/src/crawlers/gem_other_locks.rs
+index 9c3b298..ae429ba 100644
+--- a/crates/socket-patch-core/src/crawlers/gem_other_locks.rs
++++ b/crates/socket-patch-core/src/crawlers/gem_other_locks.rs
+@@ -551,6 +551,37 @@ mod tests {
+         assert_eq!(names(dir.path(), Step::Unwired).await, [] as [&str; 0]);
+     }
+ 
++    /// After a mode switch the second lock names the patch under the other
++    /// mode's source: the manifest's own lock is on the vendored copy, the
++    /// second lock still on the patch registry (and the reverse). Bundler
++    /// refuses a frozen install under it, so it is behind.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_lock_on_the_other_modes_source_of_the_patch_is_behind() {
++        let dir = project();
++        let vendored = lock(&[
++            "https://rubygems.org/",
++            &format!(".socket/vendor/gem/{HOSTED}/rack-3.1.24"),
++        ]);
++        std::os::unix::fs::symlink("Gemfile", dir.path().join("Gemfile.next")).unwrap();
++        // Hosted to vendored: the manifest's lock is on the vendored copy.
++        write(dir.path(), "Gemfile.lock", &vendored);
++        write(dir.path(), "Gemfile.next.lock", &hosted_lock());
++        assert_eq!(
++            names(dir.path(), Step::Wired { written: true }).await,
++            ["Gemfile.next.lock"],
++            "the second lock is on the registry, the manifest on the vendored copy"
++        );
++        // Vendored to hosted.
++        write(dir.path(), "Gemfile.lock", &hosted_lock());
++        write(dir.path(), "Gemfile.next.lock", &vendored);
++        assert_eq!(
++            names(dir.path(), Step::Wired { written: true }).await,
++            ["Gemfile.next.lock"],
++            "the second lock is on the vendored copy, the manifest on the registry"
++        );
++    }
++
+     /// #2715: `Gemfile.next` as a file that loads the Gemfile.
+     #[tokio::test]
+     async fn an_eval_gemfile_ties_its_lock_to_the_gemfile() {
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index b8d4dde..76a9223 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -8238,6 +8238,58 @@ snapshots:
+         assert!(!fx.root().join(".socket/vendor").exists());
+     }
+ 
++    /// A newer patch of a package whose dependent was vendored in between.
++    /// The dependent's snapshot moved to its own tarball's key, so the ref
++    /// the newer entry records has another key than the first entry's, and
++    /// the pre-vendor original must still reach it: the revert otherwise
++    /// reads its own untouched wiring as drift.
++    #[tokio::test]
++    async fn a_newer_patch_keeps_the_original_of_a_ref_in_a_dependent_vendored_since() {
++        const PARENT_TGZ: &str =
++            "file:.socket/vendor/npm/1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e/parent-pkg-1.0.0.tgz";
++        let with_parent = |lock: &str, key: &str, reference: &str| {
++            let lock = lock.replace(
++                "\n\nsnapshots:\n",
++                &format!(
++                    "\n\n  {key}:\n    resolution: {{integrity: sha512-AAAA}}\n\nsnapshots:\n"
++                ),
++            );
++            format!("{lock}\n  {key}:\n    dependencies:\n      left-pad: {reference}\n")
++        };
++        let before = with_parent(P1_BEFORE_LOCK, "parent-pkg@1.0.0", "1.3.0");
++        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
++
++        // The first patch records the dependent's ref with its original.
++        let (_, prev, _) = expect_done(fx.vendor(false).await);
++        let prev = prev.unwrap();
++
++        // The dependent is vendored too: its entries move to its tarball's key.
++        let vendored_parent = format!("parent-pkg@{PARENT_TGZ}");
++        let lock = fx
++            .read(PNPM_LOCK)
++            .await
++            .replace("parent-pkg@1.0.0:", &format!("{vendored_parent}:"));
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &lock)
++            .await
++            .unwrap();
++
++        // A newer patch of the same release.
++        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
++        let (_, revendored, _) = expect_done(fx.vendor(false).await);
++        let mut merged = revendored.unwrap();
++        super::super::state::carry_forward_wiring(&prev, &mut merged);
++
++        let outcome = revert_pnpm(&merged, fx.root(), false).await;
++        assert!(outcome.success, "{:?}", outcome.error);
++        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
++        assert_eq!(
++            fx.read(PNPM_LOCK).await,
++            with_parent(P1_BEFORE_LOCK, &vendored_parent, "1.3.0"),
++            "the dependent's ref is back on the registry release"
++        );
++        assert!(!fx.root().join(".socket/vendor").exists());
++    }
++
+     /// The same for a workspace importer added after vendoring: its
+     /// `specifier:` goes back to the range its own package.json declares.
+     /// When that range cannot be read the revert refuses before any write,
