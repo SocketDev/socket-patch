@@ -375,11 +375,14 @@ impl<'src> OverrideLock<'src> {
         if !self.changed {
             return None;
         }
-        let project = self
+        let mut text = self
             .graph
             .as_ref()
             .map_or_else(|| self.lines.join("\n"), Graph::render);
-        let text = format!("{}{project}", self.prefix);
+        if !self.prefix.is_empty() {
+            text.reserve_exact(self.prefix.len());
+            text.insert_str(0, &self.prefix);
+        }
         Some(if self.crlf {
             text.replace('\n', "\r\n")
         } else {
