@@ -9904,6 +9904,256 @@ mod tests {
         }
     }
 
+    /// The ways a formatter leaves the managed block's declaration on
+    /// more than one line, as text to put where vendor's one line stood:
+    /// what `rubocop -a` makes of a block line over 120 characters
+    /// (requoted, the last option wrapped), and one option per line.
+    fn wrapped_block_declarations() -> [(&'static str, String); 2] {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        [
+            (
+                "rubocop -a",
+                format!(
+                    "{},\n                        require: false",
+                    rack_line.replace('"', "'")
+                ),
+            ),
+            (
+                "one option per line",
+                format!("{rack_line},\n  require: false,\n  group: :web"),
+            ),
+        ]
+    }
+
+    /// Vendor rack as a transitive gem, wrap the declaration of its
+    /// managed block (`wrap` is the text that takes the place of the
+    /// block's one line), then vendor a newer patch over it. Returns the
+    /// project, the Gemfile before the update and the two ledger entries,
+    /// the second with its originals carried forward as the caller does.
+    async fn patch_update_over_a_wrapped_block(
+        nl: &str,
+        wrap: &str,
+    ) -> (tempfile::TempDir, PathBuf, String, VendorEntry, VendorEntry) {
+        let gemfile = GEMFILE_TRANSITIVE.replace('\n', nl);
+        let (tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_TRANSITIVE).await;
+        let (r1, e1, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(r1.success, "{:?}", r1.error);
+        let entry1 = e1.unwrap();
+        let managed_line = format!(
+            "gem \"rack\", \"3.2.6\", path: \"{}\", require: false",
+            copy_rel()
+        );
+        let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        let wrapped = wired.replace(&managed_line, &wrap.replace('\n', nl));
+        assert_ne!(wrapped, wired, "test premise");
+        tokio::fs::write(root.join(GEMFILE), &wrapped)
+            .await
+            .unwrap();
+
+        let mut record2 = record.clone();
+        record2.uuid = UUID2.to_string();
+        let (r2, e2, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record2, false).await);
+        assert!(r2.success, "re-vendor must succeed: {:?}", r2.error);
+        let mut entry2 = e2.expect("re-vendor emits the new ledger entry");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            wrapped.replace(UUID, UUID2),
+            "the block's declaration is repointed where it stands (test premise)"
+        );
+        carry_forward_originals(&entry1, &mut entry2);
+        (tmp, root, wrapped, entry1, entry2)
+    }
+
+    /// #2903: a patch update over the wrapped managed block of a
+    /// transitive gem (what `rubocop -a` leaves of a block line over 120
+    /// characters), then the revert: the block goes whole and both files
+    /// are the pre-vendor ones, as after a patch update over an unwrapped
+    /// block. In either line ending.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_managed_block_removes_the_block() {
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                let what = format!("{what}, {nl:?}");
+                let (_tmp, root, wrapped, _, entry2) =
+                    patch_update_over_a_wrapped_block(nl, &wrap).await;
+                // The record is the block as it stands in the file.
+                let record = &entry2.wiring[0];
+                assert_eq!(record.action, WiringAction::Added, "{what}");
+                assert!(record.original.is_none(), "{what}");
+                let block = record.new.as_ref().and_then(Value::as_str).unwrap();
+                let updated = wrapped.replace(UUID, UUID2);
+                assert!(
+                    block.starts_with(MANAGED_OPEN) && updated.ends_with(block),
+                    "{what}: {block:?}"
+                );
+
+                let outcome = revert_gem(&entry2, &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: the ledger's Gemfile record: {:?}\nwarnings: {:?}",
+                    entry2.wiring[0],
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(
+                    read_pair(&root).await,
+                    (
+                        GEMFILE_TRANSITIVE.replace('\n', nl),
+                        LOCK_TRANSITIVE.to_string()
+                    ),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// #2903: releases up to 5.2 recorded a patch update over a wrapped
+    /// managed block as the block's first line, rewritten, with no
+    /// original (the gem had no declaration before the block). A ledger
+    /// that holds such a record is committed, so the revert reads it as
+    /// the block it is: the block goes whole, also after the user joined
+    /// the declaration back onto one line.
+    #[tokio::test]
+    async fn revert_of_a_wrapped_managed_block_recorded_as_a_rewritten_line() {
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                for joined in [false, true] {
+                    let what = format!("{what}, {nl:?}, joined by hand: {joined}");
+                    let (_tmp, root, wrapped, _, mut entry2) =
+                        patch_update_over_a_wrapped_block(nl, &wrap).await;
+                    let updated = wrapped.replace(UUID, UUID2);
+                    let first_line = updated
+                        .split('\n')
+                        .find(|l| l.starts_with("gem") && l.contains("rack"))
+                        .unwrap();
+                    entry2.wiring[0] = WiringRecord {
+                        file: GEMFILE.to_string(),
+                        kind: GEMFILE_WIRING_KIND.to_string(),
+                        action: WiringAction::Rewritten,
+                        key: Some("rack".to_string()),
+                        original: None,
+                        new: Some(Value::String(first_line.to_string())),
+                    };
+                    if joined {
+                        let one_line = format!(
+                            "gem \"rack\", \"3.2.6\", path: \".socket/vendor/gem/{UUID2}/rack-3.2.6\", require: false"
+                        );
+                        let edited = updated
+                            .replace(&wrap.replace('\n', nl).replace(UUID, UUID2), &one_line);
+                        assert_ne!(edited, updated, "{what}: test premise");
+                        tokio::fs::write(root.join(GEMFILE), edited).await.unwrap();
+                    }
+
+                    let outcome = revert_gem(&entry2, &root, false).await;
+                    assert!(outcome.success, "{what}: {:?}", outcome.error);
+                    assert!(
+                        outcome.warnings.is_empty(),
+                        "{what}: {:?}",
+                        outcome.warnings
+                    );
+                    assert!(!outcome.kept_artifact, "{what}");
+                    assert_eq!(
+                        read_pair(&root).await,
+                        (
+                            GEMFILE_TRANSITIVE.replace('\n', nl),
+                            LOCK_TRANSITIVE.to_string()
+                        ),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2903: a rewritten record with no original is the managed block
+    /// only where the gem's declaration stands between the two fence
+    /// lines. Outside them the line was the project's own before the
+    /// patch, and with its original lost the revert leaves it alone.
+    #[tokio::test]
+    async fn revert_of_a_rewritten_line_with_no_original_outside_the_block_is_drift() {
+        let (_tmp, root, wrapped, _, mut entry2) =
+            patch_update_over_a_wrapped_block("\n", &wrapped_block_declarations()[0].1).await;
+        let updated = wrapped.replace(UUID, UUID2);
+        let first_line = updated.split('\n').find(|l| l.contains("path:")).unwrap();
+        entry2.wiring[0] = WiringRecord {
+            file: GEMFILE.to_string(),
+            kind: GEMFILE_WIRING_KIND.to_string(),
+            action: WiringAction::Rewritten,
+            key: Some("rack".to_string()),
+            original: None,
+            new: Some(Value::String(first_line.to_string())),
+        };
+        // The fences gone: the declaration is the user's now.
+        let unfenced = updated
+            .replace(&format!("{MANAGED_OPEN}\n"), "")
+            .replace(&format!("{MANAGED_CLOSE}\n"), "");
+        assert_ne!(unfenced, updated, "test premise");
+        tokio::fs::write(root.join(GEMFILE), &unfenced)
+            .await
+            .unwrap();
+        let lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+            .await
+            .unwrap();
+
+        let outcome = revert_gem(&entry2, &root, false).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "vendor_lock_entry_drifted"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(outcome.kept_artifact);
+        assert_eq!(read_pair(&root).await, (unfenced, lock));
+    }
+
+    /// #2903: the plan of a patch update over a wrapped managed block
+    /// carries the block as it stands, every line of the declaration
+    /// between the fences, and repoints the first line only.
+    #[test]
+    fn plan_gemfile_edit_reads_a_wrapped_managed_block_whole() {
+        let new_rel = format!(".socket/vendor/gem/{UUID2}/rack-3.2.6");
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                let text = format!("{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{wrap}\n{MANAGED_CLOSE}\n")
+                    .replace('\n', nl);
+                let Ok(GemfilePlan::RewireOurs {
+                    managed_block,
+                    new_line,
+                    ..
+                }) = plan_gemfile_edit(&text, "rack", "3.2.6", &new_rel)
+                else {
+                    panic!("{what}: our own block is rewired");
+                };
+                let updated = text.replace(&copy_rel(), &new_rel);
+                let block = &updated[updated.find(MANAGED_OPEN).unwrap()..];
+                assert_eq!(managed_block.as_deref(), Some(block), "{what}, {nl:?}");
+                assert!(!new_line.contains("require: false"), "{what}: {new_line}");
+            }
+        }
+        // A wrapped declaration with the closing fence missing, or with a
+        // line that is not an argument before it, is not the block.
+        let rack = format!("gem \"rack\", \"3.2.6\", path: \"{}\",", copy_rel());
+        for text in [
+            format!("{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n  require: false\n"),
+            format!(
+                "{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n  require: false\ngem \"rake\"\n{MANAGED_CLOSE}\n"
+            ),
+            format!(
+                "{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n\n  require: false\n{MANAGED_CLOSE}\n"
+            ),
+        ] {
+            let Ok(GemfilePlan::RewireOurs { managed_block, .. }) =
+                plan_gemfile_edit(&text, "rack", "3.2.6", &new_rel)
+            else {
+                panic!("our own declaration is rewired:\n{text}");
+            };
+            assert!(managed_block.is_none(), "{text}");
+        }
+    }
+
     /// #2782: vendor carries the comment behind a positional argument it
     /// drops (`VERSION`) with no option kept. After a patch update over
     /// the wrapped line, a comment the user took off stays off, and an
