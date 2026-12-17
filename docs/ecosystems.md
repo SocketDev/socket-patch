@@ -5846,8 +5846,9 @@ and socket-patch edits only Gemfile and its own lock: [...] Run
 
 - A hosted scan (`redirect_gem_other_lock_out_of_date`) and a vendored run
   (`vendor_gem_other_lock_out_of_date`) warn while the other lock doesn't name
-  the patch source the `Gemfile` now has. Once the lock is updated, the next
-  run is quiet.
+  the patch source the `Gemfile` now has. That includes a lock still on the
+  other mode's source of the same patch, after a switch between hosted and
+  vendored mode. Once the lock is updated, the next run is quiet.
 - `rollback`, `remove` and `vendor --revert` warn, under the same codes, when
   the other lock still names the source they took out of the `Gemfile`. A lock
   that was never updated needs nothing and isn't named.

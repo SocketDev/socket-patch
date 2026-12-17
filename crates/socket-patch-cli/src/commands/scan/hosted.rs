@@ -3173,7 +3173,9 @@ async fn run_redirect_selected_untracked(
     // not hold the patch sources yet, with the command that updates it
     // (#2715).
     {
-        use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+        use socket_patch_core::crawlers::gem_other_locks::{
+            details, PatchSource, Step, HOSTED_CODE,
+        };
         // The uuid the lock names for a gem: its one source's patch.
         let gem_uuids: std::collections::BTreeSet<&str> = confirmed
             .iter()
@@ -3181,8 +3183,11 @@ async fn run_redirect_selected_untracked(
             .map(|(_, uuid)| rewrite.gem_anchor_uuids.get(uuid).unwrap_or(uuid).as_str())
             .collect();
         let gem_uuids: Vec<&str> = gem_uuids.into_iter().collect();
+        // A lock still on a vendored copy of the patch (the project was
+        // vendored before) is behind too (#2923).
         let step = Step::Wired {
             written: !common.dry_run,
+            on: PatchSource::Registry,
         };
         for detail in details(&common.cwd, &gem_uuids, step).await {
             engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
