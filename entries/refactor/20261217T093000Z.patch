@@ -1,0 +1,101 @@
+diff --git a/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs b/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
+index e79520f..d0b9574 100644
+--- a/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
++++ b/crates/socket-patch-cli/tests/in_process_scan_withdrawn.rs
+@@ -596,6 +596,96 @@ fn restore_failed_warnings(envelope: &Value) -> Vec<&str> {
+         .collect()
+ }
+ 
++/// The warning codes of an envelope.
++fn warning_codes(envelope: &Value) -> Vec<&str> {
++    envelope["warnings"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .filter_map(|w| w["code"].as_str())
++        .collect()
++}
++
++/// A project with an `.npmrc` of its own, where hosted mode adds its
++/// `allow-remote=all` line to the user's file. The pinned patch is
++/// withdrawn and a replacement is on offer, so the run restores the pin
++/// and pins the replacement: the lock ends the run hosted and still needs
++/// the line. The restore's "no lock entry needs it any more, so remove the
++/// line" must not reach the user.
++#[tokio::test]
++#[serial]
++async fn a_replaced_pin_does_not_say_to_remove_allow_remote() {
++    let tmp = tempfile::tempdir().unwrap();
++    std::fs::write(tmp.path().join(".npmrc"), "fund=false\n").unwrap();
++    wired_project(tmp.path()).await;
++    let npmrc = std::fs::read_to_string(tmp.path().join(".npmrc")).unwrap();
++    assert_eq!(
++        npmrc, "fund=false\nallow-remote=all\n",
++        "the wiring scan must add its line to the user's .npmrc"
++    );
++
++    let server = MockServer::start().await;
++    mock_search(&server, &[UUID2]).await;
++    mock_references(
++        &server,
++        serde_json::json!({
++            UUID: { "status": "withdrawn" },
++            UUID2: granted(HOSTED_URL2, PATCHED_SHA512_2),
++        }),
++    )
++    .await;
++    mock_view(&server, UUID2).await;
++    mock_npm_registry(&server).await;
++    let (code, envelope) = scan_binary(tmp.path(), &server, &[]);
++    assert_eq!(code, Some(0), "{envelope:#}");
++
++    let after = lock(tmp.path());
++    assert!(
++        after.contains(HOSTED_URL2) && !after.contains(UUID),
++        "the replacement must be pinned:\n{after}"
++    );
++    assert_eq!(
++        std::fs::read_to_string(tmp.path().join(".npmrc")).unwrap(),
++        npmrc,
++        "the line the hosted lock needs stays"
++    );
++    assert_eq!(events_with(&envelope, "rolledBack").len(), 1, "{envelope:#}");
++    assert_eq!(events_with(&envelope, "applied").len(), 1, "{envelope:#}");
++    assert!(
++        !warning_codes(&envelope).contains(&"npm_allow_remote_left"),
++        "the lock ends the run pinned to a hosted patch, so nothing may say \
++         that no lock entry needs `allow-remote=all`: {:#}",
++        envelope["warnings"]
++    );
++}
++
++/// The control: with no replacement on offer the lock ends the run on the
++/// registry, and the leftover line is reported.
++#[tokio::test]
++#[serial]
++async fn a_withdrawn_pin_with_no_replacement_reports_the_leftover_line() {
++    let tmp = tempfile::tempdir().unwrap();
++    std::fs::write(tmp.path().join(".npmrc"), "fund=false\n").unwrap();
++    let (pristine, _) = wired_project(tmp.path()).await;
++
++    let server = MockServer::start().await;
++    mock_search(&server, &[]).await;
++    mock_references(
++        &server,
++        serde_json::json!({ UUID: { "status": "withdrawn" } }),
++    )
++    .await;
++    mock_npm_registry(&server).await;
++    let (code, envelope) = scan_binary(tmp.path(), &server, &[]);
++    assert_eq!(code, Some(0), "{envelope:#}");
++    assert_eq!(lock(tmp.path()), pristine);
++    assert!(
++        warning_codes(&envelope).contains(&"npm_allow_remote_left"),
++        "{:#}",
++        envelope["warnings"]
++    );
++}
++
+ /// A withdrawn pin whose restored lockfile cannot be written (here: the
+ /// lock is a symbolic link) is kept and reported as not restored: a
+ /// `redirect_withdrawn_restore_failed` warning naming the pin, no
