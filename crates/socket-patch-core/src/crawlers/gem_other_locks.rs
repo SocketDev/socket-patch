@@ -77,8 +77,8 @@ pub struct OtherLock {
 /// The source a mode writes for a patched gem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PatchSource {
-    /// Hosted mode: a patch-registry URL whose last segment is the patch
-    /// uuid.
+    /// Hosted mode: a patch-registry URL that holds the patch uuid as a
+    /// segment (the last one, as the patch service spells it).
     Registry,
     /// Vendored mode: a path to the copy in `.socket/vendor/gem/<uuid>/`.
     VendoredCopy,
@@ -89,16 +89,21 @@ impl PatchSource {
     /// for the patch `uuid`.
     fn is_named_by(self, remote: &str, uuid: &str) -> bool {
         let is_url = remote.contains("://");
-        let mut segments = remote.split(['/', '\\']).filter(|s| !s.is_empty());
+        let segments: Vec<&str> = remote
+            .split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .collect();
         match self {
+            // The hosted writer asks nothing of the URL's shape past the
+            // uuid being one of its segments (a registry may be served as
+            // `<uuid>/index/`).
             PatchSource::Registry => {
                 is_url
                     && segments
-                        .next_back()
-                        .is_some_and(|last| last.eq_ignore_ascii_case(uuid))
+                        .iter()
+                        .any(|segment| segment.eq_ignore_ascii_case(uuid))
             }
             PatchSource::VendoredCopy => {
-                let segments: Vec<&str> = segments.collect();
                 !is_url
                     && segments.windows(4).any(|w| {
                         w[..3] == [".socket", "vendor", "gem"] && w[3].eq_ignore_ascii_case(uuid)
@@ -817,8 +822,8 @@ mod tests {
     }
 
     /// The source is told by its shape, not by the uuid alone: a
-    /// registry URL ends in the uuid, a vendored copy is a path through
-    /// `.socket/vendor/gem/<uuid>`.
+    /// registry is a URL that holds the uuid, a vendored copy is a path
+    /// through `.socket/vendor/gem/<uuid>`.
     #[test]
     fn a_remote_is_one_modes_source_by_its_shape() {
         let (registry, copy) = (PatchSource::Registry, PatchSource::VendoredCopy);
@@ -828,9 +833,14 @@ mod tests {
         assert!(registry.is_named_by(&url.to_uppercase().replace("HTTPS", "https"), HOSTED));
         assert!(!copy.is_named_by(&url, HOSTED));
         assert!(!registry.is_named_by(&url, VENDORED));
-        // The uuid is the token's place, not the patch's.
-        let token = format!("https://patch.socket.dev/patch-registry/gem/{HOSTED}/{VENDORED}/");
-        assert!(!registry.is_named_by(&token, HOSTED));
+        // A registry whose address does not end in the patch uuid.
+        let index = format!("https://repo.example/gems/tok/{HOSTED}/index/");
+        assert!(registry.is_named_by(&index, HOSTED));
+        assert!(!copy.is_named_by(&index, HOSTED));
+        // A URL to a vendored directory is no path Bundler loads a copy
+        // from.
+        let served = format!("https://repo.example/.socket/vendor/gem/{HOSTED}/rack-3.1.24");
+        assert!(!copy.is_named_by(&served, HOSTED));
         for path in [
             format!(".socket/vendor/gem/{HOSTED}/rack-3.1.24"),
             format!("../../.socket/vendor/gem/{HOSTED}/rack-3.1.24"),
