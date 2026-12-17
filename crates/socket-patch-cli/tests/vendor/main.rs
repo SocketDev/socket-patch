@@ -23,6 +23,7 @@ mod vendor_failure_paths;
 mod vendor_gem_docker_layer;
 mod vendor_gem_gemspec_files;
 mod vendor_gem_lockfile_only_e2e;
+mod vendor_nuget_inherited_sources;
 mod vendor_nuget_lock_pin;
 mod vendor_render;
 mod vendor_rerun_no_network_e2e;

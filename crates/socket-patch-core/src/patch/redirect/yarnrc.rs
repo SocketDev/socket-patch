@@ -354,13 +354,16 @@ impl RcLayout {
             crate::utils::repo_root::ReadScope::Workspace,
             project,
         );
+        // The real parents: the lexical parent of a `project` that ends in
+        // `..` (`--cwd ..`) is the folder the run started in, which is
+        // below it (#2859). The filesystem root is left out by the folder
+        // a level names, since its spelling can end in `..` too.
         out.extend(
-            project
-                .ancestors()
+            crate::utils::relpath::ancestors_keeping_spelling(project)
                 .skip(1)
-                .take_while(|dir| bound.as_ref().is_none_or(|b| b.contains(dir)))
-                .filter(|dir| dir.parent().is_some())
-                .map(|dir| dir.join(&local)),
+                .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
+                .filter(|(named, _)| named.parent().is_some())
+                .map(|(_, dir)| dir.join(&local)),
         );
         out
     }

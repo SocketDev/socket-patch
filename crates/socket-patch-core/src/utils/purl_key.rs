@@ -25,6 +25,7 @@
 //! equal, never change where something is written.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::crawlers::python_crawler::{canonicalize_pypi_name, is_canonical_pypi_name};
@@ -199,16 +200,48 @@ impl PurlKey {
     pub fn other_release<'a>(&self, other: &'a PurlKey) -> Option<&'a str> {
         let (package, version) = self.package_and_version()?;
         let (other_package, other_version) = other.package_and_version()?;
-        if package != other_package || version == other_version {
-            return None;
-        }
-        if Ecosystem::from_purl(package) == Some(Ecosystem::Pypi)
-            && crate::utils::pep440::versions_equal(version, other_version)
-        {
+        if package != other_package || one_release(package, version, other_version) {
             return None;
         }
         Some(other_version)
     }
+
+    /// Whether `releases` holds this key's release: the key itself, or a
+    /// key of the same package that [`Self::other_release`] does not call
+    /// another release. A key keeps a PyPI version's spelling, and a
+    /// lockfile spells a pin as the user wrote it (`six==1.16` for the
+    /// registry's `1.16.0`), so the set can hold the release under a key
+    /// that is not equal to this one.
+    ///
+    /// The membership test for a patch record against what a project
+    /// resolves or has installed: a record is kept, and is a lockfile-only
+    /// skip, for exactly the releases the stale rule does not call
+    /// another version.
+    pub fn held_by(&self, releases: &HashSet<PurlKey>) -> bool {
+        if releases.contains(self) {
+            return true;
+        }
+        let Some((package, version)) = self.package_and_version() else {
+            return false;
+        };
+        // Every other ecosystem's key is its release: nothing to look for.
+        Ecosystem::from_purl(package) == Some(Ecosystem::Pypi)
+            && releases.iter().any(|held| {
+                held.package_and_version()
+                    .is_some_and(|(held_package, held_version)| {
+                        held_package == package && one_release(package, version, held_version)
+                    })
+            })
+    }
+}
+
+/// Whether two versions of `package`, as its keys spell them, are one
+/// release: the same text or, for PyPI, equal under PEP 440 (`1.16` and
+/// `1.16.0`), which a key does not fold.
+fn one_release(package: &str, version: &str, other: &str) -> bool {
+    version == other
+        || (Ecosystem::from_purl(package) == Some(Ecosystem::Pypi)
+            && crate::utils::pep440::versions_equal(version, other))
 }
 
 impl fmt::Display for PurlKey {
@@ -332,6 +365,69 @@ mod tests {
         assert_eq!(split("pkg:npm/@scope/x"), None);
         assert_eq!(split("pkg:npm/left-pad@"), None);
         assert_eq!(split("not a purl"), None);
+    }
+
+    /// A set holds a key's release under the key itself and, for PyPI,
+    /// under any PEP 440 spelling of its version; never under another
+    /// release, another package, or another ecosystem's respelling. It
+    /// holds exactly what `other_release` does not call another release.
+    #[test]
+    fn a_set_holds_a_release_under_every_spelling_the_stale_rule_folds() {
+        let set = |purls: &[&str]| -> HashSet<PurlKey> {
+            purls.iter().map(|purl| PurlKey::new(purl)).collect()
+        };
+        for (record, held, expected) in [
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@1.16.0", true),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/Six@1.16", true),
+            (
+                "pkg:pypi/six@1.16.0?artifact_id=sdist",
+                "pkg:pypi/six@1.16",
+                true,
+            ),
+            ("pkg:pypi/six@1.16", "pkg:pypi/six@1.16.0.0", true),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@01.16.0", true),
+            ("pkg:pypi/six@1.16.0rc1", "pkg:pypi/six@1.16RC1", true),
+            ("pkg:pypi/six@1.16.0.post1", "pkg:pypi/six@1.16.0-1", true),
+            ("pkg:pypi/six@1!1.16.0", "pkg:pypi/six@1!1.16", true),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@1.15.0", false),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@1.16.0rc1", false),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@1.16.0.post1", false),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/sixer@1.16", false),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six@not-a-version", false),
+            ("pkg:pypi/six@1.16.0", "pkg:pypi/six", false),
+            ("pkg:pypi/six", "pkg:pypi/six", true),
+            ("pkg:pypi/six", "pkg:pypi/six@1.16.0", false),
+            // Only PyPI: an npm or Cargo key is its release.
+            ("pkg:npm/six@1.16.0", "pkg:npm/six@1.16", false),
+            ("pkg:cargo/six@1.16.0", "pkg:cargo/six@1.16", false),
+            ("pkg:npm/six@1.16.0", "pkg:pypi/six@1.16.0", false),
+            // Composer and NuGet fold in the key itself.
+            (
+                "pkg:composer/psr/log@3.0.2.0",
+                "pkg:composer/psr/log@v3.0.2",
+                true,
+            ),
+            (
+                "pkg:nuget/Newtonsoft.Json@13.0.3.0",
+                "pkg:nuget/newtonsoft.json@13.0.3",
+                true,
+            ),
+        ] {
+            let key = PurlKey::new(record);
+            let releases = set(&["pkg:npm/left-pad@1.3.0", held, "pkg:pypi/idna@3.7"]);
+            assert_eq!(key.held_by(&releases), expected, "{record} in {held}");
+            let held = PurlKey::new(held);
+            if let (Some((package, _)), Some((held_package, _))) =
+                (key.package_and_version(), held.package_and_version())
+            {
+                assert_eq!(
+                    package == held_package && key.other_release(&held).is_none(),
+                    expected,
+                    "{record} against {held}, as the stale rule reads them"
+                );
+            }
+        }
+        assert!(!PurlKey::new("pkg:pypi/six@1.16.0").held_by(&set(&[])));
     }
 
     #[test]

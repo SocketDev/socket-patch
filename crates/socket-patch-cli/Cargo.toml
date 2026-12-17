@@ -39,7 +39,7 @@ libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # ui::prompt flushes console typeahead before a confirm (the Unix twin is
-# tcflush). Same major as console's own windows-sys, so no new crate.
+# tcflush).
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [features]

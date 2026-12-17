@@ -48,8 +48,9 @@
 //! `allow-remote=all`, so the hosted run AUTO-CONFIGURES it: every flow
 //! asserts the run wrote `allow-remote=all` to a new project `.npmrc`
 //! (`redirect_npm_allow_remote` warned), the fresh checkout
-//! carries that committed `.npmrc` and installs with a PLAIN `npm ci` on
-//! every major — npm >= 12 additionally proves the setting is load-bearing
+//! carries that committed `.npmrc` and runs `npm ci` without a remote
+//! override on every major. Only the tamper test shortens retry waits.
+//! npm >= 12 additionally proves the setting is load-bearing
 //! (a checkout WITHOUT it is refused EALLOWREMOTE) — and the main capstone
 //! ends with `rollback` restoring the upstream registry entry (re-resolved
 //! from the REAL npm registry) and removing exactly the `.npmrc` it created.
@@ -142,11 +143,14 @@ struct RedirectFixture {
     proj: PathBuf,
     patched: Vec<u8>,
     server: MockServer,
-    /// The npm under test (major) and the committed lock files, with their
-    /// pre-redirect (registry) bytes for the manifest-less revert cell.
+    /// Exact npm version used to create this fixture.
+    npm_version: String,
+    /// Major version from the same probe, for feature checks.
     major: u32,
     flavor: LockFlavor,
+    /// Lock files committed by the project.
     locks: Vec<&'static str>,
+    /// Their pre-redirect bytes for manifest-less revert.
     pristine_locks: Vec<(&'static str, Vec<u8>)>,
     /// Project files beyond package.json / the locks / `.socket/` that a
     /// checkout carries (the #490 fixture's local `pkga` tarball).
@@ -245,10 +249,7 @@ fn install_overridden_git_dep(suite: &str, tmp: &Path, proj: &Path, cache: &Path
 }
 
 /// Whether the npm under test honors `overrides` (added in npm 8.3).
-fn npm_supports_overrides() -> bool {
-    let Some(version) = npm_e2e_common::npm_version() else {
-        return false;
-    };
+fn npm_supports_overrides(version: &str) -> bool {
     let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
     let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
     (major, minor) >= (8, 3)
@@ -285,7 +286,7 @@ async fn redirect_scanned_project(
     setup: Setup,
 ) -> Option<RedirectFixture> {
     let suite = format!("e2e_redirect_npm_build ({tag})");
-    let Some(major) = npm_e2e_common::npm_major() else {
+    let Some((version, major)) = npm_e2e_common::npm_version_and_major() else {
         npm_e2e_common::skip(&suite, "`npm` not installed");
         return None;
     };
@@ -314,7 +315,7 @@ async fn redirect_scanned_project(
             }
         }
         Setup::OverriddenGitDep => {
-            if !npm_supports_overrides() {
+            if !npm_supports_overrides(&version) {
                 // Not a skip: the case doesn't exist on this npm, so the
                 // pinned (REQUIRED) legs for older majors still pass.
                 println!("N/A {suite}: this npm predates `overrides` (npm 8.3)");
@@ -695,6 +696,7 @@ async fn redirect_scanned_project(
         proj,
         patched,
         server,
+        npm_version: version,
         major,
         flavor,
         locks,
@@ -713,14 +715,15 @@ fn checkout(fx: &RedirectFixture, dst: &Path) {
 
 /// New dir holding ONLY what a git checkout would carry — package.json, the
 /// committed npm lock(s), the committed `.npmrc` the hosted run wrote,
-/// `.socket/` — then a PLAIN `npm ci` (no `--allow-remote` flag) against an
-/// empty cache. Returns the fresh dir and the `npm ci` output (asserted by
+/// `.socket/` — then `npm ci` (no `--allow-remote` flag) against an empty
+/// cache. The tamper test uses `extra` to shorten retry waits.
+/// Returns the fresh dir and the `npm ci` output (asserted by
 /// each test: success for the real tarball, integrity failure for the
 /// tampered one).
 ///
 /// npm >= 12 first proves the auto-configured `.npmrc` is LOAD-BEARING: a
 /// twin checkout without it is refused EALLOWREMOTE and installs nothing.
-fn fresh_checkout_npm_ci(fx: &RedirectFixture) -> (PathBuf, Output) {
+fn fresh_checkout_npm_ci(fx: &RedirectFixture, extra: &[&str]) -> (PathBuf, Output) {
     let fresh = fx.tmp.path().join("fresh");
     checkout(fx, &fresh);
     assert_eq!(
@@ -745,7 +748,7 @@ fn fresh_checkout_npm_ci(fx: &RedirectFixture) -> (PathBuf, Output) {
         );
     }
     let fresh_cache = fx.tmp.path().join("fresh-npm-cache");
-    let ci = npm_e2e_common::npm_ci(&fresh, &fresh_cache);
+    let ci = npm_e2e_common::npm_ci_with_args(&fresh, &fresh_cache, extra);
     (fresh, ci)
 }
 
@@ -806,7 +809,7 @@ fn rollback_removes_npmrc(fx: &RedirectFixture) {
 /// EINTEGRITY against the patched sha512 pin and leave nothing installed
 /// (the tail then exercises the lockfile basis). Returns `(fresh, installed)`.
 fn fresh_install_patched(fx: &RedirectFixture) -> (PathBuf, bool) {
-    let (fresh, ci) = fresh_checkout_npm_ci(fx);
+    let (fresh, ci) = fresh_checkout_npm_ci(fx, &[]);
     let text = npm_e2e_common::output_text(&ci);
     let index = fresh.join("node_modules").join(DEP).join("index.js");
     if fx.major <= 6 {
@@ -871,7 +874,7 @@ fn manifestless_tail(fx: &RedirectFixture, fresh: &Path, installed: bool, embedd
                 let report = npm_e2e_common::manifestless_vex_matrix(&case);
                 npm_e2e_common::record_results(&format!(
                     "npm={} mode=hosted flavor={} install={} {report}",
-                    npm_e2e_common::npm_version().unwrap_or_default(),
+                    fx.npm_version,
                     fx.flavor.tag(),
                     if installed {
                         "patched"
@@ -1029,7 +1032,7 @@ async fn npm_redirect_shrinkwrap_fresh_checkout_and_manifestless_vex() {
 /// install. This is what makes the redirect safe to commit: a compromised or
 /// swapped hosted artifact cannot slip past the pin.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "wall-bound real-npm install (~150s); runs on all 3 OSes as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-npm install; runs on the e2e CI matrix"]
 async fn npm_redirect_tampered_hosted_tarball_fails_fresh_npm_ci() {
     let Some(fx) = redirect_scanned_project(
         "tampered",
@@ -1043,21 +1046,19 @@ async fn npm_redirect_tampered_hosted_tarball_fails_fresh_npm_ci() {
         return;
     };
 
-    let (_fresh, ci) = fresh_checkout_npm_ci(&fx);
+    // The local server returns the same tampered bytes on every request.
+    // Keep npm's retries and integrity checks, but shorten the backoff.
+    // npm 6 fetches from the real registry and keeps its defaults.
+    let extra: &[&str] = if fx.major >= 7 {
+        &["--fetch-retry-mintimeout=1"]
+    } else {
+        &[]
+    };
+    let (_fresh, ci) = fresh_checkout_npm_ci(&fx, extra);
+    let text = npm_e2e_common::output_text(&ci);
     assert!(
-        !ci.status.success(),
-        "npm ci MUST fail when the served tarball does not match the pinned sha512.\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&ci.stdout),
-        String::from_utf8_lossy(&ci.stderr),
-    );
-    let chatter = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&ci.stdout),
-        String::from_utf8_lossy(&ci.stderr)
-    );
-    assert!(
-        chatter.contains("EINTEGRITY") || chatter.to_lowercase().contains("integrity"),
-        "the failure must be the integrity check, not something incidental:\n{chatter}"
+        !ci.status.success() && text.contains("EINTEGRITY"),
+        "npm ci must reject the tampered tarball with EINTEGRITY\n{text}"
     );
 }
 
@@ -1444,11 +1445,11 @@ async fn npm_agent_keeps_crlf_shebang_of_bin_npm_did_not_link() {
 #[ignore = "wall-bound real-npm install; runs on the e2e CI matrix leg"]
 async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
     let suite = "e2e_redirect_npm_build (overridden-to-url)";
-    if npm_e2e_common::npm_major().is_none() {
+    let Some((version, _)) = npm_e2e_common::npm_version_and_major() else {
         npm_e2e_common::skip(suite, "`npm` not installed");
         return;
-    }
-    if !npm_supports_overrides() {
+    };
+    if !npm_supports_overrides(&version) {
         println!("N/A {suite}: this npm predates `overrides` (npm 8.3)");
         return;
     }
@@ -1478,25 +1479,43 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
     );
     std::fs::rename(foo.join("foo-1.0.0.tgz"), proj.join("foo-1.0.0.tgz")).unwrap();
     let tarball = format!("https://registry.npmjs.org/{DEP}/-/{DEP}-{DEP_VERSION}.tgz");
-    std::fs::write(
-        proj.join("package.json"),
-        format!(
-            r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"foo":"file:foo-1.0.0.tgz"}},"overrides":{{"{DEP}":"{tarball}"}}}}"#
-        ),
-    )
-    .unwrap();
-    // npm >= 12 refuses a url override unless remote installs are allowed.
+    let write_manifest = |spec: &str| {
+        std::fs::write(
+            proj.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"foo":"file:foo-1.0.0.tgz"}},"overrides":{{"{DEP}":"{spec}"}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    // npm >= 12 refuses a URL override unless remote installs are allowed.
     std::fs::write(proj.join(".npmrc"), "allow-remote=all\n").unwrap();
-    let out = npm_e2e_common::npm(
-        &proj,
-        &[
-            "install",
-            "--no-audit",
-            "--no-fund",
-            "--cache",
-            cache.to_str().unwrap(),
-        ],
-    );
+    let install = |spec: &str| {
+        write_manifest(spec);
+        npm_e2e_common::npm(
+            &proj,
+            &[
+                "install",
+                "--no-audit",
+                "--no-fund",
+                "--cache",
+                cache.to_str().unwrap(),
+            ],
+        )
+    };
+    let mut out = install(&tarball);
+    // npm 9.0.0 parses the URL as a semver comparator. Only for that
+    // release and error, build the lock using the equivalent
+    // registry pin. This pairing exercises the CLI's scan of a URL override
+    // against a real lock, but does not test npm installing the URL itself.
+    if version == "9.0.0"
+        && !out.status.success()
+        && npm_e2e_common::output_text(&out).contains(&format!("Invalid comparator: {tarball}"))
+    {
+        println!("NOTE {suite}: npm {version} rejected the URL. Testing the scanner with a registry lock and a URL override in package.json.");
+        out = install(DEP_VERSION);
+        write_manifest(&tarball);
+    }
     if !out.status.success() {
         npm_e2e_common::skip(
             suite,
@@ -1507,8 +1526,9 @@ async fn npm_redirect_skips_a_registry_edge_overridden_to_a_url() {
         );
         return;
     }
-    // The #1965 premise: the copy's `resolved` looks like a registry entry,
-    // and `foo`'s entry keeps its registry range.
+    // The scanner needs both properties of the #1965 fixture even when
+    // npm 9.0.0 supplied the lock from a registry pin. Check them before
+    // testing that the manifest override prevents any rewrite.
     let lock_before = std::fs::read(proj.join("package-lock.json")).unwrap();
     let lock: serde_json::Value = serde_json::from_slice(&lock_before).unwrap();
     assert_eq!(

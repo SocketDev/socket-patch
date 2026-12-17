@@ -294,3 +294,184 @@ async fn hosted_scan_package_flag_matches_pep503_spelling() {
         requirements(&root)
     );
 }
+
+/// [`project`] with `requirements.txt` pinning the release as `pin` spells
+/// it and, without `installed`, an empty environment: the pin is then all
+/// the scan has.
+fn pinned_project(
+    pin: &str,
+    socket_yml: Option<&str>,
+    installed: bool,
+) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, root) = project(socket_yml);
+    std::fs::write(
+        root.join("requirements.txt"),
+        format!("typing_extensions=={pin}\n"),
+    )
+    .unwrap();
+    if !installed {
+        let site = tmp.path().join("venv").join(if cfg!(windows) {
+            "Lib/site-packages"
+        } else {
+            "lib/python3.11/site-packages"
+        });
+        std::fs::remove_dir_all(&site).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+    }
+    (tmp, root)
+}
+
+/// The `policy.filtered[]` reasons for the package under any spelling of
+/// its version.
+fn filtered_reasons_any_spelling(env: &Value) -> Vec<String> {
+    env["policy"]["filtered"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["purl"]
+                .as_str()
+                .is_some_and(|purl| purl.starts_with("pkg:pypi/typing-extensions@"))
+        })
+        .filter_map(|e| e["reason"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// #2881: a versioned spec names a release, and PEP 440 spells one release
+/// several ways. `requirements.txt` pins `typing_extensions==4.12.2.0`,
+/// pip installs 4.12.2, and the patch is for `@4.12.2`. Every spelling of
+/// the release in `ignorePackages` excludes the package, with and without
+/// an installed copy: nothing is pinned and the requirement stays as
+/// written.
+#[tokio::test]
+async fn hosted_ignore_packages_matches_pep440_spellings_of_a_release() {
+    let server = api().await;
+    let mut wrong = Vec::new();
+    for installed in [true, false] {
+        for (pin, spec) in [
+            ("4.12.2.0", "pkg:pypi/typing-extensions@4.12.2"),
+            ("4.12.2.0", "pkg:pypi/typing-extensions@4.12.2.0"),
+            ("4.12.2", "pkg:pypi/typing-extensions@4.12.2.0"),
+            ("4.12.2.0", "pkg:pypi/Typing_Extensions@04.12.2"),
+        ] {
+            let reqs = format!("typing_extensions=={pin}\n");
+            let (_tmp, root) = pinned_project(
+                pin,
+                Some(&format!(
+                    "version: 2\npatches:\n  ignorePackages: [\"{spec}\"]\n"
+                )),
+                installed,
+            );
+            let (code, env) = scan(&root, &server, &["--mode", "hosted"]);
+            assert_eq!(code, 0, "{spec}: {env:#}");
+            let reasons = filtered_reasons_any_spelling(&env);
+            if hosted_pinned(&env) != 0
+                || requirements(&root) != reqs
+                || reasons.is_empty()
+                || reasons.iter().any(|r| r != "policy_package_ignored")
+            {
+                wrong.push(format!(
+                    "pin =={pin}, ignorePackages {spec}, installed {installed}: pinned {}, \
+                     filtered {reasons:?}, requirements.txt {:?}",
+                    hosted_pinned(&env),
+                    requirements(&root)
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "ignorePackages did not exclude the release:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// #2881's control: a spec for another release of the project excludes
+/// nothing, under a padded pin too.
+#[tokio::test]
+async fn hosted_ignore_packages_of_another_pypi_release_excludes_nothing() {
+    let server = api().await;
+    for (pin, spec) in [
+        ("4.12.2", "pkg:pypi/typing-extensions@4.12.3"),
+        ("4.12.2.0", "pkg:pypi/typing-extensions@4.12.2.1"),
+        ("4.12.2.0", "pkg:pypi/typing-extensions@4.12.2.post1"),
+    ] {
+        let (_tmp, root) = pinned_project(
+            pin,
+            Some(&format!(
+                "version: 2\npatches:\n  ignorePackages: [\"{spec}\"]\n"
+            )),
+            false,
+        );
+        let (code, env) = scan(&root, &server, &["--mode", "hosted"]);
+        assert_eq!(code, 0, "{spec}: {env:#}");
+        assert!(
+            filtered_reasons_any_spelling(&env).is_empty(),
+            "pin =={pin}, {spec}: {env:#}"
+        );
+        assert_eq!(hosted_pinned(&env), 1, "pin =={pin}, {spec}: {env:#}");
+        assert!(
+            requirements(&root).contains(UUID),
+            "pin =={pin}, {spec}: {}",
+            requirements(&root)
+        );
+    }
+}
+
+/// #2881: agent mode drops the ignored release too. The installed copy is
+/// 4.12.2, and the spec carries the requirement's own padded spelling.
+#[tokio::test]
+async fn agent_ignore_packages_matches_a_pep440_spelling_of_a_release() {
+    let server = api().await;
+    let (_tmp, root) = pinned_project(
+        "4.12.2.0",
+        Some("version: 2\npatches:\n  ignorePackages: [\"pkg:pypi/typing-extensions@4.12.2.0\"]\n"),
+        true,
+    );
+    let (code, env) = scan(&root, &server, &["--mode", "agent", "--dry-run"]);
+    assert_eq!(code, 0, "{env:#}");
+    let reasons = filtered_reasons_any_spelling(&env);
+    assert!(
+        !reasons.is_empty() && reasons.iter().all(|r| r == "policy_package_ignored"),
+        "{env:#}"
+    );
+    let acted: Vec<&Value> = env["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["action"] == "applied" || e["action"] == "verified")
+        .collect();
+    assert!(
+        acted.is_empty(),
+        "the ignored release is not patched: {env:#}"
+    );
+}
+
+/// #2881, the allow side: `patches.packages` and `scan --package` select a
+/// pin spelled unlike the spec. Nothing is installed, so the padded pin is
+/// the only purl the scan holds for the release.
+#[tokio::test]
+async fn hosted_allow_lists_select_a_pep440_spelling_of_a_release() {
+    let server = api().await;
+    let spec = "pkg:pypi/typing-extensions@4.12.2";
+    let yml = format!("version: 2\npatches:\n  packages: [\"{spec}\"]\n");
+    for (how, socket_yml, flags) in [
+        ("patches.packages", Some(yml.as_str()), vec![]),
+        ("--package", None, vec!["--package", spec]),
+    ] {
+        let (_tmp, root) = pinned_project("4.12.2.0", socket_yml, false);
+        let args: Vec<&str> = ["--mode", "hosted"].into_iter().chain(flags).collect();
+        let (code, env) = scan(&root, &server, &args);
+        assert_eq!(code, 0, "{how}: {env:#}");
+        assert!(
+            filtered_reasons_any_spelling(&env).is_empty(),
+            "{how}: {env:#}"
+        );
+        assert_eq!(hosted_pinned(&env), 1, "{how}: {env:#}");
+        assert!(
+            requirements(&root).contains(UUID),
+            "{how}: {}",
+            requirements(&root)
+        );
+    }
+}
