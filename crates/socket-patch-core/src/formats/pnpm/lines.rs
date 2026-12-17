@@ -161,6 +161,20 @@ pub(super) fn next_block_ref(
     None
 }
 
+/// Read a section in lock order without copying keys, quotes or inline values.
+/// `bounds` comes from [`section_bounds`].
+pub(crate) fn block_headers(
+    lines: &[String],
+    (start, end): (usize, usize),
+) -> impl Iterator<Item = YamlBlock<&str>> {
+    let mut at = start + 1;
+    std::iter::from_fn(move || {
+        let block = next_block_ref(lines, at, end)?;
+        at = block.end;
+        Some(block)
+    })
+}
+
 pub(crate) fn indent_of(line: &str) -> usize {
     line.bytes().take_while(|&byte| byte == b' ').count()
 }
