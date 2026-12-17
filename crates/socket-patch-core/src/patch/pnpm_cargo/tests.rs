@@ -241,6 +241,26 @@ async fn pnpm_cargo_will_not_patch_a_foreign_link_checksum_or_source() {
     );
 }
 
+#[test]
+fn a_directory_replaced_by_a_file_or_link_is_not_pristine() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let item = a.path().join("item");
+    fs::create_dir(&item).unwrap();
+    fs::create_dir(b.path().join("item")).unwrap();
+    assert!(same_tree(a.path(), b.path()).unwrap());
+
+    fs::remove_dir(&item).unwrap();
+    fs::write(&item, []).unwrap();
+    assert!(!same_tree(a.path(), b.path()).unwrap());
+    assert!(!same_tree(b.path(), a.path()).unwrap());
+
+    fs::remove_file(&item).unwrap();
+    symlink_dir(b.path().join("item"), &item).unwrap();
+    assert!(!same_tree(a.path(), b.path()).unwrap());
+    assert!(!same_tree(b.path(), a.path()).unwrap());
+}
+
 #[tokio::test]
 async fn pnpm_cargo_relink_preserves_local_edits_and_restores_only_a_pristine_copy() {
     let p = Project::new();

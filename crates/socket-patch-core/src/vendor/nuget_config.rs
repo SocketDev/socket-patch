@@ -163,7 +163,13 @@ pub(crate) async fn inherited_source_keys_traced(
         project_root,
     );
     let mut outside = None;
-    let mut ancestors: Vec<&std::path::Path> = project_root.ancestors().skip(1).collect();
+    // The real parents: the default `--cwd .` has one lexical parent, the
+    // empty path, which names the project's own config and never a
+    // parent's (#2859).
+    let mut ancestors: Vec<std::path::PathBuf> =
+        crate::utils::relpath::real_ancestors(project_root)
+            .skip(1)
+            .collect();
     ancestors.reverse();
     for dir in ancestors {
         for name in CONFIG_NAMES {
@@ -209,7 +215,11 @@ pub(crate) async fn inherited_source_keys_traced(
 pub(crate) struct SettingsChain(Vec<(std::path::PathBuf, crate::formats::nuget::NugetConfig)>);
 
 /// [`SettingsChain`] for `start`. A relative `start` (the default `--cwd`
-/// is `.`) is made absolute first, so its parents' configs are read. A file
+/// is `.`) is made absolute first, so its parents' configs are read, and
+/// its real parents are walked
+/// ([`crate::utils::relpath::real_ancestors`]), so a `..` in it never
+/// makes a directory below it a parent. Each directory keeps `start`'s
+/// spelling, and so does a folder a relative value names. A file
 /// that cannot be read or parsed is skipped, as in
 /// [`inherited_source_keys_traced`]. `None` reads the user config alone
 /// (global mode: no project directory takes part).
@@ -219,16 +229,18 @@ pub(crate) async fn settings_chain(start: Option<&std::path::Path>) -> SettingsC
         let text = crate::utils::fs::read_regular_to_string(path).await.ok()?;
         parse_config(crate::formats::text::strip_bom(&text))
     }
-    let start = start.map(|s| std::path::absolute(s).unwrap_or_else(|_| s.to_path_buf()));
     let mut chain = Vec::new();
-    for dir in start.iter().flat_map(|s| s.ancestors()) {
+    for dir in start
+        .into_iter()
+        .flat_map(crate::utils::relpath::real_ancestors)
+    {
         for name in CONFIG_NAMES {
             let path = dir.join(name);
             if !crate::utils::fs::file_exists(&path).await {
                 continue;
             }
             if let Some(cfg) = read(&path).await {
-                chain.push((dir.to_path_buf(), cfg));
+                chain.push((dir.clone(), cfg));
             }
             break;
         }
@@ -317,6 +329,44 @@ mod settings_tests {
         assert_eq!(super::expand_env_vars("100%%"), "100%%");
         assert_eq!(super::expand_env_vars("50%"), "50%");
         std::env::remove_var("SP_NUGET_TEST_ROOT");
+    }
+
+    /// #2859: a config below the start is not one NuGet merges for it. A
+    /// start that reaches the project through `..` (`--cwd ..` from a
+    /// nested project) has that nested directory as a lexical parent.
+    #[tokio::test]
+    async fn a_start_through_dotdot_reads_no_config_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("nuget.config"),
+            r#"<configuration><config><add key="globalPackagesFolder" value="pkgs" /></config></configuration>"#,
+        )
+        .unwrap();
+        let chain = super::settings_chain(Some(&nested.join(".."))).await;
+        assert_eq!(chain.folder("globalPackagesFolder"), None);
+        // The nested project itself still reads it.
+        let chain = super::settings_chain(Some(&nested)).await;
+        assert_eq!(
+            chain.folder("globalPackagesFolder"),
+            Some(nested.join("pkgs"))
+        );
+        // The start's own config is read through `..`, and the folder a
+        // relative value names stays under the start as the OS makes it
+        // absolute: the crawl of that start skips the folder by that
+        // spelling.
+        std::fs::write(
+            dir.path().join("nuget.config"),
+            r#"<configuration><config><add key="globalPackagesFolder" value="own" /></config></configuration>"#,
+        )
+        .unwrap();
+        let start = nested.join("..");
+        let chain = super::settings_chain(Some(&start)).await;
+        assert_eq!(
+            chain.folder("globalPackagesFolder"),
+            Some(std::path::absolute(&start).unwrap().join("own"))
+        );
     }
 
     /// The default `--cwd .` still reads its parents' configs.
@@ -608,6 +658,39 @@ mod tests {
         assert!(got.mapped);
         assert_eq!(got.keys, ["nuget.org", "corp"]);
         assert_eq!(got.outside, None);
+    }
+
+    /// #2859: a relative project root still inherits from its real
+    /// parents. The default `--cwd .` has one lexical parent, the empty
+    /// path, so the project's own config was read as a parent's and the
+    /// real parents were never reached.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn inherited_sources_are_read_above_a_relative_root() {
+        use super::inherited_source_keys;
+        let source = |key: &str| {
+            format!(
+                "<configuration><packageSources><add key=\"{key}\" value=\"https://{key}/\" /></packageSources></configuration>"
+            )
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let project = repo.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("nuget.config"), source("team")).unwrap();
+        // The project's own config is not one it inherits.
+        std::fs::write(project.join("nuget.config"), source("own")).unwrap();
+        let absolute = inherited_source_keys(&project).await;
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&project).unwrap();
+        let dot = inherited_source_keys(std::path::Path::new(".")).await;
+        std::env::set_current_dir(&repo).unwrap();
+        let named = inherited_source_keys(std::path::Path::new("app")).await;
+        std::env::set_current_dir(prev).unwrap();
+        assert_eq!(absolute, ["nuget.org", "team"]);
+        assert_eq!(dot, absolute, "the default `--cwd .`");
+        assert_eq!(named, absolute, "`--cwd app` from the repository root");
     }
 
     /// A parent config above the repository root is never read: its

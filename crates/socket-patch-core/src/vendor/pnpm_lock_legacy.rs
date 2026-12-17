@@ -939,6 +939,34 @@ fn revert_value_line(
     )));
 }
 
+/// The ledger's record of the root's `dep` under `section` as wired by
+/// `entry` (a v6.0 root dep pair, or the v5.4 `specifiers:` line): `None`
+/// when it holds none, else the specifier the lock held before vendoring,
+/// if the record kept one.
+pub(super) fn recorded_root_specifier(
+    entry: &VendorEntry,
+    section: &str,
+    dep: &str,
+) -> Option<Option<String>> {
+    let pair_key = format!("{section}|{dep}");
+    entry
+        .wiring
+        .iter()
+        .filter(|rec| rec.file == PNPM_LOCK)
+        .find_map(|rec| {
+            let key = rec.key.as_deref()?;
+            let original = rec.original.as_ref();
+            match rec.kind.as_str() {
+                KIND_LOCK_ROOT_DEP_PAIR if key == pair_key => {
+                    Some(original.and_then(|o| o.get("specifier")?.as_str()))
+                }
+                KIND_LOCK_SPECIFIER if key == dep => Some(original.and_then(Value::as_str)),
+                _ => None,
+            }
+            .map(|specifier| specifier.map(str::to_string))
+        })
+}
+
 /// Restore a v6.0 root dep's `specifier:`/`version:` pair.
 fn revert_root_dep_pair(
     lines: &mut [String],
@@ -5052,6 +5080,38 @@ packages:
         for lock in [PC7_LOCK, PC8_LOCK] {
             pc_round_trip(lock, [PC_DEBUG, PC_MS], [PC_MS, PC_DEBUG]).await;
             pc_round_trip(lock, [PC_MS, PC_DEBUG], [PC_DEBUG, PC_MS]).await;
+        }
+    }
+
+    /// pnpm 8 saves the override's target, absolute, as the dependency's
+    /// specifier on `pnpm update` (#2756). The revert puts back the
+    /// specifier each legacy grammar recorded: the 5.4 `specifiers:` line,
+    /// the 6.0 root dep pair.
+    #[tokio::test]
+    async fn revert_restores_the_absolute_dependency_line_pnpm_update_saved() {
+        for before in [T7_BEFORE_LOCK, T8_BEFORE_LOCK] {
+            let fx = fixture_with(T_BEFORE_PKG, before).await;
+            let (result, entry, _) = expect_done(fx.vendor(false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let saved = fx.read(PACKAGE_JSON).await.replace(
+                "\"left-pad\": \"1.3.0\"",
+                &format!(
+                    "\"left-pad\": \"file:{}/{}\"",
+                    fx.canon_root_str(),
+                    fx.rel_tgz()
+                ),
+            );
+            assert!(saved.contains(&fx.canon_root_str()));
+            tokio::fs::write(fx.root().join(PACKAGE_JSON), &saved)
+                .await
+                .unwrap();
+
+            let outcome = revert_pnpm_legacy(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert_eq!(fx.read(PACKAGE_JSON).await, T_BEFORE_PKG);
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert!(!fx.root().join(".socket/vendor").exists());
         }
     }
 }
