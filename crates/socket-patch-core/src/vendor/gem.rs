@@ -3775,7 +3775,12 @@ fn plan_gemfile_edit(
                     .get(i)
                     .is_some_and(|l| l.strip_suffix('\r').unwrap_or(l) == want)
             };
-            let in_block = idx > 0 && fence(idx - 1, MANAGED_OPEN) && fence(idx + 1, MANAGED_CLOSE);
+            // The closing fence stands below the declaration's last line:
+            // its one line, or the last of the lines a formatter wrapped it
+            // over (#2903).
+            let last = statement_from(text, idx, lines[idx]).map_or(idx, |s| *s.lines.end());
+            let in_block =
+                idx > 0 && fence(idx - 1, MANAGED_OPEN) && fence(last + 1, MANAGED_CLOSE);
             // The rel appears exactly once (its charset excludes quotes and
             // `#`, and the code before `path:` cannot contain a `/`-bearing
             // token); swapping just the value preserves quote style and
@@ -3797,8 +3802,14 @@ fn plan_gemfile_edit(
                 new_line.push_str(REQUIRE_FALSE);
             }
             new_line.push_str(cr);
-            let managed_block =
-                in_block.then(|| format!("{}\n{new_line}\n{}\n", lines[idx - 1], lines[idx + 1]));
+            let managed_block = in_block.then(|| {
+                let mut block = format!("{}\n{new_line}\n", lines[idx - 1]);
+                for line in &lines[idx + 1..=last + 1] {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                block
+            });
             return Ok(GemfilePlan::RewireOurs {
                 line: idx,
                 original_line,
@@ -5266,6 +5277,16 @@ impl OwnGem<'_> {
             [MANAGED_OPEN, decl, MANAGED_CLOSE, ""] => {
                 is_one_line(decl, false) && self.vendored_declaration(decl).is_some()
             }
+            // The declaration wrapped over several lines, which a patch
+            // update records as it stands (#2903): those lines, and no
+            // others, are the one statement that declares the gem.
+            [MANAGED_OPEN, decl @ .., MANAGED_CLOSE, ""] if decl.len() > 1 => {
+                decl.iter().all(|line| is_one_line(line, false))
+                    && self.sole_statement(&decl.join("\n")).is_some_and(|s| {
+                        s.lines == (0..=decl.len() - 1)
+                            && self.vendored_declaration(&s.line).is_some()
+                    })
+            }
             _ => false,
         };
         (!ours).then_some(NOT_OUR_DECLARATION)
@@ -5673,7 +5694,23 @@ async fn revert_gemfile_record(
     let restored = match w.action {
         WiringAction::Rewritten => {
             let Some(original) = w.original.as_ref().and_then(Value::as_str) else {
-                return Ok(RecordRevert::Drifted);
+                // A MANAGED BLOCK RECORDED AS A LINE (#2903): releases up
+                // to 5.2 recorded a patch update over a block a formatter
+                // had wrapped as the block's first line, rewritten. The
+                // gem had no declaration before the block, so there is no
+                // original to carry forward, and the block goes whole as
+                // an `Added` one does. Anywhere but between the fences the
+                // line was the project's own, and stays.
+                let body = written.strip_suffix('\r').unwrap_or(written);
+                let block = (is_one_line(body, false) && own.vendored_declaration(body).is_some())
+                    .then(|| edited_managed_block(text, own))
+                    .flatten();
+                let Some(block) = block else {
+                    return Ok(RecordRevert::Drifted);
+                };
+                let restored = format!("{}{}", &text[..block.start], &text[block.end..]);
+                file.set(restored);
+                return Ok(RecordRevert::Done);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
             // The recorded line is looked for among the lines Ruby runs,
@@ -5915,56 +5952,63 @@ impl OwnGem<'_> {
     /// it.
     fn sole_statement<'l>(&self, text: &'l str) -> Option<LiveDeclaration<'l>> {
         let (first, line) = self.sole_declaration(text)?;
-        // The comment behind a line's trailing comma, where it has one.
-        fn continues(line: &str) -> Option<&str> {
-            let (code, comment) = split_line_comment(line);
-            code.trim_end().ends_with(',').then_some(comment)
-        }
-        // Whether the line closes every string and bracket it opens, so
-        // that its trailing comma stands between two arguments.
-        fn balanced(line: &str) -> bool {
-            let body = line.strip_suffix('\r').unwrap_or(line);
-            gemfile::code_of(body).is_some_and(|code| gemfile::split_args(code).is_some())
-        }
-        if continues(line).is_none() {
-            return Some(LiveDeclaration {
-                lines: first..=first,
-                line: line.into(),
-            });
-        }
-        let lines: Vec<&str> = text.split('\n').collect();
-        let is_text = text_lines(text);
-        let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
-        let mut joined = String::new();
-        let mut last = first;
-        while let Some(comment) = continues(lines[last]) {
-            let next = lines.get(last + 1)?.trim();
-            if !comment.is_empty()
-                || !balanced(lines[last])
-                || next.is_empty()
-                || next.starts_with('#')
-                || is_text[last + 1]
-            {
-                return None;
-            }
-            joined.push_str(if last == first {
-                body(last).trim_end()
-            } else {
-                body(last).trim()
-            });
-            joined.push(' ');
-            last += 1;
-        }
-        joined.push_str(body(last).trim());
-        // The joined line ends as the file's lines do.
-        if line.ends_with('\r') {
-            joined.push('\r');
-        }
-        Some(LiveDeclaration {
-            lines: first..=last,
-            line: joined.into(),
-        })
+        statement_from(text, first, line)
     }
+}
+
+/// The statement that starts on line `first` of the Gemfile `text` (split
+/// at `\n`), which is `line`: that line, or the lines a formatter wrapped
+/// the statement over, joined ([`OwnGem::sole_statement`] has the rules).
+fn statement_from<'l>(text: &'l str, first: usize, line: &'l str) -> Option<LiveDeclaration<'l>> {
+    // The comment behind a line's trailing comma, where it has one.
+    fn continues(line: &str) -> Option<&str> {
+        let (code, comment) = split_line_comment(line);
+        code.trim_end().ends_with(',').then_some(comment)
+    }
+    // Whether the line closes every string and bracket it opens, so
+    // that its trailing comma stands between two arguments.
+    fn balanced(line: &str) -> bool {
+        let body = line.strip_suffix('\r').unwrap_or(line);
+        gemfile::code_of(body).is_some_and(|code| gemfile::split_args(code).is_some())
+    }
+    if continues(line).is_none() {
+        return Some(LiveDeclaration {
+            lines: first..=first,
+            line: line.into(),
+        });
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let is_text = text_lines(text);
+    let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
+    let mut joined = String::new();
+    let mut last = first;
+    while let Some(comment) = continues(lines[last]) {
+        let next = lines.get(last + 1)?.trim();
+        if !comment.is_empty()
+            || !balanced(lines[last])
+            || next.is_empty()
+            || next.starts_with('#')
+            || is_text[last + 1]
+        {
+            return None;
+        }
+        joined.push_str(if last == first {
+            body(last).trim_end()
+        } else {
+            body(last).trim()
+        });
+        joined.push(' ');
+        last += 1;
+    }
+    joined.push_str(body(last).trim());
+    // The joined line ends as the file's lines do.
+    if line.ends_with('\r') {
+        joined.push('\r');
+    }
+    Some(LiveDeclaration {
+        lines: first..=last,
+        line: joined.into(),
+    })
 }
 
 /// The Gemfile's one declaration of a gem ([`OwnGem::sole_statement`]).
@@ -9901,6 +9945,256 @@ mod tests {
         ];
         for (what, edit, restored) in cases {
             wrapped_patch_update_revert(&gemfile, what, edit, restored).await;
+        }
+    }
+
+    /// The ways a formatter leaves the managed block's declaration on
+    /// more than one line, as text to put where vendor's one line stood:
+    /// what `rubocop -a` makes of a block line over 120 characters
+    /// (requoted, the last option wrapped), and one option per line.
+    fn wrapped_block_declarations() -> [(&'static str, String); 2] {
+        let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        [
+            (
+                "rubocop -a",
+                format!(
+                    "{},\n                        require: false",
+                    rack_line.replace('"', "'")
+                ),
+            ),
+            (
+                "one option per line",
+                format!("{rack_line},\n  require: false,\n  group: :web"),
+            ),
+        ]
+    }
+
+    /// Vendor rack as a transitive gem, wrap the declaration of its
+    /// managed block (`wrap` is the text that takes the place of the
+    /// block's one line), then vendor a newer patch over it. Returns the
+    /// project, the Gemfile before the update and the two ledger entries,
+    /// the second with its originals carried forward as the caller does.
+    async fn patch_update_over_a_wrapped_block(
+        nl: &str,
+        wrap: &str,
+    ) -> (tempfile::TempDir, PathBuf, String, VendorEntry, VendorEntry) {
+        let gemfile = GEMFILE_TRANSITIVE.replace('\n', nl);
+        let (tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_TRANSITIVE).await;
+        let (r1, e1, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(r1.success, "{:?}", r1.error);
+        let entry1 = e1.unwrap();
+        let managed_line = format!(
+            "gem \"rack\", \"3.2.6\", path: \"{}\", require: false",
+            copy_rel()
+        );
+        let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        let wrapped = wired.replace(&managed_line, &wrap.replace('\n', nl));
+        assert_ne!(wrapped, wired, "test premise");
+        tokio::fs::write(root.join(GEMFILE), &wrapped)
+            .await
+            .unwrap();
+
+        let mut record2 = record.clone();
+        record2.uuid = UUID2.to_string();
+        let (r2, e2, _) = unwrap_done(run_vendor(&root, &blobs, &installed, &record2, false).await);
+        assert!(r2.success, "re-vendor must succeed: {:?}", r2.error);
+        let mut entry2 = e2.expect("re-vendor emits the new ledger entry");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            wrapped.replace(UUID, UUID2),
+            "the block's declaration is repointed where it stands (test premise)"
+        );
+        carry_forward_originals(&entry1, &mut entry2);
+        (tmp, root, wrapped, entry1, entry2)
+    }
+
+    /// #2903: a patch update over the wrapped managed block of a
+    /// transitive gem (what `rubocop -a` leaves of a block line over 120
+    /// characters), then the revert: the block goes whole and both files
+    /// are the pre-vendor ones, as after a patch update over an unwrapped
+    /// block. In either line ending.
+    #[tokio::test]
+    async fn revert_after_a_patch_update_over_a_wrapped_managed_block_removes_the_block() {
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                let what = format!("{what}, {nl:?}");
+                let (_tmp, root, wrapped, _, entry2) =
+                    patch_update_over_a_wrapped_block(nl, &wrap).await;
+                // The record is the block as it stands in the file.
+                let record = &entry2.wiring[0];
+                assert_eq!(record.action, WiringAction::Added, "{what}");
+                assert!(record.original.is_none(), "{what}");
+                let block = record.new.as_ref().and_then(Value::as_str).unwrap();
+                let updated = wrapped.replace(UUID, UUID2);
+                assert!(
+                    block.starts_with(MANAGED_OPEN) && updated.ends_with(block),
+                    "{what}: {block:?}"
+                );
+
+                let outcome = revert_gem(&entry2, &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(
+                    outcome.warnings.is_empty(),
+                    "{what}: the ledger's Gemfile record: {:?}\nwarnings: {:?}",
+                    entry2.wiring[0],
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}");
+                assert_eq!(
+                    read_pair(&root).await,
+                    (
+                        GEMFILE_TRANSITIVE.replace('\n', nl),
+                        LOCK_TRANSITIVE.to_string()
+                    ),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// #2903: releases up to 5.2 recorded a patch update over a wrapped
+    /// managed block as the block's first line, rewritten, with no
+    /// original (the gem had no declaration before the block). A ledger
+    /// that holds such a record is committed, so the revert reads it as
+    /// the block it is: the block goes whole, also after the user joined
+    /// the declaration back onto one line.
+    #[tokio::test]
+    async fn revert_of_a_wrapped_managed_block_recorded_as_a_rewritten_line() {
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                for joined in [false, true] {
+                    let what = format!("{what}, {nl:?}, joined by hand: {joined}");
+                    let (_tmp, root, wrapped, _, mut entry2) =
+                        patch_update_over_a_wrapped_block(nl, &wrap).await;
+                    let updated = wrapped.replace(UUID, UUID2);
+                    let first_line = updated
+                        .split('\n')
+                        .find(|l| l.starts_with("gem") && l.contains("rack"))
+                        .unwrap();
+                    entry2.wiring[0] = WiringRecord {
+                        file: GEMFILE.to_string(),
+                        kind: GEMFILE_WIRING_KIND.to_string(),
+                        action: WiringAction::Rewritten,
+                        key: Some("rack".to_string()),
+                        original: None,
+                        new: Some(Value::String(first_line.to_string())),
+                    };
+                    if joined {
+                        let one_line = format!(
+                            "gem \"rack\", \"3.2.6\", path: \".socket/vendor/gem/{UUID2}/rack-3.2.6\", require: false"
+                        );
+                        let edited = updated
+                            .replace(&wrap.replace('\n', nl).replace(UUID, UUID2), &one_line);
+                        assert_ne!(edited, updated, "{what}: test premise");
+                        tokio::fs::write(root.join(GEMFILE), edited).await.unwrap();
+                    }
+
+                    let outcome = revert_gem(&entry2, &root, false).await;
+                    assert!(outcome.success, "{what}: {:?}", outcome.error);
+                    assert!(
+                        outcome.warnings.is_empty(),
+                        "{what}: {:?}",
+                        outcome.warnings
+                    );
+                    assert!(!outcome.kept_artifact, "{what}");
+                    assert_eq!(
+                        read_pair(&root).await,
+                        (
+                            GEMFILE_TRANSITIVE.replace('\n', nl),
+                            LOCK_TRANSITIVE.to_string()
+                        ),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2903: a rewritten record with no original is the managed block
+    /// only where the gem's declaration stands between the two fence
+    /// lines. Outside them the line was the project's own before the
+    /// patch, and with its original lost the revert leaves it alone.
+    #[tokio::test]
+    async fn revert_of_a_rewritten_line_with_no_original_outside_the_block_is_drift() {
+        let (_tmp, root, wrapped, _, mut entry2) =
+            patch_update_over_a_wrapped_block("\n", &wrapped_block_declarations()[0].1).await;
+        let updated = wrapped.replace(UUID, UUID2);
+        let first_line = updated.split('\n').find(|l| l.contains("path:")).unwrap();
+        entry2.wiring[0] = WiringRecord {
+            file: GEMFILE.to_string(),
+            kind: GEMFILE_WIRING_KIND.to_string(),
+            action: WiringAction::Rewritten,
+            key: Some("rack".to_string()),
+            original: None,
+            new: Some(Value::String(first_line.to_string())),
+        };
+        // The fences gone: the declaration is the user's now.
+        let unfenced = updated
+            .replace(&format!("{MANAGED_OPEN}\n"), "")
+            .replace(&format!("{MANAGED_CLOSE}\n"), "");
+        assert_ne!(unfenced, updated, "test premise");
+        tokio::fs::write(root.join(GEMFILE), &unfenced)
+            .await
+            .unwrap();
+        let lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+            .await
+            .unwrap();
+
+        let outcome = revert_gem(&entry2, &root, false).await;
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "vendor_lock_entry_drifted"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(outcome.kept_artifact);
+        assert_eq!(read_pair(&root).await, (unfenced, lock));
+    }
+
+    /// #2903: the plan of a patch update over a wrapped managed block
+    /// carries the block as it stands, every line of the declaration
+    /// between the fences, and repoints the first line only.
+    #[test]
+    fn plan_gemfile_edit_reads_a_wrapped_managed_block_whole() {
+        let new_rel = format!(".socket/vendor/gem/{UUID2}/rack-3.2.6");
+        for nl in ["\n", "\r\n"] {
+            for (what, wrap) in wrapped_block_declarations() {
+                let text = format!("{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{wrap}\n{MANAGED_CLOSE}\n")
+                    .replace('\n', nl);
+                let Ok(GemfilePlan::RewireOurs {
+                    managed_block,
+                    new_line,
+                    ..
+                }) = plan_gemfile_edit(&text, "rack", "3.2.6", &new_rel)
+                else {
+                    panic!("{what}: our own block is rewired");
+                };
+                let updated = text.replace(&copy_rel(), &new_rel);
+                let block = &updated[updated.find(MANAGED_OPEN).unwrap()..];
+                assert_eq!(managed_block.as_deref(), Some(block), "{what}, {nl:?}");
+                assert!(!new_line.contains("require: false"), "{what}: {new_line}");
+            }
+        }
+        // A wrapped declaration with the closing fence missing, or with a
+        // line that is not an argument before it, is not the block.
+        let rack = format!("gem \"rack\", \"3.2.6\", path: \"{}\",", copy_rel());
+        for text in [
+            format!("{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n  require: false\n"),
+            format!(
+                "{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n  require: false\ngem \"rake\"\n{MANAGED_CLOSE}\n"
+            ),
+            format!(
+                "{GEMFILE_TRANSITIVE}{MANAGED_OPEN}\n{rack}\n\n  require: false\n{MANAGED_CLOSE}\n"
+            ),
+        ] {
+            let Ok(GemfilePlan::RewireOurs { managed_block, .. }) =
+                plan_gemfile_edit(&text, "rack", "3.2.6", &new_rel)
+            else {
+                panic!("our own declaration is rewired:\n{text}");
+            };
+            assert!(managed_block.is_none(), "{text}");
         }
     }
 
