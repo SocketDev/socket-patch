@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Cargo bug-hunt routine (label pm:cargo).
 
-Last run: 2026-12-16 (run 24), main `4f5389f`, latest release v5.2.0, cargo 1.93.1 (MSRV toolchain) and 1.97.0 (newest stable here); 1.56 last used 2026-12-13. Per-run detail is in `entries/cargo/`; known non-bugs are in `known-non-bugs/cargo.md`.
+Last run: 2026-12-17 (run 25), main `7b4cb80`, latest release v5.2.0, cargo 1.93.1 (MSRV toolchain) and 1.97.0 (newest stable here); 1.56 last used 2026-12-13. Per-run detail is in `entries/cargo/`; known non-bugs are in `known-non-bugs/cargo.md`.
 
 ## Coverage matrix
 
@@ -8,7 +8,7 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Common path (scan/apply/vendor/redirect → `--locked` build → vex → undo) | pass, by hand with a real cargo home 1.93.1 (apply, `--check`, vex, rollback, remove, repair, idempotent re-run) (2026-12-11) | pass, suites on main `4f5389f` 1.93.1 (2026-12-16); 1.97.0 v1+v4 (2026-12-15); 1.74.1 v3 (2026-12-10) | pass, suites on main `4f5389f` 1.93.1 (2026-12-16); 1.93.1, 1.97.0 v1+v4 (2026-12-15); 1.74.1 v3 (2026-12-10); `rollback` instead of `remove` byte-exact over all 15 shapes 1.93.1 (2026-12-14) |
+| Common path (scan/apply/vendor/redirect → `--locked` build → vex → undo) | pass, by hand with a real cargo home 1.93.1 (apply, `--check`, vex, rollback, remove, repair, idempotent re-run) (2026-12-11) | pass, suites on main `7b4cb80` 1.93.1 (2026-12-17); 1.97.0 v1+v4 (2026-12-15); 1.74.1 v3 (2026-12-10) | pass, suites on main `7b4cb80` 1.93.1 (2026-12-17); 1.93.1, 1.97.0 v1+v4 (2026-12-15); 1.74.1 v3 (2026-12-10); `rollback` instead of `remove` byte-exact over all 15 shapes 1.93.1 (2026-12-14) |
 | Mode switches (agent↔vendored↔hosted) and undo | `scan --mode vendored` or `get --mode vendored` takeover then rollback/remove/revert, also with two index dirs: pass 1.93.1, 1.97.0 (2026-12-15; #2658 fixed); standalone `vendor` then rollback: pass (2026-12-10) | vendored→hosted takeovers: pass, suites (2026-12-10) | hosted→vendored: pass, suites (2026-12-10) |
 | Refusals and remedies (direct vs transitive, `[patch]` overrides, old cargo) | n/a | pass (suites) | transitive-only remedy text: #2659 fixed (closed 2026-12-14); other refusals: pass (suites) |
 | Shared registry cache (#336, #339, #1278 family) | #336 path via `scan --mode vendored`: pass (2026-12-15); two index dirs 1.84.1 + 1.93.1 (#339): pass; HOME unset (#1135): pass (2026-12-11); #1278 keep message untested | n/a | n/a |
@@ -16,6 +16,7 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 | CRLF / BOM / unicode / spaces | spaces + unicode: pass (2026-12-11); BOM / CRLF / BOM+CRLF `Cargo.lock` (v1, v4) lock scoping: pass (2026-12-13) | CRLF + BOM (`Cargo.toml` and `Cargo.lock`): pass 1.93.1 (2026-12-12); lock BOM dropped, cosmetic, not filed (see known non-bugs) | BOM + CRLF and BOM + LF `Cargo.toml` and `Cargo.lock`: scan, fresh `--locked` fetch/build, vex, byte-exact `remove`: pass 1.93.1, 1.97.0 lock v1–v4 (2026-12-13) |
 | Lock v1–v4, old toolchains (1.41–1.84) | lock v1 by hand: pass; 1.84.1 index dir: pass (2026-12-11) | suites lock v1 + v2 on 1.93.1 (2026-12-11) and 1.97.0 (2026-12-12): pass; 1.74.1 v3: pass; `e2e_vendor_cargo_build` on 1.56 lock v1: pass, lock v2: pass (harness artifacts only, 2026-12-13) | suites lock v1 + v2 on 1.93.1 (2026-12-11) and 1.97.0 (2026-12-12): pass; 1.74.1 v3: pass (harness artifact only) |
 | Hosted config with existing `[registries]` (#2814) | n/a | n/a | private registry table + credential providers (CRLF), dotted, empty `[registries]`: scan, fresh `--locked`, byte-exact `remove`: pass; inline table refused (`redirect_cargo_config_conflict`), correct, 1.93.1 (2026-12-16) |
+| Alternate registry (`registry = "…"`) crate sharing a crates.io name@version | fail #2927 (crates.io cache copy patched and attested), 1.93.1 + 1.97.0 (2026-12-17) | refused correctly ("server patches require the crates.io package"), 1.93.1 (2026-12-17) | untested |
 | Registry mirror (`replace-with` sparse) / `local-registry` | pass both, apply/build/vex/rollback 1.93.1 (2026-12-14) | pass both, vendor suite with the config injected 1.93.1 (2026-12-14) | mirror: pass, scan/fresh fetch/vex/remove/rollback 1.93.1 (2026-12-14); `local-registry` refused by design |
 | `cargo vendor` source replacement / `--versioned-dirs` | pass: `.cargo/config.toml`, legacy `.cargo/config`, `$CARGO_HOME/config.toml` (absolute and relative `directory`), `--versioned-dirs`, two versions of one crate (2026-12-11) | undo after a later `cargo vendor`: the `cargo_vendor_source_missing` advisory fires on revert/rollback/remove and its `cargo vendor` remedy works, 1.93.1 (2026-12-15); out-of-project `$CARGO_HOME` directory source: `cargo_vendor_source_unverified` on all three undos (2026-12-16) | refused `redirect_cargo_directory_source`, files untouched, `--frozen` still builds: real `cargo vendor` with project / legacy / `$CARGO_HOME` / split-across-layers config, 1.93.1 + 1.97.0 (2026-12-13) |
 | Global `-g` (scan / apply / rollback / vex) | apply/dry-run/vex/rollback/remove, two index dirs, `--global-prefix` with space+unicode, `SOCKET_GLOBAL=1`: pass 1.93.1 (2026-12-14); `scan -g` needs the API (untested since v5.1) | refused by design | refused by design |
@@ -24,14 +25,15 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 
 ## Backlog
 
-1. #2897 adjacent cases (don't re-file): a git-sourced member dependency, `scan --mode agent` from a member, and `rollback` / `apply --check` from a member. Re-test once a fix lands.
-2. Agent `scan --sync` after a version bump (#1278 keep message). Needs a `--proxy-url` stand-in for the API; the same stand-in unblocks `scan -g` report-only and `scan -g --mode agent`.
-3. #2668 remaining gap: a live hosted pin for another version of the same crate, dry run vs wet run.
-4. Hosted `--frozen` with a cold cache; hosted with a mirror on 1.97.0 lock v1–v4.
-5. #2886 follow-ups: the record kept with `cargo_cache_patch_kept` across `scan --prune` and a later `get --mode vendored` (#2890 covers an unreadable config; don't re-file).
-6. Friction candidate (not filed 2026-12-14): `--global-prefix $CARGO_HOME` or `$CARGO_HOME/registry/src` finds nothing; only `registry/src/<index-dir>` works. File only if a doc defines `--global-prefix` for Cargo.
-7. Hosted pin vs `cargo publish`: proposal #2666 (`agent:needs-human`). Comment only on its open questions.
-8. #2510 / #2507 / #2768 / #2822 / #2823 / #2890 (open, not bughunt): don't re-file; look only for adjacent cases.
+1. Hosted scan with an alternate-registry crate that shares a crates.io name@version (pinned, refused, or skipped?); agent `rollback`/`remove` after #2927's apply. Don't re-file #2927.
+2. #2897 adjacent cases (don't re-file): a git-sourced member dependency, `scan --mode agent` from a member, and `rollback` / `apply --check` from a member. Re-test once a fix lands.
+3. Agent `scan --sync` after a version bump (#1278 keep message). Needs a `--proxy-url` stand-in for the API; the same stand-in unblocks `scan -g` report-only and `scan -g --mode agent`.
+4. #2668 remaining gap: a live hosted pin for another version of the same crate, dry run vs wet run.
+5. Hosted `--frozen` with a cold cache; hosted with a mirror on 1.97.0 lock v1–v4.
+6. #2886 follow-ups: the record kept with `cargo_cache_patch_kept` across `scan --prune` and a later `get --mode vendored` (#2890 covers an unreadable config; don't re-file).
+7. Friction candidate (not filed 2026-12-14): `--global-prefix $CARGO_HOME` or `$CARGO_HOME/registry/src` finds nothing; only `registry/src/<index-dir>` works. File only if a doc defines `--global-prefix` for Cargo.
+8. Hosted pin vs `cargo publish`: proposal #2666 (`agent:needs-human`). Comment only on its open questions.
+9. #2510 / #2507 / #2768 / #2822 / #2823 / #2890 (open, not bughunt): don't re-file; look only for adjacent cases.
 
 ## Known non-bugs
 
