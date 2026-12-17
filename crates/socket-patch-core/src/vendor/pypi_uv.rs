@@ -1884,8 +1884,13 @@ fn loses_a_comment(before: &str, after: &str, own: &[&str]) -> bool {
         .lines()
         .map(str::trim_end)
         .filter(|line| {
-            line.contains('#')
-                && (line.trim_start().starts_with('#') || !own.iter().any(|own| line.contains(own)))
+            let Some(hash) = line.find('#') else {
+                return false;
+            };
+            // Only what the line spells ahead of its comment is the
+            // entry's: a comment that names it is still the user's.
+            let code = &line[..hash];
+            code.trim_start().is_empty() || !own.iter().any(|own| code.contains(own))
         })
         .any(|line| match kept.get_mut(line) {
             Some(count) if *count > 0 => {
@@ -6280,10 +6285,14 @@ wheels = [
             "{TRANSITIVE_REGISTRY_PYPROJECT}\n[tool.uv]\noverride-dependencies = [\"attrs==23.1.0\"]\n"
         );
         let wrote = "[\"attrs==23.1.0\", \"six==1.16.0\"]";
-        let kept: [(&str, &str); 4] = [
+        let kept: [(&str, &str); 5] = [
             (
                 "a comment ending the line before vendor's element",
                 "[\n  \"attrs==23.1.0\",  # pinned for CVE-1\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment ending the line before it that names the requirement",
+                "[\n  \"attrs==23.1.0\",  # bump with six==1.16.0\n  \"six==1.16.0\",\n]",
             ),
             (
                 "a comment line above vendor's element",
