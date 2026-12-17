@@ -384,7 +384,9 @@ the entry may be requoted, commented or split into a
 only the `path` to this patch's wheel, and its `override-dependencies`
 element while the array holds what vendoring left in it, in any layout or
 order; every other line keeps its bytes. An entry that gained a key, an
-edited requirement, or an array the user added to is drift.
+edited requirement, or an array the user added to is drift, and so is a
+respelled entry whose removal would take a comment along (a comment line
+directly above it, or one ending the line before it).
 A path source records no specifier, so changing the vendored package's own
 declaration (`uv add "six>=1.16"`) leaves uv.lock unchanged. Revert then
 restores the `requires-dist`, `requires-dev` and `[manifest] constraints`

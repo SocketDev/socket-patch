@@ -1835,7 +1835,7 @@ fn is_own_source(item: &Item, uuid: &str) -> bool {
 /// the value, put a comment after it, or split it into a sub-table. Every
 /// other line keeps its bytes. `None` unless the package has exactly one
 /// entry and it [`is_own_source`]: an edit that changes what the entry
-/// means is the user's.
+/// means is the user's. `None` as well when the removal [`loses_a_comment`].
 fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String, bool)> {
     let mut doc = text.parse::<DocumentMut>().ok()?;
     let uv = doc
@@ -1862,7 +1862,33 @@ fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String,
     if folded && sources.is_empty() {
         uv.remove("sources");
     }
-    Some((preserve_each_line_ending(text, doc.to_string()), folded))
+    let rendered = preserve_each_line_ending(text, doc.to_string());
+    (!loses_a_comment(text, &rendered, &[uuid])).then_some((rendered, folded))
+}
+
+/// Whether rewriting `before` into `after` dropped a comment that is not
+/// the removed entry's own: a line of `before` that carries a `#`, holds
+/// none of `own` (what the removed entry itself spells) and is no longer a
+/// line of `after`. A TOML comment belongs to whatever follows it, so
+/// taking an entry out of the parsed document takes along the comment
+/// lines above it and a comment ending the line before it. Those are the
+/// user's, and a rewrite that would lose one is not made.
+fn loses_a_comment(before: &str, after: &str, own: &[&str]) -> bool {
+    let mut kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in after.lines() {
+        *kept.entry(line.trim_end()).or_default() += 1;
+    }
+    before
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.contains('#') && !own.iter().any(|own| line.contains(own)))
+        .any(|line| match kept.get_mut(line) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        })
 }
 
 /// The strings of the TOML array `text` (`["a", "b"]`, in any layout);
@@ -1884,7 +1910,8 @@ fn array_strings(text: &str) -> Option<Vec<String>> {
 /// vendoring added the key, which then goes). Only the elements vendoring
 /// added are removed; the rest of the array keeps its layout. An array
 /// already holding the `original` elements comes back unchanged. `None`
-/// when it holds anything else: an edited requirement is the user's.
+/// when it holds anything else (an edited requirement is the user's), or
+/// when the removal [`loses_a_comment`].
 fn restore_respelled_override(text: &str, wrote: &str, original: Option<&str>) -> Option<String> {
     let sorted = |mut strings: Vec<String>| {
         strings.sort();
@@ -1914,17 +1941,27 @@ fn restore_respelled_override(text: &str, wrote: &str, original: Option<&str>) -
     if held != wrote {
         return None;
     }
+    let mut own: Vec<String> = Vec::new();
     for index in (0..array.len()).rev() {
         let element = array.get(index)?.as_str()?;
         if let Some(at) = kept.iter().position(|keep| keep == element) {
             kept.swap_remove(at);
             continue;
         }
+        own.push(element.to_string());
         let removed = array.remove(index);
-        // The brackets keep the spacing the outermost elements gave them.
+        // The brackets keep the spacing the outermost elements gave them
+        // (a successor's own comment stays where it is).
         if index == 0 {
             if let (Some(first), Some(prefix)) = (array.get_mut(0), removed.decor().prefix()) {
-                first.decor_mut().set_prefix(prefix.clone());
+                let commented = first
+                    .decor()
+                    .prefix()
+                    .and_then(|prefix| prefix.as_str())
+                    .is_some_and(|prefix| prefix.contains('#'));
+                if !commented {
+                    first.decor_mut().set_prefix(prefix.clone());
+                }
             }
         }
         if index == array.len() {
@@ -1939,7 +1976,9 @@ fn restore_respelled_override(text: &str, wrote: &str, original: Option<&str>) -
     if original.is_none() {
         uv.remove("override-dependencies");
     }
-    Some(preserve_each_line_ending(text, doc.to_string()))
+    let rendered = preserve_each_line_ending(text, doc.to_string());
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    (!loses_a_comment(text, &rendered, &own)).then_some(rendered)
 }
 
 /// Whether a header for this `[tool.uv…]` table would be socket-patch's own
@@ -6209,6 +6248,86 @@ wheels = [
             pyproject.replace("[\"attrs==23.1.0\"]", "[ \"attrs==23.1.0\" ]")
         );
         assert_eq!(lock, TRANSITIVE_REGISTRY_LOCK);
+    }
+
+    /// A TOML comment belongs to what follows it, so removing an entry
+    /// from the parsed document would take along a comment line above it
+    /// or a comment ending the line before it. Those are the user's: a
+    /// respelled entry whose removal would lose one stays drift with both
+    /// files kept, and a comment the removal leaves alone is no obstacle.
+    #[tokio::test]
+    async fn revert_never_takes_a_users_comment_with_a_respelled_entry() {
+        let pyproject = format!(
+            "{TRANSITIVE_REGISTRY_PYPROJECT}\n[tool.uv]\noverride-dependencies = [\"attrs==23.1.0\"]\n"
+        );
+        let wrote = "[\"attrs==23.1.0\", \"six==1.16.0\"]";
+        let kept: [(&str, &str); 2] = [
+            (
+                "a comment ending the line before vendor's element",
+                "[\n  \"attrs==23.1.0\",  # pinned for CVE-1\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above vendor's element",
+                "[\n  \"attrs==23.1.0\",\n  # reviewed 2026-12\n  \"six==1.16.0\",\n]",
+            ),
+        ];
+        for (what, layout) in kept {
+            let mut respelled = String::new();
+            let (_, warnings, py, lock) =
+                revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                    respelled = wired.replace(wrote, layout);
+                    respelled.clone()
+                })
+                .await;
+            assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+                "{what}: {warnings:?}"
+            );
+            assert_eq!(py, respelled, "{what}: the pyproject is left alone");
+            assert!(lock.contains(REL_WHEEL), "{what}: PAIR GATE");
+        }
+
+        // The comment sits above the user's own element, after vendor's:
+        // nothing of it hangs off the element that goes.
+        let (_, warnings, py, lock) =
+            revert_after_respelling(&pyproject, TRANSITIVE_REGISTRY_LOCK, |wired| {
+                wired.replace(
+                    wrote,
+                    "[\n  \"six==1.16.0\",\n  # pinned for CVE-1\n  \"attrs==23.1.0\",\n]",
+                )
+            })
+            .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            py,
+            pyproject.replace(
+                "[\"attrs==23.1.0\"]",
+                "[\n  # pinned for CVE-1\n  \"attrs==23.1.0\",\n]"
+            ),
+            "vendor's element goes, the user's comment stays"
+        );
+        assert_eq!(lock, TRANSITIVE_REGISTRY_LOCK);
+
+        // A comment line above the folded sources entry.
+        let source = format!("six = {{ path = \"{REL_WHEEL}\" }}");
+        let mut respelled = String::new();
+        let (_, warnings, py, lock) =
+            revert_after_respelling(DIRECT_REGISTRY_PYPROJECT, DIRECT_REGISTRY_LOCK, |wired| {
+                respelled = wired.replace(
+                    &format!("[tool.uv.sources]\n{source}"),
+                    &format!("[tool.uv]\n# see SEC-123\nsources.{source}"),
+                );
+                respelled.clone()
+            })
+            .await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("vendor_lock_entry_drifted: pyproject.toml"),
+            "{warnings:?}"
+        );
+        assert_eq!(py, respelled, "the pyproject is left alone");
+        assert!(lock.contains(REL_WHEEL), "PAIR GATE");
     }
 
     /// A respelling that also changes what the wiring means is the user's
