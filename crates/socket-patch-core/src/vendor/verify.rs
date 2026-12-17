@@ -884,7 +884,7 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // reader streams from it.
     let (file, metadata) = crate::utils::fs::open_regular_file_sync(whl)
         .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-    read_zip_to_map(file, metadata.len(), false)
+    read_zip_to_map(&file, metadata.len(), false)
 }
 
 /// [`read_wheel_to_map`] over in-memory zip bytes — the same entry and
@@ -937,7 +937,7 @@ impl ZipError {
 /// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`),
 /// for an archive of `archive_len` bytes. The error is the routing tag;
 /// [`archive_limit_exceeded`] says which limit a too-large archive is past.
-fn read_zip_to_map<R: Read + std::io::Seek>(
+fn read_zip_to_map<R: Read + std::io::Seek + Clone>(
     reader: R,
     archive_len: u64,
     strict: bool,
@@ -947,12 +947,20 @@ fn read_zip_to_map<R: Read + std::io::Seek>(
 }
 
 /// [`read_zip_to_map`] within `budget`.
-fn read_zip_within<R: Read + std::io::Seek>(
+fn read_zip_within<R: Read + std::io::Seek + Clone>(
     reader: R,
     budget: &Budget,
     strict: bool,
 ) -> Result<HashMap<String, Vec<u8>>, ZipError> {
-    let mut zip = zip::ZipArchive::new(reader).map_err(|_| ZipError::Unreadable)?;
+    let mut zip = crate::utils::zip_entry::package_archive(reader).map_err(|e| match e {
+        zip::result::ZipError::Io(err) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+            ZipError::TooLarge(err.to_string())
+        }
+        _ => ZipError::Unreadable,
+    })?;
+    if strict && zip.has_duplicate_names() {
+        return Err(ZipError::NonCanonical);
+    }
     let limits = budget.limits();
     if zip.len() > limits.max_entries {
         return Err(ZipError::TooLarge(limits.too_many_entries(Some(zip.len()))));
@@ -988,11 +996,10 @@ fn read_zip_within<R: Read + std::io::Seek>(
         }
         // SECURITY: bound the cumulative decompressed size — a
         // committed-but-tampered wheel must not balloon an audit's memory.
-        // The declared `entry.size()` is header data the attacker controls
-        // and the zip reader never enforces, so the binding budget is bytes
-        // ACTUALLY decompressed; the declared check just fails honest
-        // oversized wheels before reading anything. The budget is what an
-        // archive of this size may unpack to (`patch::archive_limits`).
+        // Check declared sizes to reject oversized wheels before reading.
+        // The ZIP reader can reject a member that exceeds its own declared
+        // size. Independently cap the actual bytes across all members by
+        // what this archive may unpack to (`patch::archive_limits`).
         declared = declared.saturating_add(entry.size());
         if declared > budget.bytes() {
             let unpacked = match declared_total {
@@ -1069,8 +1076,7 @@ async fn inventory_walk(
 ) -> Result<BTreeMap<String, String>, String> {
     let root = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use sha2::{Digest, Sha256};
-
+        let mut buf = vec![0; 64 * 1024];
         let mut out = BTreeMap::new();
         let mut stack: Vec<(PathBuf, String)> = vec![(root, String::new())];
         while let Some((abs, rel)) = stack.pop() {
@@ -1108,12 +1114,10 @@ async fn inventory_walk(
                 if out.len() >= max_entries {
                     return Err(format!("artifact dir exceeds {max_entries} files"));
                 }
-                let mut file = std::fs::File::open(entry.path())
+                let hash = std::fs::File::open(entry.path())
+                    .and_then(|file| read_sha256_hex(file, &mut buf))
                     .map_err(|e| format!("unreadable `{child_rel}`: {e}"))?;
-                let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)
-                    .map_err(|e| format!("unreadable `{child_rel}`: {e}"))?;
-                out.insert(child_rel, hex::encode(hasher.finalize()));
+                out.insert(child_rel, hash);
             }
         }
         Ok(out)
@@ -1447,6 +1451,25 @@ pub async fn describe_artifact_failure(
     })
 }
 
+/// Stream the digest with a reusable buffer, retrying interrupted reads
+/// as `io::copy` did when the hasher implemented `Write`.
+fn read_sha256_hex(mut reader: impl Read, buf: &mut [u8]) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    if buf.is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut hasher = Sha256::new();
+    loop {
+        match reader.read(buf) {
+            Ok(0) => return Ok(hex::encode(hasher.finalize())),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Plain sha256 hex of a regular file, size-capped; `None` on any read
 /// failure or cap breach. Public for repair's ledger re-synthesis (the
 /// rebuilt artifact's recorded sha). Opens once through the shared guarded
@@ -1454,28 +1477,14 @@ pub async fn describe_artifact_failure(
 /// bytes hashed come from the same inode and a FIFO swapped in at the path
 /// can never wedge the health check in `open(2)`.
 pub async fn file_sha256_hex(path: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-
-    // Open, read and hash in ONE blocking hop. The loop below is pure CPU
-    // between `read`s, and a wheel or a `.nupkg` is megabytes of it — run on
-    // the async thread it would block the runtime for the whole digest.
+    // Open, read and hash in one blocking hop, off the async runtime.
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let (mut file, meta) = crate::utils::fs::open_regular_file_sync(&path).ok()?;
+        let (file, meta) = crate::utils::fs::open_regular_file_sync(&path).ok()?;
         if meta.len() > MAX_HEALTH_HASH_BYTES {
             return None;
         }
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = file.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        Some(hex::encode(hasher.finalize()))
+        read_sha256_hex(file, &mut vec![0; 64 * 1024]).ok()
     })
     .await
     .ok()
@@ -1510,6 +1519,31 @@ mod tests {
 
     const UUID: &str = "9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f";
     const PATCHED: &[u8] = b"patched bytes\n";
+
+    #[test]
+    fn streaming_sha256_retries_interrupts_and_propagates_read_errors() {
+        use std::io::ErrorKind;
+
+        struct FailsOnce(Option<ErrorKind>);
+        impl Read for FailsOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+
+        let reader = |kind| (&b"ab"[..]).chain(FailsOnce(Some(kind))).chain(&b"c"[..]);
+        let mut buf = [0; 2];
+        assert_eq!(
+            read_sha256_hex(reader(ErrorKind::Interrupted), &mut buf).unwrap(),
+            crate::utils::digest::sha256_hex_of(b"abc")
+        );
+        assert_eq!(
+            read_sha256_hex(reader(ErrorKind::InvalidData), &mut buf)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     fn record(uuid: &str, file_key: &str) -> PatchRecord {
         let mut files = HashMap::new();
@@ -1610,6 +1644,45 @@ mod tests {
         assert_eq!(
             read_zip_bytes_to_map(b"not a zip").unwrap_err(),
             "vendor_artifact_unreadable"
+        );
+    }
+
+    #[test]
+    fn package_readers_agree_on_unicode_path_fields() {
+        use crate::utils::zip_entry::testing::with_unicode_path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let whl = dir.path().join("test.whl");
+        for (path, stale, readable) in [
+            (b"alias.txt".as_slice(), false, false),
+            (b"before.txt", true, true),
+            (b"note.txt", false, true),
+            (b"\xff.txt", false, true),
+        ] {
+            let bytes = with_unicode_path(path, stale);
+            std::fs::write(&whl, &bytes).unwrap();
+            for result in [
+                read_wheel_to_map(&whl),
+                read_zip_bytes_to_map(&bytes),
+                read_zip_bytes_to_map_strict(&bytes),
+            ] {
+                assert_eq!(result.is_ok(), readable);
+                if let Ok(files) = result {
+                    assert_eq!(files["note.txt"], b"notes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_strict_inventory_refuses_duplicate_header_names() {
+        use crate::patch::jar_members::testing::{jar, rename_raw};
+
+        let bytes = jar(&[("one.txt", b"a"), ("two.txt", b"b")]);
+        let bytes = rename_raw(bytes, "two.txt", b"one.txt");
+        assert_eq!(
+            read_zip_bytes_to_map_strict(&bytes).unwrap_err(),
+            "vendor_artifact_non_canonical"
         );
     }
 
@@ -2776,10 +2849,9 @@ mod tests {
         std::fs::write(zip_path, bytes).unwrap();
     }
 
-    /// SECURITY: the declared `entry.size()` is attacker-controlled header
-    /// data the zip reader never enforces — accounting must budget by bytes
-    /// ACTUALLY decompressed, or a wheel declaring 0 everywhere buffers up to
-    /// 64 MiB × 10_000 entries into the audit's memory.
+    /// The reader rejects the inconsistent member before the wheel can hit
+    /// the independent limit on total unpacked bytes. A malformed header
+    /// by itself does not establish how large the complete wheel would be.
     #[test]
     fn wheel_bomb_with_lying_declared_sizes_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2797,9 +2869,9 @@ mod tests {
         zip.finish().unwrap();
         zero_declared_sizes(&whl);
 
-        assert!(
-            read_wheel_to_map(&whl).is_err(),
-            "an 80 MiB-actual wheel declaring 0 bytes must not be buffered past its budget"
+        assert_eq!(
+            read_wheel_to_map(&whl).unwrap_err(),
+            "vendor_artifact_unreadable"
         );
     }
 

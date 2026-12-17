@@ -484,6 +484,78 @@ fn maven_config_is_found_above_a_module_and_interpolated() {
     );
 }
 
+/// #2859: a `.mvn` below the project is not the project's. A path that
+/// reaches the project through `..` (`--cwd ..` from a nested project) has
+/// that nested directory as a lexical parent; Maven run in the project
+/// never reads it.
+#[test]
+fn maven_config_below_the_project_is_not_read_through_dotdot() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested");
+    maven_build(root.path());
+    maven_build(&nested);
+    write(
+        &nested.join(".mvn").join("maven.config"),
+        "-Dmaven.repo.local=/nested/repository\n",
+    );
+    let e = env(&[("HOME", home.path())]);
+    let users = Some(home.path().join(".m2").join("repository"));
+    assert_eq!(m2_repo_in(&e, root.path()), users);
+    assert_eq!(m2_repo_in(&e, &nested.join("..")), users);
+    // The project's own `.mvn` is still the one found through `..`, and
+    // the repository a relative value names stays under the path as the
+    // OS makes it absolute: path scoping strips that prefix from what the
+    // crawl finds.
+    write(
+        &root.path().join(".mvn").join("maven.config"),
+        "-Dmaven.repo.local=.repo\n",
+    );
+    let given = std::path::absolute(nested.join("..")).unwrap();
+    assert_eq!(
+        m2_repo_in(&e, &nested.join("..")),
+        Some(given.join(".repo"))
+    );
+}
+
+/// #2859: `..` after a symlinked directory climbs from the link's target,
+/// as the OS resolves it. The project is the parent of that target, so
+/// its `.mvn` is the one in a directory above it: not the target's own
+/// (the lexical parent of `link/..`), and not the one beside the link
+/// (`link/..` folded by spelling). The project sits deeper than the link,
+/// so the walk has to count the levels above the project, not those
+/// above the link.
+#[cfg(unix)]
+#[test]
+fn maven_config_is_found_above_a_project_reached_through_a_link() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let above = tmp.path().join("real");
+    let project = (0..12)
+        .fold(above.clone(), |dir, level| dir.join(format!("d{level}")))
+        .join("project");
+    let nested = project.join("nested");
+    let beside_link = tmp.path().join("other");
+    maven_build(&project);
+    maven_build(&nested);
+    maven_build(&beside_link);
+    std::os::unix::fs::symlink(&nested, beside_link.join("link")).unwrap();
+    for (dir, repo) in [
+        (above, "/above/repository"),
+        (nested.clone(), "/nested/repository"),
+        (beside_link.clone(), "/beside-link/repository"),
+    ] {
+        write(
+            &dir.join(".mvn").join("maven.config"),
+            &format!("-Dmaven.repo.local={repo}\n"),
+        );
+    }
+    let e = env(&[("HOME", home.path())]);
+    let above = Some(PathBuf::from("/above/repository"));
+    assert_eq!(m2_repo_in(&e, &project), above);
+    assert_eq!(m2_repo_in(&e, &beside_link.join("link").join("..")), above);
+}
+
 /// Maven before 3.9 splits `maven.config` on whitespace and interpolates
 /// nothing; 3.9 and later take a line as one argument, so a value runs to
 /// the end of its line. The Maven Wrapper says which Maven reads the file;

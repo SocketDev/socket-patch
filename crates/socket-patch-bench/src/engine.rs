@@ -193,32 +193,33 @@ impl<'a> Prepared<'a> {
     /// preparation (a rescan's first scan) and the restore afterwards are
     /// outside the measurement.
     pub fn run_once(&mut self, bin: &Path) -> Result<(Sample, Stats, Vec<String>), String> {
-        if self.scenario.kind == Kind::Rescan {
-            let prep = crate::process::run(self.command(bin, false), &self.capture)
-                .map_err(|e| format!("spawning {}: {e}", bin.display()))?;
-            let stats = self.mock.take_stats();
-            if let Err(e) = validate(self, &prep, &stats, Kind::Hosted) {
-                // A failed preparatory scan can still have rewritten the
-                // project. Restore it, or the next run (the other binary's,
-                // in `compare`) starts from a rescanned tree and fails
-                // validation for this binary's fault.
-                tree::restore(&self.work, &self.pristine, &mut self.snapshot)
-                    .map_err(|e| format!("restoring the fixture: {e}"))?;
-                return Err(format!(
-                    "the rescan's preparatory scan failed validation: {e}"
-                ));
-            }
-        }
-        self.mock.take_stats();
-        let dry = self.scenario.kind == Kind::DryRun;
-        let outcome = crate::process::run(self.command(bin, dry), &self.capture)
-            .map_err(|e| format!("spawning {}: {e}", bin.display()))?;
-        let stats = self.mock.take_stats();
-        let checked = validate(self, &outcome, &stats, self.scenario.kind);
+        // A worker or capture read can fail after the CLI changed the
+        // project. Restore it before propagating any such failure so the
+        // other binary always starts from the same fixture.
+        let result = self.run_and_validate(bin);
         let drift = tree::restore(&self.work, &self.pristine, &mut self.snapshot)
             .map_err(|e| format!("restoring the fixture: {e}"))?;
-        let codes = checked?;
+        let measured = result?;
         check_drift(self, &drift)?;
+        Ok(measured)
+    }
+
+    fn run_and_validate(&mut self, bin: &Path) -> Result<(Sample, Stats, Vec<String>), String> {
+        // A failed capture may have returned before draining the previous
+        // CLI's requests. The preparatory scan needs a clean count too.
+        self.mock.take_stats();
+        if self.scenario.kind == Kind::Rescan {
+            let prep = crate::process::run(self.command(bin, false), &self.capture)
+                .map_err(|e| format!("running {}: {e}", bin.display()))?;
+            let stats = self.mock.take_stats();
+            validate(self, &prep, &stats, Kind::Hosted)
+                .map_err(|e| format!("the rescan's preparatory scan failed validation: {e}"))?;
+        }
+        let dry = self.scenario.kind == Kind::DryRun;
+        let outcome = crate::process::run(self.command(bin, dry), &self.capture)
+            .map_err(|e| format!("running {}: {e}", bin.display()))?;
+        let stats = self.mock.take_stats();
+        let codes = validate(self, &outcome, &stats, self.scenario.kind)?;
         let u = outcome.usage;
         Ok((
             Sample {

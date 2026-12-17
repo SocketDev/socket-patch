@@ -260,10 +260,22 @@ impl Fx {
     }
 
     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
+        let mut args = args.to_vec();
+        args.extend(["--cwd", self.proj.to_str().unwrap()]);
+        self.run_from(None, &args, env)
+    }
+
+    /// `socket-patch <args> --json` started in `dir` (the test's own
+    /// working directory when `None`), with no `--cwd` but the one `args`
+    /// may hold.
+    fn run_from(&self, dir: Option<&Path>, args: &[&str], env: &[(&str, &str)]) -> Out {
         let mut cmd = hermetic::command(Path::new(env!("CARGO_BIN_EXE_socket-patch")));
         prebuilt_common::jvm_env::isolate_cli(&mut cmd);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
         cmd.args(args)
-            .args(["--json", "--cwd", self.proj.to_str().unwrap()])
+            .arg("--json")
             .env("SOCKET_TELEMETRY_DISABLED", "1")
             .env("SOCKET_NO_CONFIG", "1")
             .env("GRADLE_USER_HOME", &self.home)
@@ -673,6 +685,72 @@ fn verification_metadata_refuses_and_writes_nothing() {
         .failed()
         .has("gradle_verification_metadata_present");
     assert_eq!(f.snapshot(), before);
+}
+
+/// #2859: the metadata of a multi-project build is in its root, and a
+/// subproject is refused however its directory is spelled. In a git
+/// checkout only the absolute path used to find the root build: the
+/// default `--cwd .` has no lexical parent, that of `sub` is the empty
+/// path, and that of `..` is the directory the command was started in.
+/// So the apply rewrote the cache of a build that verifies its
+/// dependencies and exited 0.
+#[test]
+fn verification_metadata_refuses_from_a_subproject_directory() {
+    const SPELLINGS: [&str; 5] = ["absolute", "named", "default", "dot", "dotdot"];
+    // Per spelling: the exit code, whether the refusal fired, and whether
+    // nothing was written.
+    let mut rows = Vec::new();
+    for spelling in SPELLINGS {
+        let f = fx(CENTRAL);
+        let sub = f.proj.join("sub");
+        std::fs::create_dir_all(sub.join("deeper")).unwrap();
+        // A git checkout, as a real project is.
+        std::fs::create_dir(f.proj.join(".git")).unwrap();
+        std::fs::write(
+            f.proj.join("settings.gradle"),
+            "rootProject.name = 'app'\ninclude 'sub'\n",
+        )
+        .unwrap();
+        std::fs::rename(f.proj.join("build.gradle"), sub.join("build.gradle")).unwrap();
+        std::fs::create_dir_all(f.proj.join("gradle")).unwrap();
+        std::fs::write(
+            f.proj.join("gradle/verification-metadata.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<verification-metadata xmlns="https://schema.gradle.org/dependency-verification">
+   <configuration>
+      <verify-metadata>true</verify-metadata>
+      <verify-signatures>false</verify-signatures>
+   </configuration>
+   <components/>
+</verification-metadata>
+"#,
+        )
+        .unwrap();
+        f.gradle(&as_refs(&pristine_files()));
+        f.leaf_manifest();
+        std::fs::rename(f.proj.join(".socket"), sub.join(".socket")).unwrap();
+        let before = f.snapshot();
+        let (absolute, deeper) = (sub.to_str().unwrap(), sub.join("deeper"));
+        let (from, cwd): (&Path, Option<&str>) = match spelling {
+            "absolute" => (&f.root, Some(absolute)),
+            "named" => (&f.proj, Some("sub")),
+            "default" => (&sub, None),
+            "dot" => (&sub, Some(".")),
+            _ => (&deeper, Some("..")),
+        };
+        let mut args = vec!["apply", "--offline"];
+        args.extend(cwd.iter().flat_map(|cwd| ["--cwd", cwd]));
+        let out = f.run_from(Some(from), &args, &[]);
+        let refused = out
+            .warning_codes()
+            .iter()
+            .any(|code| code == "gradle_verification_metadata_present");
+        rows.push((spelling, out.code, refused, f.snapshot() == before));
+    }
+    assert_eq!(
+        rows,
+        SPELLINGS.map(|spelling| (spelling, Some(1), true, true))
+    );
 }
 
 /// A copy in the read-only cache is never written and fails the run
