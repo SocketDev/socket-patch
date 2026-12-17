@@ -5923,6 +5923,15 @@ copy that is already installed in the nested project's own gem home (see
 "Ruby gems: gems already installed"). A fresh install of the nested project
 takes the patched gem from the lock.
 
+`socket-patch vex` in the nested project attests such a gem once the nested
+lock names its patch source and the patched gem is installed there. It reads
+the `Gemfile` the way Bundler does: the root `Gemfile` it loads with a literal
+`eval_gemfile` path is part of it, so the `source:` the root scan wrote there
+is the nested project's declaration too. Every declaration of the gem, in the
+nested `Gemfile` and in each file it loads, has to name the patch source. A
+file loaded with a path that Ruby computes, or from inside a `source ... do`
+block, isn't read that way, and a gem declared only there gets no statement.
+
 ### The nested project's own vendored run
 
 Vendored mode follows the same rule. It wires a gem the `Gemfile` doesn't
@@ -5958,6 +5967,12 @@ earlier release, or a run made outside a git checkout) keeps it: the run
 doesn't update or remove it, and the skip names the command that does,
 `socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
 followed by the vendored run in the root project and `bundle install`.
+
+`socket-patch vex` in the nested project doesn't attest the root project's
+vendored copy: the copy is outside the nested project, and `vex` in the root
+project is the one that checks it. The nested run says so
+(`patched_ref_invalid`, "the copy belongs to the project of ../../Gemfile")
+and attests the gems the nested project vendors itself.
 The same command comes first when the nested `Gemfile` holds a line a hosted
 scan added for the gem: the gem stays in hosted mode until that line is taken
 out. A plain `socket-patch vendor` that would move the nested project's hosted

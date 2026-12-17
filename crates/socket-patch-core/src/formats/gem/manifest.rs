@@ -421,14 +421,24 @@ pub fn gemfile_lockfile(contents: &str) -> Option<GemfileLockfile> {
 /// A computed path is left out. The flag records whether every include
 /// could be read by following literal paths alone.
 pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
+    let (calls, complete) = eval_gemfile_calls(contents);
+    (calls.into_iter().map(|(_, path)| path).collect(), complete)
+}
+
+/// [`eval_gemfile_paths`], each path with the byte offset in `contents`
+/// of the line its call is on, for a reader that asks which block the
+/// call sits in.
+pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<(usize, String)>, bool) {
     let mut out = Vec::new();
     let mut complete = !evaluates_ruby_source(contents);
-    for (_, _, code) in code_lines(contents) {
+    for (_, line, code) in code_lines(contents) {
+        // `line` is a slice of `contents` (past a BOM, when it has one).
+        let line_start = line.as_ptr() as usize - contents.as_ptr() as usize;
         for at in ident_positions(code, "eval_gemfile") {
             let arg = code[at + "eval_gemfile".len()..].trim_start();
             let arg = arg.strip_prefix('(').map(str::trim_start).unwrap_or(arg);
             if let Some((value, after)) = plain_literal(arg) {
-                out.push(value.to_string());
+                out.push((line_start, value.to_string()));
                 complete &= matches!(after.trim(), "" | ")");
             } else {
                 complete = false;

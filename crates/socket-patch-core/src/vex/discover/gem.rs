@@ -41,6 +41,25 @@
 //! ([`Discovery::shadowed`]); a vendored one is kept by its ledger entry,
 //! which the diagnostic keeps from the prune GC.
 //!
+//! ### Loaded manifests
+//!
+//! A manifest that the one beside the lock loads with `eval_gemfile` is
+//! part of it: bundler evaluates the loaded file in the same DSL. In a
+//! monorepo a nested project's `Gemfile` loads the root one
+//! (`eval_gemfile "../../Gemfile"`) while each keeps a lock of its own,
+//! and the scan of the root project gives a gem its patch source there
+//! ([`crate::formats::gem::loaded_project`]); the nested lock follows with
+//! `bundle install`. So the declarations asked are those of the manifest
+//! beside the lock and of every manifest it loads with a literal path,
+//! and the ones those load, read against the directory of the file that
+//! makes the call, as bundler does, and only inside the repository
+//! (#2908). The rule is the same over all of them: every declaration of
+//! the gem gives it the lock's source, and there is one. A `path:` in a
+//! loaded manifest is read against that manifest's directory. A manifest
+//! loaded from inside a `source … do` (or `path`, `git`) block settles
+//! nothing for the gems it declares. A path the call computes is not
+//! followed, so a gem declared only there stays unattested.
+//!
 //! The manifest is read ONLY to confirm lock wiring, and only when the lock
 //! has a Socket-wired section. It never makes a ref: a Gemfile-only wiring
 //! (the "mixed" pair socket-patch 5.0 / 5.1 left on a bundler < 2.6 lock)
@@ -308,8 +327,98 @@ struct ManifestSources {
     /// `None`: not read (the lock wires nothing), missing, or unreadable.
     text: Option<String>,
     decls: declarations::Declarations,
+    /// The manifests `rel` loads with a literal `eval_gemfile`, and the
+    /// ones those load (module docs, "Loaded manifests").
+    loaded: Vec<LoadedManifest>,
     /// Whether [`Self::gives`] is asked at all.
     confirm: bool,
+}
+
+/// A manifest another one loads with `eval_gemfile`: bundler evaluates it
+/// in the same DSL, so its declarations are the loading manifest's too.
+struct LoadedManifest {
+    /// Root-relative, as the calls spell it once `.` and inner `..` are
+    /// folded (`../../Gemfile` stays as written).
+    rel: String,
+    text: String,
+    decls: declarations::Declarations,
+    /// The call that loads it, or one on the way to it, sits in a block
+    /// that picks its gems' source (`source … do`, `path … do`, `git … do`):
+    /// where its declarations take their gems from is not settled by its
+    /// own text.
+    scoped: bool,
+}
+
+impl LoadedManifest {
+    /// The directory bundler reads this manifest's relative paths
+    /// against, root-relative; empty for the project root.
+    fn dir(&self) -> &str {
+        self.rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+}
+
+/// How many loaded manifests one lock's confirmation reads, as the scan
+/// bounds the same walk.
+const LOADED_MANIFESTS: usize = 32;
+
+/// `path`, written in a manifest of the root-relative directory `dir`,
+/// as a root-relative path with `.` and inner `..` folded.
+fn spelled_from(dir: &str, path: &str) -> String {
+    use crate::utils::relpath::normalize_lexically_keeping_escapes;
+    let joined = normalize_lexically_keeping_escapes(&std::path::Path::new(dir).join(path));
+    joined.to_string_lossy().replace('\\', "/")
+}
+
+/// The manifests `text` (the manifest `rel`) loads with a literal
+/// `eval_gemfile`, breadth first, each read once and quietly: a path the
+/// call computes, an absolute one, a file that is missing, unreadable or
+/// outside the repository is not followed.
+async fn loaded_manifests(ctx: &DiscoverCtx<'_>, rel: &str, text: &str) -> Vec<LoadedManifest> {
+    use crate::formats::gem::manifest::eval_gemfile_calls;
+    use crate::formats::gem::ruby::block_stack;
+
+    let mut seen: BTreeSet<String> = BTreeSet::from([rel.to_string()]);
+    let mut loaded: Vec<LoadedManifest> = Vec::new();
+    // (directory, text, scoped) of each manifest whose calls are still to
+    // be read; `None` is the manifest beside the lock.
+    let mut next: Option<usize> = None;
+    loop {
+        let (dir, text, scoped) = match next {
+            None => ("", text, false),
+            Some(i) => match loaded.get(i) {
+                Some(m) => (m.dir(), m.text.as_str(), m.scoped),
+                None => break,
+            },
+        };
+        let mut found = Vec::new();
+        for (line_start, path) in eval_gemfile_calls(text).0 {
+            if path.starts_with(['/', '~']) || std::path::Path::new(&path).is_absolute() {
+                continue;
+            }
+            let rel = spelled_from(dir, &path);
+            if seen.len() > LOADED_MANIFESTS || !seen.insert(rel.clone()) {
+                continue;
+            }
+            let in_block = block_stack(text, line_start)
+                .iter()
+                .any(|frame| frame.source.is_some());
+            found.push((rel, scoped || in_block));
+        }
+        for (rel, scoped) in found {
+            let Ok(text) = ctx.view.read_text(&rel).await else {
+                continue;
+            };
+            let decls = declarations::declarations(&text);
+            loaded.push(LoadedManifest {
+                rel,
+                text,
+                decls,
+                scoped,
+            });
+        }
+        next = Some(next.map_or(0, |i| i + 1));
+    }
+    loaded
 }
 
 /// Where one `gem` declaration takes its gem from.
@@ -351,10 +460,16 @@ impl ManifestSources {
             .as_deref()
             .map(declarations::declarations)
             .unwrap_or_default();
+        // Only the confirmation asks the loaded manifests.
+        let loaded = match text.as_deref() {
+            Some(text) if wired => loaded_manifests(ctx, rel, text).await,
+            _ => Vec::new(),
+        };
         Self {
             rel,
             text,
             decls,
+            loaded,
             confirm: true,
         }
     }
@@ -395,8 +510,33 @@ impl ManifestSources {
         }
     }
 
+    /// The loaded manifest with a declaration whose `path:` is the lock's
+    /// `remote`, a directory outside this project: bundler reads the
+    /// option against that manifest's directory and writes the lock's
+    /// remote against this project's.
+    fn loaded_path_owner(&self, remote: &str) -> Option<&str> {
+        let remote = spelled_from("", remote);
+        let remote = remote.trim_end_matches('/');
+        let declares = |manifest: &LoadedManifest| -> bool {
+            manifest.decls.literal.iter().any(|decl| {
+                matches!(
+                    Self::given(&manifest.text, decl),
+                    Given::Path(dir)
+                        if spelled_from(manifest.dir(), &dir).trim_end_matches('/') == remote
+                )
+            })
+        };
+        self.loaded
+            .iter()
+            .filter(|manifest| !manifest.scoped && !manifest.dir().is_empty())
+            .find(|manifest| declares(manifest))
+            .map(|manifest| manifest.rel.as_str())
+    }
+
     /// `Err(why)` unless every declaration of `name` gives it the source
-    /// `wiring` resolves it from, and there is one.
+    /// `wiring` resolves it from, and there is one. The declarations are
+    /// those of the manifest beside the lock and of every manifest it
+    /// loads.
     fn gives(&self, name: &str, wiring: &Wiring<'_>) -> Result<(), String> {
         if !self.confirm {
             return Ok(());
@@ -411,15 +551,30 @@ impl ManifestSources {
             }
             Wiring::Vendored(vref) => format!("`path: \"{}\"`", vref.artifact_rel),
         };
+        let own = self.decls.of(name).map(|decl| (None, text, decl));
+        let loaded = self.loaded.iter().flat_map(|manifest| {
+            let text = manifest.text.as_str();
+            let decls = manifest.decls.of(name);
+            decls.map(move |decl| (Some(manifest), text, decl))
+        });
         let mut declared = false;
-        for decl in self.decls.of(name) {
+        for (manifest, text, decl) in own.chain(loaded) {
             declared = true;
-            let given = Self::given(text, decl);
+            let given = match manifest {
+                Some(manifest) if manifest.scoped => Given::Other,
+                _ => Self::given(text, decl),
+            };
             let ours = match (&given, wiring) {
                 (Given::Source(url), Wiring::Hosted { remote, .. })
                 | (Given::Source(url), Wiring::Archive { remote, .. }) => same_remote(url, remote),
                 (Given::Path(dir), Wiring::Vendored(vref)) => {
-                    vendor_ref(dir).is_some_and(|v| v.artifact_rel == vref.artifact_rel)
+                    // Bundler reads a `path:` against the directory of
+                    // the manifest that holds the declaration.
+                    let dir = match manifest {
+                        Some(manifest) => spelled_from(manifest.dir(), dir),
+                        None => dir.clone(),
+                    };
+                    vendor_ref(&dir).is_some_and(|v| v.artifact_rel == vref.artifact_rel)
                 }
                 _ => false,
             };
@@ -432,13 +587,26 @@ impl ManifestSources {
                 Given::Path(dir) => format!("with the path {dir:?}"),
                 Given::Other => "with another source, or one its text does not settle".to_string(),
             };
-            return Err(format!("{rel} declares {name} {from}, not with {want}"));
+            let holder = match manifest {
+                Some(manifest) => format!("{} (which {rel} loads)", manifest.rel),
+                None => rel.to_string(),
+            };
+            return Err(format!("{holder} declares {name} {from}, not with {want}"));
         }
         if declared {
-            Ok(())
-        } else {
-            Err(format!("{rel} does not declare {name} with {want}"))
+            return Ok(());
         }
+        let loaded: Vec<&str> = self.loaded.iter().map(|m| m.rel.as_str()).collect();
+        Err(match loaded.as_slice() {
+            [] => format!("{rel} does not declare {name} with {want}"),
+            [one] => {
+                format!("neither {rel} nor {one}, which it loads, declares {name} with {want}")
+            }
+            several => format!(
+                "neither {rel} nor the manifests it loads ({}) declare {name} with {want}",
+                several.join(", ")
+            ),
+        })
     }
 }
 
@@ -700,7 +868,9 @@ fn extract_lock(
     for sec in &lock.sections {
         let wirings = match sec.header {
             "GEM" => hosted_wirings(ctx, file, lock, sec, blocks, out),
-            "PATH" => vendored_wiring(file, sec, out).into_iter().collect(),
+            "PATH" => vendored_wiring(file, sec, manifest, out)
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         for wiring in &wirings {
@@ -894,7 +1064,12 @@ fn hosted_wirings<'t>(
 
 /// A `PATH` section's vendored wiring, or `None` (diagnosed when it points
 /// into `.socket/vendor/` but is not a usable gem artifact dir).
-fn vendored_wiring<'t>(file: &str, sec: &Section<'t>, out: &mut Discovery) -> Option<Wiring<'t>> {
+fn vendored_wiring<'t>(
+    file: &str,
+    sec: &Section<'t>,
+    manifest: &ManifestSources,
+    out: &mut Discovery,
+) -> Option<Wiring<'t>> {
     let remote = *sec.remotes.iter().find(|r| names_vendor_dir(r))?;
     if sec.remotes.len() != 1 {
         out.diag(
@@ -912,15 +1087,24 @@ fn vendored_wiring<'t>(file: &str, sec: &Section<'t>, out: &mut Discovery) -> Op
     match vendor_ref(remote).filter(|v| v.eco == "gem" && !v.leaf.contains('/')) {
         Some(vref) => Some(Wiring::Vendored(vref)),
         None => {
-            out.diag(
-                DIAG_REF_INVALID,
-                file,
-                format!(
+            // The copy of another project, whose manifest this one loads
+            // (module docs, "Loaded manifests"): the lock is as bundler
+            // wrote it, and the copy is that project's to attest.
+            let detail = match manifest.loaded_path_owner(remote) {
+                Some(owner) => format!(
+                    "{file}: line {}: PATH remote {remote:?} is the vendored copy that {owner} \
+                     declares, and {} loads {owner} with `eval_gemfile`: the copy belongs to \
+                     the project of {owner}, so it is not attested here; run `socket-patch \
+                     vex` in that project for its statement",
+                    sec.line_no, manifest.rel
+                ),
+                None => format!(
                     "{file}: line {}: PATH remote {remote:?} is not a \
                      .socket/vendor/gem/<uuid>/<name>-<version> dir inside the project",
                     sec.line_no
                 ),
-            );
+            };
+            out.diag(DIAG_REF_INVALID, file, detail);
             None
         }
     }
