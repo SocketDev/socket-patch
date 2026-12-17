@@ -259,12 +259,17 @@ pub(crate) fn may_key_route(text: &str) -> bool {
 
 /// Positions stay valid while editing a block's lines in place. Borrow
 /// only the current header so the caller can edit it before advancing.
+#[derive(Clone, Copy, Default)]
 struct Blocks {
     at: usize,
     end: usize,
 }
 
 impl Blocks {
+    fn iter(mut self, lines: &[String]) -> impl Iterator<Item = (usize, usize, &str)> {
+        std::iter::from_fn(move || self.next(lines))
+    }
+
     fn next<'a>(&mut self, lines: &'a [String]) -> Option<(usize, usize, &'a str)> {
         let block = next_block_ref(lines, self.at, self.end)?;
         self.at = block.end;
@@ -308,9 +313,8 @@ impl OverrideLock {
             Some(13) => (Vec::new(), Some(Graph::parse(project)?)),
             _ => return Err("is not a lockfileVersion 9 or 13 lock".to_string()),
         };
-        if section_bounds(&lines, "packages").is_some()
-            && section_bounds(&lines, "snapshots").is_none()
-        {
+        let [packages, snapshots] = SECTIONS.map(|section| section_bounds(&lines, section));
+        if packages.is_some() && snapshots.is_none() {
             return Err("has `packages:` but no `snapshots:`".to_string());
         }
         // pnpm writes each entry as one run of lines, with one empty line
@@ -318,14 +322,14 @@ impl OverrideLock {
         // text of several paragraphs (a `deprecated: |` block with an empty
         // line in it, or one that keeps its trailing line breaks) does not
         // fit it: part of the entry would be left behind.
-        for section in SECTIONS {
-            let Some((start, end)) = section_bounds(&lines, section) else {
+        for (section, bounds) in SECTIONS.into_iter().zip([packages, snapshots]) {
+            let Some((start, end)) = bounds else {
                 continue;
             };
             let entries = &lines[start + 1..end];
-            let split = entries
-                .windows(2)
-                .any(|pair| pair[0].is_empty() && (pair[1].is_empty() || indent_of(&pair[1]) >= 4));
+            let split = entries.windows(2).any(|pair| {
+                pair[0].is_empty() && (pair[1].is_empty() || pair[1].starts_with("    "))
+            });
             if split {
                 return Err(format!(
                     "has an entry under `{section}:` whose text runs past an empty line \
@@ -363,14 +367,15 @@ impl OverrideLock {
     }
 
     fn scan(&self, section: &str) -> Blocks {
-        let (start, end) = section_bounds(&self.lines, section).unwrap_or_default();
+        let Some((start, end)) = section_bounds(&self.lines, section) else {
+            return Blocks::default();
+        };
         Blocks { at: start + 1, end }
     }
 
     /// The blocks of a section, as `(header line, end line, key)`.
     fn blocks(&self, section: &str) -> impl Iterator<Item = (usize, usize, &str)> {
-        let mut scan = self.scan(section);
-        std::iter::from_fn(move || scan.next(&self.lines))
+        self.scan(section).iter(&self.lines)
     }
 
     /// Respell the key of the block at `header`.
@@ -645,7 +650,13 @@ impl OverrideLock {
     ///   resolves such a copy around the override, from the default
     ///   registry, so a lock that routed it would lose the patched copy
     ///   the next time pnpm resolves.
-    fn routes_as_a_respelling(&self, name: &str, version: &str, from: &str) -> Result<(), String> {
+    fn routes_as_a_respelling(
+        &self,
+        name: &str,
+        version: &str,
+        from: &str,
+        snapshots: Blocks,
+    ) -> Result<(), String> {
         let release = format!("{name}@{version}");
         let peer = format!("({name}@{from}");
         let as_peer = |key: &str| {
@@ -657,12 +668,13 @@ impl OverrideLock {
         // Most releases are never a peer. For a shared peer, look up
         // packages without it once across all the matching snapshots.
         let without_peer = LazyCell::new(|| {
-            self.blocks("snapshots")
+            snapshots
+                .iter(&self.lines)
                 .filter(|(_, _, key)| !as_peer(key))
                 .map(|(_, _, key)| strip_pnpm_peer_suffix(key))
                 .collect::<BTreeSet<_>>()
         });
-        for (header, end, key) in self.blocks("snapshots") {
+        for (header, end, key) in snapshots.iter(&self.lines) {
             if !as_peer(key) {
                 continue;
             }
@@ -703,14 +715,28 @@ impl OverrideLock {
         if from == to {
             return Ok(());
         }
-        if let Specifier::Alias = specifier {
-            self.routes_as_a_respelling(name, version, from)?;
+        // Rekeying a block leaves its section boundaries intact.
+        let [packages, snapshots] = SECTIONS.map(|section| self.scan(section));
+        let lines = &self.lines[snapshots.at..snapshots.end];
+        // A peer suffix always opens with `(`. Most releases on a flat
+        // dependency graph have no peers to check or rewrite.
+        let has_peers = lines.iter().any(|line| line.contains('('));
+        if has_peers && matches!(specifier, Specifier::Alias) {
+            self.routes_as_a_respelling(name, version, from, snapshots)?;
         }
+        // All snapshot dependency references have six leading spaces.
+        // Keep the full pass if a replacement could add a peer suffix.
+        let mut references =
+            if has_peers || to.contains('(') || lines.iter().any(|line| line.starts_with("      "))
+            {
+                snapshots
+            } else {
+                Blocks::default()
+            };
         // A copy the user patched with `pnpm patch` is not the registry's.
         let patched = |key: &str| key.contains("(patch_hash=");
         // `packages:`, then `snapshots:` with the peer suffix kept.
-        for (section, name_of_section) in SECTIONS.iter().enumerate() {
-            let mut blocks = self.scan(name_of_section);
+        for (section, mut blocks) in [packages, snapshots].into_iter().enumerate() {
             while let Some((header, _, key)) = blocks.next(&self.lines) {
                 let Some((token, suffix)) = release_token(key, name, version, &self.owned) else {
                     continue;
@@ -721,7 +747,7 @@ impl OverrideLock {
                 // A peer can still have a plain package entry alongside
                 // the routed release. Restoring the alias would overwrite
                 // its key. Refuse the trial copy just as pin_in_place does.
-                if *name_of_section == "packages" && token == to && suffix.is_empty() {
+                if SECTIONS[section] == "packages" && token == to && suffix.is_empty() {
                     return Err(format!(
                         "locks {release} under more than one `packages:` key"
                     ));
@@ -735,8 +761,7 @@ impl OverrideLock {
         }
         // Peer suffixes and dependency references in `snapshots:`.
         let peers = peer_rewriter(name, from, to);
-        let mut blocks = self.scan("snapshots");
-        while let Some((header, end, key)) = blocks.next(&self.lines) {
+        while let Some((header, end, key)) = references.next(&self.lines) {
             if let Some(new_key) = peers(key) {
                 self.touched
                     .insert(strip_pnpm_peer_suffix(&new_key).to_string());
@@ -1476,6 +1501,20 @@ mod tests {
             "locks leaf@1.0.0 under more than one `packages:` key"
         );
         assert_eq!(lock.render(), None);
+    }
+
+    #[test]
+    fn inline_snapshots_still_rewrite_their_peer_suffixes() {
+        let case = "patched-peer";
+        let inline = |side| {
+            let text = fixtures::read(case, &format!("{side}/pnpm-lock.yaml")).unwrap();
+            // Keep the peer in the last key and remove its dependency lines.
+            let (key, _) = text.rsplit_once("\n    dependencies:\n").unwrap();
+            assert!(key.ends_with("):"));
+            format!("{key} {{}}\n")
+        };
+        let (lock, _) = apply(case, &inline("project"), &fixtures::patches(case));
+        assert_eq!(lock.render(), Some(inline("expected")));
     }
 
     #[test]
