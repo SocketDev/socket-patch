@@ -11,11 +11,12 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
 /// `(header_idx, end_idx)` of a top-level `name:` section; `end` is the
 /// first following column-0 line (exclusive), so trailing blank separator
 /// lines belong to the section.
-pub(crate) fn section_bounds(lines: &[String], name: &str) -> Option<(usize, usize)> {
+pub(crate) fn section_bounds(lines: &[impl AsRef<str>], name: &str) -> Option<(usize, usize)> {
     let header = format!("{name}:");
-    let start = lines.iter().position(|l| l == &header)?;
+    let start = lines.iter().position(|l| l.as_ref() == header)?;
     let end = lines
         .iter()
+        .map(AsRef::as_ref)
         .enumerate()
         .skip(start + 1)
         .find(|(_, l)| !l.is_empty() && !l.starts_with(' '))
@@ -137,14 +138,14 @@ pub(crate) fn next_block(lines: &[String], i: usize, end: usize) -> Option<YamlB
 
 /// Borrow the header fields when the caller only needs them during a scan.
 pub(super) fn next_block_ref(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     mut i: usize,
     end: usize,
 ) -> Option<YamlBlock<&str>> {
     while i < end {
-        if let Some((key, repr, rest)) = parse_key_line(&lines[i], 2) {
+        if let Some((key, repr, rest)) = parse_key_line(lines[i].as_ref(), 2) {
             let mut j = i + 1;
-            while j < end && lines[j].starts_with("    ") {
+            while j < end && lines[j].as_ref().starts_with("    ") {
                 j += 1;
             }
             return Some(YamlBlock {

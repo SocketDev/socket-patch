@@ -3095,7 +3095,7 @@ async fn sync_lock_overrides(
             continue;
         };
         if let Some(lock) = OverrideLock::for_cleanup(&text, owned).ok()? {
-            parsed.push((rel, lock));
+            parsed.push((rel, lock.into_owned()));
         }
     }
     let routed: BTreeSet<HostedOverride> =
