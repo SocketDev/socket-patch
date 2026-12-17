@@ -3775,7 +3775,12 @@ fn plan_gemfile_edit(
                     .get(i)
                     .is_some_and(|l| l.strip_suffix('\r').unwrap_or(l) == want)
             };
-            let in_block = idx > 0 && fence(idx - 1, MANAGED_OPEN) && fence(idx + 1, MANAGED_CLOSE);
+            // The closing fence stands below the declaration's last line:
+            // its one line, or the last of the lines a formatter wrapped it
+            // over (#2903).
+            let last = statement_from(text, idx, lines[idx]).map_or(idx, |s| *s.lines.end());
+            let in_block =
+                idx > 0 && fence(idx - 1, MANAGED_OPEN) && fence(last + 1, MANAGED_CLOSE);
             // The rel appears exactly once (its charset excludes quotes and
             // `#`, and the code before `path:` cannot contain a `/`-bearing
             // token); swapping just the value preserves quote style and
@@ -3797,8 +3802,14 @@ fn plan_gemfile_edit(
                 new_line.push_str(REQUIRE_FALSE);
             }
             new_line.push_str(cr);
-            let managed_block =
-                in_block.then(|| format!("{}\n{new_line}\n{}\n", lines[idx - 1], lines[idx + 1]));
+            let managed_block = in_block.then(|| {
+                let mut block = format!("{}\n{new_line}\n", lines[idx - 1]);
+                for line in &lines[idx + 1..=last + 1] {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                block
+            });
             return Ok(GemfilePlan::RewireOurs {
                 line: idx,
                 original_line,
@@ -5266,6 +5277,16 @@ impl OwnGem<'_> {
             [MANAGED_OPEN, decl, MANAGED_CLOSE, ""] => {
                 is_one_line(decl, false) && self.vendored_declaration(decl).is_some()
             }
+            // The declaration wrapped over several lines, which a patch
+            // update records as it stands (#2903): those lines, and no
+            // others, are the one statement that declares the gem.
+            [MANAGED_OPEN, decl @ .., MANAGED_CLOSE, ""] if decl.len() > 1 => {
+                decl.iter().all(|line| is_one_line(line, false))
+                    && self.sole_statement(&decl.join("\n")).is_some_and(|s| {
+                        s.lines == (0..=decl.len() - 1)
+                            && self.vendored_declaration(&s.line).is_some()
+                    })
+            }
             _ => false,
         };
         (!ours).then_some(NOT_OUR_DECLARATION)
@@ -5673,7 +5694,23 @@ async fn revert_gemfile_record(
     let restored = match w.action {
         WiringAction::Rewritten => {
             let Some(original) = w.original.as_ref().and_then(Value::as_str) else {
-                return Ok(RecordRevert::Drifted);
+                // A MANAGED BLOCK RECORDED AS A LINE (#2903): releases up
+                // to 5.2 recorded a patch update over a block a formatter
+                // had wrapped as the block's first line, rewritten. The
+                // gem had no declaration before the block, so there is no
+                // original to carry forward, and the block goes whole as
+                // an `Added` one does. Anywhere but between the fences the
+                // line was the project's own, and stays.
+                let body = written.strip_suffix('\r').unwrap_or(written);
+                let block = (is_one_line(body, false) && own.vendored_declaration(body).is_some())
+                    .then(|| edited_managed_block(text, own))
+                    .flatten();
+                let Some(block) = block else {
+                    return Ok(RecordRevert::Drifted);
+                };
+                let restored = format!("{}{}", &text[..block.start], &text[block.end..]);
+                file.set(restored);
+                return Ok(RecordRevert::Done);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
             // The recorded line is looked for among the lines Ruby runs,
@@ -5915,56 +5952,63 @@ impl OwnGem<'_> {
     /// it.
     fn sole_statement<'l>(&self, text: &'l str) -> Option<LiveDeclaration<'l>> {
         let (first, line) = self.sole_declaration(text)?;
-        // The comment behind a line's trailing comma, where it has one.
-        fn continues(line: &str) -> Option<&str> {
-            let (code, comment) = split_line_comment(line);
-            code.trim_end().ends_with(',').then_some(comment)
-        }
-        // Whether the line closes every string and bracket it opens, so
-        // that its trailing comma stands between two arguments.
-        fn balanced(line: &str) -> bool {
-            let body = line.strip_suffix('\r').unwrap_or(line);
-            gemfile::code_of(body).is_some_and(|code| gemfile::split_args(code).is_some())
-        }
-        if continues(line).is_none() {
-            return Some(LiveDeclaration {
-                lines: first..=first,
-                line: line.into(),
-            });
-        }
-        let lines: Vec<&str> = text.split('\n').collect();
-        let is_text = text_lines(text);
-        let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
-        let mut joined = String::new();
-        let mut last = first;
-        while let Some(comment) = continues(lines[last]) {
-            let next = lines.get(last + 1)?.trim();
-            if !comment.is_empty()
-                || !balanced(lines[last])
-                || next.is_empty()
-                || next.starts_with('#')
-                || is_text[last + 1]
-            {
-                return None;
-            }
-            joined.push_str(if last == first {
-                body(last).trim_end()
-            } else {
-                body(last).trim()
-            });
-            joined.push(' ');
-            last += 1;
-        }
-        joined.push_str(body(last).trim());
-        // The joined line ends as the file's lines do.
-        if line.ends_with('\r') {
-            joined.push('\r');
-        }
-        Some(LiveDeclaration {
-            lines: first..=last,
-            line: joined.into(),
-        })
+        statement_from(text, first, line)
     }
+}
+
+/// The statement that starts on line `first` of the Gemfile `text` (split
+/// at `\n`), which is `line`: that line, or the lines a formatter wrapped
+/// the statement over, joined ([`OwnGem::sole_statement`] has the rules).
+fn statement_from<'l>(text: &'l str, first: usize, line: &'l str) -> Option<LiveDeclaration<'l>> {
+    // The comment behind a line's trailing comma, where it has one.
+    fn continues(line: &str) -> Option<&str> {
+        let (code, comment) = split_line_comment(line);
+        code.trim_end().ends_with(',').then_some(comment)
+    }
+    // Whether the line closes every string and bracket it opens, so
+    // that its trailing comma stands between two arguments.
+    fn balanced(line: &str) -> bool {
+        let body = line.strip_suffix('\r').unwrap_or(line);
+        gemfile::code_of(body).is_some_and(|code| gemfile::split_args(code).is_some())
+    }
+    if continues(line).is_none() {
+        return Some(LiveDeclaration {
+            lines: first..=first,
+            line: line.into(),
+        });
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let is_text = text_lines(text);
+    let body = |at: usize| lines[at].strip_suffix('\r').unwrap_or(lines[at]);
+    let mut joined = String::new();
+    let mut last = first;
+    while let Some(comment) = continues(lines[last]) {
+        let next = lines.get(last + 1)?.trim();
+        if !comment.is_empty()
+            || !balanced(lines[last])
+            || next.is_empty()
+            || next.starts_with('#')
+            || is_text[last + 1]
+        {
+            return None;
+        }
+        joined.push_str(if last == first {
+            body(last).trim_end()
+        } else {
+            body(last).trim()
+        });
+        joined.push(' ');
+        last += 1;
+    }
+    joined.push_str(body(last).trim());
+    // The joined line ends as the file's lines do.
+    if line.ends_with('\r') {
+        joined.push('\r');
+    }
+    Some(LiveDeclaration {
+        lines: first..=last,
+        line: joined.into(),
+    })
 }
 
 /// The Gemfile's one declaration of a gem ([`OwnGem::sole_statement`]).
