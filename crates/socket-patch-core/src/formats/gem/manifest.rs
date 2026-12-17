@@ -424,9 +424,10 @@ pub(crate) struct EvalGemfileCall {
     /// The path, as written.
     pub(crate) path: String,
     /// The call is a statement of its own: it starts its line, which
-    /// does not continue the one before (`cond &&` / `cond ?` on either),
-    /// and nothing follows the path, no modifier (`… if cond`) and no
-    /// further argument.
+    /// does not continue the one before (`cond &&` / `cond ?` on either)
+    /// and is not inside a `(` or `[` an earlier line opened, and nothing
+    /// follows the path, no modifier (`… if cond`) and no further
+    /// argument.
     pub(crate) plain: bool,
 }
 
@@ -445,6 +446,8 @@ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool)
     let mut complete = !evaluates_ruby_source(contents);
     // The code line before runs on into this one.
     let mut continued = false;
+    // The `(` and `[` earlier lines opened and have not closed.
+    let mut open: i64 = 0;
     for (_, line, code) in code_lines(contents) {
         // `line` is a slice of `contents` (past a BOM, when it has one).
         let line_start = line.as_ptr() as usize - contents.as_ptr() as usize;
@@ -457,13 +460,14 @@ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool)
                 out.push(EvalGemfileCall {
                     line_start,
                     path: value.to_string(),
-                    plain: ends && at == lead && !continued,
+                    plain: ends && at == lead && !continued && open == 0,
                 });
                 complete &= ends;
             } else {
                 complete = false;
             }
         }
+        open = (open + bracket_balance(code)).max(0);
         let code = code.trim();
         if !code.is_empty() {
             let word = |w: &str| {
@@ -479,6 +483,28 @@ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool)
         }
     }
     (out, complete)
+}
+
+/// How many more `(` and `[` a line of code opens than it closes, outside
+/// its quoted strings.
+fn bracket_balance(code: &str) -> i64 {
+    let mut balance = 0;
+    let mut quote: Option<char> = None;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[') => balance += 1,
+            (None, ')' | ']') => balance -= 1,
+            (None, _) => {}
+        }
+    }
+    balance
 }
 
 /// `instance_eval(File.read(...))` and `eval` can run declarations that

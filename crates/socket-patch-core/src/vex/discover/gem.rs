@@ -343,6 +343,9 @@ struct ManifestSources {
     /// The manifests `rel` loads with a literal `eval_gemfile`, and the
     /// ones those load (module docs, "Loaded manifests").
     loaded: Vec<LoadedManifest>,
+    /// A loaded manifest that is there and is not UTF-8 text: what it
+    /// declares, and what it loads, is unknown.
+    loaded_unknown: Option<String>,
     /// Whether [`Self::gives`] is asked at all.
     confirm: bool,
 }
@@ -385,12 +388,17 @@ fn spelled_from(dir: &str, path: &str) -> String {
 /// conditional, a `source … do` block), nor a path the call computes, an
 /// absolute one, or a file that is missing, unreadable or outside the
 /// repository.
-async fn loaded_manifests(ctx: &DiscoverCtx<'_>, rel: &str, text: &str) -> Vec<LoadedManifest> {
+async fn loaded_manifests(
+    ctx: &DiscoverCtx<'_>,
+    rel: &str,
+    text: &str,
+) -> (Vec<LoadedManifest>, Option<String>) {
     use crate::formats::gem::manifest::eval_gemfile_calls;
     use crate::formats::gem::ruby::block_stack;
 
     let mut seen: BTreeSet<String> = BTreeSet::from([rel.to_string()]);
     let mut loaded: Vec<LoadedManifest> = Vec::new();
+    let mut unknown: Option<String> = None;
     // The manifest whose calls are read next; `None` is the one beside
     // the lock.
     let mut next: Option<usize> = None;
@@ -421,15 +429,22 @@ async fn loaded_manifests(ctx: &DiscoverCtx<'_>, rel: &str, text: &str) -> Vec<L
             found.push(rel);
         }
         for rel in found {
-            let Ok(text) = ctx.view.read_text(&rel).await else {
-                continue;
+            let text = match ctx.view.read_text(&rel).await {
+                Ok(text) => text,
+                // There, and not text this run can read: never taken for
+                // a manifest that declares nothing.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    unknown.get_or_insert(rel);
+                    continue;
+                }
+                Err(_) => continue,
             };
             let decls = declarations::declarations(&text);
             loaded.push(LoadedManifest { rel, text, decls });
         }
         next = Some(next.map_or(0, |i| i + 1));
     }
-    loaded
+    (loaded, unknown)
 }
 
 /// Where one `gem` declaration takes its gem from.
@@ -472,15 +487,16 @@ impl ManifestSources {
             .map(declarations::declarations)
             .unwrap_or_default();
         // Only the confirmation asks the loaded manifests.
-        let loaded = match text.as_deref() {
+        let (loaded, loaded_unknown) = match text.as_deref() {
             Some(text) if wired => loaded_manifests(ctx, rel, text).await,
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
         Self {
             rel,
             text,
             decls,
             loaded,
+            loaded_unknown,
             confirm: true,
         }
     }
@@ -521,14 +537,21 @@ impl ManifestSources {
         }
     }
 
-    /// Why the loaded manifests confirm nothing: one of them is above
-    /// the project and makes a `lockfile` call (bundler 4), which the
-    /// choice of the lock bundler loads here did not see
-    /// ([`bundler_loaded_lock_in`] reads the project's files). The call
-    /// picks the lock of the whole project, whichever file declares the
-    /// gem.
-    fn other_lock(&self) -> Option<String> {
+    /// Why the loaded manifests confirm nothing. One of them is there
+    /// and is not UTF-8 text, so the declarations bundler sees are not
+    /// all known. Or one of them is above the project and makes a
+    /// `lockfile` call (bundler 4), which the choice of the lock bundler
+    /// loads here did not see ([`bundler_loaded_lock_in`] reads the
+    /// project's files); the call picks the lock of the whole project,
+    /// whichever file declares the gem.
+    fn loaded_unsettled(&self) -> Option<String> {
         use crate::formats::gem::manifest::gemfile_lockfile;
+        if let Some(unknown) = &self.loaded_unknown {
+            return Some(format!(
+                "{unknown} (which {} loads) is not UTF-8 text, so what it declares is not known",
+                self.rel
+            ));
+        }
         let names_lock = |manifest: &&LoadedManifest| {
             manifest.rel.starts_with("../") && gemfile_lockfile(&manifest.text).is_some()
         };
@@ -545,7 +568,7 @@ impl ManifestSources {
     /// [`parse_source_blocks`] reads them, for the gems the manifest
     /// beside the lock does not declare itself.
     fn loaded_source_blocks(&self) -> Vec<(String, String)> {
-        if self.other_lock().is_some() {
+        if self.loaded_unsettled().is_some() {
             return Vec::new();
         }
         let loaded = self.loaded.iter();
@@ -609,7 +632,7 @@ impl ManifestSources {
         });
         let mut declared = false;
         for (manifest, text, decl) in own.chain(loaded) {
-            if let Some(why) = manifest.and_then(|_| self.other_lock()) {
+            if let Some(why) = manifest.and_then(|_| self.loaded_unsettled()) {
                 return Err(why);
             }
             declared = true;
@@ -3195,6 +3218,17 @@ mod tests {
                 vec![("../../Gemfile", root.clone())],
             ),
             (
+                "the call is inside a parenthesis the line before opened",
+                "ENV['MONO'] and (\n  eval_gemfile('../../Gemfile')\n)\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call is two lines into an open parenthesis",
+                "x = (ENV['MONO'] and\n  true and\n  true\n  eval_gemfile('../../Gemfile')\n)\n"
+                    .into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
                 "a loaded manifest above the project names a lock, another declares the gem",
                 load.into(),
                 vec![
@@ -3349,6 +3383,31 @@ mod tests {
         p.write("Gemfile.lock", merged_lock(&index(UUID_A), "!"));
         let out = run(&p).await;
         assert!(out.refs.is_empty(), "{:#?}", out.refs);
+    }
+
+    /// A loaded manifest that is there and is not UTF-8 text may declare
+    /// the gem any way: another loaded manifest's declaration confirms
+    /// nothing beside it.
+    #[tokio::test]
+    async fn an_undecodable_loaded_manifest_is_not_taken_for_an_absent_one() {
+        let direct = "  rack (= 2.2.3)!\n  sinatra\n  tilt\n";
+        let p = Project::nested("services/api");
+        p.write(
+            "Gemfile",
+            "eval_gemfile '../../Gemfile'\neval_gemfile 'more.rb'\n\ngem 'tilt'\n",
+        );
+        p.write("../../Gemfile", loaded_root_gemfile());
+        p.write("more.rb", [0xff, 0xfe, b'\n', 0x80]);
+        p.write("Gemfile.lock", hosted_rack_lock(direct));
+        let out = run(&p).await;
+        assert_manifest_withholds(&out, "a loaded manifest that is not UTF-8");
+        assert!(
+            out.diagnostics.iter().any(|d| d
+                .detail
+                .contains("more.rb (which Gemfile loads) is not UTF-8 text")),
+            "{:#?}",
+            out.diagnostics
+        );
     }
 
     /// The message names the manifest that holds the declaration, and
