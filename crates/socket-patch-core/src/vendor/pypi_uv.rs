@@ -1867,12 +1867,14 @@ fn drop_respelled_source(text: &str, canon: &str, uuid: &str) -> Option<(String,
 }
 
 /// Whether rewriting `before` into `after` dropped a comment that is not
-/// the removed entry's own: a line of `before` that carries a `#`, holds
-/// none of `own` (what the removed entry itself spells) and is no longer a
-/// line of `after`. A TOML comment belongs to whatever follows it, so
-/// taking an entry out of the parsed document takes along the comment
-/// lines above it and a comment ending the line before it. Those are the
-/// user's, and a rewrite that would lose one is not made.
+/// on the removed entry's own line: a line of `before` that carries a `#`
+/// and is no longer a line of `after`, unless it holds one of `own` (what
+/// the removed entry itself spells) ahead of the comment. A comment line
+/// is never the entry's, whatever it mentions. A TOML comment belongs to
+/// whatever follows it, so taking an entry out of the parsed document
+/// takes along the comment lines above it and a comment ending the line
+/// before it. Those are the user's, and a rewrite that would lose one is
+/// not made.
 fn loses_a_comment(before: &str, after: &str, own: &[&str]) -> bool {
     let mut kept: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for line in after.lines() {
@@ -1881,7 +1883,10 @@ fn loses_a_comment(before: &str, after: &str, own: &[&str]) -> bool {
     before
         .lines()
         .map(str::trim_end)
-        .filter(|line| line.contains('#') && !own.iter().any(|own| line.contains(own)))
+        .filter(|line| {
+            line.contains('#')
+                && (line.trim_start().starts_with('#') || !own.iter().any(|own| line.contains(own)))
+        })
         .any(|line| match kept.get_mut(line) {
             Some(count) if *count > 0 => {
                 *count -= 1;
@@ -1950,26 +1955,35 @@ fn restore_respelled_override(text: &str, wrote: &str, original: Option<&str>) -
         }
         own.push(element.to_string());
         let removed = array.remove(index);
-        // The brackets keep the spacing the outermost elements gave them
-        // (a successor's own comment stays where it is).
+        // The brackets keep the spacing the outermost elements gave them.
+        // Only spacing is handed over: a comment stays with the element it
+        // was written by, or goes with the removed one and is then missed
+        // by `loses_a_comment`.
+        let spacing = |raw: Option<&toml_edit::RawString>| {
+            raw.and_then(|raw| raw.as_str())
+                .filter(|raw| !raw.contains('#'))
+                .map(str::to_string)
+        };
         if index == 0 {
-            if let (Some(first), Some(prefix)) = (array.get_mut(0), removed.decor().prefix()) {
-                let commented = first
-                    .decor()
-                    .prefix()
-                    .and_then(|prefix| prefix.as_str())
-                    .is_some_and(|prefix| prefix.contains('#'));
-                if !commented {
-                    first.decor_mut().set_prefix(prefix.clone());
+            if let Some(first) = array.get_mut(0) {
+                let own = spacing(first.decor().prefix());
+                if let (Some(_), Some(prefix)) = (own, spacing(removed.decor().prefix())) {
+                    first.decor_mut().set_prefix(prefix);
                 }
             }
         }
         if index == array.len() {
-            if let (Some(last), Some(suffix)) = (
-                index.checked_sub(1).and_then(|last| array.get_mut(last)),
-                removed.decor().suffix(),
-            ) {
-                last.decor_mut().set_suffix(suffix.clone());
+            if let Some(last) = index.checked_sub(1).and_then(|last| array.get_mut(last)) {
+                // A comment on the removed element's own line goes with
+                // it; the line break before the bracket stays.
+                let suffix = removed.decor().suffix().and_then(|raw| raw.as_str());
+                let suffix = suffix.map(|raw| match raw.rfind('\n') {
+                    Some(at) if raw.contains('#') => &raw[at..],
+                    _ => raw,
+                });
+                if let Some(suffix) = suffix.filter(|raw| !raw.contains('#')) {
+                    last.decor_mut().set_suffix(suffix);
+                }
             }
         }
     }
@@ -6216,6 +6230,11 @@ wheels = [
                 "[\n  \"six==1.16.0\",\n  \"attrs==23.1.0\",\n]",
                 "[\n  \"attrs==23.1.0\",\n]",
             ),
+            (
+                "a comment on vendor's own line",
+                "[\n  \"attrs==23.1.0\",\n  \"six==1.16.0\"  # the patched one\n]",
+                "[\n  \"attrs==23.1.0\"\n]",
+            ),
         ];
         for (what, to, left) in layouts {
             let (_, warnings, py, lock) =
@@ -6261,7 +6280,7 @@ wheels = [
             "{TRANSITIVE_REGISTRY_PYPROJECT}\n[tool.uv]\noverride-dependencies = [\"attrs==23.1.0\"]\n"
         );
         let wrote = "[\"attrs==23.1.0\", \"six==1.16.0\"]";
-        let kept: [(&str, &str); 2] = [
+        let kept: [(&str, &str); 4] = [
             (
                 "a comment ending the line before vendor's element",
                 "[\n  \"attrs==23.1.0\",  # pinned for CVE-1\n  \"six==1.16.0\",\n]",
@@ -6269,6 +6288,14 @@ wheels = [
             (
                 "a comment line above vendor's element",
                 "[\n  \"attrs==23.1.0\",\n  # reviewed 2026-12\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above it that names the requirement",
+                "[\n  \"attrs==23.1.0\",\n  # six==1.16.0 carries the fix\n  \"six==1.16.0\",\n]",
+            ),
+            (
+                "a comment line above vendor's element, sorted first",
+                "[\n  # reviewed 2026-12\n  \"six==1.16.0\",\n  \"attrs==23.1.0\",\n]",
             ),
         ];
         for (what, layout) in kept {
