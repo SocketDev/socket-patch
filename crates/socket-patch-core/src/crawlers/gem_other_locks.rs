@@ -18,9 +18,13 @@
 //! not write these locks. It names each one that is out of step, with the
 //! command that updates it.
 //!
-//! A lock is in step with a patch when it names the patch's source: a
-//! `remote:` that holds the patch uuid, which is the last segment of a
-//! hosted patch-registry source and the directory of a vendored copy.
+//! Both modes put the patch uuid in their source: it is the last segment
+//! of a hosted patch-registry source and the directory of a vendored
+//! copy. A lock is in step with a patch a run wired when it names the
+//! source that run's mode writes ([`PatchSource`]): a lock that is still
+//! on the other mode's source of the same patch is behind (#2923). After
+//! an undo the manifest names neither, so a lock that names the patch
+//! under either source is ahead.
 //!
 //! Only the project is searched: a link that leads out of it is not
 //! followed, and a lock or manifest whose real path is outside it is not
@@ -70,14 +74,56 @@ pub struct OtherLock {
     remotes: Vec<String>,
 }
 
+/// The source a mode writes for a patched gem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchSource {
+    /// Hosted mode: a patch-registry URL whose last segment is the patch
+    /// uuid.
+    Registry,
+    /// Vendored mode: a path to the copy in `.socket/vendor/gem/<uuid>/`.
+    VendoredCopy,
+}
+
+impl PatchSource {
+    /// Whether `remote`, a lock's `remote:` value, is this kind of source
+    /// for the patch `uuid`.
+    fn is_named_by(self, remote: &str, uuid: &str) -> bool {
+        let is_url = remote.contains("://");
+        let mut segments = remote.split(['/', '\\']).filter(|s| !s.is_empty());
+        match self {
+            PatchSource::Registry => {
+                is_url
+                    && segments
+                        .next_back()
+                        .is_some_and(|last| last.eq_ignore_ascii_case(uuid))
+            }
+            PatchSource::VendoredCopy => {
+                let segments: Vec<&str> = segments.collect();
+                !is_url
+                    && segments.windows(4).any(|w| {
+                        w[..3] == [".socket", "vendor", "gem"] && w[3].eq_ignore_ascii_case(uuid)
+                    })
+            }
+        }
+    }
+}
+
 impl OtherLock {
-    /// Whether the lock names the source of the patch `uuid`.
+    /// Whether the lock names a source of the patch `uuid`, of either
+    /// mode.
     pub fn names_patch(&self, uuid: &str) -> bool {
         self.remotes.iter().any(|remote| {
             remote
                 .split(['/', '\\'])
                 .any(|segment| segment.eq_ignore_ascii_case(uuid))
         })
+    }
+
+    /// Whether the lock names the source `on` of the patch `uuid`.
+    fn names_patch_on(&self, uuid: &str, on: PatchSource) -> bool {
+        self.remotes
+            .iter()
+            .any(|remote| on.is_named_by(remote, uuid))
     }
 
     /// Name the lock's manifest with `bundle install --gemfile`, which
@@ -122,11 +168,13 @@ impl OtherLock {
 /// Which of the other locks a patch leaves out of step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// The manifest names the patch source: a lock that does not is behind.
+    /// The manifest names the patch source `on`: a lock that does not is
+    /// behind, also when it names the other mode's source of the patch.
     /// `written` says the manifest's own lock is on disk as the run leaves
     /// it (not a dry run): then only the patches that lock names count.
-    Wired { written: bool },
-    /// The manifest no longer names it: a lock that still does is ahead.
+    Wired { written: bool, on: PatchSource },
+    /// The manifest no longer names it: a lock that still does, under
+    /// either mode's source, is ahead.
     Unwired,
 }
 
@@ -137,7 +185,9 @@ pub enum Step {
 ///
 /// A gem locked as platform builds has a patch per build and one source,
 /// so once the manifest's own lock is written, it says which of `uuids`
-/// a lock can name at all.
+/// a lock can name at all: the ones it names on the run's source. A patch
+/// it names on the other mode's source only is one the manifest is not
+/// on, and keeps no lock behind.
 pub async fn out_of_step(
     root: &Path,
     manifest: &str,
@@ -152,37 +202,34 @@ pub async fn out_of_step(
         return locks;
     }
     let mut wired: Vec<&str> = uuids.to_vec();
-    if step == (Step::Wired { written: true }) {
-        let named = own_lock_names(root, manifest, uuids).await;
-        if !named.is_empty() {
-            wired = named;
+    if let Step::Wired { written: true, on } = step {
+        if let Some(own) = own_lock_of(root, manifest).await {
+            if uuids.iter().any(|uuid| own.names_patch(uuid)) {
+                wired.retain(|uuid| own.names_patch_on(uuid, on));
+            }
         }
     }
     locks.retain(|lock| match step {
-        Step::Wired { .. } => !wired.iter().all(|uuid| lock.names_patch(uuid)),
+        Step::Wired { on, .. } => !wired.iter().all(|uuid| lock.names_patch_on(uuid, on)),
         Step::Unwired => wired.iter().any(|uuid| lock.names_patch(uuid)),
     });
     locks
 }
 
-/// The patches of `uuids` the own lock of `manifest` names.
-async fn own_lock_names<'a>(root: &Path, manifest: &str, uuids: &[&'a str]) -> Vec<&'a str> {
+/// The own lock of `manifest`, read for the sources it names. `None` when
+/// it cannot be read.
+async fn own_lock_of(root: &Path, manifest: &str) -> Option<OtherLock> {
     let name = own_lock(manifest);
-    let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&root.join(name)).await else {
-        return Vec::new();
-    };
-    let own = OtherLock {
+    let bytes = crate::utils::fs::read_regular_to_bytes(&root.join(name))
+        .await
+        .ok()?;
+    Some(OtherLock {
         lock: name.to_string(),
         why: String::new(),
         command: String::new(),
         gemfile: None,
         remotes: lock_remotes(&String::from_utf8_lossy(&bytes)).unwrap_or_default(),
-    };
-    uuids
-        .iter()
-        .copied()
-        .filter(|uuid| own.names_patch(uuid))
-        .collect()
+    })
 }
 
 /// One warning detail per lock of `root` that is out of step with the
@@ -458,6 +505,19 @@ mod tests {
 
     const HOSTED: &str = "77777777-7777-4777-8777-777777777777";
     const VENDORED: &str = "88888888-8888-4888-8888-888888888888";
+    /// A second hosted patch.
+    const HOSTED_TOO: &str = "99999999-9999-4999-8999-999999999999";
+
+    /// After a wet hosted run.
+    const WIRED: Step = Step::Wired {
+        written: true,
+        on: PatchSource::Registry,
+    };
+    /// After a wet vendored run.
+    const VENDOR_WIRED: Step = Step::Wired {
+        written: true,
+        on: PatchSource::VendoredCopy,
+    };
 
     fn lock(remotes: &[&str]) -> String {
         let mut text = String::new();
@@ -544,10 +604,7 @@ mod tests {
             locks[0].command,
             "BUNDLE_GEMFILE=Gemfile.next bundle install"
         );
-        assert_eq!(
-            names(dir.path(), Step::Wired { written: true }).await,
-            ["Gemfile.next.lock"]
-        );
+        assert_eq!(names(dir.path(), WIRED).await, ["Gemfile.next.lock"]);
         assert_eq!(names(dir.path(), Step::Unwired).await, [] as [&str; 0]);
     }
 
@@ -651,34 +708,30 @@ mod tests {
         let dir = project();
         write(dir.path(), "Gemfile.next", "eval_gemfile \"Gemfile\"\n");
         write(dir.path(), "Gemfile.next.lock", &hosted_lock());
-        assert_eq!(
-            names(dir.path(), Step::Wired { written: true }).await,
-            [] as [&str; 0]
-        );
+        assert_eq!(names(dir.path(), WIRED).await, [] as [&str; 0]);
         assert_eq!(
             names(dir.path(), Step::Unwired).await,
             ["Gemfile.next.lock"]
         );
         // Two patches wired, one named: still behind.
-        let both = [HOSTED, VENDORED];
+        let both = [HOSTED, HOSTED_TOO];
+        let second = lock(&[&format!(
+            "https://patch.socket.dev/patch-registry/gem/tok/{HOSTED_TOO}/"
+        )]);
+        let own = format!("{second}{}", hosted_lock());
+        write(dir.path(), "Gemfile.lock", &own);
+        let behind = out_of_step(dir.path(), "Gemfile", &both, WIRED).await;
+        assert_eq!(behind.len(), 1);
+        // A vendored copy sits in a directory of the patch's name,
+        // however the lock spells the path to it.
         let vendored = lock(&[
             "https://rubygems.org/",
             &format!("../../.socket/vendor/gem/{VENDORED}/rack-3.1.24"),
         ]);
-        let own = format!("{}{vendored}", hosted_lock());
-        write(dir.path(), "Gemfile.lock", &own);
-        let behind = out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true }).await;
-        assert_eq!(behind.len(), 1);
         write(dir.path(), "Gemfile.lock", &hosted_lock());
         write(dir.path(), "Gemfile.next.lock", &vendored);
         assert_eq!(
-            out_of_step(
-                dir.path(),
-                "Gemfile",
-                &[VENDORED],
-                Step::Wired { written: true }
-            )
-            .await,
+            out_of_step(dir.path(), "Gemfile", &[VENDORED], VENDOR_WIRED).await,
             []
         );
         assert_eq!(
@@ -691,32 +744,107 @@ mod tests {
         // locked as platform builds has a patch per build and one
         // source) keeps no lock behind.
         write(dir.path(), "Gemfile.next.lock", &hosted_lock());
-        assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true }).await,
-            []
-        );
+        assert_eq!(out_of_step(dir.path(), "Gemfile", &both, WIRED).await, []);
         // On a dry run the own lock is not written yet: every patch
         // counts, whatever that lock names from earlier runs.
+        let dry = Step::Wired {
+            written: false,
+            on: PatchSource::Registry,
+        };
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: false })
-                .await
-                .len(),
+            out_of_step(dir.path(), "Gemfile", &both, dry).await.len(),
             1
         );
         // And so it does when the own lock names none of them.
         write(dir.path(), "Gemfile.lock", &upstream_lock());
         write(dir.path(), "Gemfile.next.lock", &upstream_lock());
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &both, Step::Wired { written: true })
-                .await
-                .len(),
+            out_of_step(dir.path(), "Gemfile", &both, WIRED).await.len(),
             1
         );
         // No patch asked about: nothing is out of step.
+        assert_eq!(out_of_step(dir.path(), "Gemfile", &[], WIRED).await, []);
+    }
+
+    /// Both modes put the patch uuid in their source. After a switch of
+    /// mode, a lock that still names the other mode's source of the same
+    /// patch is behind (#2923).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lock_on_the_other_modes_source_of_the_patch_is_behind() {
+        let dir = project();
+        let vendored = lock(&[
+            "https://rubygems.org/",
+            &format!(".socket/vendor/gem/{HOSTED}/rack-3.1.24"),
+        ]);
+        std::os::unix::fs::symlink("Gemfile", dir.path().join("Gemfile.next")).unwrap();
+        // Hosted to vendored: the manifest's lock is on the vendored copy.
+        write(dir.path(), "Gemfile.lock", &vendored);
+        write(dir.path(), "Gemfile.next.lock", &hosted_lock());
+        assert_eq!(names(dir.path(), VENDOR_WIRED).await, ["Gemfile.next.lock"]);
+        // A dry run of the switch, over the pair as it is before it.
+        write(dir.path(), "Gemfile.lock", &hosted_lock());
+        let dry = Step::Wired {
+            written: false,
+            on: PatchSource::VendoredCopy,
+        };
+        assert_eq!(names(dir.path(), dry).await, ["Gemfile.next.lock"]);
+        // Vendored to hosted.
+        write(dir.path(), "Gemfile.next.lock", &vendored);
+        assert_eq!(names(dir.path(), WIRED).await, ["Gemfile.next.lock"]);
+        let dry = Step::Wired {
+            written: false,
+            on: PatchSource::Registry,
+        };
+        write(dir.path(), "Gemfile.lock", &vendored);
+        assert_eq!(names(dir.path(), dry).await, ["Gemfile.next.lock"]);
+        // The undo of either mode: a lock on either source is ahead.
         assert_eq!(
-            out_of_step(dir.path(), "Gemfile", &[], Step::Wired { written: true }).await,
-            []
+            names(dir.path(), Step::Unwired).await,
+            ["Gemfile.next.lock"]
         );
+        write(dir.path(), "Gemfile.next.lock", &hosted_lock());
+        assert_eq!(
+            names(dir.path(), Step::Unwired).await,
+            ["Gemfile.next.lock"]
+        );
+        // A patch the own lock holds on the other mode's source is one
+        // the manifest is not on: it keeps no lock behind.
+        write(dir.path(), "Gemfile.next.lock", &upstream_lock());
+        assert_eq!(names(dir.path(), WIRED).await, [] as [&str; 0]);
+        write(dir.path(), "Gemfile.lock", &hosted_lock());
+        assert_eq!(names(dir.path(), VENDOR_WIRED).await, [] as [&str; 0]);
+    }
+
+    /// The source is told by its shape, not by the uuid alone: a
+    /// registry URL ends in the uuid, a vendored copy is a path through
+    /// `.socket/vendor/gem/<uuid>`.
+    #[test]
+    fn a_remote_is_one_modes_source_by_its_shape() {
+        let (registry, copy) = (PatchSource::Registry, PatchSource::VendoredCopy);
+        let url = format!("https://patch.socket.dev/patch-registry/gem/tok/{HOSTED}/");
+        assert!(registry.is_named_by(&url, HOSTED));
+        assert!(registry.is_named_by(url.trim_end_matches('/'), HOSTED));
+        assert!(registry.is_named_by(&url.to_uppercase().replace("HTTPS", "https"), HOSTED));
+        assert!(!copy.is_named_by(&url, HOSTED));
+        assert!(!registry.is_named_by(&url, VENDORED));
+        // The uuid is the token's place, not the patch's.
+        let token = format!("https://patch.socket.dev/patch-registry/gem/{HOSTED}/{VENDORED}/");
+        assert!(!registry.is_named_by(&token, HOSTED));
+        for path in [
+            format!(".socket/vendor/gem/{HOSTED}/rack-3.1.24"),
+            format!("../../.socket/vendor/gem/{HOSTED}/rack-3.1.24"),
+            format!("..\\..\\.socket\\vendor\\gem\\{HOSTED}\\rack-3.1.24"),
+            format!(".socket/vendor/gem/{HOSTED}"),
+        ] {
+            assert!(copy.is_named_by(&path, HOSTED), "{path}");
+            assert!(!registry.is_named_by(&path, HOSTED), "{path}");
+            assert!(!copy.is_named_by(&path, VENDORED), "{path}");
+        }
+        // Another ecosystem's vendored directory, or a path that only
+        // ends in the uuid, is no vendored gem copy.
+        assert!(!copy.is_named_by(&format!(".socket/vendor/npm/{HOSTED}/rack"), HOSTED));
+        assert!(!copy.is_named_by(&format!("gems/{HOSTED}"), HOSTED));
     }
 
     /// A `gems.rb` project: `gems.locked` is its own lock, and bootboot's
@@ -785,7 +913,7 @@ mod tests {
         write(dir.path(), "gems.rb", "source \"https://rubygems.org\"\n");
         write(dir.path(), "gems.locked", &hosted_lock());
         write(dir.path(), "gems.rb_next.lock", &upstream_lock());
-        let wired = Step::Wired { written: true };
+        let wired = WIRED;
         let default = LoadedManifest::Default;
         assert_eq!(
             details_for(dir.path(), &default, &[HOSTED], wired)
@@ -813,7 +941,7 @@ mod tests {
         write(dir.path(), "Gemfile.next", "eval_gemfile \"Gemfile\"\n");
         write(dir.path(), "Gemfile.next.lock", &upstream_lock());
         write(dir.path(), "Gemfile_next.lock", &upstream_lock());
-        let wired = Step::Wired { written: true };
+        let wired = WIRED;
         let commands = |details: Vec<String>| -> Vec<String> {
             details
                 .iter()

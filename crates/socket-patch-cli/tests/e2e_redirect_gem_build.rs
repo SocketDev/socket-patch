@@ -8678,6 +8678,212 @@ async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_da
     );
 }
 
+/// #2923: a dual-boot project that switches a gem patch between hosted
+/// and vendored mode. Both modes put the patch uuid in their source, and
+/// a second lock counted as up to date when any of its sources held that
+/// uuid: after the hosted to vendored takeover (and after a hosted scan
+/// of a project whose second lock was left on the vendored copy) the run
+/// said nothing, and the frozen install under `Gemfile.next.lock` failed
+/// with "The list of sources changed". Each run now names the lock and
+/// the command, and the command works.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source() {
+    let Some(fx) = redirect_scanned_project(
+        "dual-boot-mode-switch",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const NEXT: [(&str, &str); 1] = [("BUNDLE_GEMFILE", "Gemfile.next")];
+    const FROZEN_NEXT: [(&str, &str); 2] = [
+        ("BUNDLE_GEMFILE", "Gemfile.next"),
+        ("BUNDLE_FROZEN", "true"),
+    ];
+    const REMEDY: &str =
+        "Run `BUNDLE_GEMFILE=Gemfile.next bundle install` and commit Gemfile.next.lock";
+    const BEHIND: &str =
+        "Gemfile.next.lock is also resolved from Gemfile (Gemfile.next is a link to it)";
+    let api = fx._server.uri();
+    let upstream = format!("{api}/upstream");
+    let text = |out: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let json = |what: &str, stdout: &str, stderr: &str| -> serde_json::Value {
+        serde_json::from_str(stdout)
+            .unwrap_or_else(|e| panic!("{what}: not JSON: {e}\n{stdout}\n{stderr}"))
+    };
+    // The vendored runs report the lock as an event.
+    let vendored_warnings = |env: &serde_json::Value| -> Vec<String> {
+        env["events"]
+            .as_array()
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|e| e["errorCode"] == "vendor_gem_other_lock_out_of_date")
+                    .map(|e| e["reason"].as_str().unwrap_or_default().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let next_lock = |dir: &Path| std::fs::read_to_string(dir.join("Gemfile.next.lock")).unwrap();
+    let vendored_source = format!(".socket/vendor/gem/{UUID}/");
+
+    // The hosted project with both locks on the patch registry.
+    let dir = stage_fresh_checkout(&fx, "dual-boot-mode-switch");
+    std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
+    std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let hosted_next_lock = next_lock(&dir);
+    assert!(
+        hosted_next_lock.contains(&format!("remote: {}", fx.index_url)),
+        "premise: the second lock is on the patch registry:\n{hosted_next_lock}"
+    );
+    let frozen = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(frozen.status.success(), "{}", text(&frozen));
+
+    // Hosted to vendored: the takeover leaves the second lock on the
+    // registry source the Gemfile no longer has.
+    mount_vendored_grant(&fx).await;
+    let cwd = dir.to_str().expect("utf8 tmp path");
+    let common = [
+        "--json",
+        "--cwd",
+        cwd,
+        "--api-url",
+        &api,
+        "--org",
+        ORG,
+        "--api-token",
+        "fake",
+        "--patch-server-url",
+        &api,
+    ];
+    let envs = [("SOCKET_RUBYGEMS_URL", upstream.as_str())];
+    let mut takeover = vec!["get", UUID, "--mode", "vendored", "--yes"];
+    takeover.extend(common);
+    let (code, stdout, stderr) = run_socket_env(&dir, &takeover, &envs);
+    let env = json("takeover", &stdout, &stderr);
+    assert_eq!(code, 0, "takeover: {env}\n{stderr}");
+    let warned = vendored_warnings(&env);
+    assert_eq!(
+        warned.len(),
+        1,
+        "the takeover names the second lock once: {env}"
+    );
+    assert!(warned[0].starts_with(BEHIND), "{}", warned[0]);
+    assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+    assert_eq!(
+        next_lock(&dir),
+        hosted_next_lock,
+        "the takeover leaves the second lock to Bundler"
+    );
+    let own = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(own.status.success(), "{}", text(&own));
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the takeover (test premise):\n{}",
+        text(&broken)
+    );
+
+    // The command it names updates the lock, and a vendored re-run is
+    // quiet.
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    let vendored_next_lock = next_lock(&dir);
+    assert!(
+        vendored_next_lock.contains(&vendored_source),
+        "the second lock is on the vendored copy:\n{vendored_next_lock}"
+    );
+    let mut rescan = vec!["scan", "--mode", "vendored", "--yes"];
+    rescan.extend(common);
+    let (code, stdout, stderr) = run_socket_env(&dir, &rescan, &envs);
+    let env = json("vendored re-scan", &stdout, &stderr);
+    assert_eq!(code, 0, "vendored re-scan: {env}\n{stderr}");
+    assert_eq!(
+        vendored_warnings(&env),
+        [] as [&str; 0],
+        "an updated second lock is not warned about: {env}"
+    );
+
+    // Vendored to hosted: the revert names the second lock (it still
+    // holds the vendored copy). A project that goes on to the hosted scan
+    // without updating it is told again, by that scan.
+    let mut revert = vec!["vendor", "--revert", "--yes"];
+    revert.extend(common);
+    let (code, stdout, stderr) = run_socket_env(&dir, &revert, &envs);
+    let env = json("revert", &stdout, &stderr);
+    assert_eq!(code, 0, "revert: {env}\n{stderr}");
+    let warned = vendored_warnings(&env);
+    assert_eq!(warned.len(), 1, "revert names the second lock once: {env}");
+    assert!(
+        warned[0].contains("still names the patch source"),
+        "{}",
+        warned[0]
+    );
+    for dry_run in [true, false] {
+        let mut scan = vec!["scan", "--mode", "hosted", "--yes"];
+        if dry_run {
+            scan.push("--dry-run");
+        }
+        scan.extend(common);
+        let (code, stdout, stderr) = run_socket_env(&dir, &scan, &envs);
+        let env = json("hosted scan", &stdout, &stderr);
+        assert_eq!(code, 0, "hosted scan (dry_run={dry_run}): {env}\n{stderr}");
+        let warned = other_lock_warnings(&env);
+        assert_eq!(
+            warned.len(),
+            1,
+            "the hosted scan (dry_run={dry_run}) names the second lock once: {env}"
+        );
+        assert!(warned[0].starts_with(BEHIND), "{}", warned[0]);
+        assert!(warned[0].ends_with(REMEDY), "{}", warned[0]);
+        assert_eq!(
+            next_lock(&dir),
+            vendored_next_lock,
+            "the hosted scan leaves the second lock to Bundler"
+        );
+    }
+    let broken = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(
+        !broken.status.success(),
+        "the second lock is out of date after the hosted scan (test premise):\n{}",
+        text(&broken)
+    );
+    let update = bundle_env(&dir, &["install"], &NEXT);
+    assert!(update.status.success(), "{}", text(&update));
+    let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
+    assert!(fixed.status.success(), "{}", text(&fixed));
+    assert!(
+        !next_lock(&dir).contains(&vendored_source),
+        "the second lock is off the vendored copy"
+    );
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env = json("hosted re-scan", &stdout, &stderr);
+    assert_eq!(code, 0, "hosted re-scan: {env}\n{stderr}");
+    assert_eq!(
+        other_lock_warnings(&env),
+        [] as [&str; 0],
+        "an updated second lock is not warned about: {env}"
+    );
+}
+
 /// The warnings of a JSON envelope with `code`, as their details.
 fn warning_details(env: &serde_json::Value, code: &str) -> Vec<String> {
     env["warnings"]

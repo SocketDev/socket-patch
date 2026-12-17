@@ -124,7 +124,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::crawlers::gem_other_locks::Step;
+use crate::crawlers::gem_other_locks::{PatchSource, Step};
 use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
@@ -1480,13 +1480,17 @@ pub async fn vendor_gem_builds<'a>(
     )
     .await;
     // Another lock resolved from the same Gemfile is not written: say
-    // which one does not name the vendored copy yet (#2715).
+    // which one does not name the vendored copy yet (#2715), a lock still
+    // on the patch's hosted source after a takeover included (#2923).
     if let VendorOutcome::Done {
         result, warnings, ..
     } = &mut outcome
     {
         if result.success {
-            let step = Step::Wired { written: !dry_run };
+            let step = Step::Wired {
+                written: !dry_run,
+                on: PatchSource::VendoredCopy,
+            };
             warnings.extend(other_lock_warnings(project_root, &record.uuid, step).await);
         }
     }
