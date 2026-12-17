@@ -576,41 +576,187 @@ fn a_pypi_pin_of_another_release_is_not_lockfile_only() {
     assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
 }
 
-/// A copy of the package that is installed is installed, whatever the
-/// record spells: one whose metadata spells the release as the pin does
-/// (`Version: 1.16`, a local build), one that carries a local version
-/// label (`1.16.0+local`, the shape of `torch==2.1` installed as
-/// `2.1.0+cu118`). `apply` matches installed copies by the record's text
-/// and patches neither, so it must not also call the package "not
-/// installed on this host" and exit 0: the run fails, as it does for any
-/// record no copy matched.
+/// Install `six` in the project's `.venv` as its build spelled the
+/// release: a `.dist-info` whose `METADATA` says `Version: <installed>`
+/// and whose `RECORD` lists `six.py`, and the module at the record's
+/// original bytes. Returns the `site-packages` and the `.dist-info`.
+fn install_six(root: &Path, installed: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let site = six_site(root);
+    let dist_info = site.join(format!("six-{installed}.dist-info"));
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        format!("Metadata-Version: 2.1\nName: six\nVersion: {installed}\n"),
+    )
+    .unwrap();
+    std::fs::write(dist_info.join("INSTALLER"), "pip\n").unwrap();
+    std::fs::write(
+        dist_info.join("RECORD"),
+        format!(
+            "{}\nsix-{installed}.dist-info/METADATA,,\nsix-{installed}.dist-info/RECORD,,\n",
+            record_row("six.py", MM_BEFORE)
+        ),
+    )
+    .unwrap();
+    std::fs::write(site.join("six.py"), MM_BEFORE).unwrap();
+    (site, dist_info)
+}
+
+/// The `RECORD` row of `path` holding `content`.
+fn record_row(path: &str, content: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let digest =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(content));
+    format!("{path},sha256={digest},{}", content.len())
+}
+
+/// A copy whose metadata spells the release another way than the record
+/// is that release (#2899). pip and uv write `Version: 2015.4.28` for
+/// the sdist of a release the registry lists as `2015.04.28`, and a
+/// record names the release as the registry does. `apply` patches the
+/// copy and rewrites its `RECORD` row, `apply --check` reads it as
+/// patched, and `rollback` restores it, whatever the pin says:
+///
+/// - a pin spelled as the record, where `apply` said "not installed on
+///   this host (lockfile-only)" and exited 0 over the unpatched copy;
+/// - a pin spelled as the copy (what `pip freeze` prints) and no pin at
+///   all, where it exited 1 with `package_not_installed`.
 #[test]
-fn a_pypi_copy_installed_under_another_spelling_is_not_lockfile_only() {
-    for installed in ["1.16", "1.16.0+local"] {
+fn a_pypi_copy_installed_under_another_spelling_is_patched() {
+    for (installed, pin) in [
+        ("1.16", Some("1.16.0")),
+        ("1.16", Some("1.16")),
+        ("1.16", None),
+        ("1.16.0.0", Some("1.16.0")),
+        ("01.16.0", Some("1.16.0")),
+    ] {
+        let case = format!("installed {installed}, pin {pin:?}");
         let tmp = tempfile::tempdir().unwrap();
-        write_pinned_six_project(tmp.path(), "1.16");
-        let site = six_site(tmp.path());
-        let dist_info = site.join(format!("six-{installed}.dist-info"));
-        std::fs::create_dir_all(&dist_info).unwrap();
-        std::fs::write(
-            dist_info.join("METADATA"),
-            format!("Metadata-Version: 2.1\nName: six\nVersion: {installed}\n"),
-        )
-        .unwrap();
-        std::fs::write(site.join("six.py"), MM_BEFORE).unwrap();
+        write_pinned_six_project(tmp.path(), pin.unwrap_or("1.16.0"));
+        if pin.is_none() {
+            std::fs::remove_file(tmp.path().join("requirements.txt")).unwrap();
+        }
+        stage_blob(tmp.path(), &git_sha256(MM_BEFORE), MM_BEFORE);
+        let (site, dist_info) = install_six(tmp.path(), installed);
+        let record = || std::fs::read_to_string(dist_info.join("RECORD")).unwrap();
 
         let (code, stdout, stderr) = run_six_apply(tmp.path());
         let v = parse_json_envelope(&stdout);
-        assert_eq!(code, 1, "six {installed}: {v}\n{stderr}");
+        assert_eq!(code, 0, "{case}: {v}\n{stderr}");
+        assert_eq!(v["status"], "success", "{case}: {v}");
         let ev = event_for(&v, SIX);
+        assert_eq!(ev["action"], "applied", "{case}: {ev}");
         assert_eq!(
-            ev["errorCode"], "package_not_installed",
-            "{installed}: {ev}"
+            std::fs::read(site.join("six.py")).unwrap(),
+            MM_AFTER,
+            "{case}"
+        );
+        // The copy `apply` found is the one whose `RECORD` it rewrites.
+        assert!(
+            record().contains(&record_row("six.py", MM_AFTER)),
+            "{case}: {}",
+            record()
+        );
+        assert!(!stdout.contains("pypi_record_stale"), "{case}: {v}");
+
+        let venv = tmp.path().join(".venv");
+        let env = [("VIRTUAL_ENV", venv.to_str().unwrap())];
+        let (code, stdout, stderr) =
+            run_apply(tmp.path(), &["--check", "--offline", "--json"], &env);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{case}: {v}\n{stderr}");
+        assert!(
+            !stdout.contains("package_not_installed"),
+            "{case}: check must read the copy, not skip it: {v}"
+        );
+
+        let (code, stdout, stderr) = crate::common::run_with_env(
+            tmp.path(),
+            &["rollback", "--yes", "--offline", "--json"],
+            &env,
+        );
+        assert_eq!(code, 0, "{case}: {stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read(site.join("six.py")).unwrap(),
+            MM_BEFORE,
+            "{case}: {stdout}"
         );
         assert!(
-            !ev.to_string().contains("lockfile-only"),
-            "{installed}: {ev}"
+            record().contains(&record_row("six.py", MM_BEFORE)),
+            "{case}: {}",
+            record()
         );
-        assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
     }
+}
+
+/// A record can list a file inside the wheel's metadata directory, under
+/// the name the wheel gives it (`six-1.16.0.dist-info/`). A copy whose
+/// build named its own otherwise has no such directory, and a file the
+/// record adds there would start a second one beside the copy's, with no
+/// `METADATA`, which pip and the next crawl read as another distribution.
+/// `apply` writes nothing of such a record and fails the run; the same
+/// record over a copy whose directory is named as the wheel's is applied.
+#[test]
+fn a_pypi_record_does_not_start_a_second_metadata_directory() {
+    for (installed, refused) in [("1.16", true), ("1.16.0", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pinned_six_project(tmp.path(), "1.16.0");
+        let notice: &[u8] = b"a notice\n";
+        let mut files = super::apply_fixture::one_file("six.py", MM_BEFORE, MM_AFTER);
+        files["six-1.16.0.dist-info/NOTICE"] =
+            json!({ "beforeHash": "", "afterHash": git_sha256(notice) });
+        write_manifest(
+            tmp.path(),
+            json!({ SIX: super::apply_fixture::patch_record(
+                "40340340-0000-4000-8000-000000002899",
+                files,
+            )}),
+        );
+        stage_blob(tmp.path(), &git_sha256(MM_AFTER), MM_AFTER);
+        stage_blob(tmp.path(), &git_sha256(notice), notice);
+        let (site, _) = install_six(tmp.path(), installed);
+
+        let (code, stdout, stderr) = run_six_apply(tmp.path());
+        let v = parse_json_envelope(&stdout);
+        let second = site.join("six-1.16.0.dist-info/NOTICE");
+        if refused {
+            assert_eq!(code, 1, "{installed}: {v}\n{stderr}");
+            let ev = event_for(&v, SIX);
+            assert_eq!(ev["action"], "failed", "{installed}: {ev}");
+            assert!(
+                ev.to_string()
+                    .contains("has no six-1.16.0.dist-info directory"),
+                "{installed}: {ev}"
+            );
+            assert!(!second.exists(), "{installed}: a second metadata directory");
+            assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
+        } else {
+            assert_eq!(code, 0, "{installed}: {v}\n{stderr}");
+            assert_eq!(std::fs::read(&second).unwrap(), notice, "{installed}");
+            assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_AFTER);
+        }
+    }
+}
+
+/// A local build is not its public release: `1.16.0+local` (the shape
+/// of `torch==2.1` installed as `2.1.0+cu118`) is unequal to `1.16.0`
+/// under PEP 440, so no copy matches the record and `apply` patches
+/// nothing. Whether it should is a decision of its own (#2900). Under a
+/// pin spelled unlike the record the run must not call the package "not
+/// installed on this host" and exit 0 over an installed, unpatched copy:
+/// it fails, as it does for any record no copy matched.
+#[test]
+fn a_pypi_local_build_is_not_lockfile_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_pinned_six_project(tmp.path(), "1.16");
+    let (site, _) = install_six(tmp.path(), "1.16.0+local");
+
+    let (code, stdout, stderr) = run_six_apply(tmp.path());
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    let ev = event_for(&v, SIX);
+    assert_eq!(ev["errorCode"], "package_not_installed", "{ev}");
+    assert!(!ev.to_string().contains("lockfile-only"), "{ev}");
+    assert_eq!(std::fs::read(site.join("six.py")).unwrap(), MM_BEFORE);
 }

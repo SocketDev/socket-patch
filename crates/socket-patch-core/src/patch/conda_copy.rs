@@ -55,6 +55,7 @@ use crate::manifest::schema::PatchFileInfo;
 use crate::utils::fs::{
     list_dir_entries, read_dir_entries_sync, read_regular_to_string, run_blocking,
 };
+use crate::utils::pep440::same_release;
 use crate::utils::purl::{parse_pypi_purl, strip_purl_qualifiers};
 
 /// The stable code every refusal starts with.
@@ -511,7 +512,11 @@ async fn metadata_candidates(
 }
 
 /// Every metadata directory of the release, dist-info first and in
-/// listing order within each kind, even for a noncanonical spelling.
+/// listing order within each kind, even for a noncanonical spelling. The
+/// release is the one the crawler finds a copy of: `version` as a
+/// directory's metadata spells it or as PEP 440 equates it
+/// ([`same_release`]), a directory that spells it as asked ahead of one
+/// that does not.
 async fn metadata_dirs(
     listings: Option<&mut MetadataListings>,
     site_packages: &Path,
@@ -528,18 +533,27 @@ async fn metadata_dirs(
         } else {
             read_egg_info_metadata(&dir).await
         };
-        if found.is_some_and(|(found_name, found_version)| {
-            canonicalize_pypi_name(&found_name) == wanted && found_version == version
-        }) {
-            if dist_info {
-                dist_infos.push(dir);
-            } else {
-                egg_infos.push(dir);
-            }
+        let Some((found_name, found_version)) = found else {
+            continue;
+        };
+        if canonicalize_pypi_name(&found_name) != wanted || !same_release(&found_version, version) {
+            continue;
+        }
+        let respelled = found_version != version;
+        if dist_info {
+            dist_infos.push((respelled, dir));
+        } else {
+            egg_infos.push((respelled, dir));
         }
     }
-    dist_infos.extend(egg_infos);
+    // Stable: listing order is kept among the directories spelled alike.
+    dist_infos.sort_by_key(|(respelled, _)| *respelled);
+    egg_infos.sort_by_key(|(respelled, _)| *respelled);
     dist_infos
+        .into_iter()
+        .chain(egg_infos)
+        .map(|(_, dir)| dir)
+        .collect()
 }
 
 #[cfg(test)]
@@ -712,6 +726,52 @@ mod tests {
         assert_eq!(metadata_dir(&site, "demo", "2.0").await, None);
     }
 
+    /// The metadata directory is the one of the copy the crawler finds:
+    /// a build spells a release its own way (`Version: 2015.4.28` for the
+    /// registry's `2015.04.28`), and the record names it as the registry
+    /// does (#2899). A directory that spells the version as asked comes
+    /// first; a local build is not its public release.
+    #[tokio::test]
+    async fn a_metadata_directory_is_found_under_another_spelling_of_its_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        dist_info(&site, "certifi", "2015.4.28", Some("uv"), Some(true));
+        let built = site.join("certifi-2015.4.28.dist-info");
+        for asked in ["2015.4.28", "2015.04.28", "2015.4.28.0"] {
+            assert_eq!(
+                metadata_dir(&site, "certifi", asked).await,
+                Some(built.clone()),
+                "{asked}"
+            );
+        }
+        assert_eq!(metadata_dir(&site, "certifi", "2015.4.29").await, None);
+        assert_eq!(
+            metadata_dir(&site, "certifi", "2015.4.28+local").await,
+            None
+        );
+        // The copy is uv's, read from the directory that was found.
+        assert_eq!(
+            conda_build("pkg:pypi/certifi@2015.04.28", &site).await,
+            None
+        );
+
+        dist_info(&site, "certifi", "2015.04.28", Some("uv"), Some(true));
+        egg_info(&site, "certifi", "2015.04.28", "certifi\n");
+        let as_asked = site.join("certifi-2015.04.28.dist-info");
+        assert_eq!(
+            metadata_dirs(None, &site, "certifi", "2015.04.28").await,
+            [
+                as_asked.clone(),
+                built.clone(),
+                site.join("certifi-2015.04.28-py3.13.egg-info")
+            ]
+        );
+        assert_eq!(
+            metadata_dir(&site, "certifi", "2015.4.28").await,
+            Some(built)
+        );
+    }
+
     /// A release with two metadata directories is conda's when either
     /// says so. A `.dist-info` an earlier `pip install` of the same
     /// version left behind names pip; the `.egg-info` beside it has no
@@ -753,6 +813,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conda_build(purl, &site).await, None);
+    }
+
+    /// A compiled conda build is the copy a command skips with the conda
+    /// refusal as its warning. A record that also adds a file under the
+    /// wheel's `.dist-info`, which a conda build described by an
+    /// `.egg-info` does not have, is refused for the same reason and not
+    /// as a missing file, which would fail the run.
+    #[tokio::test]
+    async fn a_compiled_conda_build_is_refused_as_condas_before_its_metadata_directory_is_asked() {
+        use crate::patch::apply::{
+            apply_package_patch, ApplyFailureCause, MismatchPolicy, PatchSources,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        let purl = "pkg:pypi/pysam@0.24.0?artifact_id=py3-none-any-whl";
+        egg_info(&site, "pysam", "0.24.0", "pysam\n");
+        std::fs::create_dir_all(site.join("pysam")).unwrap();
+        std::fs::write(
+            site.join("pysam").join("libchtslib.cpython-313-darwin.so"),
+            "",
+        )
+        .unwrap();
+        assert_eq!(compiled(purl, &site).await, Some(Some(true)));
+
+        let mut files = replaces("pysam/__init__.py");
+        files.insert(
+            "pysam-0.24.0.dist-info/NOTICE".to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: "a".repeat(64),
+                mode: None,
+            },
+        );
+        let result = apply_package_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            purl,
+            &site,
+            &files,
+            &PatchSources::blobs_only(tmp.path()),
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert_eq!(
+            result.failure_cause(),
+            Some(ApplyFailureCause::CondaBuild),
+            "{:?}",
+            result.error
+        );
+        assert!(!site.join("pysam-0.24.0.dist-info").exists());
     }
 
     #[tokio::test]

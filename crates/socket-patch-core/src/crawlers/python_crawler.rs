@@ -6,6 +6,7 @@ use super::types::{CrawledPackage, CrawlerOptions};
 use crate::utils::fs::{
     is_dir, is_dir_sync, read_regular_to_string, read_regular_to_string_sync, run_blocking,
 };
+use crate::utils::pep440::same_release;
 use crate::utils::process::{CommandRunner, EnvKeyedMemo, ProbeRunner};
 
 #[cfg(test)]
@@ -705,7 +706,7 @@ pub async fn inherited_same_release(site: &Path, name: &str, version: &str) -> O
             .find_map(|base| {
                 list_dist_info_packages_sync(&base)
                     .into_iter()
-                    .any(|(n, v)| n == name && v == version)
+                    .any(|(n, v)| n == name && same_release(&v, &version))
                     .then_some(base)
             })
     })
@@ -4066,9 +4067,7 @@ impl PythonCrawler {
                     !crate::utils::purl::parse_pypi_purl(purl).is_some_and(|(name, version)| {
                         let name = canonicalize_pypi_name(&name);
                         held.iter().any(|(held_name, held_version)| {
-                            *held_name == name
-                                && (*held_version == version
-                                    || crate::utils::pep440::versions_equal(&version, held_version))
+                            *held_name == name && same_release(held_version, &version)
                         })
                     })
                 });
@@ -4214,43 +4213,97 @@ impl PythonCrawler {
     }
 }
 
-/// `canonicalized-name@version -> purl` for every parseable PURL in
-/// `purls`; see [`PythonCrawler::find_by_purls`] for the decoding.
-fn purl_lookup(purls: &[String]) -> HashMap<String, &str> {
-    let mut lookup: HashMap<String, &str> = HashMap::new();
+/// One slot per `canonicalized-name@version` a parseable PURL in `purls`
+/// spells, holding that name, that version and the PURL (the last one of
+/// several that spell one slot); see [`PythonCrawler::find_by_purls`] for
+/// the decoding.
+fn purl_lookup(purls: &[String]) -> HashMap<String, (String, String, &str)> {
+    let mut lookup = HashMap::new();
     for purl in purls {
         if let Some((name, version)) = crate::utils::purl::parse_pypi_purl(purl) {
-            let key = format!("{}@{}", canonicalize_pypi_name(&name), version);
-            lookup.insert(key, purl.as_str());
+            let name = canonicalize_pypi_name(&name);
+            let slot = format!("{name}@{version}");
+            lookup.insert(slot, (name, version.into_owned(), purl.as_str()));
         }
     }
     lookup
 }
 
-/// The listed packages `purl_lookup` names, in listing order (a later
-/// listing entry overwrites an earlier one under the same key).
+/// A site's listing by canonical name: the versions installed under each,
+/// in listing order.
+struct ListedReleases<'l>(HashMap<&'l str, Vec<&'l str>>);
+
+impl<'l> ListedReleases<'l> {
+    fn of(listing: &'l [(String, String)]) -> Self {
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, version) in listing {
+            by_name.entry(name).or_default().push(version);
+        }
+        Self(by_name)
+    }
+
+    /// The version, as its metadata spells it, of the listed copy that is
+    /// the release `version` of `name` ([`same_release`]). Of several (a
+    /// `.dist-info` beside a leftover `.egg-info`), the last one listed
+    /// that spells the version as asked, else the last one listed.
+    fn release(&self, name: &str, version: &str) -> Option<&'l str> {
+        let versions = self.0.get(name)?;
+        let last = |is: fn(&str, &str) -> bool| versions.iter().rev().find(|v| is(v, version));
+        last(|listed, asked| listed == asked)
+            .or_else(|| last(same_release))
+            .copied()
+    }
+}
+
+/// The listed copies of the releases `purl_lookup` names, each under the
+/// PURL that names it.
+///
+/// A slot spelled as a listed copy has that copy, as it did when copies
+/// were matched by text. A slot that spells the release another way has
+/// the copy only when no slot is spelled as the copy: two records can
+/// name one release two ways (`six@1.16` and `six@1.16.0`), and a copy
+/// handed to both would be patched twice, the second record over the
+/// first. Of several slots that all respell it, the first by PURL has
+/// the copy. The others stay unmatched.
 fn match_listing(
-    purl_lookup: &HashMap<String, &str>,
+    purl_lookup: &HashMap<String, (String, String, &str)>,
     site_packages_path: &Path,
     listing: &[(String, String)],
 ) -> HashMap<String, CrawledPackage> {
-    let mut result = HashMap::new();
-    for (name, version) in listing {
-        let key = format!("{name}@{version}");
-        if let Some(&matched_purl) = purl_lookup.get(&key) {
-            result.insert(
-                matched_purl.to_string(),
-                CrawledPackage {
-                    name: name.clone(),
-                    version: version.clone(),
-                    namespace: None,
-                    purl: matched_purl.to_string(),
-                    path: site_packages_path.to_path_buf(),
-                },
-            );
+    let listed = ListedReleases::of(listing);
+    // (name, version as the copy spells it) -> the PURL that has the copy.
+    let mut as_listed: HashMap<(&str, &str), &str> = HashMap::new();
+    let mut respelled: HashMap<(&str, &str), &str> = HashMap::new();
+    for (name, version, purl) in purl_lookup.values() {
+        let Some(installed) = listed.release(name, version) else {
+            continue;
+        };
+        if installed == version {
+            as_listed.insert((name, installed), purl);
+        } else {
+            let first = respelled.entry((name, installed)).or_insert(purl);
+            *first = (*first).min(purl);
         }
     }
-    result
+    respelled.retain(|(name, installed), _| {
+        !as_listed
+            .keys()
+            .any(|(listed_name, version)| listed_name == name && same_release(version, installed))
+    });
+    as_listed
+        .into_iter()
+        .chain(respelled)
+        .map(|((name, installed), purl)| {
+            let copy = CrawledPackage {
+                name: name.to_string(),
+                version: installed.to_string(),
+                namespace: None,
+                purl: purl.to_string(),
+                path: site_packages_path.to_path_buf(),
+            };
+            (purl.to_string(), copy)
+        })
+        .collect()
 }
 
 impl PythonCrawler {
@@ -4265,35 +4318,31 @@ impl PythonCrawler {
         site_packages_path: &Path,
         purls: &[String],
     ) -> Vec<Option<CrawledPackage>> {
-        let keys: Vec<Option<String>> = purls
+        let wanted: Vec<Option<(String, String)>> = purls
             .iter()
             .map(|purl| {
                 let (name, version) = crate::utils::purl::parse_pypi_purl(purl)?;
-                Some(format!("{}@{}", canonicalize_pypi_name(&name), version))
+                Some((canonicalize_pypi_name(&name), version.into_owned()))
             })
             .collect();
         // A lookup with no parseable PURL never lists the directory.
-        if keys.iter().all(Option::is_none) {
+        if wanted.iter().all(Option::is_none) {
             return vec![None; purls.len()];
         }
 
-        // key -> the LAST listed entry with that key (find_by_purls's
-        // insert-overwrites order).
-        let mut installed: HashMap<String, (String, String)> = HashMap::new();
         let listing = self.visible(
             site_packages_path,
             list_dist_info_packages(site_packages_path).await,
         );
-        for (name, version) in listing {
-            installed.insert(format!("{name}@{version}"), (name, version));
-        }
-        keys.into_iter()
+        let listed = ListedReleases::of(&listing);
+        wanted
+            .iter()
             .zip(purls)
-            .map(|(key, purl)| {
-                let (name, version) = installed.get(key.as_ref()?)?.clone();
+            .map(|(wanted, purl)| {
+                let (name, version) = wanted.as_ref()?;
                 Some(CrawledPackage {
-                    name,
-                    version,
+                    name: name.clone(),
+                    version: listed.release(name, version)?.to_string(),
                     namespace: None,
                     purl: purl.clone(),
                     path: site_packages_path.to_path_buf(),
@@ -9499,6 +9548,198 @@ G=
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("pkg:pypi/requests@2.28.0"));
         assert!(!result.contains_key("pkg:pypi/flask@3.0.0"));
+    }
+
+    /// A site whose only distribution is `name` with `Version: <version>`
+    /// in its `METADATA`.
+    async fn site_holding(name: &str, version: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let dist_info = dir.path().join(format!("{name}-{version}.dist-info"));
+        tokio::fs::create_dir_all(&dist_info).await.unwrap();
+        tokio::fs::write(
+            dist_info.join("METADATA"),
+            format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"),
+        )
+        .await
+        .unwrap();
+        dir
+    }
+
+    /// What each lookup by PURL answers for `purl` over `site`: the
+    /// version of the copy it found, as the copy's metadata spells it.
+    async fn found_versions(site: &Path, purl: &str) -> [Option<String>; 3] {
+        let crawler = PythonCrawler::new();
+        let purls = [purl.to_string()];
+        let version = |found: Option<&CrawledPackage>| {
+            found.map(|pkg| {
+                assert_eq!(
+                    pkg.purl, purl,
+                    "a copy is returned under the PURL asked for"
+                );
+                assert_eq!(pkg.path, site);
+                pkg.version.clone()
+            })
+        };
+        let batched = crawler.find_by_purls(site, &purls).await.unwrap();
+        let listing = list_dist_info_packages(site).await;
+        let listed = crawler.find_by_purls_listed(site, &listing, &purls);
+        let each = crawler.find_each_by_purl(site, &purls).await;
+        [
+            version(batched.get(purl)),
+            version(listed.get(purl)),
+            version(each[0].as_ref()),
+        ]
+    }
+
+    /// pip and uv install one release under two spellings: certifi's
+    /// `2015.04.28` wheel says `Version: 2015.04.28`, and its sdist, built
+    /// by a current setuptools, says `Version: 2015.4.28`. A record names
+    /// the release as the registry does, and the copy is that release
+    /// under either spelling, as it is for every other reader that
+    /// compares two PyPI versions (#2899).
+    #[tokio::test]
+    async fn a_copy_that_respells_the_release_is_the_records() {
+        for (installed, record) in [
+            ("2015.4.28", "2015.04.28"),
+            ("2015.04.28", "2015.4.28"),
+            ("1.16", "1.16.0"),
+            ("1.16.0", "1.16"),
+            ("1.0rc1", "1.0-RC.1"),
+            ("1.0.post1", "1.0-1"),
+            ("1.0+cpu.1", "1.0+CPU-01"),
+        ] {
+            let site = site_holding("certifi", installed).await;
+            let purl = format!("pkg:pypi/certifi@{}", record.replace('+', "%2B"));
+            let found = found_versions(site.path(), &purl).await;
+            assert_eq!(
+                found,
+                [(); 3].map(|()| Some(installed.to_string())),
+                "installed {installed}, record {record}"
+            );
+        }
+    }
+
+    /// Controls: another release is not the record's, a local build is not
+    /// its public release (a decision of its own), and a version that is
+    /// not PEP 440 still matches by its text alone.
+    #[tokio::test]
+    async fn a_copy_of_another_release_is_not_the_records() {
+        for (installed, record, expect) in [
+            ("2015.4.29", "2015.04.28", false),
+            ("1.16.0+local", "1.16.0", false),
+            ("1.16.0", "1.16.0+local", false),
+            ("1.16.0.post1", "1.16.0", false),
+            ("1.16.0rc1", "1.16.0", false),
+            ("2!1.16.0", "1.16.0", false),
+            ("not-a-version", "not-a-version", true),
+            ("not-a-version", "not.a.version", false),
+        ] {
+            let site = site_holding("certifi", installed).await;
+            let purl = format!(
+                "pkg:pypi/certifi@{}",
+                record.replace('+', "%2B").replace('!', "%21")
+            );
+            let found = found_versions(site.path(), &purl).await;
+            let want = expect.then(|| installed.to_string());
+            assert_eq!(
+                found,
+                [(); 3].map(|()| want.clone()),
+                "installed {installed}, record {record}"
+            );
+        }
+    }
+
+    /// A release can have two metadata directories, a `.dist-info` beside
+    /// an `.egg-info` an earlier install left, and they can spell it two
+    /// ways. The copy is reported under the spelling asked for when a
+    /// directory has it, whichever is listed first, and under a listed
+    /// spelling otherwise.
+    #[tokio::test]
+    async fn of_two_listed_spellings_the_one_asked_for_is_reported() {
+        let site = site_holding("certifi", "2015.04.28").await;
+        let egg_info = site.path().join("certifi-2015.4.28-py3.13.egg-info");
+        tokio::fs::create_dir_all(&egg_info).await.unwrap();
+        tokio::fs::write(
+            egg_info.join("PKG-INFO"),
+            "Metadata-Version: 2.1\nName: certifi\nVersion: 2015.4.28\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_dist_info_packages(site.path()).await.len(), 2);
+
+        for asked in ["2015.04.28", "2015.4.28"] {
+            let found = found_versions(site.path(), &format!("pkg:pypi/certifi@{asked}")).await;
+            assert_eq!(found, [(); 3].map(|()| Some(asked.to_string())), "{asked}");
+        }
+        let [found, ..] = found_versions(site.path(), "pkg:pypi/certifi@2015.4.28.0").await;
+        assert!(
+            matches!(found.as_deref(), Some("2015.04.28" | "2015.4.28")),
+            "{found:?}"
+        );
+    }
+
+    /// Two records that spell one release two ways are not both handed
+    /// the copy: the second would be written over the first. The record
+    /// spelled as the copy has it, the one a match by text found. With
+    /// none spelled so, one record has it, the same one on every run.
+    /// Each asked on its own still finds the copy.
+    #[tokio::test]
+    async fn one_record_has_a_copy_that_several_spell() {
+        let site = site_holding("six", "1.16").await;
+        let crawler = PythonCrawler::new();
+        let purl = |version: &str| format!("pkg:pypi/six@{version}");
+        let found = |versions: &[&str]| {
+            let purls: Vec<String> = versions.iter().map(|v| purl(v)).collect();
+            let site = site.path().to_path_buf();
+            let crawler = &crawler;
+            async move {
+                let mut found: Vec<String> = crawler
+                    .find_by_purls(&site, &purls)
+                    .await
+                    .unwrap()
+                    .into_keys()
+                    .collect();
+                found.sort();
+                found
+            }
+        };
+        assert_eq!(found(&["1.16.0", "1.16"]).await, [purl("1.16")]);
+        assert_eq!(found(&["1.16", "1.16.0"]).await, [purl("1.16")]);
+        assert_eq!(found(&["1.16.0.0", "1.16.0"]).await, [purl("1.16.0")]);
+        assert_eq!(found(&["1.16.0", "1.16.0.0"]).await, [purl("1.16.0")]);
+        assert_eq!(found(&["1.16.0", "1.17"]).await, [purl("1.16.0")]);
+
+        let each = crawler
+            .find_each_by_purl(site.path(), &[purl("1.16.0"), purl("1.16")])
+            .await;
+        assert!(each.iter().all(Option::is_some), "{each:?}");
+    }
+
+    /// The base interpreter's copy a `--system-site-packages` venv falls
+    /// back to is the release pip counts as installed, however its build
+    /// spelled it.
+    #[tokio::test]
+    async fn an_inherited_copy_is_the_release_under_another_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, venv_site, base_site) = system_site_layout(tmp.path(), "true");
+        let dist_info = base_site.join("certifi-2015.4.28.dist-info");
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            "Metadata-Version: 2.1\nName: certifi\nVersion: 2015.4.28\n",
+        )
+        .unwrap();
+        for version in ["2015.4.28", "2015.04.28"] {
+            assert_eq!(
+                inherited_same_release(&venv_site, "certifi", version).await,
+                Some(base_site.clone()),
+                "{version}"
+            );
+        }
+        assert_eq!(
+            inherited_same_release(&venv_site, "certifi", "2015.4.29").await,
+            None
+        );
     }
 
     // ── Equivalence with the per-call async scan (oracle) ─────────────

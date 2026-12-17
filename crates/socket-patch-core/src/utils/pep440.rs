@@ -124,6 +124,17 @@ pub(crate) fn versions_equal(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether `a` and `b` spell one release: the same text, or versions
+/// equal under PEP 440. An installed copy's `Version:` is its build's
+/// spelling (setuptools writes certifi's `2015.04.28` sdist as
+/// `2015.4.28`) and a patch record's is the registry's, so the readers
+/// that match a copy to a record ask this. The text is compared first
+/// because a version that is not PEP 440 is still equal to itself. A
+/// local build (`1.0+cpu`) is not its public release (`1.0`).
+pub(crate) fn same_release(a: &str, b: &str) -> bool {
+    a == b || versions_equal(a, b)
+}
+
 fn numeric_key(digits: &str) -> (usize, &str) {
     (digits.len(), digits)
 }
