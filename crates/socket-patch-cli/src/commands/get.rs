@@ -999,7 +999,9 @@ struct InstalledNarrowing {
 /// per-release variant narrowing (which still runs later, unchanged).
 ///
 /// Presence evidence per result purl (compared by [`PurlKey`] — API purls
-/// are percent-encoded/qualified/mixed-case, crawler purls literal):
+/// are percent-encoded/qualified/mixed-case, crawler purls literal — and
+/// asked with [`PurlKey::held_by`], since a lock spells a PyPI pin as the
+/// user wrote it: `six==1.16` holds the `six@1.16.0` a patch is for):
 /// * installed on disk — `find_packages_for_rollback` over the deduped base
 ///   purls (the qualified-aware resolver; memory invariant);
 /// * already tracked in the manifest — the user opted this purl in earlier,
@@ -1130,7 +1132,7 @@ async fn filter_to_installed_purls(
         warnings,
     };
     for result in accessible {
-        if present.contains(&PurlKey::new(&result.purl)) {
+        if PurlKey::new(&result.purl).held_by(&present) {
             out.kept.push(result.clone());
             continue;
         }

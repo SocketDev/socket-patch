@@ -124,6 +124,8 @@ impl<'a> ProjectContext<'a> {
     /// (`stale_patch::locked_releases`), a global scan's prune, and a
     /// project scan's prune and stale notice, which judge against what
     /// the scan found and this set (`scanned_purls` in `scan_project`).
+    /// Ask it with [`PurlKey::held_by`], not `contains`: a lock spells a
+    /// PyPI pin as the user wrote it.
     pub(crate) async fn lock_resolved(&self) -> HashSet<PurlKey> {
         let locks = self.locks().await;
         let platform_gems = self.gem_platform_only_purls().await;

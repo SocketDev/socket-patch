@@ -105,7 +105,8 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{cleanup_held_lock_on_interrupt, kill_builds_on_interrupt};
-    use windows_sys::Win32::Foundation::{BOOL, FALSE, TRUE};
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{FALSE, TRUE};
     use windows_sys::Win32::System::Console::{
         SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
     };

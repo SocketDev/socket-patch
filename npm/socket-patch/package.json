@@ -42,11 +42,11 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
-    "zod": "4.6.6"
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "typescript": "5.9.3",
-    "@types/node": "20.19.41"
+    "typescript": "7.0.2",
+    "@types/node": "26.6.12"
   },
   "optionalDependencies": {
     "@socketsecurity/socket-patch-android-arm64": "5.2.0",

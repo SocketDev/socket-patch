@@ -511,6 +511,136 @@ fn pypi_ignore_and_allow_lists_use_pep503_names() {
     }
 }
 
+/// A versioned PyPI spec names a release, and PEP 440 spells one release
+/// several ways (`4.12.2`, `4.12.2.0`): `requirements.txt` keeps the
+/// user's spelling, the registry and an installed copy the published one.
+/// The stale rule and the hosted requirements rewrite read those
+/// spellings as one release, and the spec matcher has to agree with them,
+/// or a deny list fails open (#2881).
+#[test]
+fn a_versioned_pypi_spec_matches_every_pep440_spelling_of_its_release() {
+    use crate::utils::pep440::versions_equal;
+    use crate::utils::purl_key::pypi_same_release;
+    let mut disagreements = Vec::new();
+    for (spec_version, purl_version) in [
+        ("4.12.2", "4.12.2"),
+        ("4.12.2", "4.12.2.0"),
+        ("4.12.2.0", "4.12.2"),
+        ("04.12.2", "4.12.2"),
+        ("v4.12.2", "4.12.2"),
+        ("1.16", "1.16.0"),
+        ("1.16.0", "1.16"),
+        ("1.0rc1", "1.0RC1"),
+        ("1.0rc1", "1.0.0-rc.1"),
+        ("1.0.post1", "1.0-1"),
+        ("1!2.0", "1!2"),
+        ("1.0+local.1", "1.0.0+LOCAL-1"),
+    ] {
+        let spec = format!("pkg:pypi/Typing_Extensions@{spec_version}");
+        let purl = format!("pkg:pypi/typing-extensions@{purl_version}");
+        assert!(
+            versions_equal(spec_version, purl_version),
+            "{spec_version} {purl_version}"
+        );
+        assert!(pypi_same_release(&spec, &purl), "{spec} {purl}");
+        if !package_spec_matches(&spec, &purl) {
+            disagreements.push(format!("{spec} !~ {purl}"));
+        }
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the spec matcher calls these two releases; the stale rule and the hosted rewrite call \
+         them one: {disagreements:#?}"
+    );
+    // Another release stays another release, and so does another project
+    // or ecosystem at an equal version.
+    for (spec, purl) in [
+        ("pkg:pypi/six@4.12.2", "pkg:pypi/six@4.12.3"),
+        ("pkg:pypi/six@4.12.2", "pkg:pypi/six@4.12.2.1"),
+        ("pkg:pypi/six@1.0rc1", "pkg:pypi/six@1.0"),
+        ("pkg:pypi/six@1.0", "pkg:pypi/six@1.0.post1"),
+        ("pkg:pypi/six@1.0", "pkg:pypi/six@1!1.0"),
+        ("pkg:pypi/six@1.0", "pkg:pypi/six@1.0+local"),
+        ("pkg:pypi/six@1.16", "pkg:pypi/seven@1.16.0"),
+        ("pkg:npm/six@1.16", "pkg:npm/six@1.16.0"),
+        ("pkg:npm/six@1.16", "pkg:pypi/six@1.16.0"),
+        ("pkg:cargo/six@1.16", "pkg:cargo/six@1.16.0"),
+    ] {
+        assert!(!package_spec_matches(spec, purl), "{spec} {purl}");
+    }
+    // A version PEP 440 cannot read still matches its own text, in any
+    // case, and nothing else.
+    assert!(package_spec_matches(
+        "pkg:pypi/six@Not-A-Version",
+        "pkg:pypi/six@not-a-version"
+    ));
+    assert!(!package_spec_matches(
+        "pkg:pypi/six@not-a-version",
+        "pkg:pypi/six@not-a-version.0"
+    ));
+}
+
+/// The lists that read the matcher: a respelled pin is excluded by
+/// `ignorePackages` and admitted by `packages`, whichever side carries
+/// the padded spelling (#2881).
+#[test]
+fn pypi_ignore_and_allow_lists_match_pep440_spellings_of_a_release() {
+    for (spec, purl) in [
+        (
+            "pkg:pypi/typing-extensions@4.12.2",
+            "pkg:pypi/typing-extensions@4.12.2.0",
+        ),
+        (
+            "pkg:pypi/typing_extensions@4.12.2.0",
+            "pkg:pypi/typing-extensions@4.12.2",
+        ),
+        ("pkg:pypi/six@1.16", "pkg:pypi/six@1.16.0"),
+    ] {
+        let policy = load(&[(
+            "socket.yml",
+            &format!("version: 2\npatches:\n  ignorePackages: [\"{spec}\"]\n"),
+        )]);
+        assert!(
+            matches!(
+                policy.admits_purl(purl),
+                Err(FilterReason::PackageIgnored { .. })
+            ),
+            "ignorePackages {spec} must exclude {purl}"
+        );
+        let policy = load(&[(
+            "socket.yml",
+            &format!("version: 2\npatches:\n  packages: [\"{spec}\"]\n"),
+        )]);
+        assert!(
+            policy.admits_purl(purl).is_ok(),
+            "packages {spec} must admit {purl}"
+        );
+    }
+    // Another release of the project is neither excluded nor admitted.
+    let policy = load(&[(
+        "socket.yml",
+        "version: 2\npatches:\n  ignorePackages: [\"pkg:pypi/six@1.16\"]\n",
+    )]);
+    assert!(policy.admits_purl("pkg:pypi/six@1.17.0").is_ok());
+    let policy = load(&[(
+        "socket.yml",
+        "version: 2\npatches:\n  packages: [\"pkg:pypi/six@1.16\"]\n",
+    )]);
+    assert!(matches!(
+        policy.admits_purl("pkg:pypi/six@1.17.0"),
+        Err(FilterReason::PackageNotListed)
+    ));
+    // A selection filter's skip list reads the same matcher.
+    let filter = super::filter::SelectionFilter::parse(
+        br#"{"version": 1, "skip": {"packages": ["pkg:pypi/six@1.16"]}}"#,
+    )
+    .unwrap();
+    let policy = load(&[("socket.yml", "version: 2\n")]).with_filter(filter);
+    let err = policy.admits_purl("pkg:pypi/six@1.16.0").unwrap_err();
+    assert_eq!(err.code(), "filter_package_skipped");
+    assert!(policy.admits_purl("pkg:pypi/six@1.17.0").is_ok());
+}
+
 #[test]
 fn composer_package_filters_match_release_identity_and_preserve_branch_case() {
     let policy = load(&[(
