@@ -218,6 +218,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   the CLI also undoes that patch's recorded manifest edits.
   When a project uses a catalog, vendoring saves the catalog range and
   removes only the consumed lock entry. Rollback restores the range.
+  Vendored mode refuses a package that a project declares by a dist-tag
+  (`latest`), a tarball URL or an `npm:` alias
+  (`vendor_lock_entry_unsupported`): pnpm applies the vendored override
+  only to a semver range, so the lock would fail a frozen install. Declare
+  a version or a range and run `pnpm install`, or use hosted mode.
   If pnpm migrates a vendored v9 lock to v13, rollback can read the
   original YAML records. Before downgrading a v13 lock to v9, revert
   vendored patches first. If you already downgraded, set `lockfile.format`

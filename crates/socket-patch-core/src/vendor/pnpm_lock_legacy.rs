@@ -75,7 +75,7 @@ use crate::formats::pnpm::lines::{
     block_headers, next_block, parse_key_line, section_bounds, split_lines, unquote_value,
     yaml_key, yaml_key_like, yaml_value,
 };
-use crate::formats::pnpm::PnpmLockGrammar;
+use crate::formats::pnpm::{override_applies, PnpmLockGrammar};
 
 /// The [`VendorEntry::flavor`] string legacy wirings are stamped with.
 /// Distinct from the v9 backend's `"pnpm"` so an older binary (which has no
@@ -310,6 +310,56 @@ pub(super) fn preflight_package(
                  package is installed and locked (`pnpm install`) before vendoring"
             ),
         )));
+    }
+    if let Err(detail) = check_overridable_specifier(&lock.lines, &ctx) {
+        return Err(Box::new(refused("vendor_lock_entry_unsupported", detail)));
+    }
+    Ok(())
+}
+
+/// Fail-closed guard for a root dependency declared by a specifier pnpm
+/// would not override (#2526): a dist-tag, a tarball URL or an `npm:`
+/// alias is no semver range, so pnpm leaves the dependency alone, and the
+/// lock rewritten to the `file:` specifier fails `pnpm install
+/// --frozen-lockfile` at the project's own path too
+/// (ERR_PNPM_OUTDATED_LOCKFILE; pnpm 7.33.7, 8.5.1 and 8.15.9). The
+/// specifier is the lock's: the flat `specifiers:` map in v5.4, the nested
+/// `specifier:` field in v6.0. See the v9 gate,
+/// `pnpm_lock::check_overridable_specifiers`.
+fn check_overridable_specifier(lines: &[String], ctx: &Ctx<'_>) -> Result<(), String> {
+    let flat_specifier = || {
+        let (start, end) = section_bounds(lines, "specifiers")?;
+        lines[start + 1..end]
+            .iter()
+            .filter_map(|line| parse_key_line(line, 2))
+            .find(|(dep, ..)| *dep == ctx.name)
+            .map(|(_, _, spec)| spec)
+    };
+    for section in ROOT_DEP_SECTIONS {
+        let Some((start, end)) = section_bounds(lines, section) else {
+            continue;
+        };
+        // v5.4 keeps the version here and the specifier in its own map.
+        let flat = lines[start + 1..end]
+            .iter()
+            .filter_map(|line| parse_key_line(line, 2))
+            .filter(|(dep, _, value)| *dep == ctx.name && *value == ctx.version)
+            .filter_map(|_| flat_specifier());
+        let nested = dep_entries(lines, start + 1, end, 2)
+            .filter(|entry| entry.dep == ctx.name)
+            .filter(|entry| entry.ver.is_some_and(|(_, ver)| ver == ctx.version))
+            .filter_map(|entry| Some(entry.spec?.1));
+        for spec in flat.chain(nested) {
+            let spec = unquote_value(spec);
+            if override_applies(spec, ctx.version) == Some(false) {
+                return Err(super::pnpm_lock::specifier_not_overridden(
+                    ctx.name,
+                    ctx.version,
+                    "the project",
+                    spec,
+                ));
+            }
+        }
     }
     Ok(())
 }
