@@ -165,6 +165,7 @@ impl ReadScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadBoundary {
     /// Reads stay at or below `root` (canonical when it exists).
+    /// An unresolved root is empty and admits no paths.
     Workspace { root: PathBuf },
     /// A global run: every path is readable.
     Unbounded,
@@ -176,8 +177,9 @@ impl ReadBoundary {
         match scope {
             ReadScope::Global => ReadBoundary::Unbounded,
             ReadScope::Workspace => {
-                let project = canonical_or_lexical(project_root);
-                let root = find_git_repo(&project).map_or(project, |repo| repo.root);
+                let root = canonical_or_lexical(project_root)
+                    .map(|project| find_git_repo(&project).map_or(project, |repo| repo.root))
+                    .unwrap_or_default();
                 ReadBoundary::Workspace { root }
             }
         }
@@ -205,13 +207,22 @@ impl ReadBoundary {
     /// `..` nor a symlinked level inside the tree reaches outside it.
     pub fn contains(&self, path: &Path) -> bool {
         match self {
-            ReadBoundary::Workspace { root } => canonical_or_lexical(path).starts_with(root),
+            ReadBoundary::Workspace { root } => {
+                // An empty ancestor ends a relative walk. Accepting it
+                // would visit the current directory twice for ".".
+                root.is_absolute()
+                    && !path.as_os_str().is_empty()
+                    && canonical_or_lexical(path).is_ok_and(|p| p.starts_with(root))
+            }
             ReadBoundary::Unbounded => true,
         }
     }
 
     /// The user-facing reason a read of `path` was refused.
     pub fn refusal(&self, path: &Path) -> String {
+        if let Err(error) = canonical_or_lexical(path) {
+            return error.to_string();
+        }
         format!(
             "{} is outside the repository root {}; socket-patch does not read project \
              files outside it",
@@ -250,7 +261,16 @@ impl ReadBoundary {
     }
 
     fn shown_root(&self) -> std::path::Display<'_> {
-        self.root().unwrap_or(Path::new("/")).display()
+        self.root()
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    Path::new("<unresolved>")
+                } else {
+                    p
+                }
+            })
+            .unwrap_or(Path::new("/"))
+            .display()
     }
 }
 
@@ -272,8 +292,20 @@ pub(crate) fn at_or_above_home(dir: &Path, home: Option<&Path>) -> bool {
 pub fn upward_bound(scope: ReadScope, start: &Path) -> Option<ReadBoundary> {
     match scope {
         ReadScope::Global => None,
-        ReadScope::Workspace => find_git_repo(&canonical_or_lexical(start))
-            .map(|repo| ReadBoundary::Workspace { root: repo.root }),
+        ReadScope::Workspace => {
+            // When locating .git, keep an unreadable leaf's name but
+            // still resolve its ancestors (including links to the repo).
+            // The boundary checks each actual read separately.
+            let Ok(abs) = absolute(start) else {
+                return Some(ReadBoundary::Workspace {
+                    root: PathBuf::new(),
+                });
+            };
+            let start = std::fs::canonicalize(&abs).unwrap_or_else(|_| {
+                walk_components(PathBuf::new(), &abs, UnresolvedLink::KeepName).unwrap_or(abs)
+            });
+            find_git_repo(&start).map(|repo| ReadBoundary::Workspace { root: repo.root })
+        }
     }
 }
 
@@ -286,11 +318,11 @@ pub fn upward_readable(scope: ReadScope, start: &Path, path: &Path) -> bool {
 
 /// `project_root.join(rel)` for a project file named by a root-relative
 /// `rel` (which may climb, `../shared/requirements.txt`, be absolute, or
-/// pass through a symlinked level); `Err` of kind `NotFound` (a refused
-/// read reads as a missing file) carrying [`ReadBoundary::refusal`] when,
-/// in a [`ReadScope::Workspace`] run, its REAL path lies outside the
-/// boundary ([`ReadBoundary::of`]). Every name is checked: an in-tree
-/// spelling through a link out of the repository is refused like a `..`.
+/// pass through a symlinked level). In a [`ReadScope::Workspace`] run
+/// a path outside [`ReadBoundary::of`] returns `NotFound`. A missing
+/// destination inside the boundary is allowed, including through a link.
+/// If the boundary or a link target cannot be resolved, the refusal
+/// retains its I/O error kind. Use [`is_refused_read`] for either refusal.
 /// A path that resolves inside the project itself (the common case) needs
 /// no repository lookup.
 pub fn bounded_project_path(
@@ -302,8 +334,20 @@ pub fn bounded_project_path(
     if scope == ReadScope::Global {
         return Ok(path);
     }
-    let real = canonical_or_lexical(&path);
-    if real.starts_with(canonical_or_lexical(project_root)) {
+    let abs = absolute(&path)?;
+    let resolved = std::fs::canonicalize(&abs);
+    let root = absolute(project_root)?;
+    let project = resolve_absolute(&root)?;
+    let real = resolved.or_else(|_| {
+        // For a missing file, the project's components have just been
+        // resolved. Walk only the suffix, still following links before
+        // each `..`. An absolute path may not start inside the project.
+        match abs.strip_prefix(&root) {
+            Ok(rest) => resolve_from(project.clone(), rest),
+            Err(_) => resolve_from(PathBuf::new(), &abs),
+        }
+    })?;
+    if real.starts_with(&project) {
         return Ok(path);
     }
     let bound = ReadBoundary::of(scope, project_root);
@@ -328,9 +372,27 @@ impl std::fmt::Display for OutsideRepoRoot {
 
 impl std::error::Error for OutsideRepoRoot {}
 
-/// Whether `e` is a read [`bounded_project_path`] refused. It reads as
-/// `NotFound` (missing) to a reader; a writer, which must not proceed as
-/// if the file were absent, refuses on it instead.
+/// A refused read of a dangling leaf can still count as a missing
+/// input. Check the parent first: a missing entry under a linked
+/// directory outside the checkout must remain a refusal. Never use
+/// this exception to authorize a write.
+pub(crate) fn dangling_project_link(root: &Path, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    ReadBoundary::of(ReadScope::Workspace, root).contains(parent)
+        && path.is_symlink()
+        && matches!(path.try_exists(), Ok(false))
+}
+
+/// Whether [`bounded_project_path`] refused the read. A known escape
+/// reads as missing. A link we could not resolve keeps its I/O error.
+/// Neither result authorizes a writer to create the file.
 pub fn is_refused_read(e: &std::io::Error) -> bool {
     e.get_ref()
         .is_some_and(|inner| inner.is::<OutsideRepoRoot>())
@@ -340,17 +402,54 @@ pub fn is_refused_read(e: &std::io::Error) -> bool {
 /// component at a time: every existing level is canonicalized (a symlink
 /// is followed) before the next component applies, so a `..` climbs from
 /// the real directory a link points at, never from the link's spelling.
-/// Components past the deepest existing level fold lexically (nothing on
-/// disk can redirect them).
-fn canonical_or_lexical(path: &Path) -> PathBuf {
+/// Components past the deepest existing level fold lexically. An
+/// unresolved link is not a missing component and must not authorize a
+/// write. If no absolute path can be established, refuse the lookup.
+fn canonical_or_lexical(path: &Path) -> std::io::Result<PathBuf> {
+    resolve_absolute(&absolute(path)?)
+}
+
+fn resolve_absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).or_else(|_| resolve_from(PathBuf::new(), path))
+}
+
+fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    // Joining a relative path to an empty root starts in the current
+    // directory. An empty prefix itself would match every absolute path.
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    std::path::absolute(path).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            OutsideRepoRoot(format!(
+                "cannot determine the repository boundary for {}: {e}",
+                path.display()
+            )),
+        )
+    })
+}
+
+fn resolve_from(out: PathBuf, path: &Path) -> std::io::Result<PathBuf> {
+    // A missing target can itself lead through another link. Bound the
+    // work for the entire path, including expansions of earlier links.
+    walk_components(out, path, UnresolvedLink::FollowMissing(&mut 32))
+}
+
+enum UnresolvedLink<'a> {
+    KeepName,
+    FollowMissing(&'a mut u8),
+}
+
+fn walk_components(
+    mut out: PathBuf,
+    path: &Path,
+    mut links: UnresolvedLink<'_>,
+) -> std::io::Result<PathBuf> {
     use std::path::Component;
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // The OS resolves an existing path physically in one call.
-    if let Ok(real) = std::fs::canonicalize(&abs) {
-        return real;
-    }
-    let mut out = PathBuf::new();
-    for component in abs.components() {
+    for component in path.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
             Component::CurDir => {}
@@ -361,13 +460,45 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
             }
             Component::Normal(name) => {
                 out.push(name);
-                if let Ok(real) = std::fs::canonicalize(&out) {
-                    out = real;
+                match std::fs::canonicalize(&out) {
+                    Ok(real) => out = real,
+                    // A writer can create a dangling link's destination.
+                    // Check the destination even when the OS cannot
+                    // canonicalize the complete path. Keep ordinary missing
+                    // names lexical and propagate errors from loops.
+                    Err(e) => {
+                        let UnresolvedLink::FollowMissing(left) = &mut links else {
+                            continue;
+                        };
+                        if !std::fs::symlink_metadata(&out).is_ok_and(|meta| meta.is_symlink()) {
+                            continue;
+                        }
+                        let target = (e.kind() == std::io::ErrorKind::NotFound && **left > 0)
+                            .then(|| std::fs::read_link(&out).ok())
+                            .flatten();
+                        let Some(target) = target else {
+                            return Err(std::io::Error::new(
+                                e.kind(),
+                                OutsideRepoRoot(format!(
+                                    "cannot verify the repository boundary through {}: {e}",
+                                    out.display()
+                                )),
+                            ));
+                        };
+                        **left -= 1;
+                        out.pop();
+                        let target = absolute(&out.join(target))?;
+                        out = walk_components(
+                            PathBuf::new(),
+                            &target,
+                            UnresolvedLink::FollowMissing(left),
+                        )?;
+                    }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The checkout AT the home directory that a lookup from `start` stopped
@@ -521,6 +652,94 @@ mod tests {
     }
 
     #[test]
+    fn an_unresolved_workspace_root_never_admits_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        for root in [PathBuf::new(), PathBuf::from("relative")] {
+            let bound = ReadBoundary::Workspace { root };
+            assert!(!bound.contains(tmp.path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_outside_the_checkout_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let link = repo.join("entry");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+        let scope = ReadScope::Workspace;
+        let bound = ReadBoundary::of(scope, &repo);
+        assert!(!bound.contains(&link));
+        assert!(!ReadBoundary::of(scope, &link).contains(&repo));
+        assert_eq!(ReadBoundary::upward(scope, &link), bound);
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let upward = ReadBoundary::upward(scope, &alias.join("entry"));
+        assert_eq!(upward, bound);
+        assert!(upward.contains(&repo));
+        assert!(!upward.contains(tmp.path()));
+        for rel in ["entry", "entry/nested", "gone/../entry"] {
+            assert!(bounded_project_path(scope, &repo, rel).is_err_and(|e| is_refused_read(&e)));
+            assert!(bounded_project_path(ReadScope::Global, &repo, rel).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_link_target_inside_the_checkout_stays_missing() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("child")).unwrap();
+        symlink("child/next", repo.join("go.work")).unwrap();
+        symlink("../missing", repo.join("child/next")).unwrap();
+        let scope = ReadScope::Workspace;
+        let bound = ReadBoundary::of(scope, &repo);
+        let path = bounded_project_path(scope, &repo, "go.work").unwrap();
+        assert!(bound.contains(&path));
+        let err = fs::read(path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!is_refused_read(&err));
+        symlink("../../missing", repo.join("child/out")).unwrap();
+        symlink("child/out", repo.join("package.json")).unwrap();
+        assert!(!bound.contains(&repo.join("package.json")));
+        assert!(bounded_project_path(scope, &repo, "package.json")
+            .is_err_and(|error| is_refused_read(&error)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_link_keeps_its_filesystem_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        let expected = fs::canonicalize(&link).unwrap_err().kind();
+        let actual = bounded_project_path(ReadScope::Workspace, tmp.path(), "loop").unwrap_err();
+        assert_eq!(actual.kind(), expected);
+        assert_ne!(actual.kind(), std::io::ErrorKind::NotFound);
+        let bound = ReadBoundary::of(ReadScope::Workspace, tmp.path());
+        assert!(!bound.contains(&link));
+        assert!(bound.refusal(&link).contains("cannot verify"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_empty_project_root_has_the_current_directorys_boundary() {
+        let empty = Path::new("");
+        let cwd = Path::new(".");
+        assert_eq!(
+            canonical_or_lexical(empty).unwrap(),
+            canonical_or_lexical(cwd).unwrap()
+        );
+        let scope = ReadScope::Workspace;
+        assert_eq!(ReadBoundary::of(scope, empty), ReadBoundary::of(scope, cwd));
+        assert!(!ReadBoundary::of(scope, cwd).contains(empty));
+        assert!(bounded_project_path(scope, empty, "not/yet/created.txt").is_ok());
+    }
+
+    #[test]
     fn read_boundary_is_the_checkout_else_the_project() {
         let tmp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(tmp.path()).unwrap();
@@ -565,6 +784,50 @@ mod tests {
             &project,
             &base.join("x")
         ));
+    }
+
+    #[test]
+    fn missing_files_use_the_same_project_boundary_as_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let project = repo.join("app");
+        fs::create_dir(&project).unwrap();
+        let check = |rel: &str| bounded_project_path(ReadScope::Workspace, &project, rel);
+        for rel in [
+            "missing",
+            ".mvn/wrapper/options",
+            "missing/../../other/file",
+        ] {
+            assert_eq!(check(rel).unwrap(), project.join(rel));
+        }
+        assert!(check("../../elsewhere/file").is_err_and(|e| is_refused_read(&e)));
+        let outside = base.join("elsewhere/file");
+        assert!(check(outside.to_str().unwrap()).is_err_and(|e| is_refused_read(&e)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_files_under_a_linked_project_still_follow_intermediate_links() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        let project = base.join("checkout");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(base.join("outside/sub")).unwrap();
+        symlink(&repo, &project).unwrap();
+        symlink(base.join("outside/sub"), repo.join("shared")).unwrap();
+        let check = |rel: &str| bounded_project_path(ReadScope::Workspace, &project, rel);
+        assert_eq!(
+            check("missing/pom.xml").unwrap(),
+            project.join("missing/pom.xml")
+        );
+        for rel in ["shared/../missing", "gone/../shared/../missing"] {
+            assert!(check(rel).is_err_and(|e| is_refused_read(&e)), "{rel}");
+        }
     }
 
     /// A symlink inside the tree that points out of it does not carry a

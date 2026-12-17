@@ -98,6 +98,14 @@ pub(crate) enum Pinned {
 pub(crate) fn manifest_specifier(manifest: &str, name: &str) -> Option<String> {
     let manifest: serde_json::Value =
         serde_json::from_str(crate::formats::text::strip_bom(manifest)).ok()?;
+    parsed_manifest_specifier(&manifest, name)
+}
+
+/// Look up another dependency in an importer's already parsed package.json.
+pub(crate) fn parsed_manifest_specifier(
+    manifest: &serde_json::Value,
+    name: &str,
+) -> Option<String> {
     let mut found: Option<&str> = None;
     for field in ["dependencies", "devDependencies", "optionalDependencies"] {
         let Some(spec) = manifest.get(field).and_then(|deps| deps.get(name)) else {

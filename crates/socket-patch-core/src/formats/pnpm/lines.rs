@@ -144,7 +144,7 @@ pub(super) fn next_block_ref(
     while i < end {
         if let Some((key, repr, rest)) = parse_key_line(&lines[i], 2) {
             let mut j = i + 1;
-            while j < end && !lines[j].is_empty() && indent_of(&lines[j]) >= 4 {
+            while j < end && lines[j].starts_with("    ") {
                 j += 1;
             }
             return Some(YamlBlock {
@@ -161,7 +161,7 @@ pub(super) fn next_block_ref(
 }
 
 pub(crate) fn indent_of(line: &str) -> usize {
-    line.len() - line.trim_start_matches(' ').len()
+    line.bytes().take_while(|&byte| byte == b' ').count()
 }
 
 /// Parse a mapping line at exactly `indent` spaces into
@@ -175,14 +175,13 @@ pub(crate) fn indent_of(line: &str) -> usize {
 /// copies would dominate the surgery's CPU on a multi-megabyte lock. A
 /// caller that keeps a piece past the next edit to `lines` copies it itself.
 pub(crate) fn parse_key_line(line: &str, indent: usize) -> Option<(&str, &str, &str)> {
-    if line.len() <= indent || !line.as_bytes()[..indent].iter().all(|&b| b == b' ') {
+    // Check the key byte first so even a much deeper line takes at most
+    // `indent + 1` bytes to reject.
+    let c0 = *line.as_bytes().get(indent)?;
+    if c0 == b' ' || indent_of(line) != indent {
         return None;
     }
     let s = &line[indent..];
-    let c0 = s.as_bytes()[0];
-    if c0 == b' ' {
-        return None;
-    }
     if c0 == b'\'' || c0 == b'"' {
         let quote = c0 as char;
         let close = s[1..].find(quote)? + 1;
@@ -324,6 +323,33 @@ pub(crate) fn yaml_key_like(key: &str, original_repr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapping_keys_need_exactly_the_requested_leading_spaces() {
+        let line = "  file:é: value";
+        assert_eq!(indent_of(line), 2);
+        assert_eq!(parse_key_line(line, 2), Some(("file:é", "file:é", "value")));
+        for indent in [0, 1, 3, line.len(), usize::MAX] {
+            assert_eq!(parse_key_line(line, indent), None);
+        }
+        for line in ["", "  ", "   ", " \ta: b", "\u{a0}a: b", "é: b"] {
+            assert_eq!(parse_key_line(line, 2), None, "{line:?}");
+        }
+        assert_eq!(
+            parse_key_line("  'a:b': {}", 2),
+            Some(("a:b", "'a:b'", "{}"))
+        );
+    }
+
+    #[test]
+    fn block_bodies_need_at_least_four_spaces_even_on_blank_lines() {
+        let lines = split_lines("  a:\n    \n      value\n   \n  b: {}\n   \tvalue\n");
+        let first = next_block_ref(&lines, 0, lines.len()).unwrap();
+        assert_eq!((first.key, first.header, first.end), ("a", 0, 3));
+        let second = next_block_ref(&lines, first.end, lines.len()).unwrap();
+        assert_eq!((second.key, second.header, second.end), ("b", 4, 5));
+        assert_eq!(next_block_ref(&lines, 0, 2).unwrap().end, 2);
+    }
 
     const PROJECT: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n";
     const ENV_CONFIG: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  a@1.0.0: {}\n";

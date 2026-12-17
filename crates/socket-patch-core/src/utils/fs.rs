@@ -643,7 +643,7 @@ fn links_to_a_descriptor(path: &Path) -> bool {
 /// component whose name before the first dot, trailing spaces dropped, is a
 /// reserved DOS device (`NUL`, `nul.json`, `CON`, `COM1`, `LPT9`, …).
 /// Spelled on the path's text so it runs, and is tested, on every platform.
-fn is_windows_device_path(path: &Path) -> bool {
+pub fn is_windows_device_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     if text.starts_with("\\\\.\\") || text.starts_with("//./") {
         return true;

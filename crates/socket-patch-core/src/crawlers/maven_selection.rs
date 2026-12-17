@@ -45,6 +45,7 @@
 //! files in. The other causes stay however often the project is resolved,
 //! and leave a declaration nearer the module than they are certain.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -68,6 +69,9 @@ const WRAPPER_PROPERTIES: &str = ".mvn/wrapper/maven-wrapper.properties";
 
 type Ga = (String, String);
 type Gav = (String, String, String);
+
+/// Module maps own their keys. A lookup can borrow both strings.
+type PickKey<'a> = (Cow<'a, str>, Cow<'a, str>);
 
 /// What Maven selects for one artifact in one module, as far as a patch
 /// of `base` is concerned.
@@ -114,7 +118,7 @@ struct Module {
     /// `core/pom.xml`).
     pom: String,
     /// The main jar of each artifact the module resolves.
-    picks: HashMap<Ga, Pick>,
+    picks: HashMap<PickKey<'static>, Pick>,
     /// The depth from which the module's graph may hold artifacts that
     /// were not read, and why.
     unknown: Option<(usize, String)>,
@@ -202,10 +206,10 @@ impl MavenSelection {
         let Some(module) = self.modules.get(first).filter(|m| m.pom == pom) else {
             return Verdict::Undetermined(format!("{pom} was not read as a module of the build"));
         };
-        Self::module_verdict(module, &(group.to_string(), artifact.to_string()), base)
+        Self::module_verdict(module, &(group.into(), artifact.into()), base)
     }
 
-    fn module_verdict(module: &Module, ga: &Ga, base: &str) -> Verdict {
+    fn module_verdict(module: &Module, ga: &PickKey<'_>, base: &str) -> Verdict {
         let (group, artifact) = ga;
         let pom = &module.pom;
         let unread = |depth: usize| {
@@ -254,11 +258,11 @@ impl MavenSelection {
     /// first answer for each path, in pom order.
     fn verdicts<'a>(
         &'a self,
-        group: &str,
-        artifact: &str,
+        group: &'a str,
+        artifact: &'a str,
         base: &'a str,
     ) -> impl Iterator<Item = (&'a str, Verdict)> + 'a {
-        let ga = (group.to_string(), artifact.to_string());
+        let ga = (group.into(), artifact.into());
         self.modules
             .chunk_by(|a, b| a.pom == b.pom)
             .map(move |same| {
@@ -338,7 +342,7 @@ impl MavenSelection {
                             doubt: version.err().map(str::to_string),
                             ranged: false,
                         };
-                        ((g.to_string(), a.to_string()), pick)
+                        ((g.to_string().into(), a.to_string().into()), pick)
                     })
                     .collect(),
                 unknown: None,
@@ -352,7 +356,8 @@ impl MavenSelection {
 /// The last selection [`MavenSelection::of`] read, with every read of the
 /// file system it was made from.
 struct Kept {
-    key: (PathBuf, PathBuf),
+    project_root: PathBuf,
+    repo: PathBuf,
     reads: Reads,
     selection: MavenSelection,
 }
@@ -368,16 +373,16 @@ impl Kept {
     /// Otherwise the selection is read anew and kept in its place, so what
     /// a run writes itself (a pin, a rewritten declaration) is read too.
     fn or_read(last: &mut Option<Kept>, project_root: &Path, repo: &Path) -> MavenSelection {
-        let key = (project_root.to_path_buf(), repo.to_path_buf());
         if let Some(kept) = last.as_ref() {
-            if kept.key == key && kept.reads.hold() {
+            if kept.project_root == project_root && kept.repo == repo && kept.reads.hold() {
                 return kept.selection.clone();
             }
         }
         let reads = Reads::default();
         let selection = select(project_root, repo, &reads);
         *last = Some(Kept {
-            key,
+            project_root: project_root.to_path_buf(),
+            repo: repo.to_path_buf(),
             reads,
             selection: selection.clone(),
         });
@@ -463,8 +468,9 @@ impl Key {
         }
     }
 
-    fn is_main_jar(&self) -> bool {
-        self.extension == "jar" && self.classifier.is_empty()
+    fn main_jar_key(&self) -> Option<PickKey<'static>> {
+        (self.extension == "jar" && self.classifier.is_empty())
+            .then(|| (self.group.clone().into(), self.artifact.clone().into()))
     }
 
     /// An archive that bundles its dependencies: Maven does not follow
@@ -1385,9 +1391,9 @@ impl Selector<'_> {
         }
         for key in held {
             let key = &self.keys[key as usize];
-            if key.is_main_jar() {
+            if let Some(ga) = key.main_jar_key() {
                 module.picks.insert(
-                    (key.group.clone(), key.artifact.clone()),
+                    ga,
                     Pick {
                         version: None,
                         depth: 1,
@@ -1505,10 +1511,8 @@ impl Selector<'_> {
             },
         };
         let key = &self.keys[key as usize];
-        if key.is_main_jar() {
-            module
-                .picks
-                .insert((key.group.clone(), key.artifact.clone()), pick);
+        if let Some(ga) = key.main_jar_key() {
+            module.picks.insert(ga, pick);
         }
     }
 }

@@ -1950,7 +1950,7 @@ pub(crate) async fn restore_pnpm_locks(
     ctx: &Ctx<'_>,
 ) -> FormatResult {
     use crate::formats::pnpm::named_registries::Owned;
-    use crate::formats::pnpm::registry_alias::{manifest_specifier, OverrideLock};
+    use crate::formats::pnpm::registry_alias::{parsed_manifest_specifier, OverrideLock};
     use crate::formats::pnpm::{grammar as pnpm, PnpmDocument};
 
     let mut result = FormatResult::default();
@@ -2079,10 +2079,22 @@ pub(crate) async fn restore_pnpm_locks(
                 }
             }
         }
-        let mut manifests: BTreeMap<String, String> = BTreeMap::new();
-        // uuid → the routed release it pins here.
-        let mut aliased: BTreeMap<String, (String, String)> = BTreeMap::new();
-        if let Some((lock, held)) = &routed {
+        // The probes and final edit consult the same manifests. Parse on
+        // first use and keep only the specifiers those edits can ask for.
+        let mut manifests = BTreeMap::new();
+        if let Some((lock, _)) = &routed {
+            let select = |text: &str| {
+                let Ok(doc) = serde_json::from_str::<Value>(strip_bom(text)) else {
+                    return BTreeMap::new();
+                };
+                wanted
+                    .iter()
+                    .filter_map(|(_, name, _)| {
+                        let spec = parsed_manifest_specifier(&doc, name)?;
+                        Some((name.as_str(), spec))
+                    })
+                    .collect()
+            };
             let dir = rel.rfind('/').map_or("", |at| &rel[..=at]);
             for importer in lock.importers() {
                 let manifest = match importer.as_str() {
@@ -2090,9 +2102,15 @@ pub(crate) async fn restore_pnpm_locks(
                     nested => format!("{dir}{nested}/package.json"),
                 };
                 if let Ok(Some(manifest)) = view.read(&manifest).await {
-                    manifests.insert(importer, manifest);
+                    let specs = std::sync::LazyLock::new(move || select(&manifest));
+                    manifests.insert(importer, specs);
                 }
             }
+        }
+        let specifier = |importer: &str, name: &str| manifests.get(importer)?.get(name).cloned();
+        // uuid → the routed release it pins here.
+        let mut aliased: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Some((lock, held)) = &routed {
             let held: BTreeSet<_> = held.iter().map(|pin| (&pin.name, &pin.version)).collect();
             for (uuid, name, version) in &wanted {
                 if !held.contains(&(name, version)) {
@@ -2102,7 +2120,7 @@ pub(crate) async fn restore_pnpm_locks(
                 let moved = probe
                     .unpin(
                         &|pin| pin.name == *name && pin.version == *version,
-                        &|importer, dep| manifest_specifier(manifests.get(importer)?, dep),
+                        &specifier,
                     )
                     .and_then(|_| probe.finish());
                 match moved {
@@ -2201,7 +2219,7 @@ pub(crate) async fn restore_pnpm_locks(
             let unpinned = OverrideLock::parse(&out, &owned).and_then(|mut lock| {
                 lock.unpin(
                     &|pin| unpin.contains(&(pin.name.clone(), pin.version.clone())),
-                    &|importer, name| manifest_specifier(manifests.get(importer)?, name),
+                    &specifier,
                 )?;
                 lock.finish()?;
                 Ok(lock.render())

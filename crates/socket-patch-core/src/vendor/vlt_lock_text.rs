@@ -348,7 +348,7 @@ pub(crate) enum OutsideVersion<'a> {
 }
 
 /// Which versions this node may install outside the registry and
-/// socket-patch's vendored directories. The package name comes from slot [1].
+/// socket-patch's vendored directories. Slot 1 holds the package name.
 pub(crate) fn outside_registry_version<'a>(
     dep_id: &'a DepId,
     name: &str,

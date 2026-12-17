@@ -493,8 +493,19 @@ pub fn find_ancestor_uv_config(root: &Path) -> Option<UvConfig> {
     let bound =
         crate::utils::repo_root::upward_bound(crate::utils::repo_root::ReadScope::Workspace, root);
     for (rel, path) in ancestor_uv_config_files(root) {
-        if bound.as_ref().is_some_and(|b| !b.contains(&path)) {
-            return None;
+        if let Some(bound) = &bound {
+            if !bound.contains(&path) {
+                // Do not probe above the checkout. An in-tree settings
+                // name can be a link to a missing file elsewhere. uv
+                // keeps looking in that case, but an unreadable file
+                // still stops the search.
+                if path.parent().is_some_and(|dir| bound.contains(dir))
+                    && matches!(path.try_exists(), Ok(false))
+                {
+                    continue;
+                }
+                return None;
+            }
         }
         let text = match crate::utils::fs::read_regular_to_string_sync(&path) {
             Ok(text) => text,
@@ -1657,6 +1668,25 @@ mod ancestor_config_tests {
 
     const SCRIPT: &str = "# /// script\n# dependencies = [\"six==1.16.0\"]\n# ///\n";
     const PYPROJECT: &str = "[project]\nname = \"root\"\nversion = \"0\"\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_external_uv_config_does_not_hide_the_checkout_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let root = repo.join("a/scripts");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(repo.join(UV_TOML), "no-sources = true\n").unwrap();
+        let target = tmp.path().join("outside.toml");
+        std::os::unix::fs::symlink(&target, repo.join("a/uv.toml")).unwrap();
+        assert_eq!(
+            find_ancestor_uv_config(&root).map(|config| config.rel),
+            Some("../../uv.toml".into())
+        );
+        std::fs::write(&target, "no-sources = false\n").unwrap();
+        assert_eq!(find_ancestor_uv_config(&root), None);
+    }
 
     /// uv takes a script's settings from the nearest directory above
     /// it that holds a uv.toml, or a pyproject.toml with `[tool.uv]`; uv.toml
