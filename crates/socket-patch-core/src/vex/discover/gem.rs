@@ -521,14 +521,18 @@ impl ManifestSources {
         }
     }
 
-    /// Why the declarations of the loaded manifest `manifest` confirm
-    /// nothing: it is above the project and makes a `lockfile` call
-    /// (bundler 4), which the choice of the lock bundler loads here did
-    /// not see ([`bundler_loaded_lock_in`] reads the project's files).
-    fn other_lock(&self, manifest: &LoadedManifest) -> Option<String> {
+    /// Why the loaded manifests confirm nothing: one of them is above
+    /// the project and makes a `lockfile` call (bundler 4), which the
+    /// choice of the lock bundler loads here did not see
+    /// ([`bundler_loaded_lock_in`] reads the project's files). The call
+    /// picks the lock of the whole project, whichever file declares the
+    /// gem.
+    fn other_lock(&self) -> Option<String> {
         use crate::formats::gem::manifest::gemfile_lockfile;
-        let outside = manifest.rel.starts_with("../");
-        (outside && gemfile_lockfile(&manifest.text).is_some()).then(|| {
+        let names_lock = |manifest: &&LoadedManifest| {
+            manifest.rel.starts_with("../") && gemfile_lockfile(&manifest.text).is_some()
+        };
+        self.loaded.iter().find(names_lock).map(|manifest| {
             format!(
                 "{} (which {} loads) names a lock with `lockfile`, so which lock bundler \
                  loads here is not settled",
@@ -541,8 +545,10 @@ impl ManifestSources {
     /// [`parse_source_blocks`] reads them, for the gems the manifest
     /// beside the lock does not declare itself.
     fn loaded_source_blocks(&self) -> Vec<(String, String)> {
+        if self.other_lock().is_some() {
+            return Vec::new();
+        }
         let loaded = self.loaded.iter();
-        let loaded = loaded.filter(|manifest| self.other_lock(manifest).is_none());
         loaded
             .flat_map(|manifest| parse_source_blocks(&manifest.text))
             .filter(|(_, name)| self.decls.of(name).next().is_none())
@@ -603,7 +609,7 @@ impl ManifestSources {
         });
         let mut declared = false;
         for (manifest, text, decl) in own.chain(loaded) {
-            if let Some(why) = manifest.and_then(|m| self.other_lock(m)) {
+            if let Some(why) = manifest.and_then(|_| self.other_lock()) {
                 return Err(why);
             }
             declared = true;
@@ -3171,6 +3177,33 @@ mod tests {
                 "the call is inside a conditional",
                 "if ENV['MONO']\n  eval_gemfile '../../Gemfile'\nend\n\ngem 'tilt'\n".into(),
                 vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call is the right side of a condition",
+                "ENV['MONO'] && eval_gemfile('../../Gemfile')\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the call is one branch of a ternary",
+                "ENV['A'] ? eval_gemfile('a.rb') : eval_gemfile('../../Gemfile')\n\ngem 'tilt'\n"
+                    .into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "the condition is on the line before",
+                "ENV['MONO'] &&\n  eval_gemfile('../../Gemfile')\n\ngem 'tilt'\n".into(),
+                vec![("../../Gemfile", root.clone())],
+            ),
+            (
+                "a loaded manifest above the project names a lock, another declares the gem",
+                load.into(),
+                vec![
+                    (
+                        "../../Gemfile",
+                        "lockfile \"custom.lock\"\neval_gemfile \"gems/web.rb\"\n".into(),
+                    ),
+                    ("../../gems/web.rb", root.clone()),
+                ],
             ),
             (
                 "the loaded manifest above the project names a lock",

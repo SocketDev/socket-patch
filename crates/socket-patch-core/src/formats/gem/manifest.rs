@@ -423,8 +423,10 @@ pub(crate) struct EvalGemfileCall {
     pub(crate) line_start: usize,
     /// The path, as written.
     pub(crate) path: String,
-    /// Nothing follows the path on its line: no modifier (`… if cond`),
-    /// no further argument.
+    /// The call is a statement of its own: it starts its line, which
+    /// does not continue the one before (`cond &&` / `cond ?` on either),
+    /// and nothing follows the path, no modifier (`… if cond`) and no
+    /// further argument.
     pub(crate) plain: bool,
 }
 
@@ -441,23 +443,39 @@ pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
 pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool) {
     let mut out = Vec::new();
     let mut complete = !evaluates_ruby_source(contents);
+    // The code line before runs on into this one.
+    let mut continued = false;
     for (_, line, code) in code_lines(contents) {
         // `line` is a slice of `contents` (past a BOM, when it has one).
         let line_start = line.as_ptr() as usize - contents.as_ptr() as usize;
+        let lead = code.len() - code.trim_start().len();
         for at in ident_positions(code, "eval_gemfile") {
             let arg = code[at + "eval_gemfile".len()..].trim_start();
             let arg = arg.strip_prefix('(').map(str::trim_start).unwrap_or(arg);
             if let Some((value, after)) = plain_literal(arg) {
-                let plain = matches!(after.trim(), "" | ")");
+                let ends = matches!(after.trim(), "" | ")");
                 out.push(EvalGemfileCall {
                     line_start,
                     path: value.to_string(),
-                    plain,
+                    plain: ends && at == lead && !continued,
                 });
-                complete &= plain;
+                complete &= ends;
             } else {
                 complete = false;
             }
+        }
+        let code = code.trim();
+        if !code.is_empty() {
+            let word = |w: &str| {
+                code.strip_suffix(w)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with(char::is_whitespace))
+            };
+            continued = ["&&", "||", "\\", "?", ":", "=", ",", "."]
+                .iter()
+                .any(|op| code.ends_with(op))
+                || ["and", "or", "not", "if", "unless", "then", "else"]
+                    .iter()
+                    .any(|w| word(w));
         }
     }
     (out, complete)

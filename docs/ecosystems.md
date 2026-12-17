@@ -5932,7 +5932,7 @@ is the nested project's declaration too. This holds for a gem the nested
 as in any project.
 
 `vex` follows an `eval_gemfile` call only when Bundler is sure to make it: a
-literal path, nothing after it on the line, and not inside a conditional or a
+literal path, the call alone on its line, and not inside a conditional or a
 `source ... do` block (a `group` block is fine). A gem declared only in a file
 loaded any other way gets no statement, and neither does one declared in a
 root `Gemfile` that names its lock with `lockfile`.
