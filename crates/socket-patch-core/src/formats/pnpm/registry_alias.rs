@@ -1117,36 +1117,55 @@ impl<'src> OverrideLock<'src> {
         self.changed = true;
     }
 
+    /// Visit every block and report whether the keys are already sorted.
+    fn visit_blocks<'a>(
+        &'a self,
+        section: &str,
+        mut visit: impl FnMut(usize, usize, &'a str),
+    ) -> bool {
+        let mut sorted = true;
+        let mut previous = "";
+        for (header, end, key) in self.blocks(section) {
+            sorted &= previous <= key;
+            previous = key;
+            visit(header, end, key);
+        }
+        sorted
+    }
+
     /// Settle what the renames leave behind: the `version:` line of each
     /// package whose keys changed, and the place of each renamed block in
     /// its section. `Err` (why) when a section is not laid out as pnpm
     /// writes one.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
+        // Check key order during the two scans below. Version fields can
+        // shift line numbers, but they never change the order of the keys.
+        let mut sorted = [false; 2];
         let touched = std::mem::take(&mut self.touched);
         if !touched.is_empty() {
             // Each section is read once, however many packages the renames
             // touched: a widely peered release touches hundreds.
-            let keyed_with_colon: BTreeSet<String> = self
-                .blocks("snapshots")
-                .filter(|(_, _, key)| key.contains(':'))
-                .map(|(_, _, key)| strip_pnpm_peer_suffix(key).to_string())
-                .collect();
-            let mut entries: Vec<(usize, usize, String)> = self
-                .blocks("packages")
-                .filter(|(_, _, key)| touched.contains(*key))
-                .map(|(header, end, key)| (header, end, key.to_string()))
-                .collect();
-            // From the last entry up: a line added or removed moves only
-            // the lines after it.
-            entries.sort_by(|a, b| b.0.cmp(&a.0));
-            for (header, end, package) in entries {
-                let in_snapshot = keyed_with_colon.contains(&package);
-                self.settle_version_line(header, end, &package, in_snapshot);
+            let mut keyed_with_colon = BTreeSet::new();
+            sorted[1] = self.visit_blocks("snapshots", |_, _, key| {
+                if key.contains(':') {
+                    keyed_with_colon.insert(strip_pnpm_peer_suffix(key));
+                }
+            });
+            let mut entries = Vec::new();
+            sorted[0] = self.visit_blocks("packages", |header, end, key| {
+                if let Some(package) = touched.get(key) {
+                    entries.push((header, end, package, keyed_with_colon.contains(key)));
+                }
+            });
+            // Blocks are in file order. Work backwards so adding or removing
+            // a version line leaves the remaining positions valid.
+            for (header, end, package, in_snapshot) in entries.into_iter().rev() {
+                self.settle_version_line(header, end, package, in_snapshot);
             }
         }
         for (section, name) in SECTIONS.iter().enumerate() {
             let moved = std::mem::take(&mut self.moved[section]);
-            if !moved.is_empty() {
+            if !sorted[section] && !moved.is_empty() {
                 self.resort(name, &moved)?;
             }
         }
@@ -1565,6 +1584,32 @@ mod tests {
             rewrite("v(p@1.0.0)(p@1.0.01)(p@1.0.0(q@2))").as_deref(),
             Some("v(p@socket-12345678:1.0.0)(p@1.0.01)(p@socket-12345678:1.0.0(q@2))")
         );
+    }
+
+    #[test]
+    fn finish_checks_package_and_snapshot_order_independently() {
+        let a = "\n  a@1:\n    resolution: {}\n";
+        let b = "\n  b@2:\n    resolution: {}\n";
+        let plain = "\n  a@1: {}\n";
+        let peer = "\n  'b@2(p@socket-12345678:1)': {}\n";
+        let document = |packages, snapshots| {
+            format!("lockfileVersion: '9.0'\n\npackages:\n{packages}\nsnapshots:\n{snapshots}")
+        };
+        let expected = document(format!("{a}{b}    version: 2\n"), format!("{plain}{peer}"));
+        for packages in [
+            format!("{a}    version: 1\n{b}"),
+            format!("{b}{a}    version: 1\n"),
+        ] {
+            for snapshots in [format!("{plain}{peer}"), format!("{peer}{plain}")] {
+                let text = document(packages.clone(), snapshots);
+                let mut lock = OverrideLock::parse(&text, &Owned::default()).unwrap();
+                lock.touched = BTreeSet::from(["a@1".to_string(), "b@2".to_string()]);
+                lock.moved[0].insert("a@1".to_string());
+                lock.moved[1].insert("a@1".to_string());
+                lock.finish().unwrap();
+                assert_eq!(lock.render().unwrap(), expected, "{text}");
+            }
+        }
     }
 
     #[test]
