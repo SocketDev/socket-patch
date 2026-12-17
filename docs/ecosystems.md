@@ -5970,6 +5970,20 @@ inside a git checkout. A loaded file that isn't a project's manifest (a shared
 `Gemfile.common`) and names a patch source for the gem counts too; the message
 then asks for that line to be edited by hand.
 
+`socket-patch vex` in the nested project attests such a gem once the nested
+lock names its patch source and the patched gem is installed there. It reads
+the `Gemfile` the way Bundler does: the root `Gemfile` it loads with a literal
+`eval_gemfile` path is part of it, so the `source:` the root scan wrote there
+is the nested project's declaration too. This holds for a gem the nested
+`Gemfile` doesn't declare itself; one it declares is judged by its own lines,
+as in any project.
+
+`vex` follows an `eval_gemfile` call only when Bundler is sure to make it: a
+literal path, the call alone on its line, and not inside a conditional or a
+`source ... do` block (a `group` block is fine). A gem declared only in a file
+loaded any other way gets no statement, and neither does one declared in a
+root `Gemfile` that names its lock with `lockfile`.
+
 ### The nested project's own vendored run
 
 Vendored mode follows the same rule. It wires a gem the `Gemfile` doesn't
@@ -6005,10 +6019,17 @@ earlier release, or a run made outside a git checkout) keeps it: the run
 doesn't update or remove it, and the skip names the command that does,
 `socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
 followed by the vendored run in the root project and `bundle install`.
+
 The same command comes first when the nested `Gemfile` holds a line a hosted
 scan added for the gem: the gem stays in hosted mode until that line is taken
 out. A plain `socket-patch vendor` that would move the nested project's hosted
 gems to vendored mode is refused whole while such a gem is among them.
+
+`socket-patch vex` in the nested project doesn't attest the root project's
+vendored copy: the copy is outside the nested project, and `vex` in the root
+project is the one that checks it. The nested run says so
+(`patched_ref_invalid`, "the copy belongs to the project of ../../Gemfile")
+and attests the gems the nested project vendors itself.
 
 After `bundle install`, the nested `Gemfile.lock` names the root project's
 copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy
