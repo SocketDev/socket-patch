@@ -1080,8 +1080,61 @@ mod tests {
             ("catalog:", None),
             ("catalog:default", None),
             ("^1.0.0-beta.1", None),
+            // A wildcard range is no tag, however many parts it spells.
+            ("x", Some(true)),
+            ("X", Some(true)),
+            ("x.x", Some(true)),
+            ("X.x.x", Some(true)),
+            ("*.*", Some(true)),
+            ("x.1", None),
+            ("xenial", Some(false)),
         ] {
             assert_eq!(override_applies(spec, "1.4.2"), want, "{spec:?}");
+        }
+    }
+
+    /// What real pnpm does with an override keyed `left-pad@1.3.0`, per
+    /// specifier of a direct dependency locked at 1.3.0 (pnpm 9.15.9 and
+    /// 10.28.0; 8.15.9 on a 6.0 lock agrees): it moves the dependency to
+    /// the override's value for each range here and leaves it alone for
+    /// each of the others, where a lock rewritten for the override fails
+    /// `pnpm install --frozen-lockfile` (#2526). A range must never read
+    /// as "left alone": vendored mode refuses on that answer.
+    #[test]
+    fn override_applies_as_real_pnpm_does() {
+        for spec in [
+            "1.3.0",
+            "^1.3.0",
+            "~1.3.0",
+            "1.x",
+            "1.x.x",
+            "1.X",
+            "*",
+            "x",
+            "X",
+            "x.x",
+            "x.x.x",
+            ">=1.0.0",
+            ">= 1.0.0",
+            ">=1 <2",
+            "1.2.0 - 1.3.0",
+            "^1.2.0 || ^2.0.0",
+            "v1.3.0",
+            "=1.3.0",
+            "1.3",
+            "1",
+            "<2",
+            " ^1.3.0",
+        ] {
+            assert_eq!(override_applies(spec, "1.3.0"), Some(true), "{spec:?}");
+        }
+        for spec in [
+            "latest",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+            "npm:left-pad@1.3.0",
+            "npm:left-pad@^1.3.0",
+        ] {
+            assert_eq!(override_applies(spec, "1.3.0"), Some(false), "{spec:?}");
         }
     }
 

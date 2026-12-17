@@ -3036,6 +3036,48 @@ packages:
         assert!(detail.contains("aliased"), "{detail}");
     }
 
+    /// No pnpm applies a `name@version` override to a root dependency
+    /// declared by a dist-tag or a tarball URL (it intersects the two as
+    /// semver ranges), so the rewritten lock fails `pnpm install
+    /// --frozen-lockfile` (#2526). Both grammars refuse before any write.
+    #[tokio::test]
+    async fn a_specifier_pnpm_would_not_override_is_refused() {
+        for spec in [
+            "latest",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        ] {
+            let pkg = T_BEFORE_PKG.replace(
+                r#""left-pad": "1.3.0""#,
+                &format!(r#""left-pad": "{spec}""#),
+            );
+            // v5.4: the flat `specifiers:` map.
+            let v54 = T7_BEFORE_LOCK.replace(
+                "  left-pad: 1.3.0\n  left-pad-old: npm",
+                &format!("  left-pad: {spec}\n  left-pad-old: npm"),
+            );
+            // v6.0: the nested `specifier:` field.
+            let v60 = T8_BEFORE_LOCK.replace(
+                "  left-pad:\n    specifier: 1.3.0",
+                &format!("  left-pad:\n    specifier: {spec}"),
+            );
+            for (before, lock) in [(T7_BEFORE_LOCK, v54), (T8_BEFORE_LOCK, v60)] {
+                assert_ne!(lock, before);
+                for dry in [true, false] {
+                    let fx = fixture_with(&pkg, &lock).await;
+                    let detail =
+                        expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+                    assert!(detail.contains(spec), "names the specifier: {detail}");
+                    assert_eq!(fx.read(PNPM_LOCK).await, lock, "refusal writes nothing");
+                    assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "pkg untouched");
+                    assert!(
+                        !fx.root().join(".socket/vendor").exists(),
+                        "refusal stages nothing"
+                    );
+                }
+            }
+        }
+    }
+
     /// Legacy WORKSPACE locks (importers:) have no captured fixtures —
     /// refuse with the pnpm >= 9 upgrade path.
     #[tokio::test]
