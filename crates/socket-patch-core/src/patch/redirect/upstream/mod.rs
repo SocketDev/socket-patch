@@ -1021,12 +1021,6 @@ pub async fn gem_stale_cache_after_unwind(
 
 pub use gem::GemUpstream;
 
-/// What the lock of the project at `root` says of the gems an unwind put
-/// back on their upstream entries ([`GemUpstream`]): the builds it names
-/// for each, and each build's upstream `.gem`. `staged` is a restore's
-/// [`RestoreOutcome::staged_text`]: the restored lock is read from it when
-/// it is there (a dry run's lock is not on disk), else from disk. `offline`
-/// skips the rubygems.org lookup a lock without `CHECKSUMS` needs.
 /// The directories of the Bundler projects whose manifest the project at
 /// `root` loads with `eval_gemfile`, as the gem restore reads them (a
 /// loaded `Gemfile` or `gems.rb`, followed through the files it loads; a
@@ -1037,6 +1031,12 @@ pub async fn gem_loaded_project_roots(root: &Path) -> Vec<std::path::PathBuf> {
     gem::loaded_project_roots(&mut View::new(root)).await
 }
 
+/// What the lock of the project at `root` says of the gems an unwind put
+/// back on their upstream entries ([`GemUpstream`]): the builds it names
+/// for each, and each build's upstream `.gem`. `staged` is a restore's
+/// [`RestoreOutcome::staged_text`]: the restored lock is read from it when
+/// it is there (a dry run's lock is not on disk), else from disk. `offline`
+/// skips the rubygems.org lookup a lock without `CHECKSUMS` needs.
 pub async fn gem_upstream(
     root: &Path,
     staged: &BTreeMap<String, Option<String>>,
