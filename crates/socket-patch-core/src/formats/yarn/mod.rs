@@ -14,14 +14,15 @@
 //!   classic `.yarnrc` as yarn 1 reads it (`classic_rc`);
 //! * the berry pinned-entry renderer ([`berry_entry`]) and the walk that
 //!   drops the entries a pin leaves unreachable ([`berry_prune`]);
-//! * what a `catalog:` dependency expands to (`berry_catalog`).
+//! * the dependencies `.yarnrc.yml` declares: catalogs and
+//!   `packageExtensions` (`berry_rc_deps`).
 //!
 //! The vendored backends (`vendor::yarn_classic_lock`,
 //! `vendor::yarn_berry_lock`), the hosted rewriters and restorers
 //! (`patch::redirect`), the lock inventory and lockfile discovery all read
 //! the lock through these, so they cannot disagree on it.
 
-pub(crate) mod berry_catalog;
+pub(crate) mod berry_rc_deps;
 pub(crate) mod berry_entry;
 pub mod berry_gates;
 pub(crate) mod berry_prune;

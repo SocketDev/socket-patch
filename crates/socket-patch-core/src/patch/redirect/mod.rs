@@ -6554,9 +6554,9 @@ fn berry_resolutions_pin(
 /// The `name@catalog:` / `name@catalog:<named>` selectors of every
 /// `.yarnrc.yml` catalog that maps `name` to one of `ranges` (yarn's `npm:`
 /// spellings, as the lock keys them); see
-/// [`BerryCatalogs`](crate::formats::yarn::berry_catalog::BerryCatalogs).
+/// [`BerryCatalogs`](crate::formats::yarn::berry_rc_deps::BerryCatalogs).
 fn berry_catalog_selectors(yarnrc: Option<&str>, name: &str, ranges: &[&str]) -> Vec<String> {
-    crate::formats::yarn::berry_catalog::BerryCatalogs::parse(yarnrc).selectors(name, ranges)
+    crate::formats::yarn::berry_rc_deps::BerryCatalogs::parse(yarnrc).selectors(name, ranges)
 }
 
 // ── bun.lock (text lockfile) ─────────────────────────────────────────────────

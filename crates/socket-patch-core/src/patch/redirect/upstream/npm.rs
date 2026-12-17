@@ -852,12 +852,15 @@ async fn restore_berry(
             // live, and yarn keys the entry by what is declared (#1435).
             // The selectors are all dropped below either way. A lock that
             // declares none of them (a spelling not read here) keeps every
-            // selector's descriptor, as before. A `catalog:` dependency
-            // declares the descriptor its catalog expands to (#2935).
+            // selector's descriptor, as before. `.yarnrc.yml` declares
+            // more: what a `catalog:` dependency expands to, and the
+            // `packageExtensions` dependencies (#2935).
             let declared = declared.get_or_insert_with(|| {
                 let mut declared = crate::formats::yarn::berry_prune::declared_descriptors(&blocks);
-                crate::formats::yarn::berry_catalog::BerryCatalogs::parse(yarnrc.as_deref())
-                    .declare_expansions(&mut declared);
+                crate::formats::yarn::berry_rc_deps::declare_rc_descriptors(
+                    &mut declared,
+                    yarnrc.as_deref(),
+                );
                 declared
             });
             if descriptors

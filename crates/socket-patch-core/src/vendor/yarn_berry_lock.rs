@@ -45,12 +45,12 @@ use std::path::Path;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::formats::yarn::berry_catalog::BerryCatalogs;
 use crate::formats::yarn::berry_entry::{render_pinned_entry, Pin};
 use crate::formats::yarn::berry_gates::{self, BerryGate, Yarnrc, SUPPORTED_CACHE_KEY};
 use crate::formats::yarn::berry_prune::{
     cut_descriptors, declared_descriptors, descriptor_declared, prune_unreferenced,
 };
+use crate::formats::yarn::berry_rc_deps::declare_rc_descriptors;
 use crate::formats::yarn::blocks::{
     berry_field, block_eol, replace_block, scan_blocks, with_body_field, LockBlock,
 };
@@ -983,13 +983,14 @@ pub async fn revert_yarn_berry_opts(
                     // what it declares and spells now (#759). A lock with
                     // mixed line endings is left to the byte splice above:
                     // the stanza view would render it in one style.
-                    // A `catalog:` dependency declares the descriptor its
-                    // `.yarnrc.yml` catalog expands to (#2935).
+                    // `.yarnrc.yml` declares more: what a `catalog:`
+                    // dependency expands to, and the `packageExtensions`
+                    // dependencies (#2935).
                     let mut declared = declared_descriptors(&doc.stanzas);
                     let yarnrc = read_regular_to_string(&project_root.join(YARNRC))
                         .await
                         .ok();
-                    BerryCatalogs::parse(yarnrc.as_deref()).declare_expansions(&mut declared);
+                    declare_rc_descriptors(&mut declared, yarnrc.as_deref());
                     let rekey = Rekey {
                         declared: &declared,
                         user_routed: &user_routed,
@@ -1749,8 +1750,8 @@ fn rebase_restored_entry(
 
 /// What [`rekeyed`] reads besides the lock.
 struct Rekey<'a> {
-    /// [`declared_descriptors`] of the restored lock, with what its
-    /// `catalog:` dependencies expand to.
+    /// [`declared_descriptors`] of the restored lock, with what
+    /// `.yarnrc.yml` declares ([`declare_rc_descriptors`]).
     declared: &'a BTreeSet<String>,
     /// Packages a `resolutions` selector of the user's routes (one still
     /// in `package.json`, or a pin vendoring took over and the revert puts
@@ -3537,34 +3538,54 @@ __metadata:
     /// and yarn keys the entry by the `npm:` descriptor the `.yarnrc.yml`
     /// catalog expands it to. Beside a plain range of the same package in
     /// another workspace, the revert must keep that descriptor in the
-    /// restored key, or every `yarn install --immutable` fails YN0028.
+    /// restored key, or every `yarn install --immutable` fails YN0028. A
+    /// `packageExtensions` dependency keys the entry the same way, and no
+    /// dependency map of the lock lists it.
     #[tokio::test]
-    async fn issue_2935_revert_keeps_the_descriptor_a_catalog_expands_to() {
+    async fn issue_2935_revert_keeps_the_descriptors_yarnrc_declares() {
         const KEY: &str = "left-pad@npm:1.3.0, left-pad@npm:^1.3.0";
+        const EXTENSION: &str =
+            "packageExtensions:\n  \"host@*\":\n    dependencies:\n      left-pad: ^1.3.0\n";
+        let extended_catalog = format!("catalog:\n  left-pad: 1.3.0\n{EXTENSION}");
         for (label, root_dep, member_dep, rc) in [
             (
                 "root on the default catalog",
                 "catalog:",
-                "npm:^1.3.0",
+                Some("npm:^1.3.0"),
                 "catalog:\n  left-pad: 1.3.0\n",
             ),
             (
                 "member on the default catalog",
                 "npm:^1.3.0",
-                "catalog:",
+                Some("catalog:"),
                 "catalog:\n  left-pad: 1.3.0\n",
             ),
             (
                 "root on a named catalog",
                 "catalog:legacy",
-                "npm:^1.3.0",
+                Some("npm:^1.3.0"),
                 "catalogs:\n  legacy:\n    left-pad: \"npm:1.3.0\"\n",
             ),
+            (
+                "a catalog beside a package extension",
+                "catalog:",
+                None,
+                extended_catalog.as_str(),
+            ),
+            (
+                "a plain version beside a package extension",
+                "npm:1.3.0",
+                None,
+                EXTENSION,
+            ),
         ] {
-            let before = ws_lock(KEY, Some("^1.3.0"))
+            let before = ws_lock(KEY, member_dep.map(|_| "^1.3.0"))
                 .replacen(
-                    "left-pad: \"npm:^1.3.0\"",
-                    &format!("left-pad: \"{member_dep}\""),
+                    "left-pad: \"npm:^1.3.0\"\n  languageName: unknown\n  linkType: soft\n\n",
+                    &format!(
+                        "left-pad: \"{}\"\n  languageName: unknown\n  linkType: soft\n\n",
+                        member_dep.unwrap_or_default()
+                    ),
                     1,
                 )
                 .replace(
@@ -3573,6 +3594,10 @@ __metadata:
                         "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"{root_dep}\""
                     ),
                 );
+            assert!(
+                before.contains(&format!("left-pad: \"{root_dep}\"")),
+                "{label}: {before}"
+            );
             let pkg = WS_PKG.replace(
                 "\"left-pad\": \"^1.3.0\"",
                 &format!(
