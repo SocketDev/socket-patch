@@ -308,7 +308,7 @@ async fn mount_hosted_mocks(
         "integrity": { "sha512": sha512_sri(tgz), "sha1": sha1_hex(tgz) }
     })];
     if let Some(checksum) = berry_checksum {
-        let client = reqwest::Client::new();
+        let client = socket_patch_core::utils::test_http_client();
         let metadata: serde_json::Value = client
             .get(format!("https://registry.npmjs.org/{DEP}/{DEP_VERSION}"))
             .send()

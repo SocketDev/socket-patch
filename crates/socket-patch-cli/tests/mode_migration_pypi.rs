@@ -4859,6 +4859,58 @@ async fn lock_only_pep440_equivalent_pin_is_patched() {
     }
 }
 
+/// `get <GHSA> --mode hosted` narrows an advisory's patches to the
+/// releases the project holds, which on a fresh checkout are the ones its
+/// lock pins. `six==1.16` pins the `six@1.16.0` the advisory's patch is
+/// for, so the pin is rewritten, as `scan --mode hosted` rewrites it
+/// (#604), and not skipped as a version that is not installed here
+/// (#2866). A pin of another release is still narrowed out.
+#[tokio::test]
+async fn get_by_advisory_patches_a_lock_only_pep440_equivalent_pin() {
+    const GHSA: &str = "GHSA-vh95-rmgr-6w4m";
+    for (pin, held) in [
+        ("1.16.0", true),
+        ("1.16", true),
+        ("1.16.0.0", true),
+        ("01.16.0", true),
+        ("1.15.0", false),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v0/orgs/{ORG}/patches/by-ghsa/{GHSA}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "patches": [{
+                    "uuid": UUID, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
+                    "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
+                }],
+                "canAccessPaidPatches": false,
+            })))
+            .mount(&server)
+            .await;
+        let hosted_url = mount_hosted_api(&server, true).await;
+        let (_tmp, root) = project();
+        let pinned = format!("idna==3.7\nsix=={pin}\n");
+        std::fs::write(root.join("requirements.txt"), &pinned).unwrap();
+        let uri = server.uri();
+        let mut args = vec!["get", GHSA, "--mode", "hosted", "--yes"];
+        args.extend(api_args(&uri));
+        args.extend(["--patch-server-url", &uri]);
+        let (code, env) = run_cli(&root, &args, &[]);
+        assert_eq!(code, 0, "{pin}: {env:#}");
+        let requirements = std::fs::read_to_string(root.join("requirements.txt")).unwrap();
+        if held {
+            assert_eq!(env["status"], "success", "{pin}: {env:#}");
+            assert!(
+                requirements.contains(&format!("six @ {hosted_url}")),
+                "{pin}: the pin is rewritten:\n{requirements}\n{env:#}"
+            );
+        } else {
+            assert_eq!(env["status"], "notInstalled", "{pin}: {env:#}");
+            assert_eq!(requirements, pinned, "{pin}: another release is left alone");
+        }
+    }
+}
+
 // ── #1138: a uv workspace member ─────────────────────────────────────────
 
 /// A uv workspace (root `pyproject.toml` with `[tool.uv.workspace]` and its

@@ -4518,7 +4518,7 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let err = reqwest::Client::new()
+        let err = crate::utils::test_http_client()
             .get(format!(
                 "http://127.0.0.1:{port}/private?token=ab)cdSECRET&v=1"
             ))
@@ -4542,7 +4542,7 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        let err = reqwest::Client::new()
+        let err = crate::utils::test_http_client()
             .get(format!("http://127.0.0.1:{port}/"))
             .send()
             .await

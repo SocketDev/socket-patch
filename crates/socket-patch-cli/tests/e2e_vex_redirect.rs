@@ -757,7 +757,19 @@ fn vex_json_env(cwd: &Path, extra: &[&str], envs: &[(&str, &Path)]) -> (Option<i
     ];
     args.extend(extra.iter().map(|s| s.to_string()));
     let mut cmd = cli();
-    common::hermetic::scrub_extra(&mut cmd, &[common::hermetic::Extra::Venv]);
+    // An ambient `BUNDLE_*` setting or `~/.bundle/config` (a path, a
+    // forced ruby platform) changes which gem copies are judged.
+    common::hermetic::scrub_extra(
+        &mut cmd,
+        &[
+            common::hermetic::Extra::Venv,
+            common::hermetic::Extra::Bundle,
+        ],
+    );
+    cmd.env(
+        "BUNDLE_USER_CONFIG",
+        common::hermetic::NO_BUNDLE_USER_CONFIG,
+    );
     cmd.env("SOCKET_NO_API_TOKEN", "1");
     for (key, value) in envs {
         cmd.env(key, value);
@@ -3281,6 +3293,223 @@ fn gem_hosted_ref_is_attested_beside_a_leftover_platform_dir_with_no_gemspec() {
         assert!(
             reason == "not_applied" || reason == "hash_mismatch",
             "the platform build was read and failed verification, got {reason}: {env}"
+        );
+    }
+}
+
+/// Gem (#2892): on a lock that names the gem as its ruby gem alone, a
+/// project that forces the ruby platform runs the source-built
+/// `rails-7.0.0/`, and the hosted scan leaves a precompiled
+/// `rails-7.0.0-x86_64-linux/` of an earlier install alone. That copy is
+/// a complete install (its gemspec is there), but Bundler never loads it,
+/// so `vex` attests the gem under each way of forcing the platform: the
+/// app config, the environment, and the gem's own Gemfile line. Where
+/// nothing forces it, the Gemfile leaves the choice unclear, or something
+/// else may still load the prebuild (an old Bundler or JRuby under a
+/// lock that only lists a platform, another lock of the project, a
+/// standalone setup file), `vex` refuses.
+#[test]
+fn gem_hosted_ref_is_attested_beside_a_prebuild_the_forced_ruby_platform_never_loads() {
+    const U: &str = "77777777-7777-7777-7777-777777777777";
+    let purl = "pkg:gem/rails@7.0.0";
+    let (pristine, patched) = (
+        &b"module Rails; STATUS = :vulnerable; end\n"[..],
+        &b"module Rails; STATUS = :patched; end\n"[..],
+    );
+    let config = "---\nBUNDLE_PATH: \"vendor/bundle\"\n";
+    let forced_config = format!("{config}BUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n");
+    // Bundler ignores a config line with no space after the colon.
+    let ignored_config = format!("{config}BUNDLE_FORCE_RUBY_PLATFORM:true\n");
+    let gemfile = redirect_fixture("gem/bundler/basic/expected/Gemfile");
+    let declared = "gem \"rails\", \"7.0.0\", ";
+    assert!(gemfile.contains(declared), "{gemfile}");
+    let forced_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: true, ",
+    );
+    let excludable_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: true, platforms: :jruby, ",
+    );
+    let unclear_gemfile = gemfile.replace(
+        declared,
+        "gem \"rails\", \"7.0.0\", force_ruby_platform: ENV[\"MUSL\"] == \"1\", ",
+    );
+    let lock = redirect_fixture("gem/bundler/basic/expected/Gemfile.lock");
+    assert!(lock.contains("PLATFORMS\n  ruby\n"), "{lock}");
+    let platform_lock = lock.replace("PLATFORMS\n  ruby\n", "PLATFORMS\n  x86_64-linux\n");
+    let java_lock = lock.replace("PLATFORMS\n  ruby\n", "PLATFORMS\n  java\n");
+    let env: &[(&str, &Path)] = &[("BUNDLE_FORCE_RUBY_PLATFORM", Path::new("true"))];
+    // Another Bundler lock of the project that lists the version: a run
+    // under that gemfile installs into, and loads from, the same path.
+    let other_lock: &[(&str, &str)] = &[(
+        "gemfiles/rails_7.gemfile.lock",
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0-x86_64-linux)\n\n\
+         PLATFORMS\n  x86_64-linux\n\nDEPENDENCIES\n  rails\n",
+    )];
+    // A standalone bundle loads a gem by the path its setup file names.
+    let standalone: &[(&str, &str)] = &[(
+        "vendor/bundle/bundler/setup.rb",
+        "$:.unshift File.expand_path(\"#{__dir__}/../ruby/3.3.0/gems/rails-7.0.0-x86_64-linux/lib\")\n",
+    )];
+    #[derive(Clone, Copy)]
+    struct Case<'a> {
+        /// What rules the prebuild out, or leaves it a copy.
+        what: &'a str,
+        config: &'a str,
+        gemfile: &'a str,
+        lock: &'a str,
+        envs: &'a [(&'a str, &'a Path)],
+        files: &'a [(&'a str, &'a str)],
+        attested: bool,
+    }
+    let base = Case {
+        what: "nothing",
+        config,
+        gemfile: &gemfile,
+        lock: &lock,
+        envs: &[],
+        files: &[],
+        attested: false,
+    };
+    let forced = Case {
+        config: &forced_config,
+        attested: true,
+        ..base
+    };
+    let cases = [
+        Case {
+            what: "the app config",
+            ..forced
+        },
+        Case {
+            what: "the environment",
+            envs: env,
+            attested: true,
+            ..base
+        },
+        Case {
+            what: "the Gemfile line",
+            gemfile: &forced_gemfile,
+            attested: true,
+            ..base
+        },
+        base,
+        Case {
+            what: "a specific platform in the lock, which an old Bundler ignores",
+            lock: &platform_lock,
+            ..base
+        },
+        Case {
+            what: "an unclear Gemfile line",
+            gemfile: &unclear_gemfile,
+            ..base
+        },
+        Case {
+            what: "an app config line Bundler does not read as the setting",
+            config: &ignored_config,
+            ..base
+        },
+        Case {
+            what: "a Gemfile line a `platforms` option can leave out",
+            gemfile: &excludable_gemfile,
+            ..base
+        },
+        Case {
+            what: "a java lock, JRuby's generic platform",
+            lock: &java_lock,
+            ..base
+        },
+        Case {
+            what: "the app config, beside another lock that lists the version",
+            files: other_lock,
+            attested: false,
+            ..forced
+        },
+        Case {
+            what: "the app config, under a standalone setup that names the prebuild",
+            files: standalone,
+            attested: false,
+            ..forced
+        },
+    ];
+    for case in cases {
+        let Case {
+            what,
+            config,
+            gemfile,
+            lock,
+            envs,
+            files,
+            attested,
+        } = case;
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("app");
+        put(&cwd, "Gemfile", gemfile.as_bytes());
+        for (rel, text) in files {
+            put(&cwd, rel, text.as_bytes());
+        }
+        put(&cwd, "Gemfile.lock", lock.as_bytes());
+        put(&cwd, ".bundle/config", config.as_bytes());
+        let (_rt, server) = serve_patch_views(vec![(
+            U.to_string(),
+            one_file_view(U, purl, "lib/rails.rb", pristine, patched),
+        )]);
+        let args = ["--proxy-url", &server.uri()];
+        let home = cwd.join("vendor/bundle/ruby/3.3.0");
+        let ruby = "gems/rails-7.0.0/lib/rails.rb";
+        let prebuild = "gems/rails-7.0.0-x86_64-linux/lib/rails.rb";
+        put(&home, ruby, patched);
+        put(&home, "specifications/rails-7.0.0.gemspec", b"");
+        put(&home, prebuild, pristine);
+        put(
+            &home,
+            "specifications/rails-7.0.0-x86_64-linux.gemspec",
+            b"",
+        );
+
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        if attested {
+            assert_attested(&cwd, code, &env, U, &format!("ruled out by {what}"));
+        } else {
+            assert_eq!(code, Some(1), "ruled out by {what}: {env}");
+            let reason = skipped_reason(&env, purl);
+            assert!(
+                reason == "not_applied" || reason == "hash_mismatch",
+                "ruled out by {what}: the prebuild was read and failed, got {reason}: {env}"
+            );
+        }
+        // Read-only: the prebuild is not touched.
+        assert_eq!(std::fs::read(home.join(prebuild)).unwrap(), pristine);
+
+        // The ruby gem is the copy that counts: unpatched, it is refused
+        // whatever the prebuild holds.
+        put(&home, ruby, pristine);
+        put(&home, prebuild, patched);
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        assert_eq!(
+            code,
+            Some(1),
+            "unpatched ruby gem, ruled out by {what}: {env}"
+        );
+        let reason = skipped_reason(&env, purl);
+        assert!(
+            reason == "not_applied" || reason == "hash_mismatch",
+            "ruled out by {what}: the ruby gem was read and failed, got {reason}: {env}"
+        );
+
+        // A prebuild alone is not ruled out: with no ruby gem installed
+        // nothing shows what the project loads, and the lock's pin must
+        // not stand in for an install that was never checked.
+        std::fs::remove_dir_all(home.join("gems/rails-7.0.0")).unwrap();
+        std::fs::remove_file(home.join("specifications/rails-7.0.0.gemspec")).unwrap();
+        put(&home, prebuild, pristine);
+        let (code, env) = vex_json_env(&cwd, &args, envs);
+        assert_eq!(code, Some(1), "prebuild alone, ruled out by {what}: {env}");
+        let reason = skipped_reason(&env, purl);
+        assert!(
+            reason == "not_applied" || reason == "hash_mismatch",
+            "ruled out by {what}: the lone prebuild was read and failed, got {reason}: {env}"
         );
     }
 }

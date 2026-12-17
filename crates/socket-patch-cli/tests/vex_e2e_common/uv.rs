@@ -2131,7 +2131,11 @@ fn fetch_public_view(uuid: &str) -> Option<Value> {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().ok()?;
         rt.block_on(async {
-            let resp = reqwest::get(&url).await.ok()?;
+            let resp = socket_patch_core::utils::test_http_client()
+                .get(&url)
+                .send()
+                .await
+                .ok()?;
             if !resp.status().is_success() {
                 return None;
             }

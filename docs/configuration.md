@@ -235,7 +235,7 @@ validate that block.
 | `enabled` | `false` reports candidates without changing patches or running prune |
 | `ecosystems` | Limit selection to ecosystem slugs from the [support matrix](ecosystems.md). Like `--ecosystems`, it also accepts common names (`go`, `python`, `pip`, `rubygems`, `rust`, `dotnet`, ...) in any case |
 | `includePaths` / `ignorePaths` | Include or exclude project roots by their dependency-file paths |
-| `packages` / `ignorePackages` | Include or exclude package names or PURLs, optionally with exact versions |
+| `packages` / `ignorePackages` | Include or exclude package names or PURLs, optionally with exact versions. A PyPI version names its release under every PEP 440 spelling: `pkg:pypi/six@1.16` also matches a requirement pinned as `six==1.16.0` |
 | `minSeverity` | Minimum severity: `critical`, `high`, `medium` (`moderate`), or `low`; omit for no floor |
 | `maxNewPatches` | Maximum newly patched package identities per invocation; integer from 0 to 4294967295; omit for unlimited |
 
