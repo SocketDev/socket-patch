@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::patterns::split_pattern;
+use crate::formats::text::strip_bom;
 
 type Table = BTreeMap<String, Option<String>>;
 
@@ -41,8 +42,7 @@ impl BerryCatalogs {
         let Some(rc) = yarnrc else {
             return Self::default();
         };
-        let rc = rc.strip_prefix('\u{feff}').unwrap_or(rc);
-        let Ok(parsed) = serde_saphyr::from_str::<Option<Raw>>(rc) else {
+        let Ok(parsed) = serde_saphyr::from_str::<Option<Raw>>(strip_bom(rc)) else {
             return Self::default();
         };
         let parsed = parsed.unwrap_or_default();
