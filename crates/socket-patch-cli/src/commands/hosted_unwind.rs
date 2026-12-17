@@ -275,6 +275,19 @@ pub(crate) async fn run_hosted_leg(
     pins: &[HostedPin],
     api: &RunApiClient,
 ) -> HostedLegOutcome {
+    run_hosted_leg_after(common, pins, api, &[]).await
+}
+
+/// [`run_hosted_leg`] for one project directory of a run over several:
+/// `unwound_roots` are the directories whose own unwind of these pins the
+/// run makes too and whose files do not show it (core
+/// `RestoreOptions::unwound_roots`).
+pub(crate) async fn run_hosted_leg_after(
+    common: &GlobalArgs,
+    pins: &[HostedPin],
+    api: &RunApiClient,
+    unwound_roots: &[std::path::PathBuf],
+) -> HostedLegOutcome {
     use socket_patch_core::patch::redirect::upstream::{
         restore_upstream_with, PinStatus, RestoreOptions,
     };
@@ -311,6 +324,7 @@ pub(crate) async fn run_hosted_leg(
         // A binary bun.lockb pin refuses with the checkout remedy: its
         // rebuilt registry record is not byte-exact for every lock.
         bun_lockb: false,
+        unwound_roots: unwound_roots.to_vec(),
     };
     let live_before = if common.dry_run {
         Default::default()

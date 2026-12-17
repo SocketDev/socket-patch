@@ -5923,6 +5923,39 @@ copy that is already installed in the nested project's own gem home (see
 "Ruby gems: gems already installed"). A fresh install of the nested project
 takes the patched gem from the lock.
 
+### Rolling back in the nested project
+
+The unwind follows the same rule. `socket-patch rollback` and
+`socket-patch remove` in the nested project leave a gem alone while the root
+`Gemfile` still gives it its patch source: the nested lock follows that line,
+and a lock moved back on its own would contradict the `Gemfile` Bundler
+evaluates, so the nested frozen install would fail. The gem is refused, the
+nested pair stays byte-identical and the run exits 1:
+
+```text
+Error: Cannot restore pkg:gem/rack@3.2.9 to its upstream registry entry:
+Gemfile loads ../../Gemfile with `eval_gemfile`, which gives rack its patch
+source, and Gemfile.lock follows it. [...] Run `socket-patch rollback
+pkg:gem/rack@3.2.9` in the project of ../../Gemfile, then run `bundle install`
+here, and commit Gemfile.lock
+```
+
+A gem the nested `Gemfile` wires itself is restored in the nested pair as in
+any project, in the same run.
+
+A bare rollback from the root of the checkout covers both projects. It takes
+the source out of the root `Gemfile` first, names the nested lock
+(`redirect_gem_other_lock_out_of_date`) and then restores the nested lock too;
+run the `bundle install` it names to finish. Such a run always rolls back a
+project before the ones that load its manifest, wherever they sit in the
+checkout, and `--dry-run` previews the same outcome without writing anything.
+
+The rule reads the loaded files as the scan does: literal `eval_gemfile` paths,
+followed through the files they load, and a file above the nested project only
+inside a git checkout. A loaded file that isn't a project's manifest (a shared
+`Gemfile.common`) and names a patch source for the gem counts too; the message
+then asks for that line to be edited by hand.
+
 ### The nested project's own vendored run
 
 Vendored mode follows the same rule. It wires a gem the `Gemfile` doesn't
