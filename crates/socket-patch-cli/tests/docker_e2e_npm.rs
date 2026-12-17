@@ -985,7 +985,9 @@ async fn npm_test_infrastructure_smoke() {
         "http://127.0.0.1:{}/v0/orgs/{ORG}/patches/blob/{after_hash}",
         server.address().port()
     );
-    let body = reqwest::get(&url)
+    let body = socket_patch_core::utils::test_http_client()
+        .get(&url)
+        .send()
         .await
         .expect("GET mock")
         .bytes()

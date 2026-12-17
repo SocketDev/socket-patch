@@ -486,19 +486,27 @@ impl<'a> VendoredBackend<'a> {
                 records
             }));
         }
-        use crate::commands::cargo_cache_restore::restore;
+        use crate::commands::cargo_cache_restore::{restore, OtherRegistries::Judged};
         match cargo_records.as_ref().expect("read above") {
             Some(in_manifest) => {
                 let Some(pending) = ledger_only_record(in_manifest, purl, record) else {
                     return Ok(None);
                 };
-                restore(&self.common, purl, &pending, opts.dry_run, api_client).await
+                restore(
+                    &self.common,
+                    purl,
+                    &pending,
+                    opts.dry_run,
+                    api_client,
+                    Judged,
+                )
+                .await
             }
             // Whose patch a patched copy holds cannot be told, and the
             // entry's record may be the last one that can restore it:
             // judge the copy without writing, and keep the entry of one
             // that is patched.
-            None => match restore(&self.common, purl, record, true, api_client).await? {
+            None => match restore(&self.common, purl, record, true, api_client, Judged).await? {
                 None => Ok(None),
                 Some(patched) => Err(format!(
                     "the copy of {purl} in {} still carries the patch, \

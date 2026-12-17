@@ -252,6 +252,22 @@ impl Declaration {
     }
 }
 
+impl Declaration {
+    /// Whether Bundler can leave this declaration out of a run: it is in
+    /// a `group` block, or carries a `group`, `platforms` or `install_if`
+    /// option. A group can be excluded (`without`), and a platform or
+    /// condition may not match the Ruby that runs. The gem can then still
+    /// be loaded as another gem's dependency, without this declaration's
+    /// options.
+    pub(crate) fn excludable(&self, text: &str) -> bool {
+        const EXCLUDING: [&str; 5] = ["group", "groups", "platform", "platforms", "install_if"];
+        let line_start = text[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        self.args.iter().any(|arg| {
+            matches!(&arg.kind, ArgKind::Option { key, .. } if EXCLUDING.contains(&key.as_str()))
+        }) || block_stack(text, line_start).iter().any(|frame| frame.group)
+    }
+}
+
 /// Words that end a `gem` call's arguments as a statement modifier.
 const MODIFIERS: [&str; 5] = ["if", "unless", "while", "until", "rescue"];
 

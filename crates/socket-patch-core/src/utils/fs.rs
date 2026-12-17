@@ -33,6 +33,13 @@ use std::path::{Path, PathBuf};
 
 use tokio::fs::DirEntry;
 
+/// Keep walkdir 2's descriptor budget per walk. In walkdir 3 an
+/// unrestricted walk can hold a directory open at every level, and
+/// several crawlers may be walking deep package trees concurrently.
+pub(crate) fn walk_dir(root: impl AsRef<Path>) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(root).max_open(10)
+}
+
 /// List the immediate children of `path`.
 ///
 /// Returns an empty vector if the directory cannot be read (does not
@@ -636,7 +643,7 @@ fn links_to_a_descriptor(path: &Path) -> bool {
 /// component whose name before the first dot, trailing spaces dropped, is a
 /// reserved DOS device (`NUL`, `nul.json`, `CON`, `COM1`, `LPT9`, …).
 /// Spelled on the path's text so it runs, and is tested, on every platform.
-fn is_windows_device_path(path: &Path) -> bool {
+pub fn is_windows_device_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     if text.starts_with("\\\\.\\") || text.starts_with("//./") {
         return true;
@@ -1093,6 +1100,36 @@ fn stage_and_rename_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_walk_finishes_siblings_with_a_bounded_number_of_open_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut dir = root.clone();
+        for _ in 0..24 {
+            std::fs::write(dir.join("sibling"), []).unwrap();
+            dir.push("d");
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let mut siblings = 0;
+        for entry in walk_dir(&root) {
+            let entry = entry.unwrap();
+            siblings += usize::from(entry.file_type().is_file());
+            #[cfg(target_os = "linux")]
+            if entry.path() == dir {
+                // Only count handles in this test's tree, even when other
+                // tests have files open in the same process.
+                let open = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .flatten()
+                    .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                    .filter(|path| path.starts_with(&root))
+                    .count();
+                assert!(open <= 10, "walk held {open} directories open");
+            }
+        }
+        assert_eq!(siblings, 24);
+    }
 
     #[tokio::test]
     async fn list_dir_entries_empty_dir() {

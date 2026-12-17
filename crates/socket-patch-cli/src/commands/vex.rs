@@ -197,6 +197,30 @@ pub struct VexEmbedArgs {
         value_parser = parse_bool_flag,
     )]
     pub vex_compact: bool,
+
+    /// What this run knows about the document at `--vex`; see
+    /// [`VexPathState`]. Shared by every clone of the arguments.
+    #[arg(skip)]
+    #[doc(hidden)]
+    pub path_state: std::sync::Arc<VexPathState>,
+}
+
+/// What a host command's run (`apply`, `scan`, `vendor`) knows about the
+/// document at its `--vex` path, for [`VexEmbedArgs::remove_unattested_doc`].
+#[derive(Default)]
+pub struct VexPathState {
+    /// The OpenVEX document at the path before the run's own work: as
+    /// found when the run started ([`VexEmbedArgs::watch`]), then as found
+    /// when it first took the project lock. `None`: there was none, or the
+    /// run writes no document.
+    previous: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The run started with a snapshot ([`VexEmbedArgs::watch`]): a
+    /// second watch of the same run does not take another.
+    watched: std::sync::atomic::AtomicBool,
+    /// Set once the run has dealt with the path: its VEX step ran (and
+    /// wrote the document or removed the previous one), or a failed run
+    /// removed the previous one.
+    settled: std::sync::atomic::AtomicBool,
 }
 
 impl VexEmbedArgs {
@@ -208,6 +232,11 @@ impl VexEmbedArgs {
     /// plan then fetches records and reports telemetry on the run's route
     /// instead of resolving the org again. `None` builds one on first need.
     pub(crate) fn to_build_params(&self, api_client: Option<&ApiClient>) -> VexBuildParams {
+        // The VEX step is about to run: the document is its to write or,
+        // on failure, to remove ([`generate_vex_from_manifest_path`]).
+        self.path_state
+            .settled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         VexBuildParams {
             api_client: RunApiClient::new_with(api_client.cloned()),
             output: self.vex.clone(),
@@ -230,6 +259,164 @@ impl VexEmbedArgs {
             warnings_printed: Default::default(),
         }
     }
+}
+
+impl VexEmbedArgs {
+    /// Note the OpenVEX document a previous run left at `--vex`, before a
+    /// host command (`apply`, `scan`, `vendor`) runs:
+    /// [`Self::remove_unattested_doc`] removes that document and no other.
+    /// The command then runs inside the returned [`UnattestedVexDoc::over`].
+    ///
+    /// `writes_vex` is false for a form of the command that never writes a
+    /// document (`apply --check`, `vendor --check`, `vendor --revert`); a
+    /// dry run writes none either. A Windows device path (a named pipe) is
+    /// a stream, not a document a run left: it is never opened here.
+    pub(crate) async fn watch(&self, common: &GlobalArgs, writes_vex: bool) -> UnattestedVexDoc {
+        use std::sync::atomic::Ordering;
+        let watched = self.vex.as_deref().filter(|path| {
+            writes_vex
+                && !common.dry_run
+                && !(cfg!(windows) && socket_patch_core::utils::fs::is_windows_device_path(path))
+        });
+        let Some(path) = watched else {
+            return UnattestedVexDoc { run: None };
+        };
+        if !self.path_state.watched.swap(true, Ordering::Relaxed) {
+            let found = read_openvex_doc(path).await;
+            *self.path_state.previous.lock().expect("no panic holds it") = found;
+        }
+        UnattestedVexDoc {
+            run: Some((self.clone(), common.clone())),
+        }
+    }
+
+    /// The run has just taken the project lock for the first time: the
+    /// document at `--vex` now is the one that predates the run's work.
+    /// A run that waited for the lock can find another one than it started
+    /// with, written by the run it waited for, and its own failure makes
+    /// that one stale too.
+    fn note_doc_under_lock(&self) {
+        use std::sync::atomic::Ordering;
+        let Some(path) = self.vex.as_deref() else {
+            return;
+        };
+        if self.path_state.settled.load(Ordering::Relaxed) {
+            return;
+        }
+        // Synchronous, like the lock acquire that calls it. A regular file
+        // only: a FIFO at the path is never opened.
+        let found = std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|_| std::fs::read(path).ok())
+            .and_then(openvex_doc);
+        *self.path_state.previous.lock().expect("no panic holds it") = found;
+    }
+
+    /// For a host command that ends in failure without reaching its VEX
+    /// step: remove the OpenVEX document a previous run left at `--vex`,
+    /// and say so. The run was asked for a document of the tree it leaves
+    /// and wrote none, so the previous one must not stay to say
+    /// `not_affected` for a package this run could not patch (#2315).
+    ///
+    /// Only the document found before the run's own work is removed
+    /// ([`Self::watch`]), and only while it is still at the path: another
+    /// file is never touched, and neither is a document written since,
+    /// which is another run's. A run that was refused the project lock
+    /// removes nothing, because the run holding the lock may be the one
+    /// that wrote the document.
+    ///
+    /// Human mode prints the advisory to stderr here; the returned copy is
+    /// for the `--json` envelope's `warnings[]`. `None` when nothing was
+    /// removed.
+    pub(crate) async fn remove_unattested_doc(&self, common: &GlobalArgs) -> Option<RunWarning> {
+        use std::sync::atomic::Ordering;
+        let path = self.vex.as_deref()?;
+        let previous = self
+            .path_state
+            .previous
+            .lock()
+            .expect("no panic holds it")
+            .clone()?;
+        if common.dry_run
+            || crate::commands::lock_cli::refused_in_this_run()
+            || self.path_state.settled.swap(true, Ordering::Relaxed)
+        {
+            return None;
+        }
+        if read_openvex_doc(path).await != Some(previous) {
+            return None;
+        }
+        tokio::fs::remove_file(path).await.ok()?;
+        let warning = stale_doc_removed(path);
+        print_warnings(common, std::slice::from_ref(&warning));
+        Some(warning)
+    }
+}
+
+/// A host command's run over a watched `--vex` path; see
+/// [`VexEmbedArgs::watch`].
+pub(crate) struct UnattestedVexDoc {
+    /// The run's arguments. `None`: the run removes no document whatever
+    /// it does.
+    run: Option<(VexEmbedArgs, GlobalArgs)>,
+}
+
+impl UnattestedVexDoc {
+    /// Run the host command and return its exit code. On a failure, the
+    /// previous document is removed unless the run already dealt with the
+    /// path ([`VexEmbedArgs::remove_unattested_doc`]): this covers the
+    /// exits that never got to (a refusal, an unreadable manifest, a
+    /// failed patch lookup).
+    pub(crate) async fn over(self, command: impl std::future::Future<Output = i32>) -> i32 {
+        let on_first_acquire = self.run.as_ref().map(|(vex, _)| {
+            let vex = vex.clone();
+            Box::new(move || vex.note_doc_under_lock()) as Box<dyn Fn() + Send>
+        });
+        // A host command's future is large: on the heap, it is not copied
+        // into each wrapper's frame on the way down.
+        let command = Box::pin(command);
+        Box::pin(crate::commands::lock_cli::tracking_lock(
+            on_first_acquire,
+            async move {
+                let code = command.await;
+                self.settle(code).await;
+                code
+            },
+        ))
+        .await
+    }
+
+    /// The host command ended with exit `code`.
+    async fn settle(self, code: i32) {
+        let Some((vex, common)) = self.run else {
+            return;
+        };
+        if code == 0 {
+            return;
+        }
+        let Some(warning) = vex.remove_unattested_doc(&common).await else {
+            return;
+        };
+        // The run printed its `--json` envelope before it got here, so
+        // `warnings[]` cannot carry the advisory: stderr does.
+        if common.json && !common.silent {
+            for line in warning_lines(&[warning], common.verbose) {
+                eprintln!("{line}");
+            }
+        }
+    }
+}
+
+/// The `vex_stale_doc_removed` advisory for the document removed at `path`.
+fn stale_doc_removed(path: &Path) -> RunWarning {
+    RunWarning::new(
+        "vex_stale_doc_removed",
+        format!(
+            "Removed the previous VEX document at {} (this run could not attest it).",
+            path.display()
+        ),
+    )
 }
 
 /// Plain (non-clap) inputs to [`generate_vex`] so the standalone `vex`
@@ -2472,16 +2659,7 @@ async fn generate_vex_with_cleanup(
             if !params.dry_run {
                 if let Some(path) = params.output.as_deref() {
                     if remove_stale_vex_doc(path).await {
-                        note_warning(
-                            &mut warnings,
-                            common,
-                            "vex_stale_doc_removed",
-                            format!(
-                                "Removed the previous VEX document at {} (this run could not \
-                                 attest it).",
-                                path.display()
-                            ),
-                        );
+                        warnings.push(stale_doc_removed(path));
                     }
                 }
             }
@@ -2493,32 +2671,42 @@ async fn generate_vex_with_cleanup(
 }
 
 /// Delete a PRIOR run's OpenVEX document at `output` after a failed run.
-/// Only a file that is recognizably OpenVEX (JSON whose `@context` names
-/// openvex.dev) is removed — the guard keeps a mistyped `--output` pointing
-/// at an unrelated file from being destroyed by an unrelated failure.
+/// Only a file that is recognizably OpenVEX ([`openvex_doc`]) is removed —
+/// the guard keeps a mistyped `--output` pointing at an unrelated file from
+/// being destroyed by an unrelated failure.
 /// Removal errors are swallowed: the non-zero exit is the contract, the
 /// deletion is hygiene. Returns whether a document was actually removed.
 async fn remove_stale_vex_doc(path: &Path) -> bool {
     is_openvex_doc(path).await && tokio::fs::remove_file(path).await.is_ok()
 }
 
-/// Whether `path` is a regular file holding an OpenVEX document (JSON whose
-/// `@context` names openvex.dev): the file a failed run removes. A dry run
-/// asks this to say what the real run would do.
+/// Whether `path` is a regular file holding an OpenVEX document: the file
+/// a failed run removes. A dry run asks this to say what the real run
+/// would do.
 async fn is_openvex_doc(path: &Path) -> bool {
+    read_openvex_doc(path).await.is_some()
+}
+
+/// The bytes of the regular file at `path` when it holds an OpenVEX
+/// document ([`openvex_doc`]).
+async fn read_openvex_doc(path: &Path) -> Option<Vec<u8>> {
     // FIFO-safe read: `--vex` can name any path, and a plain read of a FIFO
     // there would block this failure path forever.
-    let Ok(bytes) = socket_patch_core::utils::fs::read_regular_to_bytes(path).await else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("@context")
-                .and_then(|c| c.as_str())
-                .map(|c| c.contains("openvex.dev"))
-        })
-        .unwrap_or(false)
+    let bytes = socket_patch_core::utils::fs::read_regular_to_bytes(path)
+        .await
+        .ok()?;
+    openvex_doc(bytes)
+}
+
+/// `bytes` when they are an OpenVEX document: JSON whose `@context` is the
+/// OpenVEX namespace, `https://openvex.dev/ns` or a version below it
+/// (`https://openvex.dev/ns/v0.2.0`). Another URL that merely mentions
+/// `openvex.dev` is some other file, which a failed run must not remove.
+fn openvex_doc(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    const NAMESPACE: &str = "https://openvex.dev/ns";
+    let doc = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let version = doc.get("@context")?.as_str()?.strip_prefix(NAMESPACE)?;
+    (version.is_empty() || version.starts_with('/')).then_some(bytes)
 }
 
 /// [`generate_vex_from_manifest_path`] without the failure-cleanup wrapper.
@@ -4791,5 +4979,236 @@ mod bazel_tests {
                 .map(|(purl, action)| format!("{purl}: the VEX document says affected. {action}"));
             assert_eq!(details, warned);
         }
+    }
+}
+
+#[cfg(test)]
+mod unattested_doc_tests {
+    use super::*;
+    use crate::commands::lock_cli;
+    use socket_patch_core::patch::apply_lock::LockError;
+    use std::time::Duration;
+
+    const PREVIOUS: &str = r#"{"@context":"https://openvex.dev/ns/v0.2.0","statements":[]}"#;
+
+    /// A wet, quiet run's arguments and `--vex` path, with `content` at it.
+    fn run_with(content: &str) -> (tempfile::TempDir, GlobalArgs, VexEmbedArgs, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("socket.vex.json");
+        std::fs::write(&path, content).unwrap();
+        let common = GlobalArgs {
+            cwd: tmp.path().to_path_buf(),
+            silent: true,
+            no_telemetry: true,
+            ..Default::default()
+        };
+        let vex = VexEmbedArgs {
+            vex: Some(path.clone()),
+            ..Default::default()
+        };
+        (tmp, common, vex, path)
+    }
+
+    /// A failed run that never reached its VEX step removes the document
+    /// found before it ran; a run that succeeded leaves it.
+    #[tokio::test]
+    async fn a_failed_run_removes_the_document_it_found() {
+        for (code, stays) in [(0, true), (1, false), (2, false)] {
+            let (_tmp, common, vex, path) = run_with(PREVIOUS);
+            let ended = vex.watch(&common, true).await.over(async { code }).await;
+            assert_eq!(ended, code);
+            assert_eq!(path.exists(), stays, "exit {code}");
+        }
+    }
+
+    /// The forms that write no document never remove one: a dry run, and a
+    /// command form with no VEX step (`--check`, `vendor --revert`).
+    #[tokio::test]
+    async fn a_run_that_writes_no_document_leaves_the_one_it_found() {
+        let (_tmp, mut common, vex, path) = run_with(PREVIOUS);
+        vex.watch(&common, false).await.over(async { 1 }).await;
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        assert!(path.exists(), "a form with no VEX step");
+        common.dry_run = true;
+        vex.watch(&common, true).await.over(async { 1 }).await;
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        assert!(path.exists(), "a dry run");
+    }
+
+    /// Once the VEX step ran, the document at the path is that step's: the
+    /// one it wrote stays whatever the run's exit code (a hosted scan
+    /// attests its confirmed pins and can still report a failure).
+    #[tokio::test]
+    async fn a_document_the_vex_step_wrote_is_kept() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        let watch = vex.watch(&common, true).await;
+        let _params = vex.clone().to_build_params(None);
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        watch.over(async { 1 }).await;
+        assert!(path.exists());
+    }
+
+    /// A document written while this run ran is another run's: it stays,
+    /// at the run's report and on its way out.
+    #[tokio::test]
+    async fn a_document_written_since_is_kept() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        let watch = vex.watch(&common, true).await;
+        let newer = PREVIOUS.replace("[]", "[ ]");
+        std::fs::write(&path, &newer).unwrap();
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        watch.over(async { 1 }).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    /// A document that appeared at an empty path while the run ran is not
+    /// the run's to remove either.
+    #[tokio::test]
+    async fn a_document_that_was_not_there_is_kept() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        std::fs::remove_file(&path).unwrap();
+        let watch = vex.watch(&common, true).await;
+        std::fs::write(&path, PREVIOUS).unwrap();
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        watch.over(async { 1 }).await;
+        assert!(path.exists());
+    }
+
+    /// A run refused the project lock removes nothing: the run holding the
+    /// lock may have written the document just before this one started.
+    #[tokio::test]
+    async fn a_run_refused_the_lock_keeps_the_document() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        let watch = vex.watch(&common, true).await;
+        let code = watch
+            .over(async {
+                lock_cli::lock_failure(&LockError::Held, Duration::ZERO);
+                assert!(vex.remove_unattested_doc(&common).await.is_none());
+                1
+            })
+            .await;
+        assert_eq!(code, 1);
+        assert!(path.exists());
+        // The refusal is that run's alone.
+        assert!(!lock_cli::refused_in_this_run());
+        assert!(vex.remove_unattested_doc(&common).await.is_some());
+    }
+
+    /// A step skipped for a busy lock (the `scan --prune` pass) is not a
+    /// refused run: a scan that fails after it still removes the document.
+    #[tokio::test]
+    async fn a_step_skipped_for_the_lock_does_not_keep_the_document() {
+        assert_eq!(
+            lock_cli::lock_skip_reason(&LockError::Held, Duration::ZERO),
+            lock_cli::lock_failure(&LockError::Held, Duration::ZERO)
+        );
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        vex.watch(&common, true)
+            .await
+            .over(async {
+                lock_cli::lock_skip_reason(&LockError::Held, Duration::ZERO);
+                assert!(!lock_cli::refused_in_this_run());
+                1
+            })
+            .await;
+        assert!(!path.exists());
+    }
+
+    /// A run that waited for the lock removes the document it finds when
+    /// it gets the lock: the run it waited for wrote that one, and this
+    /// run's failure makes it stale. A document written after that is
+    /// still another run's.
+    #[tokio::test]
+    async fn the_document_found_under_the_lock_is_the_one_removed() {
+        let newer = PREVIOUS.replace("[]", "[ ]");
+        for (written_after_the_lock, stays) in [(false, false), (true, true)] {
+            let (tmp, common, vex, path) = run_with(PREVIOUS);
+            let socket_dir = tmp.path().join(".socket");
+            vex.watch(&common, true)
+                .await
+                .over(async {
+                    if !written_after_the_lock {
+                        std::fs::write(&path, &newer).unwrap();
+                    }
+                    let first = lock_cli::acquire_with_status(&socket_dir, Duration::ZERO, false);
+                    drop(first.expect("the lock is free"));
+                    if written_after_the_lock {
+                        std::fs::write(&path, &newer).unwrap();
+                    }
+                    // A later hold of the lock is not the run's first.
+                    let again = lock_cli::acquire_with_status(&socket_dir, Duration::ZERO, false);
+                    drop(again.expect("the lock is free"));
+                    1
+                })
+                .await;
+            assert_eq!(path.exists(), stays, "{written_after_the_lock}");
+        }
+    }
+
+    /// A document that appeared at an empty path before the run took the
+    /// lock is removed too.
+    #[tokio::test]
+    async fn a_document_that_appeared_before_the_lock_is_removed() {
+        let (tmp, common, vex, path) = run_with(PREVIOUS);
+        std::fs::remove_file(&path).unwrap();
+        let socket_dir = tmp.path().join(".socket");
+        vex.watch(&common, true)
+            .await
+            .over(async {
+                std::fs::write(&path, PREVIOUS).unwrap();
+                let lock = lock_cli::acquire_with_status(&socket_dir, Duration::ZERO, false);
+                drop(lock.expect("the lock is free"));
+                1
+            })
+            .await;
+        assert!(!path.exists());
+    }
+
+    /// Only the OpenVEX namespace marks an OpenVEX document: a file whose
+    /// `@context` merely mentions `openvex.dev` is kept, by a failed host
+    /// run and by a failed VEX step.
+    #[tokio::test]
+    async fn only_the_openvex_namespace_is_an_openvex_document() {
+        for (context, removed) in [
+            ("https://openvex.dev/ns", true),
+            ("https://openvex.dev/ns/v0.2.0", true),
+            ("https://openvex.dev/nsx", false),
+            ("https://example.org/ns/openvex.dev-metadata", false),
+            ("http://openvex.dev.example.org/ns", false),
+        ] {
+            let content = format!(r#"{{"@context":"{context}","statements":[]}}"#);
+            let (_tmp, common, vex, path) = run_with(&content);
+            assert_eq!(is_openvex_doc(&path).await, removed, "{context}");
+            vex.watch(&common, true).await.over(async { 1 }).await;
+            assert_eq!(!path.exists(), removed, "{context}: a failed host run");
+            std::fs::write(&path, &content).unwrap();
+            assert_eq!(remove_stale_vex_doc(&path).await, removed, "{context}");
+        }
+    }
+
+    /// The path is settled once: the removal is reported by whichever of
+    /// the run's report and its way out gets there first.
+    #[tokio::test]
+    async fn the_removal_is_reported_once() {
+        let (_tmp, common, vex, path) = run_with(PREVIOUS);
+        let watch = vex.watch(&common, true).await;
+        let warning = vex.remove_unattested_doc(&common).await.unwrap();
+        assert_eq!(warning.code, "vex_stale_doc_removed");
+        assert!(!path.exists());
+        // A later step of the same run puts a file back: not this run's
+        // to remove again.
+        std::fs::write(&path, PREVIOUS).unwrap();
+        watch.over(async { 1 }).await;
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        assert!(path.exists());
+    }
+
+    /// Only an OpenVEX document is removed.
+    #[tokio::test]
+    async fn another_file_at_the_path_is_kept() {
+        let (_tmp, common, vex, path) = run_with(r#"{"name":"precious"}"#);
+        vex.watch(&common, true).await.over(async { 1 }).await;
+        assert!(vex.remove_unattested_doc(&common).await.is_none());
+        assert!(path.exists());
     }
 }

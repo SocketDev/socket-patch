@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use serde_json::{json, Value};
 
 use super::gen::{self, Rng, Tree};
-use super::{fixture, Fixture, Size, PATCH_HOST};
+use super::{fixture, Fixture, ServedFile, Size, PATCH_HOST};
 use crate::mock::PatchSpec;
 
 /// One installed npm package.
@@ -185,13 +185,25 @@ impl Graph {
         Ok(())
     }
 
-    /// Patches with npm-style artifact URLs.
-    pub fn patches(&self, berry: bool) -> Vec<PatchSpec> {
+    fn tarballs(&self, berry: bool) -> impl Iterator<Item = (PatchSpec, ServedFile)> + '_ {
         self.pkgs
             .iter()
             .filter(|p| p.patched)
-            .map(|p| npm_patch(p, berry))
-            .collect()
+            .map(move |p| npm_patch(p, berry))
+    }
+
+    /// Patches with npm-style artifact URLs.
+    pub fn patches(&self, berry: bool) -> Vec<PatchSpec> {
+        self.tarballs(berry).map(|(patch, _)| patch).collect()
+    }
+
+    /// Yarn classic and vlt fetch the tarballs during a hosted scan.
+    fn served_fixture(&self, lock: &str, warnings: &[&'static str]) -> Fixture {
+        let (patches, files) = self.tarballs(false).unzip();
+        Fixture {
+            files,
+            ..fixture(self.pkgs.len(), patches, &[lock], warnings)
+        }
     }
 
     /// The package `name` resolves to from `from` (its nested copy if it
@@ -248,52 +260,36 @@ pub fn artifact_bytes(p: &Pkg) -> Vec<u8> {
     ]))
 }
 
-/// Serve every patched package's [`artifact_bytes`] at its grant's URL.
-fn serve_artifacts(f: &mut Fixture, g: &Graph) {
-    for p in g.pkgs.iter().filter(|p| p.patched) {
-        let uuid = gen::uuid(&format!("patch:{}", p.purl()));
-        let token = gen::uuid(&format!("grant:{uuid}"));
-        f.files.push((
-            artifact_path(p, &token, &uuid),
-            artifact_bytes(p),
-            "application/octet-stream",
-        ));
-    }
-}
-
-fn sri_of(bytes: &[u8]) -> String {
-    use base64::Engine as _;
-    use sha2::Digest as _;
-    format!(
-        "sha512-{}",
-        base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
-    )
-}
-
 /// A patch for `p`, served at the canonical hosted URL shape
 /// `…/patch/npm/<name>/<version>/<token>/<uuid>/<basename>-<version>.tgz`.
-pub fn npm_patch(p: &Pkg, berry: bool) -> PatchSpec {
+fn npm_patch(p: &Pkg, berry: bool) -> (PatchSpec, ServedFile) {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
     let uuid = gen::uuid(&format!("patch:{}", p.purl()));
     let token = gen::uuid(&format!("grant:{uuid}"));
-    let url = format!("{PATCH_HOST}{}", artifact_path(p, &token, &uuid));
-    let seed = format!("patched:{}@{}", p.name, p.version);
+    let path = artifact_path(p, &token, &uuid);
+    let url = format!("{PATCH_HOST}{path}");
+    let bytes = artifact_bytes(p);
+    let sha512 = base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&bytes));
     let mut artifacts = vec![json!({
         "kind": "tarball",
         "url": url,
         "integrity": {
-            "sha512": sri_of(&artifact_bytes(p)),
-            "sha1": gen::sha1_hex(&seed),
-            "sha256": gen::sha256_hex(&seed),
+            "sha512": format!("sha512-{sha512}"),
+            "sha1": hex::encode(sha1::Sha1::digest(&bytes)),
+            "sha256": hex::encode(sha2::Sha256::digest(&bytes)),
         },
     })];
     if berry {
+        let seed = format!("patched:{}@{}", p.name, p.version);
         artifacts.push(json!({
             "kind": "yarn-berry-zip",
             "url": null,
             "integrity": { "yarnBerry10c0": format!("10c0/{}", gen::sha512_hex(&seed)) },
         }));
     }
-    PatchSpec {
+    let patch = PatchSpec {
         purl: p.purl(),
         view: view_json(&uuid, &p.purl(), "package/index.js"),
         reference: json!({
@@ -306,7 +302,8 @@ pub fn npm_patch(p: &Pkg, berry: bool) -> PatchSpec {
         uuid,
         tier: "free",
         severity: "high",
-    }
+    };
+    (patch, (path, bytes, "application/octet-stream"))
 }
 
 pub fn artifact_path(p: &Pkg, token: &str, uuid: &str) -> String {
@@ -560,12 +557,7 @@ pub fn build_yarn_classic(t: &mut Tree, size: Size) -> std::io::Result<Fixture> 
     )?;
     g.install_hoisted(t, "project/")?;
     t.mkdir("home")?;
-    let mut f = fixture(g.pkgs.len(), g.patches(false), &["yarn.lock"], &[]);
-    // The hosted pin reads each served tarball's package.json before
-    // pinning it (#591), so the wet scan downloads every patched
-    // package's tarball once; a rescan's pins are already in place.
-    serve_artifacts(&mut f, &g);
-    Ok(f)
+    Ok(g.served_fixture("yarn.lock", &[]))
 }
 
 // ── yarn berry ─────────────────────────────────────────────────────────
@@ -835,18 +827,10 @@ pub fn build_vlt(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         )?;
     }
     t.mkdir("home")?;
-    let patches = g.patches(false);
-    let mut f = fixture(
-        g.pkgs.len(),
-        patches,
-        &["vlt-lock.json"],
-        &["redirect_vlt_reinstall_required"],
-    );
+    let mut f = g.served_fixture("vlt-lock.json", &["redirect_vlt_reinstall_required"]);
     // The wet scan removes the patched packages' store entries (and the
     // hidden lock) so the next `vlt install` fetches the patches; until
     // then a rescan sees them in the lock only.
     f.expect.rescan_lockfile_only = f.patches.len();
-    // vlt's preflight downloads each artifact and checks its sha512.
-    serve_artifacts(&mut f, &g);
     Ok(f)
 }
