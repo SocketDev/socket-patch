@@ -5918,10 +5918,19 @@ of a loaded project that isn't readable text is taken to lock every gem.
 
 The warning stays after the nested lock is updated: the nested scan still
 writes nothing for the gem, and the lock already holds its patch source. The
-nested scan doesn't count such a gem as redirected, so it doesn't replace a
-copy that is already installed in the nested project's own gem home (see
-"Ruby gems: gems already installed"). A fresh install of the nested project
-takes the patched gem from the lock.
+nested scan doesn't count such a gem as redirected. A fresh install of the
+nested project takes the patched gem from the lock.
+
+`bundle install` keeps a copy it had already installed, though, so the nested
+project's own gem home can still hold the unpatched gem after its lock is
+updated. Once the nested lock takes the gem from its patch source, the nested
+scan checks those copies like the ones of a gem it redirected itself (see
+"Ruby gems: gems already installed"): a stale copy that is the nested
+project's own is replaced with the verified patched gem, and any other is
+flagged `redirect_gem_stale_install` with the files to remove. A scan from the
+root of the checkout runs in the nested project too, so running it again after
+the nested `bundle install` is enough. Before the nested lock is updated its
+copies are what that lock asks for, and they are left alone.
 
 ### The nested project's own vendored run
 

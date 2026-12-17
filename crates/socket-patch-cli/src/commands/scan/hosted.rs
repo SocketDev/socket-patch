@@ -2847,13 +2847,29 @@ async fn run_redirect_selected_untracked(
                 .insert(sha);
         }
     }
+    // The guard judges the gems this run pinned, and the ones it left to
+    // the project whose manifest the Gemfile loads once the lock here
+    // takes them from their patch registry (#2921): that project's scan
+    // refreshes its own gem home only, and the copies Bundler holds for
+    // this project are this project's to bring in line or to flag.
+    let gem_guarded: Vec<(String, String)> = confirmed
+        .iter()
+        .cloned()
+        .chain(
+            candidates
+                .iter()
+                .filter(|c| rewrite.gem_loaded_wired_uuids.contains(&c.dep.patch_uuid))
+                .map(|c| (c.purl.clone(), c.dep.patch_uuid.clone()))
+                .filter(|pin| !confirmed.contains(pin)),
+        )
+        .collect();
     let gem_refreshed = refresh_stale_gems(
         common,
         api_client,
         // The refresh writes into installed trees, like `apply`: only under
         // the apply lock, which every wet run with a confirmed pin holds.
         lock.is_some(),
-        &confirmed,
+        &gem_guarded,
         &local_records,
         &gem_artifact_shas,
         &done.overrides,
