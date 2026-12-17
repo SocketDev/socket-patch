@@ -743,3 +743,666 @@ async fn agent_mode_covers_every_registry_index_copy() {
         "rollback touched another registry's crate"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #2909: a project whose cargo config replaces crates.io with a registry
+// mirror or a local registry builds the copy in that source's directory of
+// the cache, and a crates.io copy of the same release is often beside it.
+// ---------------------------------------------------------------------------
+
+const MIRROR_PURL: &str = "pkg:cargo/cfg-if@1.0.0";
+const MIRROR_ORIG: &[u8] = b"pub fn cfg() {}\n";
+const MIRROR_PATCHED: &[u8] = b"pub fn cfg() {}\npub fn socket_patched() {}\n";
+/// Stands in for the `.crate` archive crates.io publishes for the release:
+/// a mirror serves the same bytes, and `Cargo.lock` records their SHA-256.
+const MIRROR_ARCHIVE: &[u8] = b"cfg-if 1.0.0, the archive crates.io publishes";
+/// The directory names cargo 1.93.1 gave a sparse mirror and crates.io.
+const MIRROR_DIR: &str = "mirror.corp.example-0123456789abcdef";
+const CRATES_IO_DIR: &str = "index.crates.io-1949cf8c6b5b557f";
+
+/// Write `<cargo home>/registry/cache/<index>/cfg-if-1.0.0.crate`, where
+/// cargo keeps the archive it unpacked a registry's copy from.
+fn fake_registry_archive(cargo_home: &Path, index: &str, bytes: &[u8]) {
+    let dir = cargo_home.join("registry/cache").join(index);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cfg-if-1.0.0.crate"), bytes).unwrap();
+}
+
+/// `<root>/proj` locks `cfg-if` 1.0.0 from crates.io (source replacement
+/// keeps the crates.io source and checksum in the lock) and holds an
+/// agent-mode record for it. `config` is its `.cargo/config.toml`. Returns
+/// the project and the cargo home's `registry/src`.
+fn replaced_project(root: &Path, config: &str) -> (PathBuf, PathBuf) {
+    let proj = root.join("proj");
+    std::fs::create_dir_all(proj.join(".cargo")).unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n\n[dependencies]\ncfg-if = \"=1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.lock"),
+        format!(
+            "version = 3\n\n[[package]]\nname = \"cfg-if\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+             checksum = \"{}\"\n\n\
+             [[package]]\nname = \"myapp\"\nversion = \"0.1.0\"\ndependencies = [\n \"cfg-if\",\n]\n",
+            common::sha256_hex(MIRROR_ARCHIVE)
+        ),
+    )
+    .unwrap();
+    std::fs::write(proj.join(".cargo/config.toml"), config).unwrap();
+    let socket = proj.join(".socket");
+    let mut record = manifest_record(
+        &socket,
+        "33900000-0000-4000-8000-000000000002",
+        MIRROR_ORIG,
+        MIRROR_PATCHED,
+    );
+    record["vulnerabilities"] = serde_json::json!({ "GHSA-xxxx-xxxx-xxxx": {
+        "cves": ["CVE-2024-0001"],
+        "summary": "s",
+        "severity": "high",
+        "description": "d",
+    }});
+    let manifest = serde_json::json!({ "patches": { MIRROR_PURL: record } });
+    std::fs::write(
+        socket.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    (proj, root.join(".cargo/registry/src"))
+}
+
+/// [`replaced_project`] behind a sparse registry mirror, with the copy the
+/// project builds (the mirror's) and a crates.io copy of the same release
+/// in the cache, each beside the archive cargo unpacked it from. Returns
+/// the project, the mirror's copy and the crates.io copy.
+fn mirrored_project(root: &Path, mirror_lib: &[u8], crates_io_lib: &[u8]) -> [PathBuf; 3] {
+    let (proj, src) = replaced_project(
+        root,
+        "[source.crates-io]\nreplace-with = \"corp\"\n\n[source.corp]\n\
+         registry = \"sparse+https://mirror.corp.example/index/\"\n",
+    );
+    let mirror = fake_registry_crate(&src.join(MIRROR_DIR), "cfg-if", "1.0.0", mirror_lib);
+    let crates_io = fake_registry_crate(&src.join(CRATES_IO_DIR), "cfg-if", "1.0.0", crates_io_lib);
+    for index in [MIRROR_DIR, CRATES_IO_DIR] {
+        fake_registry_archive(&root.join(".cargo"), index, MIRROR_ARCHIVE);
+    }
+    [proj, mirror, crates_io]
+}
+
+fn lib_of(copy: &Path) -> Vec<u8> {
+    std::fs::read(copy.join("src/lib.rs")).unwrap()
+}
+
+/// The control: with the mirror's copy alone in the cache, agent mode
+/// patches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_behind_a_mirror_patches_the_only_copy() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    std::fs::remove_dir_all(crates_io.parent().unwrap()).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    assert_eq!(
+        lib_of(&mirror),
+        MIRROR_PATCHED,
+        "apply left the mirror's copy unpatched\n{stdout}"
+    );
+}
+
+/// With a crates.io copy of the same release beside the mirror's, `apply`
+/// must still patch the copy this project's cargo compiles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_behind_a_mirror_patches_the_copy_the_project_builds() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() || lib_of(&mirror) == MIRROR_PATCHED,
+        "apply exited 0 and left the copy this project builds ({}) unpatched\n{stdout}",
+        mirror.display()
+    );
+}
+
+/// The copy this project builds is unpatched and the crates.io copy holds
+/// the patch: the check must fail and `vex` must not attest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_and_vex_behind_a_mirror_judge_the_copy_the_project_builds() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, _mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_PATCHED);
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &[
+            "vex",
+            "--offline",
+            "--product",
+            "pkg:cargo/myapp@0.1.0",
+            "--cwd",
+            cwd,
+        ],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stdout.contains("not_affected"),
+        "vex attested a patch the copy this project builds lacks\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let out = run(
+        &["apply", "--check", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "apply --check passed while the copy this project builds is unpatched\n{stdout}"
+    );
+}
+
+/// The copy this project builds holds the patch (applied while it was the
+/// only copy) and a crates.io copy arrived later: an undo must not drop the
+/// record and leave that copy patched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_behind_a_mirror_never_strands_the_copy_the_project_builds() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_ORIG);
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let record_kept = std::fs::read_to_string(proj.join(".socket/manifest.json"))
+        .unwrap()
+        .contains(MIRROR_PURL);
+    assert!(
+        record_kept || lib_of(&mirror) == MIRROR_ORIG,
+        "rollback (exit {:?}) dropped the record and left the copy this project builds patched\n{stdout}",
+        out.status.code()
+    );
+}
+
+/// `rollback <purl> <extra>` in `proj`, then: the record is still there,
+/// or the mirror's copy is back on its original file. Returns whether the
+/// record is still there.
+async fn assert_rollback_never_strands(
+    root: &Path,
+    proj: &Path,
+    mirror: &Path,
+    extra: &[&str],
+) -> bool {
+    let server = start_proxy().await;
+    let mut args = vec!["rollback", MIRROR_PURL, "--json", "--offline", "--cwd"];
+    args.push(proj.to_str().unwrap());
+    args.extend(extra);
+    let out = run(&args, root, &server.uri()).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let record_kept = std::fs::read_to_string(proj.join(".socket/manifest.json"))
+        .unwrap()
+        .contains(MIRROR_PURL);
+    assert!(
+        record_kept || lib_of(mirror) == MIRROR_ORIG,
+        "rollback {extra:?} (exit {:?}) dropped the record and left the mirror's copy patched\n{stdout}",
+        out.status.code()
+    );
+    record_kept
+}
+
+/// `apply` patched the mirror's copy and the crates.io one, and the
+/// project dropped the mirror from its cargo config before the undo. The
+/// lock still pins the archive, and the undo still finds every copy that
+/// `apply` reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_finds_the_mirrors_copy_after_the_mirror_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_PATCHED);
+    std::fs::remove_file(proj.join(".cargo/config.toml")).unwrap();
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
+}
+
+/// The same after `cargo vendor`: the project crawl reads `vendor/`, the
+/// undo keeps the record over the cache copies and names `rollback -g`,
+/// and that global lookup has no lock to ask. The crates.io archive in the
+/// cache still says which copies are the crate's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_finds_the_mirrors_copy_after_cargo_vendor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_PATCHED);
+    fake_registry_crate(&proj.join("vendor"), "cfg-if", "1.0.0", MIRROR_ORIG);
+    std::fs::rename(proj.join("vendor/cfg-if-1.0.0"), proj.join("vendor/cfg-if")).unwrap();
+    std::fs::write(
+        proj.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+    assert!(
+        assert_rollback_never_strands(root, &proj, &mirror, &[]).await,
+        "the project's own undo keeps the record of the patched cache copies"
+    );
+    assert_rollback_never_strands(root, &proj, &mirror, &["--global"]).await;
+    assert_eq!(
+        lib_of(&crates_io),
+        MIRROR_ORIG,
+        "rollback -g left the crates.io copy patched"
+    );
+}
+
+/// A trimmed cache keeps the unpacked crates and no archive, so nothing
+/// says which registry's crate the mirror's copy is. Behind a mirror it
+/// may be the copy the build reads, so it still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_behind_a_mirror_covers_a_copy_whose_archive_is_gone() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    std::fs::remove_dir_all(root.join(".cargo/registry/cache")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() || lib_of(&mirror) == MIRROR_PATCHED,
+        "apply exited 0 and left the copy this project builds unpatched\n{stdout}"
+    );
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
+}
+
+/// An archive that is there and cannot be read says nothing about the
+/// copy beside it. The copy still counts: the check fails while it is
+/// unpatched, and an undo does not drop its record over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mirrors_unreadable_archive_never_hides_its_copy() {
+    // A directory where the archive should be reads as an error for every
+    // user, root included.
+    let unreadable = |root: &Path| {
+        let archive = root
+            .join(".cargo/registry/cache")
+            .join(MIRROR_DIR)
+            .join("cfg-if-1.0.0.crate");
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::create_dir(&archive).unwrap();
+    };
+
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, _mirror, _crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_PATCHED);
+    unreadable(root);
+    let out = run(
+        &[
+            "apply",
+            "--check",
+            "--json",
+            "--offline",
+            "--cwd",
+            proj.to_str().unwrap(),
+        ],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "apply --check passed while the mirror's copy is unpatched\n{stdout}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_ORIG);
+    unreadable(root);
+    assert_rollback_never_strands(root, &proj, &mirror, &[]).await;
+}
+
+/// The same undo once `cargo update` moved the lock off the release
+/// (#1278's state): the lock no longer says which archive the crate's is,
+/// and the crates.io archive in the cache still does. `scan --sync` must
+/// keep the record while the mirror's copy holds the patch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_behind_a_mirror_keeps_the_record_of_a_copy_the_lock_left() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, _crates_io] = mirrored_project(root, MIRROR_PATCHED, MIRROR_ORIG);
+    let lock = std::fs::read_to_string(proj.join("Cargo.lock")).unwrap();
+    std::fs::write(proj.join("Cargo.lock"), lock.replace("1.0.0", "1.0.4")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["scan", "--json", "--sync", "--yes", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let record_kept = std::fs::read_to_string(proj.join(".socket/manifest.json"))
+        .unwrap()
+        .contains(MIRROR_PURL);
+    assert!(
+        record_kept || lib_of(&mirror) == MIRROR_ORIG,
+        "scan --sync (exit {:?}) dropped the record and left the mirror's copy patched\n{stdout}",
+        out.status.code()
+    );
+}
+
+/// A registry on the mirror's host that is not the mirror (a private
+/// repository of the same Artifactory, a hosted Socket patch registry) can
+/// unpack another crate under the same name and version. Its archive is
+/// not the one the lock pins, so agent mode leaves it alone (#339) while
+/// it patches and restores the mirror's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_behind_a_mirror_leaves_another_registrys_crate_alone() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    let private = "mirror.corp.example-fedcba9876543210";
+    // The very bytes the record patches, from another archive.
+    let other = fake_registry_crate(
+        &root.join(".cargo/registry/src").join(private),
+        "cfg-if",
+        "1.0.0",
+        MIRROR_ORIG,
+    );
+    fake_registry_archive(&root.join(".cargo"), private, b"another crate's archive");
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_PATCHED,
+            "apply left {} unpatched\n{stdout}",
+            copy.display()
+        );
+    }
+    assert_eq!(
+        lib_of(&other),
+        MIRROR_ORIG,
+        "apply patched another registry's crate\n{stdout}"
+    );
+
+    std::fs::write(other.join("src/lib.rs"), MIRROR_PATCHED).unwrap();
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "rollback must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_ORIG,
+            "rollback left {} patched\n{stdout}",
+            copy.display()
+        );
+    }
+    assert_eq!(
+        lib_of(&other),
+        MIRROR_PATCHED,
+        "rollback wrote another registry's crate\n{stdout}"
+    );
+}
+
+/// A project behind a mirror moved the crate from its agent-mode patch to
+/// a hosted pin: the lock now takes the release from the patch registry,
+/// whose copy holds the record's patched bytes. In a trimmed cache nothing
+/// but the lock says whose copy that is, and the lock holds no crates.io
+/// package of the release, so the build reads no mirror's copy of it. An
+/// undo of the old record must never put the pinned copy back on unpatched
+/// files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_behind_a_mirror_never_writes_a_hosted_pins_copy_whose_archive_is_gone() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, _mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_PATCHED);
+    let hosted = fake_registry_crate(
+        &root.join(".cargo/registry/src/patch.registry.example-1111111111111111"),
+        "cfg-if",
+        "1.0.0",
+        MIRROR_PATCHED,
+    );
+    let lock = std::fs::read_to_string(proj.join("Cargo.lock")).unwrap();
+    let pinned = lock
+        .replace(
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "sparse+https://patch.registry.example/cargo/index/",
+        )
+        .replace(
+            &common::sha256_hex(MIRROR_ARCHIVE),
+            &common::sha256_hex(b"the patched crate's archive"),
+        );
+    assert_ne!(pinned, lock);
+    std::fs::write(proj.join("Cargo.lock"), pinned).unwrap();
+    std::fs::remove_dir_all(root.join(".cargo/registry/cache")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&hosted),
+        MIRROR_PATCHED,
+        "rollback (exit {:?}) wrote the copy the lock pins to another registry\n{stdout}",
+        out.status.code()
+    );
+    assert_eq!(
+        lib_of(&crates_io),
+        MIRROR_ORIG,
+        "rollback left the crates.io copy patched\n{stdout}"
+    );
+}
+
+/// A link under the crate's name in another registry's directory is
+/// nothing cargo unpacked there, and it has no archive. Behind a mirror a
+/// copy without an archive counts only when it is a crate directory, so
+/// agent mode never writes through such a link, as it never did beside a
+/// crates.io copy.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_behind_a_mirror_never_follows_a_link_with_no_archive() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [proj, mirror, crates_io] = mirrored_project(root, MIRROR_ORIG, MIRROR_ORIG);
+    let outside = fake_registry_crate(&root.join("elsewhere"), "cfg-if", "1.0.0", MIRROR_ORIG);
+    let other = root.join(".cargo/registry/src/other.example-0000000000000000");
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&outside, other.join("cfg-if-1.0.0")).unwrap();
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&outside),
+        MIRROR_ORIG,
+        "apply (exit {:?}) wrote through a link in another registry's directory\n{stdout}",
+        out.status.code()
+    );
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_PATCHED,
+            "apply left {} unpatched\n{stdout}",
+            copy.display()
+        );
+    }
+
+    // The same for the undo: a link that holds the patched bytes is not
+    // a copy the record's patch went to.
+    std::fs::write(outside.join("src/lib.rs"), MIRROR_PATCHED).unwrap();
+    let out = run(
+        &["rollback", MIRROR_PURL, "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        lib_of(&outside),
+        MIRROR_PATCHED,
+        "rollback (exit {:?}) wrote through a link in another registry's directory\n{stdout}",
+        out.status.code()
+    );
+    assert!(out.status.success(), "rollback must exit 0\n{stdout}");
+    for copy in [&mirror, &crates_io] {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_ORIG,
+            "rollback left {} patched\n{stdout}",
+            copy.display()
+        );
+    }
+}
+
+/// A local registry (`cargo local-registry`) keeps its archives in its own
+/// directory and cargo unpacks them under `registry/src/-<hash>`. That
+/// copy is the one the project builds, with or without a crates.io copy
+/// beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_covers_the_copy_a_local_registry_project_builds() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (proj, src) = replaced_project(
+        root,
+        "[source.crates-io]\nreplace-with = \"lr\"\n\n[source.lr]\nlocal-registry = \"registry\"\n",
+    );
+    std::fs::create_dir_all(proj.join("registry/index")).unwrap();
+    std::fs::write(proj.join("registry/cfg-if-1.0.0.crate"), MIRROR_ARCHIVE).unwrap();
+    let local = fake_registry_crate(
+        &src.join("-340bac2c30504f9e"),
+        "cfg-if",
+        "1.0.0",
+        MIRROR_ORIG,
+    );
+    let crates_io = fake_registry_crate(&src.join(CRATES_IO_DIR), "cfg-if", "1.0.0", MIRROR_ORIG);
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    assert_eq!(
+        lib_of(&local),
+        MIRROR_PATCHED,
+        "apply exited 0 and left the copy this project builds ({}) unpatched\n{stdout}",
+        local.display()
+    );
+
+    // Re-extracted pristine, the copy the project builds fails the check
+    // while the crates.io copy still holds the patch.
+    std::fs::write(local.join("src/lib.rs"), MIRROR_ORIG).unwrap();
+    std::fs::write(crates_io.join("src/lib.rs"), MIRROR_PATCHED).unwrap();
+    let out = run(
+        &["apply", "--check", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "apply --check passed while the copy this project builds is unpatched\n{stdout}"
+    );
+}
+
+/// cargo 1.85+ on the git protocol (`registries.crates-io.protocol =
+/// "git"`) names the crates.io index directory `github.com-25cdd57fae9f0462`
+/// (cargo 1.93.1 creates `registry/index/github.com-25cdd57fae9f0462`).
+/// It is a crates.io copy like the two sparse ones of #339.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_mode_covers_the_git_protocol_copy_of_cargo_1_85() {
+    let server = start_proxy().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // No mirror here: both copies are crates.io's own.
+    let (proj, src) = replaced_project(root, "");
+    let copies = [CRATES_IO_DIR, "github.com-25cdd57fae9f0462"]
+        .map(|index| fake_registry_crate(&src.join(index), "cfg-if", "1.0.0", MIRROR_ORIG));
+    let cwd = proj.to_str().unwrap();
+
+    let out = run(
+        &["apply", "--json", "--offline", "--cwd", cwd],
+        root,
+        &server.uri(),
+    )
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "apply must exit 0\n{stdout}");
+    for copy in &copies {
+        assert_eq!(
+            lib_of(copy),
+            MIRROR_PATCHED,
+            "apply exited 0 and left {} unpatched\n{stdout}",
+            copy.display()
+        );
+    }
+}

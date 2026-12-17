@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::args::GlobalArgs;
 
+use socket_patch_core::crawlers::cargo_crawler::is_crates_io_index;
 use socket_patch_core::crawlers::npm_crawler::{
     build_npm_purl, parse_package_name, with_manifest_peer_variants, LiveStoreEntries,
 };
@@ -485,7 +486,7 @@ macro_rules! scan_ecosystem {
 }
 
 /// Signature shared by the `dispatch_find` merges (`merge_first_wins`,
-/// `merge_cargo_copies`, `merge_variant_copies`, `merge_qualified`).
+/// `merge_variant_copies`, `merge_qualified`).
 /// `dispatch_find` swaps between them so the rollback path can fan one
 /// crawler result back out to every caller-supplied qualified PURL. The
 /// output map holds a `Vec` of paths per PURL: most ecosystems install one
@@ -515,7 +516,7 @@ fn push_path(out: &mut HashMap<String, Vec<PathBuf>>, purl: String, path: PathBu
 /// for a shared global cache, mutate state other projects rely on. Fanning out
 /// to genuinely-distinct installs is an explicit, separately-tested decision
 /// per ecosystem: npm (`merge_npm_copies`) and cargo's registry index dirs
-/// (`merge_cargo_copies`).
+/// (`select_cargo_copies`).
 fn merge_first_wins(
     out: &mut HashMap<String, Vec<PathBuf>>,
     _purls: &[String],
@@ -553,51 +554,107 @@ fn merge_variant_copies(
     }
 }
 
-/// Cargo merge: keep EVERY crates.io copy, one per registry index dir.
-/// The shared registry cache extracts a crate once per index dir
-/// (`index.crates.io-6f17d22bba15001f` for cargo 1.70–1.84,
-/// `index.crates.io-1949cf8c6b5b557f` for cargo ≥ 1.85, the pre-1.70 git
-/// index), and each cargo builds from its own. First-wins patched, checked
-/// and restored only the copy in the first dir in listing order, so a
-/// project on the other cargo kept building the unpatched crate while
-/// `apply` reported success and `vex` attested it (#339).
+/// The copies of a crates.io crate among `found`, every same-`name@version`
+/// copy of the crawl's roots in listing order: EVERY crates.io copy, one
+/// per registry index dir. The shared registry cache extracts a crate once
+/// per index dir (`index.crates.io-6f17d22bba15001f` for cargo 1.70–1.84,
+/// `index.crates.io-1949cf8c6b5b557f` for cargo ≥ 1.85, the git index's),
+/// and each cargo builds from its own. First-wins patched, checked and
+/// restored only the copy in the first dir in listing order, so a project
+/// on the other cargo kept building the unpatched crate while `apply`
+/// reported success and `vex` attested it (#339).
 ///
 /// A `pkg:cargo` PURL names a crates.io crate, so a same-`name@version`
 /// copy in another registry's dir (a private registry, a hosted Socket
-/// patch registry) is a different crate: it is kept only when no crates.io
-/// copy exists, as the single first-found copy it always was. A
-/// `cargo vendor` tree or `--global-prefix` is one root, so one copy.
-fn merge_cargo_copies(
-    out: &mut HashMap<String, Vec<PathBuf>>,
-    _purls: &[String],
-    packages: HashMap<String, CrawledPackage>,
+/// patch registry) is a different crate, unless it is `mirrored`: the
+/// crates.io crate under a registry mirror's dir ([`select_cargo_copies`]),
+/// listed after the crates.io copies. With neither kind of copy the single
+/// first-found one is kept, as it always was. A `cargo vendor` tree or
+/// `--global-prefix` is one root, so one copy.
+fn crates_io_crate_copies(
+    found: Vec<PathBuf>,
+    mirrored: impl Fn(&std::path::Path) -> bool,
+) -> Vec<PathBuf> {
+    let (mut copies, others): (Vec<PathBuf>, Vec<PathBuf>) =
+        found.into_iter().partition(|path| is_crates_io_copy(path));
+    let (mirrored, others): (Vec<PathBuf>, Vec<PathBuf>) =
+        others.into_iter().partition(|path| mirrored(path));
+    copies.extend(mirrored);
+    if copies.is_empty() {
+        copies.extend(others.into_iter().next());
+    }
+    copies
+}
+
+/// Which cache copies in another registry's directory a Cargo lookup
+/// counts as the crates.io crate ([`select_cargo_copies`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoMirrors {
+    /// The ones the project's build can read: only where its cargo config
+    /// replaces crates.io with a registry mirror or a local registry. For
+    /// the commands that patch or attest the build's copies.
+    Built,
+    /// Any an agent run may have patched, whatever the cargo config says
+    /// now: the project may have dropped its mirror or run `cargo vendor`
+    /// since, and a global lookup has no project. For the commands that
+    /// restore a copy or decide whether its record can go, which must find
+    /// every copy an earlier `apply` reached.
+    Patched,
+}
+
+/// Narrow every Cargo purl of `found` (each with all the copies the crawl's
+/// roots hold) to the copies of its crate: [`crates_io_crate_copies`].
+///
+/// Where the project's cargo config replaces crates.io with a registry
+/// mirror or a local registry, cargo builds the copy in that source's dir
+/// of the cache, and the shared cache often holds a crates.io copy of the
+/// same release beside it (another project's, or one fetched before the
+/// mirror was configured). Taking the crates.io copies alone patched,
+/// checked and attested a copy the project never builds, and restored it
+/// while the record of the built copy was dropped (#2909). The mirror's
+/// copy is told from another registry's crate by the archive cargo
+/// unpacked it from (`CratesIoMirror`).
+async fn select_cargo_copies(
+    found: &mut HashMap<String, Vec<PathBuf>>,
+    options: &CrawlerOptions,
+    mirrors: CargoMirrors,
 ) {
-    for (purl, pkg) in packages {
-        let paths = out.entry(purl).or_default();
-        if paths.is_empty() {
-            paths.push(pkg.path);
-        } else if is_crates_io_copy(&pkg.path) && !paths.contains(&pkg.path) {
-            if paths.iter().all(|p| is_crates_io_copy(p)) {
-                paths.push(pkg.path);
-            } else {
-                // The first-found copy belongs to another registry.
-                *paths = vec![pkg.path];
+    // Resolved once, and only for a purl with a copy to identify.
+    let mut mirror = None;
+    for (purl, paths) in found.iter_mut() {
+        if Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo) {
+            continue;
+        }
+        let mut mirrored: HashSet<PathBuf> = HashSet::new();
+        if paths.len() > 1 && !paths.iter().all(|path| is_crates_io_copy(path)) {
+            let mirror = match &mirror {
+                Some(mirror) => mirror,
+                None => {
+                    let crawler = CargoCrawler::new();
+                    mirror.insert(match mirrors {
+                        CargoMirrors::Built => crawler.crates_io_mirror(options).await,
+                        CargoMirrors::Patched => {
+                            Some(crawler.earlier_crates_io_mirror(options).await)
+                        }
+                    })
+                }
+            };
+            if let Some(mirror) = mirror {
+                for path in paths.iter().filter(|path| !is_crates_io_copy(path)) {
+                    if mirror.unpacked_crates_io_crate(purl, path).await {
+                        mirrored.insert(path.clone());
+                    }
+                }
             }
         }
+        *paths = crates_io_crate_copies(std::mem::take(paths), |path| mirrored.contains(path));
     }
 }
 
 /// Whether `crate_dir` sits in a crates.io index dir of the registry
-/// cache: `index.crates.io-<hash>` (sparse, cargo ≥ 1.70) or the git
-/// index's `github.com-1ecc6299db9ec823` (cargo < 1.70).
+/// cache ([`is_crates_io_index`]).
 fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
     crate_dir.parent().is_some_and(is_crates_io_index)
-}
-
-pub(crate) fn is_crates_io_index(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("index.crates.io-") || n == "github.com-1ecc6299db9ec823")
 }
 
 /// npm merge: the npm crawler returns EVERY physical copy of each PURL
@@ -707,6 +764,7 @@ async fn dispatch_find(
     silent: bool,
     variant_merge: MergeFn,
     npm_roots: Option<&[PathBuf]>,
+    cargo_mirrors: CargoMirrors,
 ) -> HashMap<String, Vec<PathBuf>> {
     let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
 
@@ -754,9 +812,12 @@ async fn dispatch_find(
         using_label = "cargo crate sources",
         err_label = "Cargo crates",
         purls_override = passthrough_purls,
-        // One copy per registry index dir, each built by another cargo.
-        on_match = merge_cargo_copies,
+        // Every root's copy; `select_cargo_copies` keeps the crate's own.
+        on_match = merge_variant_copies,
     );
+    // On the heap: the config and archive reads are not this future's to
+    // carry (`boxed` would cost it `Send`).
+    Box::pin(select_cargo_copies(&mut out, options, cargo_mirrors)).await;
 
     scan_ecosystem!(
         out = out,
@@ -893,7 +954,7 @@ pub async fn find_all_packages_for_purls(
     // coexisting bundler stores whose copies apply must ALL patch. The
     // rollback variant below gets the same multi-copy carry from
     // `merge_qualified`'s `push_path`. Cargo keeps every registry index
-    // copy (`merge_cargo_copies`); the single-copy ecosystems keep true
+    // copy (`select_cargo_copies`); the single-copy ecosystems keep true
     // first-wins via their own `merge_first_wins` wiring in
     // `dispatch_find`. An npm purl with no copy can still be reached
     // through a workspace member's alias link (#1494).
@@ -904,6 +965,7 @@ pub async fn find_all_packages_for_purls(
         merge_variant_copies,
         None,
         NpmLinks::ForUnresolved,
+        CargoMirrors::Built,
     )
     .await;
     retain_locked_cargo_copies(&mut found, options).await;
@@ -1364,6 +1426,7 @@ pub async fn find_all_packages_for_rollback_reusing(
         merge_qualified,
         prior,
         NpmLinks::ForUnresolved,
+        CargoMirrors::Patched,
     )
     .await
 }
@@ -1386,6 +1449,7 @@ pub async fn find_package_paths_for_path_scope(
         merge_qualified,
         prior,
         NpmLinks::All,
+        CargoMirrors::Patched,
     )
     .await
 }
@@ -1430,6 +1494,7 @@ async fn dispatch_find_with_npm_links(
     variant_merge: MergeFn,
     prior: Option<&NpmCrawlSnapshot>,
     links: NpmLinks,
+    cargo_mirrors: CargoMirrors,
 ) -> HashMap<String, Vec<PathBuf>> {
     let mut wanted: HashMap<PurlKey, Vec<String>> = HashMap::new();
     for purl in partitioned.get(&Ecosystem::Npm).into_iter().flatten() {
@@ -1452,6 +1517,7 @@ async fn dispatch_find_with_npm_links(
         silent,
         variant_merge,
         npm_roots.as_deref(),
+        cargo_mirrors,
     )
     .await;
     let Some(roots) = npm_roots else {
@@ -1583,6 +1649,7 @@ pub async fn find_packages_for_rollback_reusing(
             merge_qualified,
             prior,
             NpmLinks::ForUnresolved,
+            CargoMirrors::Patched,
         )
         .await,
     )
@@ -1816,6 +1883,7 @@ pub(crate) async fn find_manifest_package_copies_judged(
         merge_qualified,
         prior,
         NpmLinks::ForUnresolved,
+        CargoMirrors::Built,
     )
     .await;
     // Only the registry copies of crates the lock takes from a registry
@@ -2723,57 +2791,55 @@ mod tests {
         );
     }
 
-    // ---- merge_cargo_copies ------------------------------------------------
+    // ---- crates_io_crate_copies --------------------------------------------
 
     #[test]
-    fn merge_cargo_copies_prefers_crates_io_over_another_registry() {
-        // A same-name@version crate from a private registry is another
-        // crate: never patched beside crates.io copies, whichever order the
+    fn crates_io_crate_copies_prefers_crates_io_over_another_registry() {
+        // A copy in another registry's dir is dropped wherever the crates.io
         // index dirs list in, but still the copy when it is the only one.
-        let purl = "pkg:cargo/foo@1.0.0";
-        let corp = "/src/corp.example-0123456789abcdef/foo-1.0.0";
-        let new = "/src/index.crates.io-1949cf8c6b5b557f/foo-1.0.0";
-        let git = "/src/github.com-1ecc6299db9ec823/foo-1.0.0";
-        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for path in [corp, new, corp, git] {
-            merge_cargo_copies(&mut out, &[], packages(&[(purl, path)]));
-        }
+        let corp = PathBuf::from("/src/corp.example-0123456789abcdef/foo-1.0.0");
+        let new = PathBuf::from("/src/index.crates.io-1949cf8c6b5b557f/foo-1.0.0");
+        let git = PathBuf::from("/src/github.com-1ecc6299db9ec823/foo-1.0.0");
+        let other = PathBuf::from("/src/other.example-fedcba9876543210/foo-1.0.0");
+        let no_mirror = |_: &Path| false;
         assert_eq!(
-            out.get(purl),
-            Some(&vec![PathBuf::from(new), PathBuf::from(git)])
+            crates_io_crate_copies(vec![corp.clone(), new.clone(), git.clone()], no_mirror),
+            vec![new.clone(), git.clone()]
         );
-        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        merge_cargo_copies(&mut out, &[], packages(&[(purl, corp)]));
-        assert_eq!(out.get(purl), Some(&vec![PathBuf::from(corp)]));
+        assert_eq!(
+            crates_io_crate_copies(vec![corp.clone()], no_mirror),
+            vec![corp.clone()]
+        );
+        // Only the first-found one of two: nothing says which is the crate.
+        assert_eq!(
+            crates_io_crate_copies(vec![corp.clone(), other.clone()], no_mirror),
+            vec![corp.clone()]
+        );
+
+        // #2909: the copy a project behind a mirror builds is the crate
+        // too, with a crates.io copy beside it or without one, and wherever
+        // another registry's crate lists in.
+        let mirror = |path: &Path| path == corp;
+        assert_eq!(
+            crates_io_crate_copies(vec![corp.clone(), new.clone(), other.clone()], mirror),
+            vec![new.clone(), corp.clone()]
+        );
+        assert_eq!(
+            crates_io_crate_copies(vec![other.clone(), corp.clone()], mirror),
+            vec![corp.clone()]
+        );
     }
 
     #[test]
-    fn merge_cargo_copies_keeps_every_registry_index_copy() {
-        // #339: the macro calls on_match once per registry index dir; each
-        // dir's copy is built by a different cargo, so all are carried in
-        // discovery order, and a path re-observed is recorded once.
-        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        for path in [
-            "/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.0",
-            "/src/index.crates.io-6f17d22bba15001f/cfg-if-1.0.0",
-        ] {
-            merge_cargo_copies(&mut out, &[], packages(&[("pkg:cargo/cfg-if@1.0.0", path)]));
-        }
-        merge_cargo_copies(
-            &mut out,
-            &[],
-            packages(&[(
-                "pkg:cargo/cfg-if@1.0.0",
-                "/src/index.crates.io-6f17d22bba15001f/cfg-if-1.0.0",
-            )]),
-        );
-        assert_eq!(
-            out.get("pkg:cargo/cfg-if@1.0.0"),
-            Some(&vec![
-                PathBuf::from("/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.0"),
-                PathBuf::from("/src/index.crates.io-6f17d22bba15001f/cfg-if-1.0.0"),
-            ])
-        );
+    fn crates_io_crate_copies_keeps_every_registry_index_copy() {
+        // #339: each index dir's copy is built by a different cargo, so
+        // all are carried, in discovery order.
+        let copies = vec![
+            PathBuf::from("/src/index.crates.io-1949cf8c6b5b557f/cfg-if-1.0.0"),
+            PathBuf::from("/src/index.crates.io-6f17d22bba15001f/cfg-if-1.0.0"),
+            PathBuf::from("/src/github.com-25cdd57fae9f0462/cfg-if-1.0.0"),
+        ];
+        assert_eq!(crates_io_crate_copies(copies.clone(), |_| false), copies);
     }
 
     // ---- merge_variant_copies ----------------------------------------------
