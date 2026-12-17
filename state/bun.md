@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-16 (run 69), main `fe433b0`, latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261215.1 not yet compared).
+Last run: 2026-12-17 (run 70), main `7b4cb80`, latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261216.1, prints 1.5.0, not yet compared).
 
 ## Method (Linux sandbox)
 
@@ -15,7 +15,7 @@ Last run: 2026-12-16 (run 69), main `fe433b0`, latest release v5.2.0, newest Bun
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass 1.4.5 102/102 (`fe433b0`, 2026-12-16); canary 20261213.1 (prints 1.5.0) (`c93ae85`, 2026-12-14); 1.1.39 (2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass 1.4.5 102/102 (`7b4cb80`, 2026-12-17); canary 20261213.1 (prints 1.5.0) (`c93ae85`, 2026-12-14); 1.1.39 (2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → unwind → install) | pass 1.4.5 v2 (`19f77cf`, 2026-12-11); canary ws hoisted + isolated + alias (2026-12-13); 1.2.23–1.3.10 v1 (12-05); 1.1.39 v0 (12-03); space + `ü` path (12-06) | pass 1.4.5 (`19f77cf`, 2026-12-11); others same | pass 1.4.5 (`b0a1c72`, 2026-12-08); others same; credentialed bunfig registry (12-03) |
 | `.npmrc` vs `bunfig.toml` registry conflict (Bun ≤ 1.3 takes `.npmrc`, ≥ 1.4 bunfig) | n/a | v1: vendored takeover refuses the restore (documented), see #2540 comment (2026-12-12) | v2 1.4.5 pass; v1 1.3.9: unwinds refuse with a no-op remedy on a committed pin: #2540 (2026-12-12) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 ws (2026-12-08); 1.2.23 / 1.3.9 / 1.3.10 (2026-12-05); canary, space + `ü` path (2026-12-06) | pass 1.4.5 (`19f77cf`, 2026-12-11) | pass 1.4.5 frozen clone + `vex` (2026-12-08); rollback remedy no-op on a committed pin: fail #2540 |
@@ -31,7 +31,7 @@ Last run: 2026-12-16 (run 69), main `fe433b0`, latest release v5.2.0, newest Bun
 | npm-style `bin` CRLF shebang rewrite (#1756, Bun does it too) | pass hoisted + isolated: apply, bin runs, `vex`, rollback keeps LF (1.4.4, 2026-11-26) | pass hoisted + isolated, `vex`, revert (1.4.5, 2026-11-29) | pass hoisted + isolated, `vex`, rollback via `BUN_CONFIG_REGISTRY` (1.4.5, 2026-11-29) |
 | `globalStore` (Bun ≥ 1.3.14) | refuses with a working remedy, shared cache untouched (1.4.5, `47afb28`, 2026-12-15) | pass, private cache link (1.4.5, 2026-11-28) | pass, shared registry entry untouched (1.4.5, 2026-11-28) |
 | Global `-g` | pass scan / bin / `vex -g` / `rollback -g` (1.4.5, 2026-11-29) | n/a | refuses `--global` with hosted (documented, 2026-11-29) |
-| `bun patch` interplay (#367 / #1019) | n/a | URL-keyed user patch skipped on takeover, rollback warns dropped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped / refused with `--allow-patch-conflicts` (1.4.5, 2026-11-30) | URL-keyed survives superseding; registry-keyed lockb skipped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped (1.4.5, 2026-11-30) |
+| `bun patch` interplay (#367 / #1019) | n/a | URL-keyed user patch skipped on takeover, rollback warns dropped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped / refused with `--allow-patch-conflicts` (1.4.5, 2026-11-30) | URL-keyed survives superseding; registry-keyed lockb skipped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped (1.4.5, 2026-11-30); text v2 `name@version` key beside an agent record of a replaced patch: pkg skipped, other dep pinned, record kept, exit 0 (hosted + vendored, `7b4cb80`, 2026-12-17) |
 | Lifecycle scripts / `trustedDependencies` / default trust | n/a | default-trust refusal incl. alias pass; alias trusted by real name: fail #2335 (2026-12-02) | same: skip pass, alias trust fail #2335 (2026-11-28) |
 | `.gitignore` / LFS on vendored artifacts | n/a | `*.tgz` rule: still committed; `.socket/` / `vendor/` rules: clear refusal (2026-11-28). `git lfs track '*.tgz'` clone installs frozen (2026-12-05); legacy `* -text` + LFS pointer: `repair` heals (2026-12-06) | n/a |
 | `file:` folder copy of the patched version in a member (text + lockb ws) | pass: both copies patched, `vex` attests (1.4.5, 2026-12-05) | registry copy wired, folder copy unpatched, no scan warning, `vex` omits it (known non-bug) (2026-12-05) | `redirect_unattributable` veto (known non-bug) (2026-12-05) |
@@ -54,12 +54,12 @@ Last run: 2026-12-16 (run 69), main `fe433b0`, latest release v5.2.0, newest Bun
 
 ## Backlog
 
-1. #2902: re-test when fixed (nested independent project, text + lockb; also sibling `*/*` projects and a ws root with a nested non-member). Next for #2620: record drop with a `bun patch` (patchedDependencies) copy, an isolated-linker workspace, and `get --mode hosted --dry-run` wording.
+1. #2902: re-test when fixed (nested independent project, text + lockb; also sibling `*/*` projects and a ws root with a nested non-member). Next for #2620: an isolated-linker workspace, lockb, and `get --mode hosted --dry-run` wording (`bun patch` copy done 12-17, pass).
 2. #2540: re-test when fixed (committed hosted `bun.lockb` pin, rollback + `remove`; the new remedy must work when followed literally). Also the text v0/v1 `.npmrc` ≠ bunfig registry shape (comment 2026-12-12).
 3. #2554: re-test the Bun part when fixed (dry run `[would-refuse]`, rollout skips the refused purl; text + lockb).
 4. #2384: re-test when fixed (lockb reverse case; lockb re-run with the mirror at 200 / 401 / 5xx sends no HEAD).
 5. #2335: re-test when fixed (alias trusted by real name and by alias name, hosted + vendored).
-6. Each new main SHA: repo real-Bun e2e suites, then vendored + hosted common path + `vendor --revert` byte-exact with the full mock (last full run `19f77cf`; #2803 / #2809 refactors not yet covered end to end). Patch mirror outside the suites not re-run since v5.2.0.
+6. Each new main SHA: repo real-Bun e2e suites, then vendored + hosted common path + `vendor --revert` byte-exact with the full mock (last full run `19f77cf`; #2803 / #2809 refactors not yet covered end to end). New on `7b4cb80`: a failed `scan --vex <path>` now deletes the previous document (#2901, `vex_stale_doc_removed`): try it on a Bun hosted run that exits 1 for one purl while others pin. Patch mirror outside the suites not re-run since v5.2.0.
 7. #2647: re-test when fixed (text v1 + v2, custom registry and `bunfig.toml` naming npmjs; `bun update`, `bun add pkg@newer`; same-version fork tarball must stay drift).
 8. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites (canary 20261213.1 done; it prints 1.5.0, so recheck version-gated docs when 1.5.0 ships).
 9. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
