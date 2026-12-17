@@ -603,9 +603,18 @@ pub(crate) fn override_applies(spec: &str, version: &str) -> Option<bool> {
     if spec.starts_with("catalog:") {
         return None;
     }
+    // A wildcard in every part (`x`, `x.x`, `X.x.x`) is the range `*`
+    // spelled out, and one that leads a specifier (`x.1`) is still a
+    // range to npm, never a tag: npm refuses a tag that reads as a range.
+    let mut parts = spec.split('.');
+    let wildcard = |part: &str| matches!(part, "x" | "X" | "*");
+    let leads_with_wildcard = parts.next().is_some_and(wildcard);
+    if leads_with_wildcard && parts.all(wildcard) {
+        return range_admits("*", version);
+    }
     let first = spec.chars().next().unwrap_or_default();
     let tag = first.is_ascii_alphabetic()
-        && !matches!(spec, "x" | "X")
+        && !leads_with_wildcard
         && !(first == 'v' && spec[1..].starts_with(|c: char| c.is_ascii_digit()))
         && spec
             .chars()
