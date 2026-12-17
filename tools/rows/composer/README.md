@@ -1,0 +1,26 @@
+# Hosted Composer rows with the real `composer`
+
+A stand-in for the patch service for one Composer package, and a runner
+for the built binary. The rows edit the lock only: the patched zip is never
+fetched, so `composer update --no-install` is the real tool's half.
+
+- `capi.py <port> <vendor/name@version>`: the org API for one package.
+  `CAPI_SEED=<n>` another patch (uuid) of the release, `CAPI_WITHDRAWN=<seed>`
+  that seed's uuid answers `withdrawn`, `CAPI_NONE=1` no patch on offer and
+  the uuid `withdrawn`. Restart it on the same port for the next state.
+- `run.sh <label> <project> <subcommand and flags>`: the binary
+  (`$ROWS_HOME/sp-main`) against the stand-in on `$PORT`, `--json --yes`.
+  Prints the exit code, the events and every warning.
+
+The project of entry 12-17 11Z: `composer.json` requires
+`monolog/monolog` 3.5.0 and redeclares `https://repo.packagist.org` with
+`options`; `composer update --no-install --ignore-platform-reqs` writes the
+lock. A scan discovers the package from a hand-written
+`vendor/composer/installed.json` (name, version, `version_normalized`) and
+an empty `vendor/monolog/monolog/`.
+
+A `composer` repository that serves its own dists (the case where Composer
+does record `transport-options`): a directory with a `packages.json` whose
+dist URLs start with the server's address, behind
+`python3 -m http.server`, and `"config": {"secure-http": false}` with
+`{"packagist.org": false}` in the project.
