@@ -1,0 +1,45 @@
+diff --git a/crates/socket-patch-core/src/vex/grype_config.rs b/crates/socket-patch-core/src/vex/grype_config.rs
+index d2406e5..2079f4e 100644
+--- a/crates/socket-patch-core/src/vex/grype_config.rs
++++ b/crates/socket-patch-core/src/vex/grype_config.rs
+@@ -513,3 +513,40 @@ mod tests {
+         assert_eq!(without, format!("{text}vex-documents:\n"));
+     }
+ }
++
++#[cfg(test)]
++mod scratch_rows {
++    use super::*;
++
++    /// Scratch harness (not for commit): run the editor over a corpus.
++    #[test]
++    fn rows() {
++        let Ok(cases) = std::env::var("GRYPE_CASES") else {
++            return;
++        };
++        let entry = std::env::var("GRYPE_ENTRY").unwrap_or_else(|_| "socket.vex.json".into());
++        let cases: Vec<serde_json::Value> =
++            serde_json::from_slice(&std::fs::read(cases).unwrap()).unwrap();
++        let show = |r: Result<GrypeConfigEdit, String>| match r {
++            Ok(GrypeConfigEdit::Unchanged) => serde_json::json!({"kind": "unchanged"}),
++            Ok(GrypeConfigEdit::Write(text)) => serde_json::json!({"kind": "write", "text": text}),
++            Err(why) => serde_json::json!({"kind": "err", "why": why}),
++        };
++        let out: Vec<serde_json::Value> = cases
++            .iter()
++            .map(|c| {
++                let text = c["text"].as_str().unwrap();
++                serde_json::json!({
++                    "id": c["id"],
++                    "add": show(add_vex_document(Some(text), &entry)),
++                    "remove": show(remove_vex_document(text, &entry)),
++                })
++            })
++            .collect();
++        std::fs::write(
++            std::env::var("GRYPE_OUT").unwrap(),
++            serde_json::to_vec(&out).unwrap(),
++        )
++        .unwrap();
++    }
++}

@@ -1,0 +1,125 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_vex_grype_config.rs b/crates/socket-patch-cli/tests/e2e_vex_grype_config.rs
+index 162401c..506d83f 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex_grype_config.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex_grype_config.rs
+@@ -234,3 +234,120 @@ fn grype_config_needs_an_output_file() {
+     assert!(String::from_utf8_lossy(&out.stderr).contains("--grype-config requires --output"));
+     assert!(!cwd.join(CONFIG).exists());
+ }
++
++/// Grype's second project location for its config, `.grype/config.yaml`.
++/// Grype finds it from the directory that holds `.grype`, and reads a
++/// listed path from the directory it runs in, so the entry is relative to
++/// that directory and not to `.grype`.
++const SUBDIR_CONFIG: &str = ".grype/config.yaml";
++
++fn subdir_project(config_text: &str) -> tempfile::TempDir {
++    let tmp = tempfile::tempdir().unwrap();
++    write_manifest(tmp.path(), &["pkg:npm/lodash@4.17.20"]);
++    std::fs::create_dir(tmp.path().join(".grype")).unwrap();
++    std::fs::write(tmp.path().join(SUBDIR_CONFIG), config_text).unwrap();
++    tmp
++}
++
++#[test]
++fn a_config_in_the_grype_directory_lists_the_document_from_its_parent() {
++    let before = "fail-on-severity: high\n";
++    let tmp = subdir_project(before);
++    let cwd = tmp.path();
++
++    let (out, envelope) = vex(cwd, &["--grype-config", SUBDIR_CONFIG]);
++    assert!(out.status.success(), "{envelope}");
++    assert_eq!(envelope["grypeConfig"]["change"], "added", "{envelope}");
++    assert_eq!(envelope["grypeConfig"]["entry"], DOCUMENT, "{envelope}");
++    assert_eq!(
++        std::fs::read_to_string(cwd.join(SUBDIR_CONFIG)).unwrap(),
++        format!("{before}vex-documents:\n  - socket.vex.json\n")
++    );
++}
++
++#[test]
++fn a_document_inside_the_grype_directory_is_listed_with_that_directory() {
++    let tmp = subdir_project("fail-on-severity: high\n");
++    let cwd = tmp.path();
++
++    let out = common::hermetic::binary_command()
++        .current_dir(cwd)
++        .args([
++            "vex",
++            "--no-verify",
++            "--product",
++            "pkg:npm/test-app@1.0.0",
++            "--output",
++            ".grype/socket.vex.json",
++            "--json",
++            "--grype-config",
++            SUBDIR_CONFIG,
++        ])
++        .output()
++        .expect("invoke vex");
++    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
++    assert!(out.status.success(), "{envelope}");
++    // From the project root, where Grype finds this config, the document
++    // is `.grype/socket.vex.json`; a bare `socket.vex.json` is not there.
++    assert_eq!(
++        envelope["grypeConfig"]["entry"], ".grype/socket.vex.json",
++        "{envelope}"
++    );
++    assert!(!cwd.join(DOCUMENT).exists());
++}
++
++#[test]
++fn a_run_that_leaves_no_document_unlists_it_in_the_grype_directory() {
++    // The entry as the `grype_config_not_updated` warning says to add it.
++    let listed = "fail-on-severity: high\nvex-documents:\n  - socket.vex.json\n";
++    let tmp = subdir_project(listed);
++    let cwd = tmp.path();
++
++    let (out, envelope) = vex(cwd, &["--grype-config", SUBDIR_CONFIG]);
++    assert!(out.status.success(), "{envelope}");
++    assert_eq!(envelope["grypeConfig"]["change"], "listed", "{envelope}");
++
++    write_manifest(cwd, &[]);
++    let (out, envelope) = vex(cwd, &["--grype-config", SUBDIR_CONFIG]);
++    assert!(!out.status.success(), "{envelope}");
++    assert!(!cwd.join(DOCUMENT).exists());
++    assert_eq!(envelope["grypeConfig"]["change"], "removed", "{envelope}");
++    assert_eq!(
++        std::fs::read_to_string(cwd.join(SUBDIR_CONFIG)).unwrap(),
++        "fail-on-severity: high\nvex-documents:\n"
++    );
++}
++
++/// Grype reads a whole `vex-documents` list with one reader, picked by the
++/// first document: CSAF or OpenVEX. An OpenVEX document appended to a list
++/// that starts with a CSAF one fails the scan ("error loading VEX CSAF
++/// document"), so such a list is left alone, with the warning.
++#[test]
++fn a_list_that_starts_with_a_csaf_document_is_left_alone() {
++    let tmp = tempfile::tempdir().unwrap();
++    let cwd = tmp.path();
++    write_manifest(cwd, &["pkg:npm/lodash@4.17.20"]);
++    std::fs::write(
++        cwd.join("vendor.csaf.json"),
++        r#"{"document":{"category":"csaf_vex","csaf_version":"2.0","title":"vendor"}}"#,
++    )
++    .unwrap();
++    let before = "vex-documents:\n  - vendor.csaf.json\n";
++    std::fs::write(cwd.join(CONFIG), before).unwrap();
++
++    let (out, envelope) = vex(cwd, &["--grype-config"]);
++    assert!(out.status.success(), "the document is written: {envelope}");
++    assert_eq!(
++        envelope["grypeConfig"]["change"], "not_updated",
++        "{envelope}"
++    );
++    assert!(
++        envelope["warnings"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .any(|w| w["code"] == "grype_config_not_updated"),
++        "{envelope}"
++    );
++    assert_eq!(config(cwd), before);
++}
