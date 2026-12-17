@@ -132,3 +132,4 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - Vendored `--revert` over a Prettier-formatted lock writes the restored entry in pnpm's one-line spelling; it installs fine and pnpm writes that spelling itself (cosmetic, run 69).
 - Vendored e2e legs written for pnpm 10 (GVS-free paths, YAML lock text, `onlyBuiltDependencies`) fail when `SOCKET_PATCH_PNPM_E2E_BIN` forces pnpm 12 / 13: harness artefact, not a socket-patch bug (2026-12-16).
 - pnpm 13 `--frozen-lockfile` after bumping `packageManager` from 12 fails on `packageManagerDependencies` (lock written by 12), with or without socket-patch (2026-12-16).
+- Vendored e2e legs pin their pnpm version (8.15.9 / 12.8.1), and `pnpm_vendor_keeps_approved_build_scripts_running` needs pnpm 10. Forcing a newer binary on them fails because of the test setup (run 71).
