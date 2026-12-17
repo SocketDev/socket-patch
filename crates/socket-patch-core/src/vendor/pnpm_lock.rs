@@ -81,7 +81,7 @@ use super::state::{self, PnpmMeta, VendorEntry, VendorState, WiringAction, Wirin
 use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
 use crate::constants::npm_family::{PNPM_LOCK, PNPM_SHRINKWRAP_LEGACY};
 use crate::formats::pnpm::lines::{
-    block_headers, indent_of, next_block, parse_key_line, section_bounds, split_lines,
+    block_headers, indent_of, next_block, parse_key_line, section_bounds, section_end, split_lines,
     split_project_document, unquote_value, yaml_key, yaml_key_like, yaml_value, YamlBlock,
 };
 use crate::formats::pnpm::plan::{governing_pnpm_lock, match_key, KeyMatch, Target};
@@ -316,7 +316,7 @@ impl NpmLockBackend for PnpmBackend {
 
         // ── 3. Pre-flight refusals (override conflicts, entry present) ───
         let previous = state::lookup_entry(&project.ledger.entries, &coords.base_purl);
-        let overrides = preflight_package(&project, name, version, &override_key, previous)?;
+        let overrides = preflight_package(&project, coords, &override_key, previous)?;
         // The env document of a two-document lock is never edited, so a
         // config dependency's own copy of the package (installed under
         // `node_modules/.pnpm-config`) keeps the registry bytes.
@@ -1089,11 +1089,11 @@ fn check_recorded_target(record: &WiringRecord, tar: bool) -> Result<(), String>
 /// or asking the service for an artifact.
 fn preflight_package(
     project: &PnpmProject,
-    name: &str,
-    version: &str,
+    coords: &NpmCoords,
     override_key: &str,
     previous: Option<&VendorEntry>,
 ) -> Result<PnpmOverrides, Box<VendorOutcome>> {
+    let (name, version) = (coords.name.as_str(), coords.version.as_str());
     // A user-authored exact-version pin equal to `version` is TAKEN OVER
     // (the pin's key is rewritten to our spec on every surface and the
     // original value recorded for revert); anything else same-name refuses.
@@ -1205,7 +1205,10 @@ fn preflight_package(
                     ),
                 )));
             }
-            if let Err(detail) = check_rewritable_refs_with(lines, name, version, lines.index()) {
+            let new_key = format!("{name}@file:{}", coords.rel_tgz());
+            if let Err(detail) =
+                check_rewritable_refs_with(lines, name, version, lines.index(), Some(&new_key))
+            {
                 return Err(Box::new(refused("vendor_lock_entry_unsupported", detail)));
             }
             if let Err(detail) = check_hosted_dependents(lines, name, version, lines.index()) {
@@ -1215,7 +1218,7 @@ fn preflight_package(
         ProjectLock::Legacy(lock) => {
             check_lock_override(&lock.lines, name, version, &effective_key, source, &known)
                 .map_err(conflict)?;
-            super::pnpm_lock_legacy::preflight_package(lock, name, version)?;
+            super::pnpm_lock_legacy::preflight_package(lock, coords)?;
         }
     }
     Ok(PnpmOverrides {
@@ -1254,7 +1257,7 @@ pub(super) async fn preflight_packages_dialect(
             let entry = previous
                 .as_ref()
                 .and_then(|lookup| lookup(&coords.base_purl));
-            preflight_package(project, &coords.name, &coords.version, &override_key, entry)
+            preflight_package(project, coords, &override_key, entry)
                 .map(drop)
                 .map_err(|o| refusal_code(&o))
         },
@@ -1506,7 +1509,30 @@ pub(super) async fn revert_pnpm_dialect(
                     }
                 }
             }
-            lock_lines = Some(split_lines(project));
+            let lines = split_lines(project);
+            if dialect == PnpmDialect::Legacy {
+                // A converged or removed rekey has no block left to move.
+                // Let the record-level revert handle it, even if unrelated
+                // packages now contain fields the rekey cannot move.
+                let moving: std::collections::HashSet<_> = entry
+                    .wiring
+                    .iter()
+                    .filter(|r| {
+                        r.file == PNPM_LOCK && r.kind == KIND_LOCK_PACKAGE && r.key.is_some()
+                    })
+                    .filter_map(|r| {
+                        let original = r.original.as_ref().and_then(value_lines)?;
+                        parse_key_line(original.first()?, 2)?;
+                        let new = r.new.as_ref().and_then(value_lines)?;
+                        let (key, _, _) = parse_key_line(new.first()?, 2)?;
+                        key.starts_with("file:").then(|| key.to_owned())
+                    })
+                    .collect();
+                if let Err(why) = super::pnpm_lock_legacy::check_revert_gaps(&lines, &moving) {
+                    return RevertOutcome::failed(format!("{why}. Nothing was reverted"));
+                }
+            }
+            lock_lines = Some(lines);
         }
     }
     // The dependency lines pnpm saved for this entry's tarball in each
@@ -2434,7 +2460,36 @@ pub(super) fn registry_revision_pinned(key: &str, body: &[String]) -> bool {
 /// scan-only spelling is the unit tests' entry point and oracle.
 #[cfg(test)]
 fn check_rewritable_refs(lines: &[String], name: &str, version: &str) -> Result<(), String> {
-    check_rewritable_refs_with(lines, name, version, None)
+    check_rewritable_refs_with(lines, name, version, None, None)
+}
+
+fn check_package_boundary(
+    lines: &[String],
+    end: usize,
+    reg_key: &str,
+    ours: bool,
+) -> Result<(), String> {
+    // The block reader stops at a blank line. Rebuilding only the
+    // first paragraph could leave the rest attached to the version.
+    for line in &lines[end..] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("    ") {
+            let remedy = if ours {
+                ". Revert the vendored patch before normalizing the entry"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "The entry for {reg_key} in {PNPM_LOCK} may contain a multiline field after a blank line{remedy}"
+            ));
+        }
+        if !line.trim_start().starts_with('#') {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// [`check_rewritable_refs`], answering the `snapshots:` and `importers:`
@@ -2448,26 +2503,37 @@ fn check_rewritable_refs_with(
     name: &str,
     version: &str,
     index: Option<&LockIndex>,
+    new_key: Option<&str>,
 ) -> Result<(), String> {
     let reg_key = format!("{name}@{version}");
     // Check every registry spelling the edit recognizes. If two coexist,
     // even a pin after the first match would make the next run refuse.
     use crate::formats::pnpm::grammar::REVISION_PIN;
-    let pinned = |key: &str, header: usize, end: usize| {
-        target_key(key, name, version) == Some(false)
-            && registry_revision_pinned(&reg_key, &lines[header + 1..end])
+    let check = |key: &str, header: usize, end: usize| {
+        let Some(ours) = target_key(key, name, version) else {
+            return Ok(());
+        };
+        if !ours && registry_revision_pinned(&reg_key, &lines[header + 1..end]) {
+            return Err(format!(
+                "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
+            ));
+        }
+        // A changed artifact always requires a rewrite, even when the
+        // older key is ours. Only the edit can check the integrity of
+        // a resolution that already uses this exact key.
+        if !ours || new_key.is_some_and(|new| new != key) {
+            check_package_boundary(lines, end, &reg_key, ours)?;
+        }
+        Ok(())
     };
-    let has_revision = match index {
+    match index {
         Some(index) => index
             .packages
             .candidates(name, version)
-            .any(|block| pinned(&block.key, block.header, block.end)),
-        None => package_blocks(lines).any(|block| pinned(block.key, block.header, block.end)),
-    };
-    if has_revision {
-        return Err(format!(
-            "The entry for {reg_key} in {PNPM_LOCK} {REVISION_PIN}"
-        ));
+            .try_for_each(|block| check(&block.key, block.header, block.end))?,
+        None => {
+            package_blocks(lines).try_for_each(|block| check(block.key, block.header, block.end))?
+        }
     }
     let key_peer_prefix = format!("{reg_key}(");
     let val_peer_prefix = format!("{version}(");
@@ -3262,6 +3328,25 @@ pub(super) fn edit_legacy_overrides(
     )
 }
 
+/// Pass the leading sections, including comments between their fields.
+/// A heading comment stays with the next section.
+fn overrides_anchor(lines: &[String], leading: &[&str]) -> usize {
+    let mut heading = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            heading.get_or_insert(i);
+        } else if line.starts_with(' ') || leading.contains(&line.split(':').next().unwrap_or("")) {
+            heading = None;
+        } else {
+            return heading.unwrap_or(i);
+        }
+    }
+    heading.unwrap_or(lines.len())
+}
+
 fn edit_lock_overrides<L: EditLines>(
     lines: &mut L,
     plan: &PnpmOverrides,
@@ -3270,6 +3355,7 @@ fn edit_lock_overrides<L: EditLines>(
     dialect: PnpmDialect,
 ) -> Result<bool, String> {
     if let Some((start, end)) = lines.bounds("overrides") {
+        let end = overrides_end(lines.read(), start, end);
         return Ok(update_override_block(
             lines,
             (start, end, 2),
@@ -3288,21 +3374,15 @@ fn edit_lock_overrides<L: EditLines>(
                 .ok_or("no importers: section to anchor on")?
                 .0
         }
-        PnpmDialect::Legacy => lines
-            .read()
-            .iter()
-            .position(|line| {
-                !line.is_empty()
-                    && !line.starts_with(' ')
-                    && ![
-                        "lockfileVersion",
-                        "settings",
-                        "neverBuiltDependencies",
-                        "onlyBuiltDependencies",
-                    ]
-                    .contains(&line.split(':').next().unwrap_or(""))
-            })
-            .unwrap_or(lines.read().len()),
+        PnpmDialect::Legacy => overrides_anchor(
+            lines.read(),
+            &[
+                "lockfileVersion",
+                "settings",
+                "neverBuiltDependencies",
+                "onlyBuiltDependencies",
+            ],
+        ),
     };
     let entries = plan.keys().map(|key| {
         wiring.push(overrides_record(key, spec, WiringAction::Added, None));
@@ -3374,10 +3454,14 @@ pub(super) fn dep_entries(
                 spec: None,
                 ver: None,
             };
-            while let Some((field, _repr, value)) = lines[..end]
-                .get(k)
-                .and_then(|l| parse_key_line(l, indent + 2))
-            {
+            while k < end {
+                if lines[k].trim_start().starts_with('#') {
+                    k += 1;
+                    continue;
+                }
+                let Some((field, _repr, value)) = parse_key_line(&lines[k], indent + 2) else {
+                    break;
+                };
                 match field {
                     "specifier" => entry.spec = Some((k, value)),
                     "version" => entry.ver = Some((k, value)),
@@ -3389,6 +3473,42 @@ pub(super) fn dep_entries(
         }
         None
     })
+}
+
+/// The old reader used the last two-space key as the parent. A
+/// quoted name such as `'#tools'` is an actual key, never a comment.
+fn preceding_comment(lines: &[String], at: usize) -> Option<&str> {
+    let (key, repr, _) = lines[..at]
+        .iter()
+        .rev()
+        .find_map(|line| parse_key_line(line, 2))?;
+    repr.starts_with('#').then_some(key)
+}
+
+/// Keep the usual string for package and snapshot references. On
+/// replacement only, retain the old header when a comment split the
+/// block, so the ledger can distinguish two references to the same dep.
+pub(super) fn dep_update(spec: &str, comment: Option<&str>) -> Value {
+    match comment {
+        Some(key) => serde_json::json!({ "version": spec, "commentKey": key }),
+        None => Value::String(spec.to_string()),
+    }
+}
+
+fn importer_update(
+    lines: &[String],
+    first_field: usize,
+    was_ours: bool,
+    specifier: &str,
+    version: &str,
+) -> Value {
+    let mut update = serde_json::json!({ "specifier": specifier, "version": version });
+    if was_ours {
+        if let Some(key) = preceding_comment(lines, first_field) {
+            update["commentKey"] = Value::String(key.to_string());
+        }
+    }
+    update
 }
 
 /// Edit 2: every importer's dep entry for the exact `name@version` —
@@ -3425,10 +3545,13 @@ fn edit_importers<L: EditLines>(
                 key: Some(format!("{importer_key}|{}", ctx.name)),
                 original: (!ctx.is_ours(&old_ver))
                     .then(|| serde_json::json!({ "specifier": old_spec, "version": old_ver })),
-                new: Some(serde_json::json!({
-                    "specifier": importer_spec,
-                    "version": ctx.spec,
-                })),
+                new: Some(importer_update(
+                    lines.read(),
+                    si.min(vi),
+                    ctx.is_ours(&old_ver),
+                    &importer_spec,
+                    ctx.spec,
+                )),
             });
             let lines = lines.write();
             lines[si] = format!("        specifier: {importer_spec}");
@@ -3469,6 +3592,9 @@ fn edit_packages<L: EditLines>(
         if block.key == new_key && in_sync {
             return Ok(false); // (only the exact version moves: done)
         }
+        if is_ours_key {
+            check_package_boundary(lines.read(), block.end, &reg_key, true)?;
+        }
         // Rebuild the block (registry → ours, or stale-ours → current).
         let mut new_lines = Vec::with_capacity(original_lines.len() + 1);
         new_lines.push(format!(
@@ -3486,12 +3612,16 @@ fn edit_packages<L: EditLines>(
                 Some("resolution") => {
                     new_lines.push(expected_resolution.clone());
                     new_lines.push(format!("    version: {}", ctx.version));
+                    new_lines.extend(field_comments(lines));
                     replaced_resolution = true;
                 }
                 // deprecated: dropped (pnpm drops it for file: entries),
                 // with the lines of a block scalar under it. version:
                 // re-inserted canonically after resolution.
-                Some("deprecated" | "version") => {}
+                // An older writer may have left this field outside
+                // its recorded fragment. Preserve it on a refresh.
+                Some("deprecated") if is_ours_key => new_lines.extend(lines.iter().cloned()),
+                Some("deprecated" | "version") => new_lines.extend(field_comments(lines)),
                 _ => new_lines.extend(lines.iter().cloned()),
             }
         }
@@ -3501,6 +3631,7 @@ fn edit_packages<L: EditLines>(
                 block.key
             ));
         }
+        keep_comments_in_entry(&mut new_lines);
         check_rebuilt_entry(
             &original_lines,
             &new_lines,
@@ -3649,7 +3780,14 @@ fn edit_snapshot_refs<L: EditLines>(
             } else {
                 Some(Value::String(rest.to_string()))
             },
-            new: Some(Value::String(ctx.spec.to_string())),
+            new: Some(dep_update(
+                ctx.spec,
+                if was_ours {
+                    preceding_comment(lines.read(), k)
+                } else {
+                    None
+                },
+            )),
         };
         let rewritten = format!("      {}: {}", yaml_key(dep), ctx.spec);
         lines.write()[k] = rewritten;
@@ -3960,11 +4098,8 @@ enum SnapshotCandidate {
 /// before each `(` (so `x` finds everything starting `x(`).
 #[derive(Default)]
 pub(super) struct LockIndex {
-    /// First line index of every column-0 line, and all column-0 lines in
-    /// order: [`section_bounds`] for any section.
-    headers: HashMap<String, usize>,
-    col0: Vec<usize>,
-    len: usize,
+    /// Bounds of the first occurrence of each other section.
+    headers: HashMap<String, (usize, usize)>,
     packages: SectionIndex,
     snapshots: SectionIndex,
     /// Snapshot body lines by their 6-space dep key: `(line, block)`.
@@ -3987,14 +4122,15 @@ fn paren_prefixes(s: &str) -> impl Iterator<Item = &str> {
 
 impl LockIndex {
     fn build(lines: &[String]) -> Self {
-        let mut index = LockIndex {
-            len: lines.len(),
-            ..Default::default()
-        };
+        let mut index = LockIndex::default();
         for (i, line) in lines.iter().enumerate() {
-            if !line.is_empty() && !line.starts_with(' ') {
-                index.col0.push(i);
-                index.headers.entry(line.clone()).or_insert(i);
+            if let Some(name) = line.strip_suffix(':') {
+                if !name.starts_with([' ', '#']) && !matches!(name, "packages" | "snapshots") {
+                    index
+                        .headers
+                        .entry(name.to_string())
+                        .or_insert_with(|| (i, section_end(lines, i)));
+                }
             }
         }
         index.packages = SectionIndex::build(lines, "packages");
@@ -4082,9 +4218,12 @@ impl LockIndex {
 
     /// [`section_bounds`] of `name` over the indexed lines.
     fn bounds(&self, name: &str) -> Option<(usize, usize)> {
-        let start = *self.headers.get(&format!("{name}:"))?;
-        let next = self.col0.partition_point(|&i| i <= start);
-        Some((start, self.col0.get(next).copied().unwrap_or(self.len)))
+        // Use the same boundaries the package and snapshot scans used
+        // to index their entries, including comments between packages.
+        if let Some(section) = self.section(name) {
+            return section.bounds;
+        }
+        self.headers.get(name).copied()
     }
 
     fn section(&self, name: &str) -> Option<&SectionIndex> {
@@ -4273,6 +4412,61 @@ fn revert_lock_record(
     }
 }
 
+/// Older legacy and Rush writers could put `overrides:` inside settings
+/// or catalogs just before a column-zero comment. Treat the continuation
+/// as part of the earlier section on both insert and removal, even after
+/// adding more overrides. Keep genuine user entries below comments.
+fn overrides_end(lines: &[String], start: usize, end: usize) -> usize {
+    let Some(blank) = (start + 1..end).find(|&i| lines[i].is_empty()) else {
+        return end;
+    };
+    let [comment, rest @ ..] = &lines[blank + 1..end] else {
+        return end;
+    };
+    if blank == start + 1 || !comment.starts_with('#') {
+        return end;
+    }
+    let header = lines[..start]
+        .iter()
+        .rev()
+        .find(|line| !line.is_empty() && !line.starts_with([' ', '#']))
+        .map(String::as_str);
+    let mut continuation = false;
+    for line in rest {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if header == Some("catalogs:") && line.starts_with("    ") {
+            continue;
+        }
+        let Some((name, _, value)) = parse_key_line(line, 2) else {
+            return end;
+        };
+        // pnpm may quote a scalar and users can annotate any setting.
+        // Catalogs have mapping values and must retain their own check.
+        let scalar = unquote_value(value.split_once(" #").map_or(value, |(v, _)| v).trim());
+        match header {
+            Some("settings:")
+                if match name {
+                    "autoInstallPeers" | "excludeLinksFromLockfile" | "injectWorkspacePackages" => {
+                        matches!(scalar, "true" | "false")
+                    }
+                    "peersSuffixMaxLength" => scalar.parse::<u64>().is_ok(),
+                    "integrityTarget" => matches!(scalar, "tar" | "resource"),
+                    _ => false,
+                } => {}
+            Some("catalogs:") if value.is_empty() => {}
+            _ => return end,
+        }
+        continuation = true;
+    }
+    if continuation {
+        blank
+    } else {
+        end
+    }
+}
+
 pub(super) fn revert_overrides_line(
     lines: &mut Vec<String>,
     rec: &WiringRecord,
@@ -4294,6 +4488,7 @@ pub(super) fn revert_overrides_line(
         )));
         return;
     };
+    let end = overrides_end(lines, start, end);
     // First pass: locate our line + count the other entries (the section is
     // pruned only when ours was the last one).
     let mut ours_at = None;
@@ -4383,7 +4578,32 @@ fn revert_importer_dep(
         }
         i = importer.end;
     }
+    if let Some((header, stop)) = old_comment_block(lines, start, end, importer_key) {
+        return pair.restore(lines, header + 1, stop, 6, dirty, warnings);
+    }
     pair.removed(warnings);
+}
+
+/// Old writers could record a ref under a two-space comment parsed as
+/// its own block. Look only below that exact header, after trying the
+/// real keys (including quoted names that happen to start with `#`).
+fn old_comment_block(
+    lines: &[String],
+    start: usize,
+    end: usize,
+    key: &str,
+) -> Option<(usize, usize)> {
+    if !key.starts_with('#') {
+        return None;
+    }
+    let at = (start + 1..end).find(|&at| {
+        let line = &lines[at];
+        line.starts_with("  #") && parse_key_line(line, 2).is_some_and(|(k, _, _)| k == key)
+    })?;
+    let stop = (at + 1..end)
+        .find(|&i| !lines[i].starts_with("    "))
+        .unwrap_or(end);
+    Some((at, stop))
 }
 
 /// One recorded `specifier:` / `version:` pair to restore: a v9 importer
@@ -4521,14 +4741,34 @@ pub(super) fn revert_block(
             )));
             return;
         };
-        let restored = merge_live_dep_refs(&original, &new_lines, live);
+        let saved = owned_fragment(&original, &new_lines);
+        let recorded = recorded_prefix(live, saved);
+        let restored = merge_live_dep_refs(&original, &new_lines, recorded);
+        let stop = block.header + recorded.len();
         // Legacy's bare `file:` rekey moved the block across the `/` vs
         // `file:` sort boundary, so it goes back to its byte-sorted place
         // (byte-identity with the pre-vendor lock); v9 rekeys in place.
         if !new_key.starts_with("file:") {
-            lines.splice(block.header..block.end, restored);
+            lines.splice(block.header..stop, restored);
         } else if let Some(orig_key) = original.first().and_then(|l| parse_key_line(l, 2)) {
-            if swap_block_sorted(lines, section, new_key, orig_key.0, &restored).is_err() {
+            let mut restored = restored;
+            let trailer = if stop == block.end {
+                None
+            } else if block_headers(lines, (block.header, end))
+                .all(|b| lines[b.header].starts_with("  #"))
+            {
+                Some(lines.split_off(stop))
+            } else {
+                // A later package now follows the old fragment. Keep
+                // intervening fields with the package they belong to.
+                restored.extend_from_slice(&lines[stop..block.end]);
+                None
+            };
+            let result = swap_block_sorted(lines, section, new_key, orig_key.0, &restored);
+            if let Some(trailer) = trailer {
+                lines.extend(trailer);
+            }
+            if result.is_err() {
                 warnings.push(drifted(format!(
                     "{section} entry `{new_key}` vanished mid-restore; left alone"
                 )));
@@ -4551,7 +4791,7 @@ pub(super) fn revert_block(
     // the artifacts forever.
     if let Some(orig) = rec.original.as_ref().and_then(value_lines) {
         if block_headers(lines, (start, end))
-            .any(|b| same_modulo_dep_refs(&lines[b.header..b.end], &orig))
+            .any(|b| same_modulo_dep_refs(recorded_prefix(&lines[b.header..b.end], &orig), &orig))
         {
             return;
         }
@@ -4673,6 +4913,9 @@ fn ref_record_blocks(
     if let Some(block) = blocks().find(|b| b.key == block_key) {
         return vec![(block.header, block.end)];
     }
+    if let Some(range) = old_comment_block(lines, start, end, block_key) {
+        return vec![range];
+    }
     let leaves = key_package_leaves(block_key);
     blocks()
         .filter(|b| key_package_leaves(b.key).iter().any(|l| leaves.contains(l)))
@@ -4753,7 +4996,11 @@ impl DepRef<'_> {
         if rec.original.as_ref().and_then(Value::as_str) == Some(rest) {
             return true;
         }
-        let ours = Some(rest) == rec.new.as_ref().and_then(Value::as_str)
+        let written = rec
+            .new
+            .as_ref()
+            .and_then(|v| v.as_str().or_else(|| v.get("version")?.as_str()));
+        let ours = Some(rest) == written
             || (self.parse)(rest).is_some_and(|p| p.eco == "npm" && p.uuid == self.entry_uuid);
         if !ours {
             warnings.push(revert::re_resolved(
@@ -4783,6 +5030,9 @@ fn dep_map_refs(block: &[String]) -> Vec<(usize, &str, &str, &str)> {
     let mut refs = Vec::new();
     let mut in_dep_map = false;
     for (i, line) in block.iter().enumerate().skip(1) {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         if let Some((field, _repr, rest)) = parse_key_line(line, 4) {
             in_dep_map = workspace::strip_comment(rest).trim().is_empty()
                 && matches!(field, "dependencies" | "optionalDependencies");
@@ -4822,6 +5072,106 @@ fn merge_live_dep_refs(original: &[String], new: &[String], live: &[String]) -> 
         }
     }
     merged
+}
+
+fn low_comment(line: &str) -> bool {
+    !line.starts_with("    ") && line.trim_start().starts_with('#')
+}
+
+/// Dropping a final field can strand its low-indented heading outside
+/// the rebuilt entry. Keep those comments inside, above our version,
+/// so the next block scan includes them exactly once.
+pub(super) fn keep_comments_in_entry(lines: &mut [String]) {
+    let trailing = lines
+        .iter()
+        .rev()
+        .take_while(|line| low_comment(line))
+        .count();
+    if trailing != 0 {
+        if let Some(at) = lines
+            .iter()
+            .position(|line| line.starts_with("    version: "))
+        {
+            lines[at..].rotate_right(trailing);
+        }
+    }
+}
+
+/// A second patch can see fields after a comment where the first
+/// writer stopped. Its new key still restores the first original.
+/// A comment above a field the original includes was added later:
+/// cutting there would duplicate the field on revert.
+fn owned_fragment<'a>(original: &[String], saved: &'a [String]) -> &'a [String] {
+    if !saved.iter().any(|line| low_comment(line)) {
+        return saved;
+    }
+
+    // A ref can change value, and the same name can occur in different
+    // maps. Match the whole path and spend each original key only once.
+    fn fields(lines: &[String]) -> impl Iterator<Item = (usize, Vec<(usize, &str)>)> {
+        let mut path: Vec<(usize, &str)> = Vec::new();
+        lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(move |(at, line)| {
+                let depth = indent_of(line);
+                let text = line.trim_start();
+                if depth < 4 || text.is_empty() || text.starts_with('#') {
+                    return None;
+                }
+                let name = parse_key_line(line, depth).map_or(text, |(key, _, _)| key);
+                while path.last().is_some_and(|(d, _)| *d >= depth) {
+                    path.pop();
+                }
+                path.push((depth, name));
+                Some((at, path.clone()))
+            })
+    }
+    let mut expected: HashSet<_> = fields(original).map(|(_, path)| path).collect();
+    // Replacing the resolution writes version, and in legacy locks, name.
+    if expected.contains(&[(4, "resolution")][..]) {
+        expected.insert(vec![(4, "version")]);
+        if saved
+            .first()
+            .and_then(|line| parse_key_line(line, 2))
+            .is_some_and(|(key, _, _)| key.starts_with("file:"))
+        {
+            expected.insert(vec![(4, "name")]);
+        }
+    }
+    let last = fields(saved)
+        .filter_map(|(at, path)| expected.remove(&path).then_some(at))
+        .last()
+        .unwrap_or(0);
+    let Some(offset) = saved[last + 1..].iter().position(|line| low_comment(line)) else {
+        return saved;
+    };
+    let at = last + 1 + offset;
+    let prefix = &saved[..at];
+    // The blank inserted by an older rekey belongs to the comment.
+    if prefix.last().is_some_and(String::is_empty) {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    }
+}
+
+/// A comment less indented than a field stopped the old block reader.
+/// Prefer its recorded boundary. If pnpm reflowed the entry, look for
+/// the last field we wrote before taking a comment as the boundary.
+fn recorded_prefix<'a>(live: &'a [String], saved: &[String]) -> &'a [String] {
+    let tail = live.get(saved.len()..).unwrap_or_default();
+    let after_blank = usize::from(tail.first().is_some_and(String::is_empty));
+    if tail.get(after_blank).is_some_and(|line| low_comment(line))
+        && same_modulo_dep_refs(&live[..saved.len()], saved)
+    {
+        &live[..saved.len()]
+    } else if live == saved {
+        live
+    } else {
+        owned_fragment(saved, live)
+    }
 }
 
 /// Are two blocks equal up to their dependency-ref VALUES (what
@@ -4912,6 +5262,9 @@ fn restore_dep_map_refs(
     let mut changed = false;
     let mut in_dep_map = !dep_maps_only;
     for line in lines[start + 1..end].iter_mut() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         if dep_maps_only {
             if parse_key_line(line, 2).is_some() {
                 in_dep_map = false;
@@ -4969,6 +5322,7 @@ async fn restore_importer_refs(
             let map = lines[importer.header + 1..si.min(vi)]
                 .iter()
                 .rev()
+                .filter(|l| !l.trim_start().starts_with('#'))
                 .find_map(|l| parse_key_line(l, 4).map(|(field, _, _)| field.to_string()))
                 .unwrap_or_default();
             found.push((importer.key.clone(), map, si, vi));
@@ -5573,6 +5927,15 @@ async fn unwind_override_surfaces(
 
 // ───────────────────────── packages entry rebuild ─────────────────────────
 
+/// A comment at field indentation or above is outside the field's
+/// value. More deeply indented `#` lines may be block scalar text.
+pub(super) fn field_comments(lines: &[String]) -> impl Iterator<Item = String> + '_ {
+    lines
+        .iter()
+        .filter(|line| !line.starts_with("     ") && line.trim_start().starts_with('#'))
+        .cloned()
+}
+
 /// The body of a packages entry (its lines after the key line) as fields:
 /// each 4-space key line with every line under it — a nested map's
 /// entries, a block scalar's continuation lines — so the rebuild carries
@@ -5725,7 +6088,7 @@ mod tests {
             assert!(!rekeyed);
             let index = LockIndex::build(&lines);
             for mode in [None, Some(&index)] {
-                let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
                 assert!(
                     result.is_err_and(|e| e.contains("revision-specific")),
                     "{key}"
@@ -5741,7 +6104,7 @@ mod tests {
         );
         let index = LockIndex::build(&lines);
         for mode in [None, Some(&index)] {
-            let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+            let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
             assert!(result.is_err_and(|e| e.contains("revision-specific")));
         }
     }
@@ -5758,7 +6121,7 @@ mod tests {
                 ));
                 let index = LockIndex::build(&lines);
                 for mode in [None, Some(&index)] {
-                    let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode);
+                    let result = check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None);
                     assert!(
                         result.is_err_and(|e| e.contains("revision-specific")),
                         "{field}:{value}"
@@ -5773,10 +6136,12 @@ mod tests {
         let lines = split_lines("lockfileVersion: '9.0'\npackages:\n  pkg@1.0.0:\n    resolution: {integrity: sha512-ORIGINAL, revision: 3}\n  other@1.0.0:\n    resolution: {integrity: sha512-OTHER}\n    peerDependencies:\n      revision: 3\n");
         let index = LockIndex::build(&lines);
         for mode in [None, Some(&index)] {
-            assert!(check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode)
-                .unwrap_err()
-                .contains("revision-specific"));
-            check_rewritable_refs_with(&lines, "other", "1.0.0", mode).unwrap();
+            assert!(
+                check_rewritable_refs_with(&lines, "pkg", "1.0.0", mode, None)
+                    .unwrap_err()
+                    .contains("revision-specific")
+            );
+            check_rewritable_refs_with(&lines, "other", "1.0.0", mode, None).unwrap();
         }
         let package = serde_json::json!({"revision": 3, "integrity": "sha512-ORIGINAL"});
         assert!(crate::formats::pnpm::v13::graph::repoint(
@@ -7619,6 +7984,368 @@ snapshots:
             ORIG_INDEX,
             "vendor never patches in place"
         );
+    }
+
+    #[tokio::test]
+    async fn v9_revert_respects_the_old_block_boundary() {
+        // An older writer recorded everything before the comment.
+        // Simulate the untouched tail on both the package and snapshot.
+        let before = P1_BEFORE_LOCK.replace("  left-pad@1.3.0: {}", "  left-pad@1.3.0:");
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let tail = "  # note\n    engines: {node: '>=4'}\n";
+        let deps = "# keep\n    dependencies:\n      left-pad: 1.2.0\n";
+        let with_tails = |text: &str| {
+            format!(
+                "{}{deps}",
+                text.replace("\n\nsnapshots:", &format!("\n{tail}\nsnapshots:"))
+            )
+        };
+        let current = with_tails(&fx.read(PNPM_LOCK).await);
+        std::fs::write(fx.root().join(PNPM_LOCK), current).unwrap();
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(outcome.success, "{outcome:?}");
+        assert!(outcome.warnings.is_empty(), "{outcome:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tails(&before));
+    }
+
+    #[tokio::test]
+    async fn a_reflowed_resolution_does_not_consume_an_unrecorded_tail() {
+        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let with_tail = |lock: &str| {
+            lock.replace(
+                "\n\nsnapshots:",
+                "\n  # keep\n    engines: {node: '>=4'}\n\nsnapshots:",
+            )
+        };
+        let current = with_tail(&fx.read(PNPM_LOCK).await);
+        let start = current.find("  left-pad@file:").unwrap();
+        let line = current[start..].lines().nth(1).unwrap();
+        let map = line
+            .strip_prefix("    resolution: {")
+            .unwrap()
+            .strip_suffix('}')
+            .unwrap();
+        let reflow = format!("    resolution:\n      {}", map.replace(", ", "\n      "));
+        std::fs::write(
+            fx.root().join(PNPM_LOCK),
+            current.replacen(line, &reflow, 1),
+        )
+        .unwrap();
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tail(P1_BEFORE_LOCK));
+    }
+
+    #[tokio::test]
+    async fn the_same_nested_name_in_another_map_is_outside_the_original() {
+        let before = P1_BEFORE_LOCK.replace(
+            "\n\nsnapshots:",
+            "\n    peerDependencies:\n      react: '*'\n\nsnapshots:",
+        );
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let with_tail = |s: &str| {
+            s.replace("\n\nsnapshots:", "\n  # note\n    peerDependenciesMeta:\n      react:\n        optional: true\n\nsnapshots:")
+        };
+        std::fs::write(
+            fx.root().join(PNPM_LOCK),
+            with_tail(&fx.read(PNPM_LOCK).await),
+        )
+        .unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, with_tail(&before));
+    }
+
+    #[tokio::test]
+    async fn a_nested_field_after_a_comment_reverts_once_after_a_second_patch() {
+        let before = P1_BEFORE_LOCK.replace(
+            "  left-pad@1.3.0: {}",
+            "  left-pad@1.3.0:\n    dependencies:\n      react: 1.0.0\n      vue: 2.0.0",
+        );
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let changed = fx
+            .read(PNPM_LOCK)
+            .await
+            .replace("      vue:", "  # note\n      vue:");
+        std::fs::write(fx.root().join(PNPM_LOCK), changed).unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_restores_a_reference_recorded_under_a_keyed_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad:", "  # pinned: keep\n      left-pad:");
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut entry = entry.unwrap();
+        for kind in [KIND_LOCK_SNAPSHOT_REF, KIND_LOCK_IMPORTER_DEP] {
+            rec_mut(&mut entry, kind).key = Some("# pinned|left-pad".to_string());
+        }
+        let outcome = revert_pnpm(&entry, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_originals_recorded_under_a_keyed_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad:", "  # pinned: keep\n      left-pad:");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        for kind in [KIND_LOCK_SNAPSHOT_REF, KIND_LOCK_IMPORTER_DEP] {
+            rec_mut(&mut previous, kind).key = Some("# pinned|left-pad".to_string());
+        }
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_distinct_ranges_under_two_importer_comments() {
+        let before = P1_BEFORE_LOCK
+            .replacen("      left-pad:\n        specifier: 1.3.0", "  # a-note: keep\n      left-pad:\n        specifier: ^1.0.0", 1)
+            .replace("\npackages:\n", "\n  apps/b:\n    dependencies:\n  # b-note: keep\n      left-pad:\n        specifier: ~1.3.0\n        version: 1.3.0\n\npackages:\n");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        for rec in &mut previous.wiring {
+            if rec.kind == KIND_LOCK_IMPORTER_DEP {
+                rec.key = Some(
+                    match rec.key.as_deref().unwrap() {
+                        ".|left-pad" => "# a-note|left-pad",
+                        "apps/b|left-pad" => "# b-note|left-pad",
+                        other => panic!("unexpected key {other}"),
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_patch_keeps_the_original_under_each_snapshot_comment() {
+        let before = P1_BEFORE_LOCK.replace("      left-pad: 1.3.0\n", "  # a-note: keep\n      left-pad: 1.3.0\n\n  other@1.0.0:\n    dependencies:\n  # b-note: keep\n      left-pad: 1.3.0\n");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut previous = entry.unwrap();
+        let mut old = previous
+            .wiring
+            .iter_mut()
+            .filter(|r| r.kind == KIND_LOCK_SNAPSHOT_REF);
+        old.next().unwrap().key = Some("# a-note|left-pad".into());
+        old.next().unwrap().key = Some("# b-note|left-pad".into());
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, next, _) = expect_done(fx.vendor(false).await);
+        let mut merged = next.unwrap();
+        super::super::state::carry_forward_wiring(&previous, &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[test]
+    fn a_comment_added_above_an_owned_field_does_not_duplicate_it() {
+        let original = split_lines("  a@1:\n    resolution: {}\n    engines: {}\n");
+        let second = split_lines(
+            "  a@file:pkg:\n    resolution: {}\n    version: 1\n  # node\n    engines: {}\n",
+        );
+        assert_eq!(owned_fragment(&original, &second), second);
+    }
+
+    #[tokio::test]
+    async fn v9_old_fragment_survives_a_second_patch() {
+        let before = P1_BEFORE_LOCK.replace("  left-pad@1.3.0: {}", "  left-pad@1.3.0:");
+        let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let suffix = |text: &str| {
+            let lock = text.replace(
+                "\n\nsnapshots:",
+                "\n  # note\n    engines: {node: '>=4'}\n\nsnapshots:",
+            );
+            format!("{lock}# keep\n    dependencies:\n      left-pad: 1.2.0\n")
+        };
+        std::fs::write(fx.root().join(PNPM_LOCK), suffix(&fx.read(PNPM_LOCK).await)).unwrap();
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let mut merged = entry.unwrap();
+        super::super::state::carry_forward_wiring(&prev.unwrap(), &mut merged);
+        let outcome = revert_pnpm(&merged, fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, suffix(&before));
+    }
+
+    #[tokio::test]
+    async fn v9_comment_before_the_last_dropped_field_round_trips() {
+        let before = P1_BEFORE_LOCK.replace(
+            "    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+            "  # note\n    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+        );
+        assert_ne!(before, P1_BEFORE_LOCK);
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(
+            outcome.success && outcome.warnings.is_empty(),
+            "{outcome:?}"
+        );
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_commented_fields_survive_replacement() {
+        let note = "# why this resolution\n    engines: {node: '>=4'}\n";
+        let before = P1_BEFORE_LOCK.replace("\n\nsnapshots:", &format!("\n{note}\nsnapshots:"));
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        assert!(fx.read(PNPM_LOCK).await.contains(note));
+        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+        assert!(outcome.success, "{outcome:?}");
+        assert_eq!(fx.read(PNPM_LOCK).await, before);
+    }
+
+    #[tokio::test]
+    async fn v9_an_indented_note_after_an_in_sync_package_does_not_require_a_rewrite() {
+        let mut fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
+        expect_done(fx.vendor(false).await);
+        let original = fx.read(PNPM_LOCK).await;
+        let live = original.replace("\n\nsnapshots:", "\n\n    # a note\n\nsnapshots:");
+        assert_ne!(original, live);
+        std::fs::write(fx.root().join(PNPM_LOCK), &live).unwrap();
+        for dry in [true, false] {
+            let (result, entry, _) = expect_done(fx.vendor(dry).await);
+            assert!(result.success && entry.is_none(), "{result:?}");
+            assert_eq!(fx.read(PNPM_LOCK).await, live);
+        }
+        // A different artifact would still have to rebuild the entry.
+        fx.record.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".to_string();
+        for dry in [true, false] {
+            let detail = expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+            assert!(detail.contains("multiline"), "{detail}");
+            assert_eq!(fx.read(PNPM_LOCK).await, live);
+        }
+        assert_eq!(
+            preflight_packages(fx.root(), &[("pkg:npm/left-pad@1.3.0", &fx.record)]).await,
+            [Err("vendor_lock_entry_unsupported")]
+        );
+    }
+
+    #[test]
+    fn pnpm_restore_unrecorded_legacy_deps_ignores_keyed_comments() {
+        let before = "packages:\n  /a/1:\n    dependencies:\n  # pinned: keep\n      p: file:owned\n  /b/1:\n    optionalDependencies:\n    # pinned: keep\n      p: file:owned\n";
+        let mut lines = split_lines(before);
+        assert!(restore_dep_map_refs(
+            &mut lines,
+            "packages",
+            "p",
+            "1.0.0",
+            true,
+            &|v| v == "file:owned"
+        ));
+        assert_eq!(lines.join("\n"), before.replace("file:owned", "1.0.0"));
+    }
+
+    #[test]
+    fn pnpm_split_integrity_target_is_part_of_the_settings() {
+        for target in ["resource", "'resource'", "tar"] {
+            let live = format!("settings:\n  autoInstallPeers: true\noverrides:\n  p>left-pad@1.3.0: file:a.tgz\n\n# note\n  integrityTarget: {target}\n\nimporters:\n");
+            let lines = split_lines(&live);
+            let (start, end) = section_bounds(&lines, "overrides").unwrap();
+            assert_eq!(overrides_end(&lines, start, end), 4, "{live}");
+        }
+    }
+
+    #[tokio::test]
+    async fn v9_target_field_with_two_paragraphs_is_refused_before_writing() {
+        let before = P1_BEFORE_LOCK.replace(
+            "    deprecated: use String.prototype.padStart()\n\nsnapshots:",
+            "    deprecated: |-\n      first\n\n      last\n    engines: {node: '>=4'}\n\nsnapshots:",
+        );
+        assert_ne!(before, P1_BEFORE_LOCK);
+        let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+        for dry in [true, false] {
+            let detail = expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+            assert!(detail.contains("multiline"), "{detail}");
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        }
+    }
+
+    #[tokio::test]
+    async fn v9_comments_must_not_split_the_lock_edit() {
+        for section in ["snapshots", "importers"] {
+            let commented = |lock: &str| {
+                lock.replacen("packages:\n", "packages:\n# package note\n", 1)
+                    .replacen(
+                        &format!("{section}:\n"),
+                        &format!("{section}:\n# section note\n"),
+                        1,
+                    )
+                    .replacen("      left-pad:\n", "      left-pad:\n# direct\n", 1)
+                    .replacen(
+                        "    dependencies:\n      left-pad: ",
+                        "    dependencies:\n# transitive\n      left-pad: ",
+                        1,
+                    )
+            };
+            let before = commented(P1_BEFORE_LOCK);
+            let fx = fixture_with(P1_BEFORE_PKG, &before).await;
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let expected = P1_AFTER_LOCK.replace(SPIKE_INTEGRITY, &fx.actual_integrity().await);
+            assert_eq!(fx.read(PNPM_LOCK).await, commented(&expected), "{section}");
+            let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+            assert_eq!(fx.read(PNPM_LOCK).await, before);
+            assert_eq!(fx.read(PACKAGE_JSON).await, P1_BEFORE_PKG);
+        }
     }
 
     #[tokio::test]
@@ -11198,7 +11925,7 @@ snapshots:
             let lines = split_lines(text);
             let index = LockIndex::build(&lines);
             for (indexed, path) in [(None, "scan"), (Some(&index), "indexed")] {
-                let err = check_rewritable_refs_with(&lines, name, "1.1.0", indexed)
+                let err = check_rewritable_refs_with(&lines, name, "1.1.0", indexed, None)
                     .expect_err(&format!("{what} must refuse ({path}):\n{text}"));
                 assert!(err.contains(what), "{err}");
                 assert!(
@@ -12920,6 +13647,13 @@ snapshots:
         let mut indexed_rewrites = 0usize;
         for seed in 0..600u64 {
             let text = random_lock(seed);
+            let text = if seed % 4 == 0 {
+                text.replacen("packages:\n", "packages:\n# comment between entries\n", 1)
+                    .replacen("snapshots:\n", "snapshots:\n# snapshot comment\n", 1)
+                    .replacen("importers:\n", "importers:\n# importer comment\n", 1)
+            } else {
+                text
+            };
             let lines = split_lines(&text);
             let index = LockIndex::build(&lines);
             for name in [
@@ -12945,10 +13679,10 @@ snapshots:
             );
             for name in NAMES {
                 for version in VERSIONS {
-                    let scan = check_rewritable_refs_with(&lines, name, version, None);
+                    let scan = check_rewritable_refs_with(&lines, name, version, None, None);
                     refusals += usize::from(scan.is_err());
                     assert_eq!(
-                        check_rewritable_refs_with(&lines, name, version, Some(&index)),
+                        check_rewritable_refs_with(&lines, name, version, Some(&index), None),
                         scan,
                         "seed {seed} refs {name}@{version}\n{text}"
                     );
@@ -13054,10 +13788,16 @@ snapshots:
             _ => unreachable!(),
         };
 
+        let coords = NpmCoords {
+            name: "left-pad".into(),
+            version: "1.3.0".into(),
+            uuid_dir_rel: ".socket/vendor/npm/u".into(),
+            base_purl: "pkg:npm/left-pad@1.3.0".into(),
+        };
         // One package: the pre-flight passes on the scans alone.
         let fresh = project();
         let doc = doc_of(&fresh);
-        let key = preflight_package(&fresh, "left-pad", "1.3.0", "left-pad@1.3.0", None)
+        let key = preflight_package(&fresh, &coords, "left-pad@1.3.0", None)
             .map_err(|_| ())
             .unwrap();
         assert_eq!(key.effective_key, "left-pad@1.3.0");
@@ -13086,7 +13826,7 @@ snapshots:
         let rerun = project();
         let doc = doc_of(&rerun);
         for _ in 0..3 {
-            preflight_package(&rerun, "left-pad", "1.3.0", "left-pad@1.3.0", None)
+            preflight_package(&rerun, &coords, "left-pad@1.3.0", None)
                 .map_err(|_| ())
                 .unwrap();
         }

@@ -9,20 +9,31 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
 }
 
 /// `(header_idx, end_idx)` of a top-level `name:` section; `end` is the
-/// first following column-0 line (exclusive), so trailing blank separator
-/// lines belong to the section.
+/// first following column-0 line (exclusive), ignoring blank lines.
+/// A column-0 comment can separate entries in any section. A trailing comment
+/// stays outside the section so hosted edits leave the trailer intact.
 pub(crate) fn section_bounds(lines: &[impl AsRef<str>], name: &str) -> Option<(usize, usize)> {
     let header = format!("{name}:");
     let start = lines.iter().position(|l| l.as_ref() == header)?;
-    let end = lines
-        .iter()
-        .map(AsRef::as_ref)
-        .enumerate()
-        .skip(start + 1)
-        .find(|(_, l)| !l.is_empty() && !l.starts_with(' '))
-        .map(|(i, _)| i)
-        .unwrap_or(lines.len());
-    Some((start, end))
+    Some((start, section_end(lines, start)))
+}
+
+/// End of the section at `start`, shared by the index and plain scans.
+pub(crate) fn section_end(lines: &[impl AsRef<str>], start: usize) -> usize {
+    let mut trailer = None;
+    for (i, line) in lines.iter().map(AsRef::as_ref).enumerate().skip(start + 1) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            trailer.get_or_insert(i);
+        } else if line.starts_with(' ') {
+            trailer = None;
+        } else {
+            return trailer.unwrap_or(i);
+        }
+    }
+    trailer.unwrap_or(lines.len())
 }
 
 /// The importer dependency fields pnpm writes into the env document of a
@@ -143,10 +154,38 @@ pub(super) fn next_block_ref(
     end: usize,
 ) -> Option<YamlBlock<&str>> {
     while i < end {
+        // A commented-out key has no body of its own. In particular,
+        // avoid rescanning the rest of a run of commented-out entries.
+        if lines[i].as_ref().starts_with("  #") {
+            i += 1;
+            continue;
+        }
         if let Some((key, repr, rest)) = parse_key_line(lines[i].as_ref(), 2) {
             let mut j = i + 1;
-            while j < end && lines[j].as_ref().starts_with("    ") {
-                j += 1;
+            // A comment between fields does not end the block. Leave
+            // comments between blocks in their original separator slot.
+            let mut body = j;
+            while body < end {
+                let line = lines[body].as_ref();
+                if line.starts_with("    ") {
+                    j = body + 1;
+                } else if line.is_empty() {
+                    // Older writers inserted a blank before each two-space
+                    // comment they read as a key. Scan the whole run once.
+                    // Only a subsequent body line extends the block (j).
+                    while body < end && lines[body].as_ref().is_empty() {
+                        body += 1;
+                    }
+                    if body == end
+                        || !lines[body].as_ref().starts_with("  #")
+                        || parse_key_line(lines[body].as_ref(), 2).is_none()
+                    {
+                        break;
+                    }
+                } else if !line.trim_start().starts_with('#') {
+                    break;
+                }
+                body += 1;
             }
             return Some(YamlBlock {
                 header: i,
@@ -354,6 +393,14 @@ mod tests {
             parse_key_line("  'a:b': {}", 2),
             Some(("a:b", "'a:b'", "{}"))
         );
+    }
+
+    #[test]
+    fn keyed_comments_are_not_block_headers() {
+        let lines = split_lines("packages:\n  # a: {}\n  # b: {}\n  '#c': {}\n");
+        let block = next_block(&lines, 1, lines.len()).unwrap();
+        assert_eq!(block.key, "#c");
+        assert_eq!(block.header, 3);
     }
 
     #[test]

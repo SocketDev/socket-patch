@@ -814,7 +814,9 @@ pub(crate) fn vendored_npm_uuids(text: &str) -> HashSet<String> {
     let mut in_section = false;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if !line.is_empty() && !line.starts_with(' ') {
+        // A YAML comment can separate live entries. Ending the scan
+        // there could let an unwired revert delete a referenced tarball.
+        if !line.is_empty() && !line.starts_with([' ', '#']) {
             in_section = line == "packages:" || line == "snapshots:";
             continue;
         }
