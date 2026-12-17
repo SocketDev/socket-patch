@@ -447,6 +447,19 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub gem_idle_uuids: std::collections::BTreeSet<String>,
+    /// Gem patch uuids left to the project whose manifest the Gemfile
+    /// loads (`redirect_gem_loaded_project_owns_gem`), where this
+    /// project's lock and the loaded project's both take the gem from
+    /// that patch's registry: the loaded project's scan wired it and
+    /// `bundle install` brought the lock here in step (#2921). Never confirmed, and nothing here is
+    /// written for them. The copies Bundler already holds for this project
+    /// are still this project's to bring to what its lock pins, so the
+    /// stale-install guard judges them.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub gem_loaded_wired_uuids: std::collections::BTreeSet<String>,
     pub python_lock_uuids: std::collections::BTreeSet<String>,
     pub confirmed_python_lock_uuids: std::collections::BTreeSet<String>,
     pub refused_python_lock_uuids: std::collections::BTreeSet<String>,
@@ -1038,6 +1051,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         confirmed_gem_uuids,
         gem_anchor_uuids,
         gem_idle_uuids,
+        gem_loaded_wired_uuids,
     } = delta;
     result.files.extend(files);
     result.binary_files.extend(binary_files);
@@ -1104,6 +1118,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
     result.confirmed_gem_uuids.extend(confirmed_gem_uuids);
     result.gem_anchor_uuids.extend(gem_anchor_uuids);
     result.gem_idle_uuids.extend(gem_idle_uuids);
+    result.gem_loaded_wired_uuids.extend(gem_loaded_wired_uuids);
 }
 
 /// [`rewrite_groups_serial`], with the groups run concurrently under
@@ -8685,6 +8700,29 @@ pub(crate) fn gem_pair_agrees(
 /// source-pinned `DEPENDENCIES` entry.
 fn gem_lock_agrees(lock: &str, dep: &DepOverride, index_url: &str) -> Result<(), String> {
     use crate::formats::gem::same_remote;
+    gem_lock_resolves_from(lock, dep, |remote| same_remote(remote, index_url))
+}
+
+/// Whether the lock takes `dep` from the registry of that one patch,
+/// whose URL this run was granted as `index_url`, under whatever grant
+/// token the lock spells: [`gem_lock_agrees`] for a lock this run does
+/// not write, which follows the manifest of another project and keeps the
+/// token that project's scan was granted. The registry of another patch
+/// of the gem does not count: its gem is not this patch's.
+fn gem_lock_takes_patch(lock: &str, dep: &DepOverride, index_url: &str) -> bool {
+    gem_lock_resolves_from(lock, dep, |remote| {
+        is_own_gem_registry(dep, index_url, remote)
+    })
+    .is_ok()
+}
+
+/// [`gem_lock_agrees`] over the remotes `is_registry` takes for the patch
+/// registry.
+fn gem_lock_resolves_from(
+    lock: &str,
+    dep: &DepOverride,
+    is_registry: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     let model = crate::formats::gem::parse(lock);
     let spec = format!("{} ({})", dep.name, dep.version);
     // The sections holding a build of the version: its ruby-platform entry,
@@ -8704,11 +8742,7 @@ fn gem_lock_agrees(lock: &str, dep: &DepOverride, index_url: &str) -> Result<(),
             holders.len()
         ));
     };
-    if !section
-        .remotes
-        .iter()
-        .any(|remote| same_remote(remote, index_url))
-    {
+    if !section.remotes.iter().any(|remote| is_registry(remote)) {
         return Err(format!(
             "the GEM section that lists {spec} does not name the patch registry"
         ));
@@ -10256,6 +10290,35 @@ fn rewrite_gem(
                 // stands in the pair stays one.
                 if family.is_none() && stands(gemfile.as_deref(), lk) {
                     result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
+                }
+                // Left to the loaded project, and both locks already
+                // take the gem from this patch's registry: that project's
+                // scan wired it and the lock here followed, so the
+                // installed copies are still this project's to check
+                // (#2921). A lock here that names the registry while the
+                // loaded project's does not is what a rollback there left
+                // behind: `bundle install` moves it back to the upstream
+                // gem, and the copies stay as they are. For a gem locked
+                // as platform builds `dep` is the patch whose registry
+                // the lock names, and each build has its own patch.
+                let loaded_wired = || {
+                    use crate::formats::gem::loaded_project;
+                    let gem = (dep.name.as_str(), dep.version.as_str());
+                    let own = |remote: &str| is_own_gem_registry(dep, &ov.index_url, remote);
+                    warning.code == loaded_project::HOSTED_CODE
+                        && gem_lock_takes_patch(lk, dep, &ov.index_url)
+                        && loaded_project::locking(files, gem.0, gem.1)
+                            .is_some_and(|project| project.takes_from(gem, own))
+                };
+                if loaded_wired() {
+                    match &family {
+                        Some(family) => result
+                            .gem_loaded_wired_uuids
+                            .extend(family.members.iter().map(|uuid| uuid.to_string())),
+                        None => {
+                            result.gem_loaded_wired_uuids.insert(dep.patch_uuid.clone());
+                        }
+                    }
                 }
                 result.warnings.push(warning);
             }
@@ -29081,6 +29144,144 @@ source = { registry = "https://pypi.org/simple" }
             ),
             "{out}"
         );
+    }
+
+    /// #2921: a gem left to the loaded project is reported as wired
+    /// through it once this project's lock takes the gem from that patch's
+    /// registry, under whatever grant token the loaded project's scan was
+    /// given. Not before the lock follows, and not on the registry of
+    /// another patch of the gem. It is never confirmed and nothing is
+    /// written either way.
+    #[test]
+    fn gem_left_to_a_loaded_project_is_reported_wired_once_the_lock_follows() {
+        use crate::formats::gem::loaded_project::{self, LoadedProject};
+        let root_gemfile = "source \"https://rubygems.org\"\n\ngem \"sinatra\"\n\ngem \"tilt\", \
+                            \"2.10.0\", source: \"https://patch.test/gem/root-tok/uuid/\", \
+                            require: false # added by socket-patch (transitive dependency)\n";
+        let upstream =
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    sinatra (4.1.1)\n      \
+                        tilt (~> 2.0)\n    tilt (2.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  \
+                        sinatra\n\nBUNDLED WITH\n   4.0.17\n";
+        let following = |remote: &str| {
+            format!(
+                "GEM\n  remote: {remote}\n  specs:\n    tilt (2.10.0)\n\nGEM\n  remote: \
+                 https://rubygems.org/\n  specs:\n    sinatra (4.1.1)\n      tilt (~> 2.0)\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  sinatra\n  tilt (= 2.10.0)!\n\n\
+                 BUNDLED WITH\n   4.0.17\n"
+            )
+        };
+        let wired_root = following("https://patch.test/gem/root-tok/uuid/");
+        let run_beside = |nested_lock: &str, root_lock: &str| {
+            let root = LoadedProject::new(
+                "../../Gemfile",
+                "../../Gemfile.lock".into(),
+                root_lock,
+                Some(root_gemfile),
+            );
+            let mut files = BTreeMap::new();
+            files.insert(
+                "Gemfile".to_string(),
+                "eval_gemfile \"../../Gemfile\"\n".to_string(),
+            );
+            files.insert("Gemfile.lock".to_string(), nested_lock.to_string());
+            loaded_project::record(&mut files, std::slice::from_ref(&root));
+            let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+            assert!(
+                r.files.is_empty() && r.edits.is_empty() && r.confirmed_gem_uuids.is_empty(),
+                "files={:?} edits={:?} confirmed={:?}",
+                r.files,
+                r.edits,
+                r.confirmed_gem_uuids
+            );
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_loaded_project_owns_gem"],
+                "{:?}",
+                r.warnings
+            );
+            r.gem_loaded_wired_uuids
+        };
+        let run = |nested_lock: &str| run_beside(nested_lock, &wired_root);
+        // The lock follows the root's wiring: the root scan's grant token,
+        // then this run's own.
+        for remote in [
+            "https://patch.test/gem/root-tok/uuid/",
+            "https://patch.test/gem/tok/uuid/",
+        ] {
+            assert_eq!(run(&following(remote)), uuid_set(&["uuid"]), "{remote}");
+        }
+        // Before `bundle install` the lock still resolves upstream.
+        assert!(run(upstream).is_empty());
+        // The registry of another patch of the gem serves another gem.
+        assert!(run(&following("https://patch.test/gem/root-tok/other-uuid/")).is_empty());
+        // A registry on another host is not this patch's.
+        assert!(run(&following("https://elsewhere.test/gem/tok/uuid/")).is_empty());
+        // The root project was rolled back, or moved to another patch,
+        // and the lock here has not followed: `bundle install` takes it
+        // off this registry, so its copies are not brought to it.
+        assert!(run_beside(&wired_root, upstream).is_empty());
+        let other = following("https://patch.test/gem/root-tok/other-uuid/");
+        assert!(run_beside(&wired_root, &other).is_empty());
+    }
+
+    /// #2921 for a gem locked as platform builds: the lock names the
+    /// registry of the fix's source patch, and each locked build is
+    /// reported under its own patch, as a pin of them would be confirmed.
+    #[test]
+    fn gem_platform_builds_left_to_a_loaded_project_are_reported_wired() {
+        use crate::formats::gem::loaded_project::{self, LoadedProject};
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let fix = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        let sums = [
+            ("1.18.10-arm64-darwin", arm.as_str()),
+            ("1.18.10-x86_64-linux-gnu", linux.as_str()),
+        ];
+        let hosted = nokogiri_lock_hosted(&platforms, false, Some(&sums));
+        let root_gemfile = format!(
+            "source \"https://rubygems.org\"\n\ngem \"nokogiri\", \"1.18.10\", source: \
+             \"{GEM_TEST_URL}\"\n"
+        );
+        let run = |nested_lock: &str| {
+            let root = LoadedProject::new(
+                "../../Gemfile",
+                "../../Gemfile.lock".into(),
+                &hosted,
+                Some(&root_gemfile),
+            );
+            let mut files = BTreeMap::from([
+                (
+                    "Gemfile".to_string(),
+                    "eval_gemfile \"../../Gemfile\"\n".to_string(),
+                ),
+                ("Gemfile.lock".to_string(), nested_lock.to_string()),
+            ]);
+            loaded_project::record(&mut files, std::slice::from_ref(&root));
+            let r = rewrite_registry_redirect(&files, &fix);
+            assert!(
+                r.files.is_empty() && r.edits.is_empty() && r.confirmed_gem_uuids.is_empty(),
+                "files={:?} edits={:?} confirmed={:?}",
+                r.files,
+                r.edits,
+                r.confirmed_gem_uuids
+            );
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_loaded_project_owns_gem"],
+                "{:?}",
+                r.warnings
+            );
+            r.gem_loaded_wired_uuids
+        };
+        assert_eq!(
+            run(&hosted),
+            uuid_set(&["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"])
+        );
+        assert!(run(&nokogiri_lock(&platforms, false, true)).is_empty());
     }
 
     /// #2715: a nested project's Gemfile loads the root one, and each has
