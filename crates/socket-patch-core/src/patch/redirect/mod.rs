@@ -6553,53 +6553,10 @@ fn berry_resolutions_pin(
 
 /// The `name@catalog:` / `name@catalog:<named>` selectors of every
 /// `.yarnrc.yml` catalog that maps `name` to one of `ranges` (yarn's `npm:`
-/// spellings, as the lock keys them). A catalog range is normalized the way
-/// yarn normalizes a manifest range: one without a protocol is an `npm:`
-/// range. Yarn reads `.yarnrc.yml` with the failsafe schema, so an unquoted
-/// range is its source text (`1.10` stays `1.10`, never the number `1.1`):
-/// the catalog tables are deserialized as string tables, never
-/// type-inferred. A `.yarnrc.yml` that is absent, not YAML, or whose catalogs
-/// are not string tables has no catalogs (yarn itself refuses to run on one
-/// it cannot parse).
+/// spellings, as the lock keys them); see
+/// [`BerryCatalogs`](crate::formats::yarn::berry_catalog::BerryCatalogs).
 fn berry_catalog_selectors(yarnrc: Option<&str>, name: &str, ranges: &[&str]) -> Vec<String> {
-    type Table = BTreeMap<String, Option<String>>;
-    #[derive(serde::Deserialize, Default)]
-    struct Catalogs {
-        #[serde(default)]
-        catalog: Option<Table>,
-        #[serde(default)]
-        catalogs: Option<BTreeMap<String, Option<Table>>>,
-    }
-    let Some(rc) = yarnrc else {
-        return Vec::new();
-    };
-    let rc = rc.strip_prefix('\u{feff}').unwrap_or(rc);
-    let Ok(parsed) = serde_saphyr::from_str::<Option<Catalogs>>(rc) else {
-        return Vec::new();
-    };
-    let parsed = parsed.unwrap_or_default();
-    let pins = |table: Option<&Table>| {
-        let Some(range) = table.and_then(|t| t.get(name)).and_then(Option::as_deref) else {
-            return false;
-        };
-        let range = range.trim();
-        let range = if range.contains(':') {
-            range.to_string()
-        } else {
-            format!("npm:{range}")
-        };
-        ranges.contains(&range.as_str())
-    };
-    let mut selectors = Vec::new();
-    if pins(parsed.catalog.as_ref()) {
-        selectors.push(format!("{name}@catalog:"));
-    }
-    for (catalog, table) in parsed.catalogs.iter().flatten() {
-        if pins(table.as_ref()) {
-            selectors.push(format!("{name}@catalog:{catalog}"));
-        }
-    }
-    selectors
+    crate::formats::yarn::berry_catalog::BerryCatalogs::parse(yarnrc).selectors(name, ranges)
 }
 
 // ── bun.lock (text lockfile) ─────────────────────────────────────────────────

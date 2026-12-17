@@ -45,6 +45,7 @@ use std::path::Path;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
 
+use crate::formats::yarn::berry_catalog::BerryCatalogs;
 use crate::formats::yarn::berry_entry::{render_pinned_entry, Pin};
 use crate::formats::yarn::berry_gates::{self, BerryGate, Yarnrc, SUPPORTED_CACHE_KEY};
 use crate::formats::yarn::berry_prune::{
@@ -982,7 +983,13 @@ pub async fn revert_yarn_berry_opts(
                     // what it declares and spells now (#759). A lock with
                     // mixed line endings is left to the byte splice above:
                     // the stanza view would render it in one style.
-                    let declared = declared_descriptors(&doc.stanzas);
+                    // A `catalog:` dependency declares the descriptor its
+                    // `.yarnrc.yml` catalog expands to (#2935).
+                    let mut declared = declared_descriptors(&doc.stanzas);
+                    let yarnrc = read_regular_to_string(&project_root.join(YARNRC))
+                        .await
+                        .ok();
+                    BerryCatalogs::parse(yarnrc.as_deref()).declare_expansions(&mut declared);
                     let rekey = Rekey {
                         declared: &declared,
                         user_routed: &user_routed,
@@ -1742,7 +1749,8 @@ fn rebase_restored_entry(
 
 /// What [`rekeyed`] reads besides the lock.
 struct Rekey<'a> {
-    /// [`declared_descriptors`] of the restored lock.
+    /// [`declared_descriptors`] of the restored lock, with what its
+    /// `catalog:` dependencies expand to.
     declared: &'a BTreeSet<String>,
     /// Packages a `resolutions` selector of the user's routes (one still
     /// in `package.json`, or a pin vendoring took over and the revert puts
