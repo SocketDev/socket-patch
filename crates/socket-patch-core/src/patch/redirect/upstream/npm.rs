@@ -711,6 +711,7 @@ async fn restore_berry(
     ctx: &Ctx<'_>,
     result: &mut FormatResult,
 ) {
+    use crate::formats::yarn::berry_prune;
     use crate::formats::yarn::blocks::{berry_field, with_body_field};
     use crate::formats::yarn::patterns::{
         resolution_selector_target, split_berry_key_patterns, split_pattern,
@@ -722,7 +723,12 @@ async fn restore_berry(
         None => String::new(),
     };
     let yarnrc_rel = format!("{dir_prefix}.yarnrc.yml");
-    let yarnrc = view.read(&yarnrc_rel).await.ok().flatten();
+    let yarnrc_read = view.read(&yarnrc_rel).await;
+    // A file that is there and cannot be read hides what it declares
+    // (catalogs, `packageExtensions`): no descriptor is dropped from a
+    // restored key then.
+    let yarnrc_unreadable = yarnrc_read.is_err();
+    let yarnrc = yarnrc_read.ok().flatten();
     // The root manifest: a hosted pin keyed by its tarball URL keeps the
     // descriptors it replaced only as `resolutions` selectors routed there.
     // Read before the gates: a mixed one is refused like a mixed lock.
@@ -759,7 +765,7 @@ async fn restore_berry(
     }
     let mut hits: Vec<Hit> = Vec::new();
     // What the lock still declares, read once for the URL-keyed hits.
-    let mut declared: Option<BTreeSet<String>> = None;
+    let mut declared: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
     // Hosted pins a user `yarn patch` wraps (#962): restoring the base
     // entry would leave the `patch:` descriptor naming a URL no entry
     // resolves, which every `yarn install --immutable` rejects (YN0028).
@@ -852,16 +858,26 @@ async fn restore_berry(
             // live, and yarn keys the entry by what is declared (#1435).
             // The selectors are all dropped below either way. A lock that
             // declares none of them (a spelling not read here) keeps every
-            // selector's descriptor, as before.
-            let declared = declared.get_or_insert_with(|| {
-                crate::formats::yarn::berry_prune::declared_descriptors(&blocks)
+            // selector's descriptor, as before. A descriptor `.yarnrc.yml`
+            // declares stays too: what a `catalog:` dependency expands
+            // to, and a `packageExtensions` dependency (#2935).
+            let (declared, rc_declared) = declared.get_or_insert_with(|| {
+                let declared = berry_prune::declared_descriptors(&blocks);
+                let rc_declared = crate::formats::yarn::berry_rc_deps::rc_declared_descriptors(
+                    &declared,
+                    &blocks,
+                    yarnrc.as_deref(),
+                );
+                (declared, rc_declared)
             });
-            if descriptors
-                .iter()
-                .any(|d| crate::formats::yarn::berry_prune::descriptor_declared(declared, d))
+            if !yarnrc_unreadable
+                && descriptors
+                    .iter()
+                    .any(|d| berry_prune::descriptor_declared(declared, d))
             {
                 descriptors.retain(|d| {
-                    crate::formats::yarn::berry_prune::descriptor_declared(declared, d)
+                    berry_prune::descriptor_declared(declared, d)
+                        || berry_prune::descriptor_declared(rc_declared, d)
                 });
             }
             if descriptors.is_empty() {

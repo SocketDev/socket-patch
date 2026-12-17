@@ -50,6 +50,7 @@ use crate::formats::yarn::berry_gates::{self, BerryGate, Yarnrc, SUPPORTED_CACHE
 use crate::formats::yarn::berry_prune::{
     cut_descriptors, declared_descriptors, descriptor_declared, prune_unreferenced,
 };
+use crate::formats::yarn::berry_rc_deps::rc_declared_descriptors;
 use crate::formats::yarn::blocks::{
     berry_field, block_eol, replace_block, scan_blocks, with_body_field, LockBlock,
 };
@@ -983,8 +984,20 @@ pub async fn revert_yarn_berry_opts(
                     // mixed line endings is left to the byte splice above:
                     // the stanza view would render it in one style.
                     let declared = declared_descriptors(&doc.stanzas);
+                    // What `.yarnrc.yml` declares besides: what a
+                    // `catalog:` dependency expands to, and the
+                    // `packageExtensions` dependencies (#2935).
+                    // A file that is there and cannot be read hides what
+                    // it declares: no descriptor is dropped then.
+                    let rc_declared = match read_regular_to_string(&project_root.join(YARNRC)).await
+                    {
+                        Ok(rc) => Some(rc_declared_descriptors(&declared, &doc.stanzas, Some(&rc))),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
+                        Err(_) => None,
+                    };
                     let rekey = Rekey {
                         declared: &declared,
+                        rc_declared: rc_declared.as_ref(),
                         user_routed: &user_routed,
                     };
                     let mixed = LineEndings::of(&text) == LineEndings::Mixed;
@@ -1744,6 +1757,10 @@ fn rebase_restored_entry(
 struct Rekey<'a> {
     /// [`declared_descriptors`] of the restored lock.
     declared: &'a BTreeSet<String>,
+    /// [`rc_declared_descriptors`]: descriptors `.yarnrc.yml` declares,
+    /// which stay in a key that carries them. `None` when the file is
+    /// there and cannot be read: every descriptor stays.
+    rc_declared: Option<&'a BTreeSet<String>>,
     /// Packages a `resolutions` selector of the user's routes (one still
     /// in `package.json`, or a pin vendoring took over and the revert puts
     /// back): yarn keys their entry by the selector's range, which no
@@ -1798,7 +1815,13 @@ fn rekeyed(
         .collect();
     let mut key: Vec<String> = patterns
         .iter()
-        .filter(|p| !registry(p) || descriptor_declared(declared, p))
+        .filter(|p| {
+            !registry(p)
+                || descriptor_declared(declared, p)
+                || rekey
+                    .rc_declared
+                    .is_none_or(|rc| descriptor_declared(rc, p))
+        })
         .cloned()
         .collect();
     for descriptor in &live {
@@ -3522,6 +3545,170 @@ __metadata:
         assert_eq!(
             tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
             ws_lock("left-pad@npm:^1.3.0", None),
+        );
+    }
+
+    /// #2935: a `catalog:` dependency is declared as `left-pad@catalog:`,
+    /// and yarn keys the entry by the `npm:` descriptor the `.yarnrc.yml`
+    /// catalog expands it to. Beside a plain range of the same package in
+    /// another workspace, the revert must keep that descriptor in the
+    /// restored key, or every `yarn install --immutable` fails YN0028. A
+    /// `packageExtensions` dependency keys the entry the same way, and no
+    /// dependency map of the lock lists it.
+    #[tokio::test]
+    async fn issue_2935_revert_keeps_the_descriptors_yarnrc_declares() {
+        const KEY: &str = "left-pad@npm:1.3.0, left-pad@npm:^1.3.0";
+        const EXTENSION: &str =
+            "packageExtensions:\n  \"host@*\":\n    dependencies:\n      left-pad: ^1.3.0\n";
+        let extended_catalog = format!("catalog:\n  left-pad: 1.3.0\n{EXTENSION}");
+        for (label, root_dep, member_dep, rc) in [
+            (
+                "root on the default catalog",
+                "catalog:",
+                Some("npm:^1.3.0"),
+                "catalog:\n  left-pad: 1.3.0\n",
+            ),
+            (
+                "member on the default catalog",
+                "npm:^1.3.0",
+                Some("catalog:"),
+                "catalog:\n  left-pad: 1.3.0\n",
+            ),
+            (
+                "root on a named catalog",
+                "catalog:legacy",
+                Some("npm:^1.3.0"),
+                "catalogs:\n  legacy:\n    left-pad: \"npm:1.3.0\"\n",
+            ),
+            (
+                "a catalog beside a package extension",
+                "catalog:",
+                None,
+                extended_catalog.as_str(),
+            ),
+            (
+                "a plain version beside a package extension",
+                "npm:1.3.0",
+                None,
+                EXTENSION,
+            ),
+        ] {
+            let before = ws_lock(KEY, member_dep.map(|_| "^1.3.0"))
+                .replacen(
+                    "left-pad: \"npm:^1.3.0\"\n  languageName: unknown\n  linkType: soft\n\n",
+                    &format!(
+                        "left-pad: \"{}\"\n  languageName: unknown\n  linkType: soft\n\n",
+                        member_dep.unwrap_or_default()
+                    ),
+                    1,
+                )
+                .replace(
+                    "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"npm:^1.3.0\"",
+                    &format!(
+                        "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"{root_dep}\""
+                    ),
+                );
+            assert!(
+                before.contains(&format!("left-pad: \"{root_dep}\"")),
+                "{label}: {before}"
+            );
+            // The package the extension extends; its entry lists no
+            // dependency, as yarn writes it.
+            let before = if rc.contains("packageExtensions") {
+                before.replace(
+                    &format!("\"{KEY}\":"),
+                    &format!(
+                        "\"host@npm:1.0.0\":\n  version: 1.0.0\n  \
+                         resolution: \"host@npm:1.0.0\"\n  checksum: 10c0/{}\n  \
+                         languageName: node\n  linkType: hard\n\n\"{KEY}\":",
+                        "4".repeat(128)
+                    ),
+                )
+            } else {
+                before
+            };
+            let pkg = WS_PKG.replace(
+                "\"left-pad\": \"^1.3.0\"",
+                &format!(
+                    "\"left-pad\": \"{}\"",
+                    root_dep.strip_prefix("npm:").unwrap_or(root_dep)
+                ),
+            );
+            let fx = fixture_with(&pkg, &before).await;
+            tokio::fs::write(fx.root().join(YARNRC), format!("{YARNRC_DEFAULT}{rc}"))
+                .await
+                .unwrap();
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let entry = entry.unwrap();
+
+            let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{label}: {:?}", outcome.error);
+            assert!(
+                outcome.warnings.is_empty(),
+                "{label}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
+                before,
+                "{label}"
+            );
+        }
+    }
+
+    /// #2935: what `.yarnrc.yml` declares only keeps a descriptor the
+    /// recorded key carries. An extension of a package the project does
+    /// not hold, or a catalog range nothing references, adds none.
+    #[tokio::test]
+    async fn issue_2935_yarnrc_declarations_add_no_descriptor() {
+        let rc = "catalog:\n  left-pad: 1.3.0\npackageExtensions:\n  \"absent@*\":\n    \
+                  dependencies:\n      left-pad: ^1.0.0\n  \"b@*\":\n    dependencies:\n      \
+                  left-pad: ^1.2.0\n";
+        let before = ws_lock("left-pad@npm:^1.3.0", None);
+        let fx = fixture_with(WS_PKG, &before).await;
+        tokio::fs::write(fx.root().join(YARNRC), format!("{YARNRC_DEFAULT}{rc}"))
+            .await
+            .unwrap();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let entry = entry.unwrap();
+
+        let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(
+            tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
+            before
+        );
+    }
+
+    /// #2935 review: a `.yarnrc.yml` that is there and cannot be read
+    /// (not UTF-8) hides its catalogs, so it is not read as declaring
+    /// none: the revert keeps every descriptor of the recorded key.
+    #[tokio::test]
+    async fn issue_2935_an_unreadable_yarnrc_drops_no_descriptor() {
+        let before = ws_lock("left-pad@npm:1.3.0, left-pad@npm:^1.3.0", Some("^1.3.0")).replace(
+            "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"npm:^1.3.0\"",
+            "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"catalog:\"",
+        );
+        let pkg = WS_PKG.replace("\"left-pad\": \"^1.3.0\"", "\"left-pad\": \"catalog:\"");
+        let fx = fixture_with(&pkg, &before).await;
+        tokio::fs::write(
+            fx.root().join(YARNRC),
+            format!("{YARNRC_DEFAULT}catalog:\n  left-pad: 1.3.0\n"),
+        )
+        .await
+        .unwrap();
+        let (_, entry, _) = expect_done(fx.vendor(false).await);
+        let entry = entry.unwrap();
+        tokio::fs::write(fx.root().join(YARNRC), [0xff, 0xfe, b'\n'])
+            .await
+            .unwrap();
+
+        let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert_eq!(
+            tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
+            before
         );
     }
 
