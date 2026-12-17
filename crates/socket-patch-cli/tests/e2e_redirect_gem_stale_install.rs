@@ -9685,3 +9685,38 @@ async fn nested_project_scan_leaves_the_copy_of_a_lock_still_on_upstream() {
         lock_before
     );
 }
+
+/// #2921, do no harm: the root project was rolled back (its pair is on
+/// the upstream gem again) and the nested lock has not followed yet. The
+/// next `bundle install` takes the nested lock off the patch source, so
+/// the nested scan does not bring the installed copy to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_leaves_the_copy_once_the_loaded_project_is_off_the_patch() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (mono, nested, gem_dir) = nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+    write_manifest_pair(&mono);
+
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem").len(),
+        1,
+        "{env}"
+    );
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        converged_lock(&uri)
+    );
+}

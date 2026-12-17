@@ -55,6 +55,11 @@ pub(crate) struct LoadedProject {
     /// it locks is unknown: it is taken to lock every gem.
     #[serde(default)]
     pub undecodable: bool,
+    /// Where the lock takes each gem from: by gem name, then version, the
+    /// remotes of each `GEM` section that locks a build of it. Empty for
+    /// a lock that could not be read.
+    #[serde(default)]
+    pub remotes: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>,
 }
 
 impl LoadedProject {
@@ -83,12 +88,31 @@ impl LoadedProject {
                 declared.into_iter().map(|decl| decl.name).collect()
             })
             .unwrap_or_default();
+        let mut remotes: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>> = BTreeMap::new();
+        for section in parsed.gem_sections() {
+            let locked: BTreeSet<(&str, &str)> = section
+                .specs
+                .iter()
+                .filter_map(|line| line.parsed)
+                .map(|spec| (spec.name, spec.version))
+                .collect();
+            for (name, version) in locked {
+                let of_section = section.remotes.iter().map(|remote| remote.to_string());
+                remotes
+                    .entry(name.to_string())
+                    .or_default()
+                    .entry(version.to_string())
+                    .or_default()
+                    .push(of_section.collect());
+            }
+        }
         Self {
             manifest: manifest.to_string(),
             lock,
             gems,
             declares,
             undecodable: false,
+            remotes,
         }
     }
 
@@ -99,6 +123,21 @@ impl LoadedProject {
             undecodable: true,
             ..Self::new(manifest, lock, "", manifest_text)
         }
+    }
+
+    /// Whether the project's lock takes `name` at `version` from a
+    /// registry `is_registry` accepts: the one `GEM` section that locks it
+    /// names such a remote. Never for a lock that could not be read.
+    pub(crate) fn takes_from(
+        &self,
+        (name, version): (&str, &str),
+        is_registry: impl Fn(&str) -> bool,
+    ) -> bool {
+        let sections = self.remotes.get(name).and_then(|of| of.get(version));
+        matches!(
+            sections.map(Vec::as_slice),
+            Some([remotes]) if remotes.iter().any(|remote| is_registry(remote))
+        )
     }
 
     /// Whether the project's lock locks `name`, or may.

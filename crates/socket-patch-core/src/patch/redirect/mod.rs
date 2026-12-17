@@ -449,9 +449,9 @@ pub struct RewriteResult {
     pub gem_idle_uuids: std::collections::BTreeSet<String>,
     /// Gem patch uuids left to the project whose manifest the Gemfile
     /// loads (`redirect_gem_loaded_project_owns_gem`), where this
-    /// project's lock already takes the gem from that patch's registry:
-    /// the loaded project's scan wired it and `bundle install` brought the
-    /// lock here in step (#2921). Never confirmed, and nothing here is
+    /// project's lock and the loaded project's both take the gem from
+    /// that patch's registry: the loaded project's scan wired it and
+    /// `bundle install` brought the lock here in step (#2921). Never confirmed, and nothing here is
     /// written for them. The copies Bundler already holds for this project
     /// are still this project's to bring to what its lock pins, so the
     /// stale-install guard judges them.
@@ -10291,14 +10291,26 @@ fn rewrite_gem(
                 if family.is_none() && stands(gemfile.as_deref(), lk) {
                     result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
                 }
-                // Left to the loaded project, and the lock here already
-                // follows that project's wiring: the installed copies are
-                // still this project's to check (#2921). For a gem locked
-                // as platform builds `dep` is the patch whose registry the
-                // lock names, and each build has its own patch.
-                if warning.code == crate::formats::gem::loaded_project::HOSTED_CODE
-                    && gem_lock_takes_patch(lk, dep, &ov.index_url)
-                {
+                // Left to the loaded project, and both locks already
+                // take the gem from this patch's registry: that project's
+                // scan wired it and the lock here followed, so the
+                // installed copies are still this project's to check
+                // (#2921). A lock here that names the registry while the
+                // loaded project's does not is what a rollback there left
+                // behind: `bundle install` moves it back to the upstream
+                // gem, and the copies stay as they are. For a gem locked
+                // as platform builds `dep` is the patch whose registry
+                // the lock names, and each build has its own patch.
+                let loaded_wired = || {
+                    use crate::formats::gem::loaded_project;
+                    let gem = (dep.name.as_str(), dep.version.as_str());
+                    let own = |remote: &str| is_own_gem_registry(dep, &ov.index_url, remote);
+                    warning.code == loaded_project::HOSTED_CODE
+                        && gem_lock_takes_patch(lk, dep, &ov.index_url)
+                        && loaded_project::locking(files, gem.0, gem.1)
+                            .is_some_and(|project| project.takes_from(gem, own))
+                };
+                if loaded_wired() {
                     match &family {
                         Some(family) => result
                             .gem_loaded_wired_uuids
@@ -29158,12 +29170,12 @@ source = { registry = "https://pypi.org/simple" }
                  BUNDLED WITH\n   4.0.17\n"
             )
         };
-        let run = |nested_lock: &str| {
-            let root_lock = following("https://patch.test/gem/root-tok/uuid/");
+        let wired_root = following("https://patch.test/gem/root-tok/uuid/");
+        let run_beside = |nested_lock: &str, root_lock: &str| {
             let root = LoadedProject::new(
                 "../../Gemfile",
                 "../../Gemfile.lock".into(),
-                &root_lock,
+                root_lock,
                 Some(root_gemfile),
             );
             let mut files = BTreeMap::new();
@@ -29189,6 +29201,7 @@ source = { registry = "https://pypi.org/simple" }
             );
             r.gem_loaded_wired_uuids
         };
+        let run = |nested_lock: &str| run_beside(nested_lock, &wired_root);
         // The lock follows the root's wiring: the root scan's grant token,
         // then this run's own.
         for remote in [
@@ -29203,6 +29216,12 @@ source = { registry = "https://pypi.org/simple" }
         assert!(run(&following("https://patch.test/gem/root-tok/other-uuid/")).is_empty());
         // A registry on another host is not this patch's.
         assert!(run(&following("https://elsewhere.test/gem/tok/uuid/")).is_empty());
+        // The root project was rolled back, or moved to another patch,
+        // and the lock here has not followed: `bundle install` takes it
+        // off this registry, so its copies are not brought to it.
+        assert!(run_beside(&wired_root, upstream).is_empty());
+        let other = following("https://patch.test/gem/root-tok/other-uuid/");
+        assert!(run_beside(&wired_root, &other).is_empty());
     }
 
     /// #2921 for a gem locked as platform builds: the lock names the
