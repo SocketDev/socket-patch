@@ -1,0 +1,204 @@
+diff --git a/crates/socket-patch-cli/src/commands/apply.rs b/crates/socket-patch-cli/src/commands/apply.rs
+index 1ba887b0..38e6a1a3 100644
+--- a/crates/socket-patch-cli/src/commands/apply.rs
++++ b/crates/socket-patch-cli/src/commands/apply.rs
+@@ -489,6 +489,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
+         }
+     }
+ 
++    // The local Go patches this check verifies: their `skipped` events
++    // under `--json`, once the drifts are known.
++    let mut go_verified: Vec<String> = Vec::new();
+     {
+         use socket_patch_core::patch::redirect::golang_local::Drift as GoDrift;
+         if eco_in_local_scope(&args.common, Ecosystem::Golang) {
+@@ -500,6 +503,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
+                 .cloned()
+                 .collect();
+             checked += desired.len();
++            go_verified.extend(desired.iter().cloned());
+             if let Err(ds) = verify_go_redirect_state(&args.common.cwd, &manifest, &desired).await {
+                 for d in &ds {
+                     let id = match d {
+@@ -662,6 +666,14 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
+         checked += in_sync.len();
+     }
+     drifts.sort();
++    // A local Go patch with no drift under its purl or its module is in
++    // sync, and is named like every other verified patch.
++    go_verified.retain(|purl| {
++        !drifts.iter().any(|(id, _, _)| {
++            id == purl || parse_golang_purl(purl).is_some_and(|(module, _)| module.as_ref() == id)
++        })
++    });
++    go_verified.sort();
+     // The superseded records with no other copy: neither checked nor
+     // drift, so the result line counts them on their own.
+     let only_superseded = superseded_records
+@@ -704,7 +716,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
+     if drifts.is_empty() {
+         if args.common.json {
+             let mut env = Envelope::new(Command::Apply);
+-            record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
++            record_check_skips(
++                &mut env,
++                &in_sync,
++                &go_verified,
++                &not_installed,
++                &skipped_copies,
++            );
+             for patch in &stale {
+                 env.record(patch.event(&args.common));
+             }
+@@ -742,7 +760,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
+                         .with_reason(code.clone(), detail.clone()),
+                 );
+             }
+-            record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
++            record_check_skips(
++                &mut env,
++                &in_sync,
++                &go_verified,
++                &not_installed,
++                &skipped_copies,
++            );
+             for patch in &stale {
+                 env.record(patch.event(&args.common));
+             }
+@@ -1217,21 +1241,38 @@ fn no_variant_check_remedy(
+ }
+ 
+ /// The `skipped` events of an `apply --check --json` envelope: in-sync
+-/// patches as `already_patched` (apply's own tag for them) and patches with
+-/// no installed copy as `package_not_installed`.
++/// patches as `already_patched` (apply's own tag for them), local Go
++/// patches included, and patches with no installed copy as
++/// `package_not_installed`.
+ fn record_check_skips(
+     env: &mut Envelope,
+     in_sync: &[String],
++    go_verified: &[String],
+     not_installed: &[String],
+     skipped_copies: &HashSet<String>,
+ ) {
+-    for purl in in_sync {
+-        // A copy `apply` skips as not supported yet has its own event.
+-        let detail = if skipped_copies.contains(purl) {
+-            "every installed copy that can be patched is patched"
+-        } else {
+-            "every installed copy is patched"
+-        };
++    let mut verified: Vec<(&String, &str)> = in_sync
++        .iter()
++        .map(|purl| {
++            // A copy `apply` skips as not supported yet has its own event.
++            let detail = if skipped_copies.contains(purl) {
++                "every installed copy that can be patched is patched"
++            } else {
++                "every installed copy is patched"
++            };
++            (purl, detail)
++        })
++        .collect();
++    // A local Go patch is a project copy behind a `replace`: the module
++    // cache keeps its original files, so the reason names what was checked.
++    verified.extend(go_verified.iter().map(|purl| {
++        (
++            purl,
++            "the project's patched copy and its go.mod `replace` match the record",
++        )
++    }));
++    verified.sort();
++    for (purl, detail) in verified {
+         env.record(
+             PatchEvent::new(PatchAction::Skipped, purl.clone())
+                 .with_reason("already_patched", detail),
+diff --git a/crates/socket-patch-cli/tests/vendor/e2e_golang_redirect.rs b/crates/socket-patch-cli/tests/vendor/e2e_golang_redirect.rs
+index b4dd7aab..414d23dc 100644
+--- a/crates/socket-patch-cli/tests/vendor/e2e_golang_redirect.rs
++++ b/crates/socket-patch-cli/tests/vendor/e2e_golang_redirect.rs
+@@ -159,6 +159,84 @@ fn apply_materializes_redirect_and_check_passes() {
+     );
+ }
+ 
++/// `apply --check --json` over an in-sync Go patch names it: the contract's
++/// "a `skipped` event per verified patch (`errorCode: already_patched`)".
++/// Without the event, the envelope of a project whose Go patches all hold
++/// is the envelope of a project with nothing to check.
++#[test]
++fn check_json_reports_an_in_sync_go_patch() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    let (gomodcache, _cache) = stage(root);
++    assert_eq!(apply(root, &gomodcache).0, 0);
++
++    let (code, stdout, stderr) = run_cli(
++        root,
++        &gomodcache,
++        &[
++            "apply",
++            "--check",
++            "--json",
++            "--offline",
++            "--ecosystems",
++            "golang",
++            "--cwd",
++            root.to_str().unwrap(),
++        ],
++    );
++    assert_eq!(code, 0, "in sync.\nstdout:\n{stdout}\nstderr:\n{stderr}");
++    let env: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
++    assert_eq!(env["status"], "success", "{env}");
++    let events = env["events"].as_array().expect("events");
++    assert!(
++        events.iter().any(|e| e["action"] == "skipped"
++            && e["errorCode"] == "already_patched"
++            && e["purl"] == PURL),
++        "the verified Go patch must have its `skipped` / `already_patched` event: {env}"
++    );
++    assert_eq!(env["summary"]["skipped"], 1, "{env}");
++}
++
++/// A drifting Go patch is named once, as drift: no `already_patched`
++/// event beside its `failed` one.
++#[test]
++fn check_json_names_a_drifting_go_patch_as_drift_only() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    let (gomodcache, _cache) = stage(root);
++    assert_eq!(apply(root, &gomodcache).0, 0);
++    let gomod = std::fs::read_to_string(root.join("go.mod")).unwrap();
++    let stripped: String = gomod
++        .lines()
++        .filter(|l| !l.contains("go-patches"))
++        .collect::<Vec<_>>()
++        .join("\n");
++    std::fs::write(root.join("go.mod"), format!("{stripped}\n")).unwrap();
++
++    let (code, stdout, stderr) = run_cli(
++        root,
++        &gomodcache,
++        &[
++            "apply",
++            "--check",
++            "--json",
++            "--offline",
++            "--ecosystems",
++            "golang",
++            "--cwd",
++            root.to_str().unwrap(),
++        ],
++    );
++    assert_eq!(code, 1, "drift.\nstdout:\n{stdout}\nstderr:\n{stderr}");
++    let env: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
++    assert_eq!(env["status"], "partialFailure", "{env}");
++    let events = env["events"].as_array().expect("events");
++    assert_eq!(events.len(), 1, "{env}");
++    assert_eq!(events[0]["action"], "failed", "{env}");
++    assert_eq!(events[0]["errorCode"], "go_redirect_drift", "{env}");
++    assert_eq!(events[0]["purl"], PURL, "{env}");
++}
++
+ #[test]
+ fn check_detects_missing_replace_and_heals() {
+     let tmp = tempfile::tempdir().unwrap();

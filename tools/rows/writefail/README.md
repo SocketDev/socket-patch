@@ -1,0 +1,36 @@
+# A write that fails at the filesystem
+
+`chattr +i` on a file makes a write in place, a rename over it and an
+unlink fail with EPERM, for root too (ext4 here); on a directory, nothing
+can be created, renamed or removed in it. That injects a failure at the
+moment a run commits a file, in a sandbox where permission bits do not
+bind. The rollback suite does the same on macOS with `chflags uchg`.
+
+- `immrows.py <bench> <cli> <work-root> <tool>...`: per hosted bench
+  fixture, a plain scan names the files a scan changes; then, once per
+  file, the scan runs again from the pristine tree with that file (or, for
+  a file the scan creates, the project directory) immutable. `CLEAN`: the
+  run failed and the work directory is the one it started from. `HALF`:
+  it failed and left something else. `LIES`: it exited 0 with another tree
+  than the plain run's. `IMM_CMD="rollback --yes --json"` runs the undo
+  from the scanned tree instead (only Hatch, Maven and Gradle restore
+  without a registry stand-in).
+- `agentfx.py <cli> <immrows work-root> <tool>...`: agent mode on a
+  finished fixture (nuget, pip, cargo, composer, bundler, golang). One
+  installed file gets an offline record; `apply`, then `rollback`, each
+  again per changed file with that file immutable, and `apply --check`
+  after every row.
+- `agentimm.py <cli> <work-root>`: a hand-made npm project, a two-file
+  patch and a one-file patch: `apply`, `rollback`, `remove`, `repair` with
+  one installed file immutable, then with the manifest or the blob store
+  immutable. After each row: which files hold patched bytes, which records
+  the manifest has, `apply --check` and a standalone `vex`.
+- `rm_repro.sh <cli>`: the transcript of #2942 (`remove` and `rollback`
+  with the manifest immutable, with and without `--json`, and the way out).
+
+An exit-0 row is not a finding by itself: a vlt scan that cannot remove a
+stale installed copy says so in `redirect_vlt_reinstall_required`, and a
+gem refresh that cannot delete the copy it replaced leaves it under
+`.socket-patch-refresh/` with the new copy in place.
+
+Always `chattr -R -i <work-root>` before deleting a work directory.
