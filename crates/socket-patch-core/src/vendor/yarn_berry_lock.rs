@@ -3525,6 +3525,75 @@ __metadata:
         );
     }
 
+    /// #2935: a `catalog:` dependency is declared as `left-pad@catalog:`,
+    /// and yarn keys the entry by the `npm:` descriptor the `.yarnrc.yml`
+    /// catalog expands it to. Beside a plain range of the same package in
+    /// another workspace, the revert must keep that descriptor in the
+    /// restored key, or every `yarn install --immutable` fails YN0028.
+    #[tokio::test]
+    async fn issue_2935_revert_keeps_the_descriptor_a_catalog_expands_to() {
+        const KEY: &str = "left-pad@npm:1.3.0, left-pad@npm:^1.3.0";
+        for (label, root_dep, member_dep, rc) in [
+            (
+                "root on the default catalog",
+                "catalog:",
+                "npm:^1.3.0",
+                "catalog:\n  left-pad: 1.3.0\n",
+            ),
+            (
+                "member on the default catalog",
+                "npm:^1.3.0",
+                "catalog:",
+                "catalog:\n  left-pad: 1.3.0\n",
+            ),
+            (
+                "root on a named catalog",
+                "catalog:legacy",
+                "npm:^1.3.0",
+                "catalogs:\n  legacy:\n    left-pad: \"npm:1.3.0\"\n",
+            ),
+        ] {
+            let before = ws_lock(KEY, Some("^1.3.0"))
+                .replacen(
+                    "left-pad: \"npm:^1.3.0\"",
+                    &format!("left-pad: \"{member_dep}\""),
+                    1,
+                )
+                .replace(
+                    "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"npm:^1.3.0\"",
+                    &format!(
+                        "resolution: \"root@workspace:.\"\n  dependencies:\n    left-pad: \"{root_dep}\""
+                    ),
+                );
+            let pkg = WS_PKG.replace(
+                "\"left-pad\": \"^1.3.0\"",
+                &format!(
+                    "\"left-pad\": \"{}\"",
+                    root_dep.strip_prefix("npm:").unwrap_or(root_dep)
+                ),
+            );
+            let fx = fixture_with(&pkg, &before).await;
+            tokio::fs::write(fx.root().join(YARNRC), format!("{YARNRC_DEFAULT}{rc}"))
+                .await
+                .unwrap();
+            let (_, entry, _) = expect_done(fx.vendor(false).await);
+            let entry = entry.unwrap();
+
+            let outcome = revert_yarn_berry(&entry, fx.root(), false).await;
+            assert!(outcome.success, "{label}: {:?}", outcome.error);
+            assert!(
+                outcome.warnings.is_empty(),
+                "{label}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(fx.lock_path()).await.unwrap(),
+                before,
+                "{label}"
+            );
+        }
+    }
+
     /// #759: a descriptor added since vendoring that the restored version
     /// does not satisfy needs its own entry, which only `yarn install` can
     /// resolve: the restored key stays as recorded, and the revert says so.
