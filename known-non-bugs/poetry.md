@@ -99,3 +99,5 @@ One line per ruled-out false positive or documented limitation. Search with `git
 - 2026-12-11: a hand-built sdist record keyed `src/<pkg>/…` (every file new, none present) applies to a wheel install and writes `site-packages/src/`. The patch service keys sdist records by install path, so a real one collides and is set aside. Mock artifact.
 - 2026-12-13: a mock serving the hosted wheel at a path without `/patch/pypi/<name>/<ver>/<token>/<uuid>/` makes `vex` / `list` / rollback see no pin. Discovery requires the real patch-server URL shape by design.
 - 2026-12-15: `scan` with no `--mode` on a fresh Poetry project writes a hosted pin: hosted is the documented default (`--mode` help); agent cells need `--mode agent`.
+- 2026-12-17: agent supersede A → B warns `content_mismatch_overwritten`. That's the contract for content a stored blob proves Socket wrote (CLI_CONTRACT.md in-place apply paragraph).
+- 2026-12-17: agent `rollback --offline` straight after `scan --mode agent` fails "Before blob not found": the scan stores only after blobs. Documented `--offline` refusal; without `--offline` it restores.

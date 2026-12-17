@@ -1,12 +1,12 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-15 (run 38), main `840b249`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.3.2, 1.8.5 and 2.5.3).
+Last run: 2026-12-17 (run 39), main `7b4cb80`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.8.5 and 2.5.3).
 
-Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `840b249`, 2026-12-15), #2426, #2634. Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `840b249`, 2026-12-15), #2426, #2634 (both re-checked on `7b4cb80`, 2026-12-17). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
-Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The mock is a local patch API (org routes: `--api-url` + `--org test-org --api-token fake`; grant sha512 must be SRI; the wheel URL must have the real `/patch/pypi/<name>/<ver>/<token>/<uuid>/<wheel>` shape or `vex` / `list` / rollback see no pin) that serves a deterministic patched copy of the real six 1.16.0 wheel (grant with sha256 + sha512, view, blob). Real Poetry, real PyPI (now reachable directly). A cell dated before 2026-11-11 counts as untested for the release.
+Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The mock is a local patch API (r39 version serves six 1.16.0 with switchable patches A / B plus toml 0.10.2; org routes: `--api-url` + `--org test-org --api-token fake`; grant sha512 must be SRI; the wheel URL must have the real `/patch/pypi/<name>/<ver>/<token>/<uuid>/<wheel>` shape or `vex` / `list` / rollback see no pin) that serves a deterministic patched copy of the real six 1.16.0 wheel (grant with sha256 + sha512, view, blob). Real Poetry, real PyPI (now reachable directly). A cell dated before 2026-11-11 counts as untested for the release.
 
 | Workflow | Agent | Hosted | Vendored |
 | --- | --- | --- | --- |
@@ -23,25 +23,27 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | Lock formats 1.0 / 1.1 / 2.0 / 2.1, CRLF / mixed EOL, hand-edited units; 2.5.3 over a 1.8.5 lock 2.0 | untested since v5.1.0 | 1.0 (Poetry 1.0.10, pip 24) / 1.1 / 2.0 / 2.1 pass (2026-11-29); full CRLF 2.5.3 rollback byte-identical, 2.5.3 over 1.8.5 lock 2.0 incl. relock to 2.1 (2026-12-15) | 1.0 / 1.1 / 2.1 pass (2026-11-29); full CRLF 2.5.3, 2.5.3 over 1.8.5 lock 2.0 (2026-12-15) |
 | Groups, extras, markers, PEP 735 `[dependency-groups]`, `install --sync` / `sync`, `--without`, transitive dep, optional group | pass pre-release (r19, 2.5.1) | pass 2.5.3 transitive six (python-dateutil) + optional group `--with` (2026-12-15), 1.8.5 `install --sync --without dev` after rollback (2026-12-13), 2.5.2 (2026-11-29); PEP 621 extra + `--all-extras` / `lock` / `sync` 2.5.3 (2026-12-13), extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) | pass 2.5.3 transitive + optional group (2026-12-15), 2.5.2 (2026-11-29); extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) |
 | Sources with priority (primary / secondary / supplemental / explicit / default), `source = "pypi"` pins | n/a | named primary mirror refused before writing 2.5.3 (2026-12-13, documented), supplemental 2.5.2, explicit + primary 1.8.5 pass (2026-11-29); `source = "pypi"` 2.5.2 pass, 1.8.5 refused as documented (2026-12-07) | supplemental 2.5.2 pass (2026-11-29); `source = "pypi"` 2.5.2 pass, 1.8.5 refused (2026-12-07) |
+| `socket.yml` `ignorePackages` / `--package` under PEP 440 respellings (#2896) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) |
+| `poetry export` requirements.txt beside the pin | n/a | pass 2.5.3, `pip --require-hashes` patched, rollback (2026-12-17) | #2550 (not bughunt) |
 | Path / URL / git deps of the patched package | n/a | refused before writing (documented, r12) | refused before writing (documented) |
 | Venv discovery: in-project, default path, `virtualenvs.path` templates, `envs.toml`, `env use`, `VIRTUAL_ENV` / conda | pass pre-release (r9–r13, r27) | VEX stale check, out-of-tree `virtualenvs.path` 2.5.2 pass (2026-12-07) | n/a |
 | `virtualenvs.create = false` / system-site-packages | lockless PEP 621 Poetry 2.5.2 into the PATH interpreter: scoped to 1 package, apply + rollback pass (2026-11-29, #2170); dpkg-copy lead open | pass pre-release | pass pre-release |
 | Relock after patch (`poetry lock`, `add --lock`, cross-major relock) | n/a | 2.5.3 `lock` keeps the pin, `add` keeps it, `lock --regenerate` drops it and re-scan restores it (2026-12-13); 2.5→1.8 `lock --no-update` + rollback pass (2026-11-29) | 1.8→2.5 and 2.5→1.8 relock + `vendor --revert` pass (#1615, 2026-11-29) |
-| Supersede A → B, `remove` of one of two packages | pass pre-release | pass pre-release (r16) | pass pre-release (#1136 fixed) |
+| Supersede A → B, `remove` of one of two packages | pass 2.5.3 A → B incl. rollback (2026-12-17) | pass 2.5.3 A → B + `remove` toml of two + rollback six, 1.8.5 A → B (2026-12-17) | pass 2.5.3 A → B + `--revert` (2026-12-17) |
 | Global mode `-g` / cross-scope rollback | pass pre-release; #450 fixed, not re-run | n/a | n/a |
 | Ownership / mode of rewritten `poetry.lock` (root run on uid-1000 tree) | pass pre-release | #1635 fixed, not re-run | lock keeps owner (2026-11-29); `.socket/` stays root-owned, so the owner's `vendor --revert` fails (documented follow-up in PR #1636) |
 | Poetry 0.12 (must be refused for hosted) | untested | refused on main, hand-written 0.12 lock (2026-12-13, exit 0, lock untouched) | rewrite + revert byte-identical on main (2026-12-13); 0.12.17 install (2026-11-29) |
 
 ## Backlog
 
-1. Re-check #2426 and #2634 next (oldest re-checked: #2320 / #2373 on 2026-12-15, still reproduce). #2426 needs the multi-record markupsafe fixture; #2634 needs `poetry add six==1.17.0` with an agent record. For #2373 also measure the rollback direction.
-2. Remaining pre-release cells: cross-scope rollback (#450), supersede A → B and `remove` of one of two packages (needs a two-patch mock). The mock is ~70 lines of Python on the org routes (`--org test-org --api-token fake`; see the r34 entry); its PyPI stub must list the sdist too, or hosted rollback drops it.
-3. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: the grype binary downloads from GitHub, but its DB host (grype.anchore.io) is refused by the proxy, so still blocked.
-4. #2634 follow-up with the mock: confirm `scan --prune` clears `vex`, and `apply --vex` beside a stale record (the mock's batch must answer per requested version).
+1. Re-check #2320 and #2373 next (last re-checked 2026-12-15 on `840b249`; #2426 / #2634 re-checked 2026-12-17). For #2373 also measure the rollback direction.
+2. Cross-scope rollback (#450) with `-g` from inside a Poetry project; not re-run since the fix.
+3. #2634 follow-up: `apply --vex` beside a stale record (the r39 mock answers per requested version; it offers nothing for six 1.17.0).
+4. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
 5. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
 6. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
-7. A hosted package that itself declares extras (six has none), and `poetry export` beside a hosted pin (vendored side is #2550).
-8. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs the mock's vendor artifact routes.
+7. A hosted package that itself declares extras (six and toml have none); hosted / vendored compiled-wheel cells (markupsafe) are still untested.
+8. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs vendor artifact routes per record in the mock.
 
 ## Known non-bugs
 
