@@ -711,6 +711,7 @@ async fn restore_berry(
     ctx: &Ctx<'_>,
     result: &mut FormatResult,
 ) {
+    use crate::formats::yarn::berry_prune;
     use crate::formats::yarn::blocks::{berry_field, with_body_field};
     use crate::formats::yarn::patterns::{
         resolution_selector_target, split_berry_key_patterns, split_pattern,
@@ -759,7 +760,7 @@ async fn restore_berry(
     }
     let mut hits: Vec<Hit> = Vec::new();
     // What the lock still declares, read once for the URL-keyed hits.
-    let mut declared: Option<BTreeSet<String>> = None;
+    let mut declared: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
     // Hosted pins a user `yarn patch` wraps (#962): restoring the base
     // entry would leave the `patch:` descriptor naming a URL no entry
     // resolves, which every `yarn install --immutable` rejects (YN0028).
@@ -852,23 +853,25 @@ async fn restore_berry(
             // live, and yarn keys the entry by what is declared (#1435).
             // The selectors are all dropped below either way. A lock that
             // declares none of them (a spelling not read here) keeps every
-            // selector's descriptor, as before. `.yarnrc.yml` declares
-            // more: what a `catalog:` dependency expands to, and the
-            // `packageExtensions` dependencies (#2935).
-            let declared = declared.get_or_insert_with(|| {
-                let mut declared = crate::formats::yarn::berry_prune::declared_descriptors(&blocks);
-                crate::formats::yarn::berry_rc_deps::declare_rc_descriptors(
-                    &mut declared,
+            // selector's descriptor, as before. A descriptor `.yarnrc.yml`
+            // declares stays too: what a `catalog:` dependency expands
+            // to, and a `packageExtensions` dependency (#2935).
+            let (declared, rc_declared) = declared.get_or_insert_with(|| {
+                let declared = berry_prune::declared_descriptors(&blocks);
+                let rc_declared = crate::formats::yarn::berry_rc_deps::rc_declared_descriptors(
+                    &declared,
+                    &blocks,
                     yarnrc.as_deref(),
                 );
-                declared
+                (declared, rc_declared)
             });
             if descriptors
                 .iter()
-                .any(|d| crate::formats::yarn::berry_prune::descriptor_declared(declared, d))
+                .any(|d| berry_prune::descriptor_declared(declared, d))
             {
                 descriptors.retain(|d| {
-                    crate::formats::yarn::berry_prune::descriptor_declared(declared, d)
+                    berry_prune::descriptor_declared(declared, d)
+                        || berry_prune::descriptor_declared(rc_declared, d)
                 });
             }
             if descriptors.is_empty() {

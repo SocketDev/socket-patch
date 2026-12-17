@@ -10,12 +10,14 @@
 //!   stanza does not list it.
 //!
 //! The hosted pin routes a catalog's spellings
-//! ([`BerryCatalogs::selectors`]); the undo paths count both kinds as
-//! declared ([`declare_rc_descriptors`]) when they rebuild an entry's key.
+//! ([`BerryCatalogs::selectors`]). The undo paths, which drop from a
+//! restored key the descriptors nothing declares any more, keep both
+//! kinds ([`rc_declared_descriptors`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::patterns::split_pattern;
+use super::patterns::{split_berry_key_patterns, split_pattern};
+use super::stanzas::stanza_key;
 use crate::formats::text::strip_bom;
 
 type Table = BTreeMap<String, Option<String>>;
@@ -108,23 +110,13 @@ impl BerryCatalogs {
         };
         Some(format!("{name}@{}", normalized_range(table, name)?))
     }
-
-    /// Add to `declared` the descriptor each catalog reference in it
-    /// expands to: the one yarn keys the package's entry by.
-    fn declare_expansions(&self, declared: &mut BTreeSet<String>) {
-        if self.default.is_empty() && self.named.is_empty() {
-            return;
-        }
-        let expanded: Vec<String> = declared.iter().filter_map(|d| self.expand(d)).collect();
-        declared.extend(expanded);
-    }
 }
 
-/// The descriptors (`name@npm:<range>`) the `packageExtensions` of a
-/// `.yarnrc.yml` add as `dependencies`, whatever package each extends. A
-/// file that is absent or not YAML, or a table of another shape, adds
-/// none.
-fn extension_descriptors(yarnrc: &str) -> Vec<String> {
+/// The `(extended package, descriptor)` pairs of the `dependencies` a
+/// `.yarnrc.yml`'s `packageExtensions` add: the name of each extension's
+/// key (`host@<range>`) and the `name@npm:<range>` it gives that package.
+/// A file that is not YAML, or a table of another shape, has none.
+fn extension_descriptors(yarnrc: &str) -> Vec<(String, String)> {
     #[derive(serde::Deserialize, Default)]
     struct Extension {
         #[serde(default)]
@@ -138,36 +130,64 @@ fn extension_descriptors(yarnrc: &str) -> Vec<String> {
     let Ok(parsed) = serde_saphyr::from_str::<Option<Raw>>(strip_bom(yarnrc)) else {
         return Vec::new();
     };
-    parsed
+    let mut out = Vec::new();
+    for (key, extension) in parsed
         .unwrap_or_default()
         .package_extensions
         .unwrap_or_default()
-        .into_values()
-        .flatten()
-        .filter_map(|extension| extension.dependencies)
-        .flat_map(|table| {
-            table
-                .keys()
-                .filter_map(|name| Some(format!("{name}@{}", normalized_range(&table, name)?)))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    {
+        let Some(table) = extension.and_then(|e| e.dependencies) else {
+            continue;
+        };
+        let host = split_pattern(&key).map_or(key.as_str(), |(name, _)| name);
+        for name in table.keys() {
+            if let Some(range) = normalized_range(&table, name) {
+                out.push((host.to_string(), format!("{name}@{range}")));
+            }
+        }
+    }
+    out
 }
 
-/// Add to `declared` (`berry_prune::declared_descriptors` of a lock) what
-/// the project's `.yarnrc.yml` declares besides: every `packageExtensions`
-/// dependency, and the descriptor each catalog reference expands to.
+/// The descriptors the project's `.yarnrc.yml` declares for the lock
+/// `stanzas`, which no dependency map of the lock names
+/// (`lock_declared`, `berry_prune::declared_descriptors`): what each
+/// `catalog:` reference expands to, and the `packageExtensions`
+/// dependencies of a package the lock holds.
 ///
-/// The extensions are not matched against the packages they extend: one
-/// that applies to nothing declares a descriptor no entry uses, which at
-/// worst keeps a descriptor in a restored key that yarn would drop. The
-/// extensions yarn ships built in are not read.
-pub(crate) fn declare_rc_descriptors(declared: &mut BTreeSet<String>, yarnrc: Option<&str>) {
+/// Only for keeping a descriptor a restored key already carries. Yarn
+/// declares more than is read here (its built-in extensions, an rc file
+/// in a parent or home directory, an extension's version range), so this
+/// set never proves a descriptor unused and never adds one to a key.
+pub(crate) fn rc_declared_descriptors(
+    lock_declared: &BTreeSet<String>,
+    stanzas: &[String],
+    yarnrc: Option<&str>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     let Some(rc) = yarnrc else {
-        return;
+        return out;
     };
-    declared.extend(extension_descriptors(rc));
-    BerryCatalogs::parse(Some(rc)).declare_expansions(declared);
+    let locked: BTreeSet<String> = stanzas
+        .iter()
+        .filter_map(|s| stanza_key(s))
+        .flat_map(split_berry_key_patterns)
+        .filter_map(|p| split_pattern(&p).map(|(name, _)| name.to_string()))
+        .collect();
+    out.extend(
+        extension_descriptors(rc)
+            .into_iter()
+            .filter(|(host, _)| locked.contains(host))
+            .map(|(_, descriptor)| descriptor),
+    );
+    let catalogs = BerryCatalogs::parse(Some(rc));
+    let expanded: Vec<String> = lock_declared
+        .iter()
+        .chain(&out)
+        .filter_map(|d| catalogs.expand(d))
+        .collect();
+    out.extend(expanded);
+    out
 }
 
 #[cfg(test)]
@@ -202,53 +222,55 @@ mod tests {
         }
     }
 
+    fn rc_declared(lock_declared: &[&str], keys: &[&str], rc: Option<&str>) -> Vec<String> {
+        let declared = lock_declared.iter().map(|d| d.to_string()).collect();
+        let stanzas: Vec<String> = keys
+            .iter()
+            .map(|k| format!("\"{k}\":\n  version: 1.0.0"))
+            .collect();
+        rc_declared_descriptors(&declared, &stanzas, rc)
+            .into_iter()
+            .collect()
+    }
+
     #[test]
-    fn declared_gains_only_what_a_declared_catalog_reference_expands_to() {
-        let mut declared = BTreeSet::from([
-            "left-pad@catalog:legacy".to_string(),
-            "other@npm:^1".to_string(),
-        ]);
-        declare_rc_descriptors(&mut declared, Some(RC));
+    fn a_declared_catalog_reference_declares_what_it_expands_to() {
         assert_eq!(
-            declared.into_iter().collect::<Vec<_>>(),
-            [
-                "left-pad@catalog:legacy",
-                "left-pad@npm:^1.1.0",
-                "other@npm:^1"
-            ],
-            "the default catalog's left-pad range is not declared"
+            rc_declared(&["left-pad@catalog:legacy", "other@npm:^1"], &[], Some(RC)),
+            ["left-pad@npm:^1.1.0"],
+            "not the default catalog's left-pad range, which nothing references"
         );
     }
 
     #[test]
-    fn declared_gains_every_package_extension_dependency() {
-        let rc = "catalog:\n  left-pad: 1.3.0\npackageExtensions:\n  \"host@*\":\n    \
+    fn a_package_extension_declares_its_dependencies_for_a_locked_package() {
+        let rc = "catalog:\n  cataloged: 3.0.0\npackageExtensions:\n  \"host@*\":\n    \
                   dependencies:\n      left-pad: ^1.2.0\n      \"@scope/pkg\": \"npm:2\"\n    \
                   peerDependencies:\n      peer: \"*\"\n    peerDependenciesMeta:\n      \
-                  peer:\n        optional: true\n  \"other@1\":\n    dependencies:\n      \
-                  cataloged: \"catalog:\"\n      left-pad: 1.10\n  bare@2:\n";
-        let mut declared = BTreeSet::new();
-        declare_rc_descriptors(&mut declared, Some(rc));
+                  peer:\n        optional: true\n  \"@scope/other@1\":\n    dependencies:\n      \
+                  cataloged: \"catalog:\"\n      left-pad: 1.10\n  absent@*:\n    \
+                  dependencies:\n      left-pad: ^1.0.0\n  bare@2:\n";
         assert_eq!(
-            declared.into_iter().collect::<Vec<_>>(),
+            rc_declared(
+                &[],
+                &["host@npm:^1, host@npm:^1.1", "@scope/other@npm:1.0.0"],
+                Some(rc)
+            ),
             [
                 "@scope/pkg@npm:2",
                 "cataloged@catalog:",
+                "cataloged@npm:3.0.0",
                 "left-pad@npm:1.10",
                 "left-pad@npm:^1.2.0",
             ],
-            "dependencies only; a peer dependency keys no entry"
+            "dependencies only (a peer dependency keys no entry), of the packages the lock \
+             holds, with an extension's own catalog reference expanded"
         );
-        // An extension's own catalog reference expands like a workspace's.
-        let mut declared = BTreeSet::new();
-        declare_rc_descriptors(
-            &mut declared,
-            Some(
-                "catalog:\n  left-pad: 1.3.0\npackageExtensions:\n  host@*:\n    \
-                 dependencies:\n      left-pad: \"catalog:\"\n",
-            ),
+        assert_eq!(
+            rc_declared(&[], &["left-pad@npm:^1.0.0"], Some(rc)),
+            Vec::<String>::new(),
+            "an extension of a package the lock does not hold declares nothing"
         );
-        assert!(declared.contains("left-pad@npm:1.3.0"), "{declared:?}");
     }
 
     #[test]
@@ -264,15 +286,18 @@ mod tests {
                 None,
                 "{rc:?}"
             );
-            let mut declared = BTreeSet::from(["left-pad@catalog:".to_string()]);
-            declare_rc_descriptors(&mut declared, rc);
-            assert_eq!(declared.len(), 1, "{rc:?}");
+            assert_eq!(
+                rc_declared(&["left-pad@catalog:"], &["host@npm:1.0.0"], rc),
+                Vec::<String>::new(),
+                "{rc:?}"
+            );
         }
         // Extensions of an unexpected shape do not hide the catalogs, and
         // a BOM hides neither.
         let rc = "\u{feff}catalog:\n  left-pad: 1.10\npackageExtensions: nope\n";
-        let mut declared = BTreeSet::from(["left-pad@catalog:".to_string()]);
-        declare_rc_descriptors(&mut declared, Some(rc));
-        assert!(declared.contains("left-pad@npm:1.10"), "{declared:?}");
+        assert_eq!(
+            rc_declared(&["left-pad@catalog:"], &[], Some(rc)),
+            ["left-pad@npm:1.10"]
+        );
     }
 }
