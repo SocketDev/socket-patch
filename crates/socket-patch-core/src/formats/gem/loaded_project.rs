@@ -405,6 +405,32 @@ pub(crate) fn locking(
     locking_among(projects, name, version)
 }
 
+/// Whether the loaded manifests give `name` its source and that source is
+/// one of `remotes` ([`LoadedProject::declares_from`]): the project that
+/// locks `name` at `version` does, and no other loaded project's manifest
+/// declares the gem any other way. Two loaded manifests that name
+/// different sources for one gem are a Gemfile Bundler refuses.
+pub(crate) fn declared_only_from(
+    files: &BTreeMap<String, String>,
+    (name, version): (&str, &str),
+    remotes: &[&str],
+) -> bool {
+    let Some(text) = files.get(LOADED_PROJECTS_KEY) else {
+        return false;
+    };
+    let projects: Vec<LoadedProject> = serde_json::from_str(text).unwrap_or_default();
+    let agree = projects.iter().all(|project| {
+        let calls = project.sources.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        calls.iter().all(|url| {
+            let named = |url: &str| remotes.iter().any(|remote| super::same_remote(remote, url));
+            url.as_deref().is_some_and(named)
+        })
+    });
+    agree
+        && locking_among(projects, name, version)
+            .is_some_and(|project| project.declares_from(name, remotes))
+}
+
 /// [`locking`] over the loaded `projects` themselves, as they were read.
 pub(crate) fn locking_among(
     projects: Vec<LoadedProject>,
@@ -516,6 +542,40 @@ mod tests {
         record(&mut files, std::slice::from_ref(&root));
         let read = locking(&files, "tilt", "2.10.0").expect("the root locks tilt");
         assert!(read.declares_from("tilt", &[patch]));
+        assert!(declared_only_from(&files, ("tilt", "2.10.0"), &[patch]));
+        assert!(!declared_only_from(&files, ("tilt", "2.10.0"), &[]));
+        // Another loaded project that declares the gem some other way,
+        // sure to be loaded or not, makes the Gemfile's source for it
+        // something this cannot name.
+        let lock = "../shared/Gemfile.lock".to_string();
+        for other in [
+            "gem \"tilt\"\n",
+            "gem \"tilt\", source: \"https://other.test/\"\n",
+        ] {
+            let second = LoadedProject::new("../shared/Gemfile", lock.clone(), LOCK, Some(other));
+            let mut files = BTreeMap::new();
+            record(&mut files, &[root.clone(), second]);
+            assert!(
+                !declared_only_from(&files, ("tilt", "2.10.0"), &[patch]),
+                "{other}"
+            );
+        }
+        // One that does not declare the gem, or names the same source,
+        // changes nothing.
+        for other in ["gem \"rack\"\n", wired.as_str()] {
+            let second = LoadedProject::new("../shared/Gemfile", lock.clone(), LOCK, Some(other));
+            let mut files = BTreeMap::new();
+            record(&mut files, &[root.clone(), second]);
+            assert!(
+                declared_only_from(&files, ("tilt", "2.10.0"), &[patch]),
+                "{other}"
+            );
+        }
+        assert!(!declared_only_from(
+            &BTreeMap::new(),
+            ("tilt", "2.10.0"),
+            &[patch]
+        ));
     }
 
     #[test]

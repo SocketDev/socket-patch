@@ -10326,9 +10326,8 @@ fn rewrite_gem(
                         .by_ref()
                         .filter(|remote| is_own_gem_registry(dep, &ov.index_url, remote))
                         .collect();
-                    !declared_here
-                        && loaded_project::locking(files, &dep.name, &dep.version)
-                            .is_some_and(|project| project.declares_from(&dep.name, &remotes))
+                    let gem = (dep.name.as_str(), dep.version.as_str());
+                    !declared_here && loaded_project::declared_only_from(files, gem, &remotes)
                 };
                 if loaded_wired && in_place() {
                     result.gem_loaded_in_place_uuids.extend(uuids());

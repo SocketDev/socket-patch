@@ -2805,11 +2805,12 @@ pub(crate) async fn gem_loaded_projects(
 ) -> Vec<crate::formats::gem::loaded_project::LoadedProject> {
     use crate::formats::gem::loaded_project::{self, LoadedProject};
     use crate::formats::gem::manifest::eval_gemfile_calls;
-    let mut seen: BTreeSet<String> = BTreeSet::from([own_manifest.to_string()]);
-    // Each manifest to read, with whether every call on the way to it is
-    // one Bundler is sure to make.
+    // Each manifest reached, with whether some way to it is made of calls
+    // Bundler is sure to make, and its text once read.
+    let mut reached: BTreeMap<String, (bool, Option<String>)> =
+        BTreeMap::from([(own_manifest.to_string(), (true, None))]);
     let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string(), true)]);
-    let mut projects = Vec::new();
+    let mut projects: Vec<LoadedProject> = Vec::new();
     while let Some((dir, text, always)) = queue.pop_front() {
         // By path; of two calls with one path, the one sure to be made.
         let mut paths: BTreeMap<String, bool> = BTreeMap::new();
@@ -2819,10 +2820,26 @@ pub(crate) async fn gem_loaded_projects(
         }
         for (path, always) in paths {
             let manifest = loaded_project::loaded_path(&dir, &path);
-            if seen.len() > GEM_LOADED_FILES || !seen.insert(manifest.clone()) {
+            if let Some((was, text)) = reached.get_mut(&manifest) {
+                // Reached before under a condition, and now by calls that
+                // are sure to be made: it is always loaded, and so is
+                // what it loads in turn. Once per manifest.
+                if always && !*was {
+                    *was = true;
+                    for project in projects.iter_mut().filter(|p| p.manifest == manifest) {
+                        project.always_loaded = !project.undecodable;
+                    }
+                    if let Some(text) = text.clone() {
+                        queue.push_back((loaded_project::manifest_dir(&manifest), text, true));
+                    }
+                }
+                continue;
+            }
+            if reached.len() > GEM_LOADED_FILES {
                 continue;
             }
             let manifest_text = read_advisory(view, unreadable, &manifest).await;
+            reached.insert(manifest.clone(), (always, manifest_text.clone()));
             // The project's own lock is no other project's.
             let lock = loaded_project::project_lock(&manifest).filter(|lock| lock != own_lock);
             if let Some(lock) = lock {
@@ -7460,6 +7477,22 @@ mod tests {
         read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
         let root = locking(&out.files, "rack").expect("loaded through Gemfile.common");
         assert!(!root.always_loaded, "{root:?}");
+        // Reached first through the conditional file, then by a call of
+        // its own further down the queue: the surer way counts, whichever
+        // is read first.
+        std::fs::write(
+            nested.join("shared/gems.rb"),
+            "eval_gemfile \"../../../Gemfile\"\n",
+        )
+        .unwrap();
+        let mut out = CandidateFiles::default();
+        let both = "eval_gemfile \"Gemfile.common\" unless ENV[\"ALONE\"]\n\
+                    eval_gemfile \"shared/gems.rb\"\n";
+        out.files.insert("Gemfile".into(), both.into());
+        read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+        let root = locking(&out.files, "rack").expect("loaded both ways");
+        assert!(root.always_loaded, "{root:?}");
+        std::fs::remove_file(nested.join("shared/gems.rb")).unwrap();
         std::fs::write(nested.join("Gemfile.common"), "gem \"puma\"\n").unwrap();
 
         // A loaded file's own loads are followed, against its directory,
