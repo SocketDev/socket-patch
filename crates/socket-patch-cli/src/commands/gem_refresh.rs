@@ -106,6 +106,15 @@ pub(crate) struct StaleGem {
     /// replaced: the gem dir, with what agent mode keeps in it, stays as
     /// it is.
     pub(crate) in_place: bool,
+    /// The gem dir `installed` names is gone and the gem home still holds
+    /// the stale archive RubyGems installed it from, `<home>/cache/
+    /// <leaf>.gem` (#2950): what a `bundle pristine` that fails on the
+    /// lock's checksum leaves, beside the gemspec. Bundler installs the gem
+    /// from that archive before it fetches, so every `bundle install`
+    /// fails on the checksum or brings the stale gem back. Only that
+    /// archive is replaced; `bundle install` then installs the gem from
+    /// it.
+    pub(crate) leftover: bool,
 }
 
 /// What the run may refresh.
@@ -215,6 +224,9 @@ pub(crate) struct Attempt {
     /// The gem-home archives among the targets: the upstream archive
     /// beside an install patched in place ([`StaleGem::in_place`]).
     in_place: BTreeSet<PathBuf>,
+    /// The gem-home archives among the targets that have no gem dir
+    /// ([`StaleGem::leftover`]).
+    leftover: BTreeSet<PathBuf>,
     /// The files an install replaced with the patched build holds that the
     /// copy before it did not.
     added: Vec<AddedFile>,
@@ -231,7 +243,11 @@ impl Attempt {
         self.refreshed
             .iter()
             .filter_map(|(_, target)| match target {
-                Target::CacheArchive(path) if !self.in_place.contains(path) => Some(path.as_path()),
+                Target::CacheArchive(path)
+                    if !self.in_place.contains(path) && !self.leftover.contains(path) =>
+                {
+                    Some(path.as_path())
+                }
                 _ => None,
             })
     }
@@ -263,6 +279,15 @@ impl Attempt {
             Target::Installed(_) => true,
             Target::CacheArchive(path) => self.in_place.contains(path),
         })
+    }
+
+    /// Whether the pass replaced the archive of a gem that has no gem dir
+    /// ([`StaleGem::leftover`]): that gem is installed by the next `bundle
+    /// install`, not by the pass.
+    pub(crate) fn replaced_a_leftover_archive(&self) -> bool {
+        self.refreshed.iter().any(
+            |(_, target)| matches!(target, Target::CacheArchive(path) if self.leftover.contains(path)),
+        )
     }
 
     /// Remove the bootsnap load path cache of the project at `root` when
@@ -329,6 +354,11 @@ pub(crate) async fn attempt(
         let mut targets = Vec::new();
         let candidates = [
             match (&gem.installed, gem.in_place) {
+                // No gem dir: the archive RubyGems would reinstall from.
+                (Some((dir, local)), _) if gem.leftover => home_cache_archive(dir).map(|archive| {
+                    out.leftover.insert(archive.clone());
+                    (Target::CacheArchive(archive), *local)
+                }),
                 // Patched in place: the archive beside it, never the dir.
                 (Some((dir, local)), true) => home_cache_archive(dir).map(|archive| {
                     out.in_place.insert(archive.clone());
@@ -569,6 +599,10 @@ fn outlives_reinstall(gem: &StaleGem, why: Option<&Why>) -> Option<Outlives> {
     let (Some((dir, _)), false) = (&gem.installed, gem.in_place) else {
         return None;
     };
+    // No gem dir is there to outlive anything.
+    if gem.leftover {
+        return None;
+    }
     match why {
         Some(Why::Failed(_)) if gemspec_is_gone(dir) => Some(Outlives::NoGemspec),
         Some(Why::Failed(reason))
@@ -609,6 +643,16 @@ fn remedy_paths(gem: &StaleGem, why: Option<&Why>) -> (Vec<PathBuf>, bool) {
 const IN_PLACE_REINSTALL: &str = "`bundle pristine` and `bundle install --redownload` reinstall \
      from that archive: with a `CHECKSUMS` section in the lock Bundler removes the gem and fails \
      on the checksum, without one it brings the unpatched gem back";
+
+/// What the stale archive of a gem with no gem directory does
+/// ([`StaleGem::leftover`]).
+fn leftover_reinstall(direction: Direction) -> String {
+    format!(
+        "Bundler installs a gem that has no gem directory from that archive before it fetches, \
+         so `bundle install` fails on the lock's checksum or brings the {} gem back",
+        direction.stale()
+    )
+}
 
 fn display_list(paths: &[PathBuf]) -> String {
     paths
@@ -747,6 +791,67 @@ pub(crate) fn stale_detail(direction: Direction, gem: &StaleGem, why: Option<&Wh
             format!(
                 "{held}, which was not replaced{}. {IN_PLACE_REINSTALL}. {}",
                 reason(why),
+                after_hint(
+                    retry_hint(direction, why, None),
+                    &format!(
+                        "remove {} and run `bundle install`",
+                        display_list(&files_to_remove(gem))
+                    )
+                ),
+            )
+        };
+    }
+    if let (true, Some((dir, project_local))) = (gem.leftover, &gem.installed) {
+        let archive = home_cache_archive(dir).unwrap_or_default();
+        if matches!(why, Some(Why::Unverified(_))) {
+            return format!(
+                "{purl} {switched}, but the archive its gem home holds at {} with no gem \
+                 directory could not be checked against the {wanted} gem{}. If it is from \
+                 before the switch it is the {stale} gem. {}. {}",
+                archive.display(),
+                reason(why),
+                leftover_reinstall(direction),
+                after_hint(
+                    "",
+                    &format!(
+                        "remove {} and run `bundle install`",
+                        display_list(&files_to_remove(gem))
+                    )
+                ),
+            );
+        }
+        let held = format!(
+            "{purl} {switched}, but its gem home still holds its {stale} archive at {} with no \
+             gem directory",
+            archive.display()
+        );
+        return if !project_local
+            && !matches!(
+                why,
+                Some(Why::Disabled | Why::Failed(_) | Why::OutOfTree(_))
+            ) {
+            format!(
+                "{held}. {}. Other projects may load that shared gem home, so it was left \
+                 alone. Install the {wanted} gem for this project only with \
+                 `{LOCAL_PATH_REMEDY}`, or {}",
+                leftover_reinstall(direction),
+                match direction {
+                    Direction::Patched => {
+                        "re-run with `--gem-refresh-shared` to replace the shared archive"
+                            .to_string()
+                    }
+                    // An unwind can't be re-run (see `retry_hint`).
+                    Direction::Upstream => format!(
+                        "remove {} and run `bundle install`",
+                        display_list(&files_to_remove(gem))
+                    ),
+                }
+            )
+        } else {
+            format!(
+                "{held}, which was not replaced{}. {}. {}",
+                reason(why),
+                leftover_reinstall(direction),
                 after_hint(
                     retry_hint(direction, why, None),
                     &format!(
@@ -956,15 +1061,25 @@ impl Report {
     }
 }
 
-/// Why `gem` (its installed copy, else its cache-dir archive) is still
-/// stale after `attempt`.
-fn why_stale(gem: &StaleGem, attempt: &Attempt) -> Why {
-    let path = match (&gem.installed, &gem.cache_archive) {
-        (Some((dir, _)), _) if gem.in_place => home_cache_archive(dir).unwrap_or_default(),
+/// The path a pass refreshes of `gem`, which is what it files its reason
+/// under when it leaves the gem as it is: the installed copy (for one
+/// patched in place or left without its gem dir, the archive in its gem
+/// home), else the cache-dir archive.
+fn refresh_path(gem: &StaleGem) -> PathBuf {
+    match (&gem.installed, &gem.cache_archive) {
+        (Some((dir, _)), _) if gem.in_place || gem.leftover => {
+            home_cache_archive(dir).unwrap_or_default()
+        }
         (Some((dir, _)), _) => dir.clone(),
         (None, Some(archive)) => archive.clone(),
         (None, None) => PathBuf::new(),
-    };
+    }
+}
+
+/// Why `gem` (its installed copy, else its cache-dir archive) is still
+/// stale after `attempt`.
+fn why_stale(gem: &StaleGem, attempt: &Attempt) -> Why {
+    let path = refresh_path(gem);
     attempt.left.get(&path).cloned().unwrap_or_else(|| {
         // The pass replaced it and the probe after it still calls it stale.
         Why::Failed("it did not verify after the refresh".to_string())
@@ -992,8 +1107,23 @@ pub(crate) fn report(
         (direction.refreshed_code(), "replaced", "Replaced")
     };
     let (mut installed, mut archives, mut in_place) = (Vec::new(), Vec::new(), Vec::new());
+    let mut leftover = Vec::new();
     for (purl, target) in &attempt.refreshed {
         let what = match target {
+            Target::CacheArchive(path) if attempt.leftover.contains(path) => {
+                leftover.push(purl.as_str());
+                // The gem is still not installed: say what installs it.
+                out.warnings.push((
+                    code,
+                    format!(
+                        "{purl}: {would} the {stale_word} archive at {}, which has no gem \
+                         directory, with the {wanted} gem; `bundle install` installs the gem \
+                         from it",
+                        path.display()
+                    ),
+                ));
+                continue;
+            }
             Target::Installed(_) => {
                 installed.push(purl.as_str());
                 format!("{stale_word} install")
@@ -1030,6 +1160,26 @@ pub(crate) fn report(
             labels(in_place.iter().copied())
         ));
     }
+    if !leftover.is_empty() {
+        let (has, it) = if leftover.len() == 1 {
+            ("has", "it")
+        } else {
+            ("have", "them")
+        };
+        // The gems are installed by the next `bundle install`, not by this
+        // run: a wet run says so.
+        let install = if policy.dry_run {
+            String::new()
+        } else {
+            format!(" Run `bundle install` to install {it}.")
+        };
+        out.progress.push(format!(
+            "{} {has} no gem directory beside the {stale_word} archive in the gem home; {would} \
+             the archive with the {wanted} gem: {}.{install}",
+            plural(leftover.len(), "gem", "gems"),
+            labels(leftover.iter().copied()),
+        ));
+    }
     if !archives.is_empty() {
         out.progress.push(format!(
             "{replaced} {} in Bundler's cache dir with the {wanted} gem: {}.",
@@ -1047,6 +1197,8 @@ pub(crate) fn report(
     let mut local: BTreeMap<Why, Vec<&StaleGem>> = BTreeMap::new();
     // The gems left alone in a shared home that are patched in place.
     let mut shared_in_place = 0;
+    // The gems left alone in a shared home that have no gem dir there.
+    let mut shared_leftover = 0;
     // What to remove so `bundle install` fetches the gems left alone in a
     // shared home again.
     let mut shared_files: Vec<PathBuf> = Vec::new();
@@ -1054,6 +1206,9 @@ pub(crate) fn report(
         let why = why_stale(gem, attempt);
         if why == Why::Shared && gem.installed.is_some() && gem.in_place {
             shared_in_place += 1;
+        }
+        if why == Why::Shared && gem.installed.is_some() && gem.leftover {
+            shared_leftover += 1;
         }
         out.warnings.push((
             direction.stale_code(),
@@ -1103,7 +1258,7 @@ pub(crate) fn report(
                 "gems patched in place still have their upstream archives"
             )
         ),
-        Direction::Patched if stale.iter().any(|gem| gem.in_place) => format!(
+        Direction::Patched if stale.iter().any(|gem| gem.in_place || gem.leftover) => format!(
             "{} unpatched files or archives on disk after {switch}",
             plural(count, "gem still has", "gems still have")
         ),
@@ -1144,7 +1299,13 @@ pub(crate) fn report(
         // Why a copy left alone matters: an unpatched one keeps being
         // used, one patched in place is undone by a reinstall.
         let mut why = String::new();
-        if shared_in_place < shared_gems {
+        if shared_leftover > 0 {
+            why.push_str(
+                "Bundler installs a gem that has no gem directory from the archive left in its \
+                 gem home. ",
+            );
+        }
+        if shared_in_place + shared_leftover < shared_gems {
             why.push_str(&format!(
                 "`bundle install` reuses an installed gem instead of fetching the {wanted} one. "
             ));
@@ -1226,13 +1387,76 @@ async fn installed_builds(
     named: &[(String, String)],
     loaded: &LoadedBuilds,
 ) -> Vec<InstalledCopy> {
+    gem_home_builds(common, named, loaded).await.0
+}
+
+/// Whether nothing is at `path`. Only "not found" says so.
+pub(crate) fn is_absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `<home>/cache/<leaf>.gem` of the gem home whose gems dir is `gems_dir`,
+/// when that home holds no gem dir of the build `leaf` and still holds its
+/// archive ([`StaleGem::leftover`]): nothing at all is at `<gems_dir>/
+/// <leaf>` (under either Linux spelling), and the archive is a regular
+/// file.
+pub(crate) fn leftover_archive(gems_dir: &Path, leaf: &str) -> Option<PathBuf> {
+    // One path segment, as a gem dir's name is.
+    let one_segment = !leaf.contains('\\')
+        && matches!(
+            Path::new(leaf).components().collect::<Vec<_>>()[..],
+            [std::path::Component::Normal(_)]
+        );
+    if !one_segment || !is_absent(&gems_dir.join(leaf)) {
+        return None;
+    }
+    let alias = socket_patch_core::formats::gem::linux_gnu_alias(leaf);
+    if alias.is_some_and(|alias| !is_absent(&gems_dir.join(alias))) {
+        return None;
+    }
+    let archive = gems_dir.parent()?.join("cache").join(format!("{leaf}.gem"));
+    std::fs::symlink_metadata(&archive)
+        .is_ok_and(|meta| meta.is_file())
+        .then_some(archive)
+}
+
+/// Whether the installed copies of a gem (`installed`: the leaves of its
+/// gem dirs, in any gem home Bundler uses for the project) make an archive
+/// left without a gem dir for its build `leaf` one that Bundler installs
+/// nothing from: that build itself is installed (under either Linux
+/// spelling), or a precompiled platform build is, which is the one this
+/// machine loads. A ruby-platform copy does not stand in for a platform
+/// build the lock names.
+pub(crate) fn hides_leftover(installed: &BTreeSet<String>, purl: &str, leaf: &str) -> bool {
+    let ruby = GemBuild::ruby(purl).map(|build| build.leaf);
+    let alias = socket_patch_core::formats::gem::linux_gnu_alias(leaf);
+    installed.iter().any(|held| {
+        held == leaf
+            || alias.as_ref() == Some(held)
+            || ruby.as_ref().is_some_and(|ruby| ruby != held)
+    })
+}
+
+/// [`installed_builds`], and the leftover archives of the builds `named`
+/// in the same gem homes ([`leftover_archive`]; `dir` is where the gem
+/// would be installed), but for the ones an installed copy of the gem
+/// hides ([`hides_leftover`]).
+async fn gem_home_builds(
+    common: &GlobalArgs,
+    named: &[(String, String)],
+    loaded: &LoadedBuilds,
+) -> (Vec<InstalledCopy>, Vec<InstalledCopy>) {
     use socket_patch_core::crawlers::types::CrawlerOptions;
     use socket_patch_core::crawlers::RubyCrawler;
+    use socket_patch_core::utils::purl::strip_purl_qualifiers;
 
     let mut out = Vec::new();
+    let mut leftovers = Vec::new();
+    // The leaves of the installed copies of each gem.
+    let mut installed_gems: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // No gem to look for: no gem home is discovered.
     if named.is_empty() {
-        return out;
+        return (out, leftovers);
     }
     let leaves: Vec<String> = named.iter().map(|(_, leaf)| leaf.clone()).collect();
     let crawler = RubyCrawler::new();
@@ -1245,8 +1469,23 @@ async fn installed_builds(
         let found = crawler.find_builds(&home.gems_dir, &leaves).await;
         for ((purl, leaf), dir) in named.iter().zip(found) {
             let Some(dir) = dir else {
+                if let Some(archive) = leftover_archive(&home.gems_dir, leaf) {
+                    leftovers.push(InstalledCopy {
+                        purl: purl.clone(),
+                        leaf: leaf.clone(),
+                        dir: home.gems_dir.join(leaf),
+                        project_local: home.project_local,
+                        archive,
+                    });
+                }
                 continue;
             };
+            if let Some(held) = dir.file_name().and_then(|name| name.to_str()) {
+                installed_gems
+                    .entry(strip_purl_qualifiers(purl).to_string())
+                    .or_default()
+                    .insert(held.to_string());
+            }
             // A registered build in one home does not make an
             // unregistered leftover of the same name active in another.
             let leaf = match loaded.get(purl) {
@@ -1268,7 +1507,12 @@ async fn installed_builds(
             });
         }
     }
-    out
+    leftovers.retain(|copy| {
+        !installed_gems
+            .get(strip_purl_qualifiers(&copy.purl))
+            .is_some_and(|installed| hides_leftover(installed, &copy.purl, &copy.leaf))
+    });
+    (out, leftovers)
 }
 
 /// Whether `builds` (the builds a lock names of one gem) is the
@@ -1476,7 +1720,37 @@ async fn stale_after_restore(
         .collect();
     let builds = build_leaves(named, |purl| judged.contains(purl));
     let mut out = Vec::new();
-    for copy in installed_builds(common, &builds, &named.loaded).await {
+    let (copies, leftovers) = gem_home_builds(common, &builds, &named.loaded).await;
+    // A gem home that holds no gem dir of a build and an archive of it
+    // that is not the upstream gem (#2950: the hosted scan puts the patched
+    // gem there, for the `bundle install` that follows it). Bundler
+    // installs the gem from that archive, so it is brought back to the
+    // upstream gem too. With an upstream sha256, only a readable archive
+    // that differs from it; with none (the registry that would give it was
+    // refused) the archive is listed, as an installed copy is.
+    for copy in leftovers {
+        if named.unnamed.contains(&copy.leaf) {
+            continue;
+        }
+        let listed = match upstream.get(&copy.leaf).map(|build| &build.sha256) {
+            None => false,
+            Some(None) => true,
+            Some(Some(sha)) => {
+                matches!(file_sha256_hex(&copy.archive).await, Some(got) if !got.eq_ignore_ascii_case(sha))
+            }
+        };
+        if listed {
+            out.push(StaleGem {
+                purl: copy.purl,
+                leaf: copy.leaf,
+                installed: Some((copy.dir, copy.project_local)),
+                cache_archive: None,
+                in_place: false,
+                leftover: true,
+            });
+        }
+    }
+    for copy in copies {
         // With no upstream sha256 (the registry that would give it was
         // refused) nothing can be judged, so the copy is listed whether
         // or not its archive is still in the home's cache. With one,
@@ -1496,6 +1770,7 @@ async fn stale_after_restore(
                 installed: Some((copy.dir, copy.project_local)),
                 cache_archive: None,
                 in_place: false,
+                leftover: false,
             });
         }
     }
@@ -1521,6 +1796,7 @@ async fn stale_after_restore(
                 installed: None,
                 cache_archive: Some(archive),
                 in_place: false,
+                leftover: false,
             }),
             _ => {}
         }
@@ -1816,6 +2092,7 @@ impl PinJudge<'_> {
                 installed: Some((copy.dir, copy.project_local)),
                 cache_archive: None,
                 in_place: false,
+                leftover: false,
             };
             match (patched, open) {
                 (true, _) => stale.push(gem),
@@ -2271,9 +2548,9 @@ async fn refresh_restored(
         .filter(|gem| gem.installed.is_some())
         .collect();
     for gem in unchecked {
-        if let (Some((dir, _)), Some((_, why))) = (&gem.installed, unverified.get(&gem.leaf)) {
+        if let (Some(_), Some((_, why))) = (&gem.installed, unverified.get(&gem.leaf)) {
             pass.left
-                .insert(dir.clone(), Why::Unverified(why.to_string()));
+                .insert(refresh_path(&gem), Why::Unverified(why.to_string()));
             installed.push(gem);
         }
     }
@@ -2305,6 +2582,39 @@ async fn refresh_restored(
 mod tests {
     use super::*;
 
+    /// #2950: which installed copies of a gem make an archive left
+    /// without a gem dir one Bundler installs nothing from.
+    #[test]
+    fn an_installed_copy_hides_a_leftover_archive_only_when_bundler_uses_it() {
+        let purl = "pkg:gem/nokogiri@1.18.10";
+        let held = |leaves: &[&str]| -> BTreeSet<String> {
+            leaves.iter().map(|leaf| leaf.to_string()).collect()
+        };
+        let linux = "nokogiri-1.18.10-x86_64-linux-gnu";
+        // The same build, under either Linux spelling.
+        assert!(hides_leftover(&held(&[linux]), purl, linux));
+        assert!(hides_leftover(
+            &held(&["nokogiri-1.18.10-x86_64-linux"]),
+            purl,
+            linux
+        ));
+        assert!(hides_leftover(
+            &held(&["nokogiri-1.18.10"]),
+            purl,
+            "nokogiri-1.18.10"
+        ));
+        // The platform build this machine loads hides another build's.
+        assert!(hides_leftover(
+            &held(&[linux]),
+            purl,
+            "nokogiri-1.18.10-arm64-darwin"
+        ));
+        assert!(hides_leftover(&held(&[linux]), purl, "nokogiri-1.18.10"));
+        // A ruby-platform copy does not stand in for a platform build.
+        assert!(!hides_leftover(&held(&["nokogiri-1.18.10"]), purl, linux));
+        assert!(!hides_leftover(&held(&[]), purl, linux));
+    }
+
     #[test]
     fn refreshing_one_build_does_not_clear_reinstall_advice_for_unchecked_prebuilds() {
         let purl = "pkg:gem/rack@1.0.0".to_string();
@@ -2318,6 +2628,7 @@ mod tests {
             installed: Some(("gems/rack-1.0.0-java".into(), true)),
             cache_archive: None,
             in_place: false,
+            leftover: false,
         };
         assert!(pass
             .fully_refreshed_installs(&[], &BTreeSet::new())
@@ -2718,6 +3029,7 @@ mod tests {
             installed: Some((dir, project_local)),
             cache_archive: None,
             in_place: false,
+            leftover: false,
         }
     }
 

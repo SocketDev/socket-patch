@@ -6081,6 +6081,22 @@ already the patched ones, but the archive RubyGems kept beside it is still the u
 brings the unpatched gem back. So that archive is replaced with the patched one. The installed
 files are left as they are.
 
+A gem home that has lost a gem's directory and kept its unpatched archive counts as well. That is
+what `bundle pristine` leaves when it fails on the lock's checksum (Bundler 2.6 and later, on a
+lock with a `CHECKSUMS` section): the gem directory is gone, and `specifications/<gem>.gemspec`
+and `cache/<gem>.gem` are still there. Bundler installs a gem that has no directory from that
+archive before it fetches, so every later `bundle install` fails on the same checksum (exit 37),
+or brings the unpatched gem back where the lock has no `CHECKSUMS`. The scan replaces the archive
+with the patched one and says so:
+
+```text
+1 gem has no gem directory beside the unpatched archive in the gem home; replaced the archive with the patched gem: rack 3.2.9. Run `bundle install` to install it.
+```
+
+It installs nothing itself: the `bundle install` it names installs the patched gem from the
+replaced archive. `rollback` and `remove` run before that install put the upstream archive back
+the same way, so the restored lock installs too.
+
 They are replaced with the patched `.gem` the lock pins, checked against that sha256 first. A gem
 with a native extension is installed into a staging directory by RubyGems, with the Ruby that
 owns the installed copy, and swapped in once it has compiled; with no such Ruby, or with
