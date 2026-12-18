@@ -603,26 +603,57 @@ pub(crate) fn override_applies(spec: &str, version: &str) -> Option<bool> {
     if spec.starts_with("catalog:") {
         return None;
     }
-    // A wildcard in every part (`x`, `x.x`, `X.x.x`) is the range `*`
-    // spelled out, and one that leads a specifier (`x.1`) is still a
-    // range to npm, never a tag: npm refuses a tag that reads as a range.
-    let mut parts = spec.split('.');
-    let wildcard = |part: &str| matches!(part, "x" | "X" | "*");
-    let leads_with_wildcard = parts.next().is_some_and(wildcard);
-    if leads_with_wildcard && parts.all(wildcard) {
-        return range_admits("*", version);
-    }
-    let first = spec.chars().next().unwrap_or_default();
-    let tag = first.is_ascii_alphabetic()
-        && !leads_with_wildcard
-        && !(first == 'v' && spec[1..].starts_with(|c: char| c.is_ascii_digit()))
-        && spec
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if tag || spec.contains([':', '/']) {
+    if spec.contains([':', '/']) {
         return Some(false);
     }
+    // One word with no operator is a range only when it is a version,
+    // whole or partial (`1`, `1.x`, `v1.4.2`, `1.4.2-rc.1`). Any other
+    // word is a dist-tag, however much it looks like a version
+    // (`v2-latest`, `18-canary`): npm refuses a tag that reads as a range.
+    let word = spec
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '*'));
+    if word {
+        match partial_version(spec) {
+            None => return Some(false),
+            // A wildcard in every part (`x`, `x.x`, `X.x.x`) is the range
+            // `*` spelled out.
+            Some(PartialVersion::Any) => return range_admits("*", version),
+            Some(PartialVersion::Other) => {}
+        }
+    }
     range_admits(spec, version)
+}
+
+/// What [`partial_version`] found a one-word specifier to be.
+enum PartialVersion {
+    /// Every part is a wildcard and nothing follows them.
+    Any,
+    /// Any other version, whole or partial.
+    Other,
+}
+
+/// Reads `word` as one version in npm's range grammar: an optional `v`,
+/// then one to three dot parts that are each a number or a wildcard
+/// (`x`, `X`, `*`), and after three parts an optional prerelease or build
+/// tail. `None` for any other word, which no npm range is.
+fn partial_version(word: &str) -> Option<PartialVersion> {
+    let word = word.strip_prefix('v').unwrap_or(word);
+    let (core, tail) = match word.find(['-', '+']) {
+        Some(at) => (&word[..at], Some(&word[at + 1..])),
+        None => (word, None),
+    };
+    let wildcard = |part: &str| matches!(part, "x" | "X" | "*");
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() > 3 || !parts.iter().all(|part| wildcard(part) || number(part)) {
+        return None;
+    }
+    match tail {
+        Some(tail) if parts.len() < 3 || tail.is_empty() => None,
+        None if parts.iter().all(|part| wildcard(part)) => Some(PartialVersion::Any),
+        _ => Some(PartialVersion::Other),
+    }
 }
 
 /// Whether the pnpm the project runs matches build decisions against a
@@ -1096,7 +1127,18 @@ mod tests {
             ("X.x.x", Some(true)),
             ("*.*", Some(true)),
             ("x.1", None),
+            ("x.x.x-beta", None),
+            ("1.4.2-rc.1", None),
+            ("1.4.2+build", None),
+            // A word that is no version is a tag, whatever it starts with.
             ("xenial", Some(false)),
+            ("x.beta", Some(false)),
+            ("x.x.x.x", Some(false)),
+            ("v2-latest", Some(false)),
+            ("18-canary", Some(false)),
+            ("1-legacy", Some(false)),
+            ("1.4-beta", Some(false)),
+            ("1.4.2-", Some(false)),
         ] {
             assert_eq!(override_applies(spec, "1.4.2"), want, "{spec:?}");
         }
@@ -1144,6 +1186,13 @@ mod tests {
             "npm:left-pad@^1.3.0",
         ] {
             assert_eq!(override_applies(spec, "1.3.0"), Some(false), "{spec:?}");
+        }
+        // vue's `v2-latest` tag, locked at 2.7.16 (pnpm 10.28.0): left alone.
+        assert_eq!(override_applies("v2-latest", "2.7.16"), Some(false));
+        // Ranges pnpm 10.28.0 applies the override to and this reader
+        // cannot follow: never "left alone".
+        for spec in ["x.1", "1.3.0+build", "x.x.x-beta"] {
+            assert_eq!(override_applies(spec, "1.3.0"), None, "{spec:?}");
         }
     }
 
