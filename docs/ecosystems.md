@@ -676,7 +676,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   the lock holds another entry of the package, the catalog could resolve to
   either one: the package is left alone with a
   `redirect_yarn_berry_catalog_unresolved` warning, which adding the catalog
-  entry to the project's own `.yarnrc.yml` clears. Yarn then fetches it without npm registry credentials and
+  entry to the project's own `.yarnrc.yml` clears (a pin already in place,
+  which the run does not change, stays as it is). Yarn then fetches it without npm registry credentials and
   hardened mode accepts it. The re-keyed entry is written the way yarn writes
   it, with its fields in yarn's order and its `bin:` map taken from the served
   tarball's own `package.json`. Yarn's npm resolver gives a package that runs

@@ -6166,7 +6166,9 @@ fn rewrite_yarn_berry_with_manifests(
         // entry of the package. One an earlier pin routed says which: this
         // entry's stays, another version's is that pin's. Any other is this
         // entry's when the lock holds no other entry of the package, and
-        // unknown otherwise.
+        // unknown otherwise: a pin this run would write is refused, and one
+        // already in place, which the run leaves as it is, stays confirmed
+        // without the selector (the catalog may well be the other entry's).
         let routed_to = |descriptor: &str| {
             manifest_obj
                 .get("resolutions")
@@ -6187,7 +6189,9 @@ fn rewrite_yarn_berry_with_manifests(
                             .any(|p| split_pattern(p).is_some_and(|(n, _)| n == fname))
                     })
             });
-            if another {
+            if another && key_ranges.is_empty() && folded.is_empty() {
+                unlisted_catalogs.retain(|d| routed_to(d) == Some(true));
+            } else if another {
                 result.warnings.push(RewriteWarning {
                     code: "redirect_yarn_berry_catalog_unresolved".into(),
                     detail: format!(
@@ -19646,6 +19650,24 @@ source = { registry = "https://pypi.org/simple" }
         assert!(rerun.warnings.is_empty(), "{:?}", rerun.warnings);
         assert!(rerun.files.is_empty(), "{:?}", rerun.files);
         assert!(rerun.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
+
+        // A pin an earlier release wrote, with the `npm:` selector alone: it
+        // is in place and may be right (the catalog can be the other
+        // entry's), so it stays confirmed and nothing is written.
+        let old_manifest = serde_json::to_string_pretty(&json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {"left-pad": "catalog:"},
+            "resolutions": {"left-pad@npm:^1.3.0": url},
+        }))
+        .unwrap()
+            + "\n";
+        let old_pin = berry_files(later["yarn.lock"].clone(), old_manifest);
+        let mut kept = RewriteResult::default();
+        rewrite_yarn_berry(&old_pin, std::slice::from_ref(&ovr), &mut kept);
+        assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+        assert!(kept.files.is_empty(), "{:?}", kept.files);
+        assert!(kept.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
 
         // A patch of the other release: both catalog selectors are the
         // first pin's, so this one routes its own range only.
