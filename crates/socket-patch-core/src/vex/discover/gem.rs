@@ -2554,6 +2554,81 @@ mod tests {
         );
     }
 
+    /// #2955: a merged lock leaves it to the manifest which gem a patch
+    /// source serves. Once the manifest names the sources no more (the
+    /// unwind of a project whose manifest this one loads took them out),
+    /// the lock's two patch sources are tied to no gem and the inventory
+    /// calls them contested. The pins read before that unwind stay the
+    /// project's pins while the lock names them, and only then.
+    #[tokio::test]
+    async fn earlier_pins_of_a_merged_section_are_kept_while_the_lock_names_them() {
+        use crate::patch::redirect::upstream::HostedInventory;
+        let uuid_c = "80000000-0000-4000-8000-000000000000";
+        let lock = two_patch_merged_lock(&index(UUID_A), &index(uuid_c));
+        let p = Project::new();
+        p.write("Gemfile.lock", &lock);
+        p.write("Gemfile", two_block_gemfile(&index(UUID_A), &index(uuid_c)));
+        let earlier = run(&p).await.refs;
+        assert_eq!(earlier.len(), 2, "{earlier:#?}");
+
+        // The sources are gone from the manifest; the lock is as it was.
+        p.write("Gemfile", manifest(&["gem \"vuln-gem\"".to_string()]));
+        let unwound = run(&p).await;
+        assert!(unwound.refs.is_empty() && unwound.shadowed.is_empty());
+        let contested = HostedInventory::of(&unwound);
+        assert!(contested.pins.is_empty(), "{:#?}", contested.pins);
+        assert!(contested.contested_refusal().is_some());
+
+        let mut kept = unwound.clone();
+        kept.keep_earlier_gem_pins(&earlier);
+        assert!(kept.refs.is_empty(), "never attested: {:#?}", kept.refs);
+        assert_eq!(kept.shadowed, earlier);
+        let inventory = HostedInventory::of(&kept);
+        let pins: Vec<(&str, &str)> = inventory
+            .pins
+            .iter()
+            .map(|pin| (pin.purl.as_str(), pin.uuid.as_str()))
+            .collect();
+        assert_eq!(
+            pins,
+            [
+                ("pkg:gem/tiny-dep@1.0.0", uuid_c),
+                ("pkg:gem/vuln-gem@1.0.0", UUID_A)
+            ]
+        );
+        // The grant token both URLs carry is no wiring of its own.
+        assert_eq!(inventory.contested_refusal(), None);
+        // Asked twice, kept once.
+        kept.keep_earlier_gem_pins(&earlier);
+        assert_eq!(kept.shadowed, earlier);
+
+        // Only a hosted gem pin, and only from the file that names it.
+        let mut others = earlier.clone();
+        others[0].purl = "pkg:npm/tiny-dep@1.0.0".to_string();
+        others[1].source_file = "gems.locked".into();
+        let mut untouched = unwound.clone();
+        untouched.keep_earlier_gem_pins(&others);
+        assert!(untouched.shadowed.is_empty(), "{:#?}", untouched.shadowed);
+
+        // One source left the lock too (`bundle install` ran for it): its
+        // pin is gone, the other one is kept.
+        let dropped = format!("  remote: {}\n", index(uuid_c));
+        p.write("Gemfile.lock", lock.replace(&dropped, ""));
+        let mut partly = run(&p).await;
+        partly.keep_earlier_gem_pins(&earlier);
+        assert_eq!(partly.shadowed.len(), 1, "{:#?}", partly.shadowed);
+        assert_eq!(partly.shadowed[0].uuid, UUID_A);
+
+        // A pin the manifest still explains is read as before, not kept
+        // a second time.
+        p.write("Gemfile.lock", &lock);
+        p.write("Gemfile", two_block_gemfile(&index(UUID_A), &index(uuid_c)));
+        let mut wired = run(&p).await;
+        wired.keep_earlier_gem_pins(&earlier);
+        assert_eq!(wired.refs, earlier);
+        assert!(wired.shadowed.is_empty(), "{:#?}", wired.shadowed);
+    }
+
     /// A Socket remote no gem is source-pinned to is diagnosed on its own;
     /// it no longer hides the other Socket remote's pinned gem. A gem
     /// declared in blocks for BOTH Socket remotes is attributed to neither.

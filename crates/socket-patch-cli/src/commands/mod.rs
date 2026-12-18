@@ -558,6 +558,20 @@ pub(crate) async fn hosted_inventory(
     )
 }
 
+/// [`hosted_inventory`] for one project directory of a run over several:
+/// `earlier` are the hosted Bundler pins the project held when the run
+/// began, which stay its pins while its lock still names them (core
+/// `Discovery::keep_earlier_gem_pins`).
+pub(crate) async fn hosted_inventory_after(
+    common: &crate::args::GlobalArgs,
+    root: &Path,
+    earlier: &[socket_patch_core::vex::discover::PatchedRef],
+) -> socket_patch_core::patch::redirect::upstream::HostedInventory {
+    let mut discovery = discover_wiring(common, root).await;
+    discovery.keep_earlier_gem_pins(earlier);
+    socket_patch_core::patch::redirect::upstream::HostedInventory::of(&discovery)
+}
+
 /// [`hosted_state_from_pins`] over a fresh [`discover_wiring`] of `root`
 /// (the unit tests' load-then-derive entry point).
 #[cfg(test)]

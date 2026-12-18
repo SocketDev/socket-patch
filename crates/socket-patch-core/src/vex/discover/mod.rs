@@ -1078,6 +1078,50 @@ impl Discovery {
         }
     }
 
+    /// Keep the hosted Bundler pins of `earlier` that this discovery can no
+    /// longer tie to their gem, as pins the management commands unwind
+    /// ([`Discovery::shadowed`]). `earlier` are the refs an earlier
+    /// discovery of the same project read, before the run that asks
+    /// unwound a project whose manifest this one loads with `eval_gemfile`.
+    ///
+    /// A lock of Bundler < 2.2 lists every source in one `GEM` section, so
+    /// only the manifest says which gem a patch source serves (the `gem`
+    /// extractor's merged section). Once the loaded manifest's own unwind
+    /// has taken that source out, the lock still names it and nothing ties
+    /// it to a gem: wiring no command can manage (#2955). The earlier read
+    /// is that tie. A pin is kept only while the file it was read from
+    /// still names its patch and no ref of this discovery is read from
+    /// that file for it; the restore checks the gem against the lock
+    /// again before it writes.
+    pub fn keep_earlier_gem_pins(&mut self, earlier: &[PatchedRef]) {
+        for pin in earlier {
+            if pin.mode != WiringMode::Hosted || !pin.purl.starts_with("pkg:gem/") {
+                continue;
+            }
+            let same = |file: &Path, uuid: &str| file == pin.source_file && uuid == pin.uuid;
+            let named = self
+                .recognized
+                .iter()
+                .any(|r| r.mode == WiringMode::Hosted && same(&r.file, &r.uuid));
+            let read = [&self.refs, &self.shadowed, &self.rewirable]
+                .into_iter()
+                .flatten()
+                .any(|r| same(&r.source_file, &r.uuid));
+            if named && !read {
+                self.shadow(pin.clone());
+            }
+        }
+        self.shadowed.sort_by(|a, b| {
+            (&a.source_file, &a.purl, &a.uuid, a.mode, a.part).cmp(&(
+                &b.source_file,
+                &b.purl,
+                &b.uuid,
+                b.mode,
+                b.part,
+            ))
+        });
+    }
+
     /// Withhold the wired `r` from attestation because another copy of its
     /// `name@version` that a re-run can rewire resolves elsewhere
     /// ([`Discovery::rewirable`]). The caller diagnoses why. Validated
