@@ -87,7 +87,7 @@ use crate::formats::pnpm::lines::{
 use crate::formats::pnpm::plan::{governing_pnpm_lock, match_key, KeyMatch, Target};
 use crate::formats::pnpm::sniff_lock_grammar;
 use crate::formats::pnpm::workspace;
-use crate::formats::pnpm::{vendored_npm_uuids, PnpmLockGrammar};
+use crate::formats::pnpm::{override_applies, vendored_npm_uuids, PnpmLockGrammar};
 
 /// The Rush layout of this backend: the same lock fragments, wired through
 /// Rush's own config files.
@@ -1209,6 +1209,9 @@ fn preflight_package(
             if let Err(detail) =
                 check_rewritable_refs_with(lines, name, version, lines.index(), Some(&new_key))
             {
+                return Err(Box::new(refused("vendor_lock_entry_unsupported", detail)));
+            }
+            if let Err(detail) = check_overridable_specifiers(lines, name, version, lines.index()) {
                 return Err(Box::new(refused("vendor_lock_entry_unsupported", detail)));
             }
             if let Err(detail) = check_hosted_dependents(lines, name, version, lines.index()) {
@@ -2647,6 +2650,78 @@ fn check_rewritable_refs_with(
         }
     }
     Ok(())
+}
+
+/// Pre-flight guard for a project that declares `name@version` by a
+/// specifier pnpm would not override (#2526).
+///
+/// Vendoring writes an override keyed `name@version` and moves every
+/// importer entry that locks the release to the `file:` tarball, as pnpm
+/// does when it applies the override. pnpm applies one only to a
+/// dependency whose specifier is a semver range that admits the version
+/// ([`override_applies`]). A dist-tag, a tarball URL or an `npm:` alias is
+/// no range, so pnpm leaves that dependency alone: the rewritten lock then
+/// names a specifier package.json does not, `pnpm install
+/// --frozen-lockfile` rejects it (ERR_PNPM_OUTDATED_LOCKFILE) and a plain
+/// install puts the registry copy back. Verified against pnpm 9.15.9 and
+/// 10.28.0; the 13.0 planner refuses the same entry
+/// (`formats::pnpm::v13`).
+///
+/// The specifier read is the lock's, which is the one pnpm compares: under
+/// a pin of the project's own (`"left-pad": "1.3.0"`, taken over by
+/// vendoring) pnpm records the pin's value there, whatever package.json
+/// declares. A specifier this reader cannot judge (`None`: a prerelease
+/// range) is wired as before.
+///
+/// Not asked of a Rush lock: there the dependent's own package.json
+/// specifier moves to the `file:` path, so nothing is left to override.
+fn check_overridable_specifiers(
+    lines: &[String],
+    name: &str,
+    version: &str,
+    index: Option<&LockIndex>,
+) -> Result<(), String> {
+    let check = |entry: ImporterRef<'_>| {
+        let (Some(spec), Some(ver)) = (entry.spec, entry.ver) else {
+            return Ok(());
+        };
+        if entry.dep != name || unquote_value(ver) != version {
+            return Ok(());
+        }
+        let spec = unquote_value(spec);
+        if override_applies(spec, version) == Some(false) {
+            let importer = format!("importer `{}`", entry.importer);
+            return Err(specifier_not_overridden(name, version, &importer, spec));
+        }
+        Ok(())
+    };
+    match index {
+        Some(index) => index
+            .importer_deps
+            .iter()
+            .map(ImporterDep::as_ref)
+            .try_for_each(check),
+        None => importer_refs(lines).try_for_each(check),
+    }
+}
+
+/// The refusal of a dependency pnpm would not apply a `name@version`
+/// override to; `declared_by` is the importer (or the project, for a lock
+/// without importers) whose package.json declares it.
+pub(super) fn specifier_not_overridden(
+    name: &str,
+    version: &str,
+    declared_by: &str,
+    spec: &str,
+) -> String {
+    format!(
+        "{PNPM_LOCK} locks {name}@{version} for {declared_by} through the specifier `{spec}`, \
+         which pnpm would not override: it applies a `{name}@{version}` override only to a \
+         semver range that admits {version}, so the vendored lock would fail `pnpm install \
+         --frozen-lockfile` and a plain install would bring the registry copy back. Declare \
+         {name} by a version or a range there and run `pnpm install`, or patch it in hosted \
+         mode (`--mode hosted`), which writes no override"
+    )
 }
 
 /// Pre-flight guard for the dependents of `name@version` that a hosted
@@ -7631,6 +7706,45 @@ snapshots:
         assert!(detail.contains("left-pad@1.3.0"), "{detail}");
         assert_eq!(fx.read(PNPM_LOCK).await, snapshot_alias_lock);
         assert!(!fx.root().join(".socket/vendor").exists());
+    }
+
+    /// pnpm applies a `name@version` override only to a dependency whose
+    /// specifier is a semver range that admits the version. A dist-tag or
+    /// a tarball URL is no range, so pnpm leaves that dependency alone, and
+    /// a lock rewritten to the `file:` specifier fails `pnpm install
+    /// --frozen-lockfile` with ERR_PNPM_OUTDATED_LOCKFILE (#2526). Must
+    /// refuse before anything is staged or written, the dry run included.
+    #[tokio::test]
+    async fn a_specifier_pnpm_would_not_override_is_refused() {
+        for spec in [
+            "latest",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        ] {
+            let pkg = P1_BEFORE_PKG.replace(
+                r#""left-pad": "1.3.0""#,
+                &format!(r#""left-pad": "{spec}""#),
+            );
+            let lock = P1_BEFORE_LOCK.replace(
+                "      left-pad:\n        specifier: 1.3.0",
+                &format!("      left-pad:\n        specifier: {spec}"),
+            );
+            assert_ne!(lock, P1_BEFORE_LOCK);
+            for dry in [true, false] {
+                let fx = fixture_with(&pkg, &lock).await;
+                let detail = expect_refused(fx.vendor(dry).await, "vendor_lock_entry_unsupported");
+                assert!(detail.contains(spec), "names the specifier: {detail}");
+                assert!(
+                    detail.contains("importer `.`"),
+                    "names the importer: {detail}"
+                );
+                assert_eq!(fx.read(PNPM_LOCK).await, lock, "refusal writes nothing");
+                assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "pkg untouched");
+                assert!(
+                    !fx.root().join(".socket/vendor").exists(),
+                    "refusal stages nothing"
+                );
+            }
+        }
     }
 
     /// package.json declaring the dep through a pnpm catalog. Lock oracles

@@ -603,17 +603,70 @@ pub(crate) fn override_applies(spec: &str, version: &str) -> Option<bool> {
     if spec.starts_with("catalog:") {
         return None;
     }
-    let first = spec.chars().next().unwrap_or_default();
-    let tag = first.is_ascii_alphabetic()
-        && !matches!(spec, "x" | "X")
-        && !(first == 'v' && spec[1..].starts_with(|c: char| c.is_ascii_digit()))
-        && spec
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if tag || spec.contains([':', '/']) {
+    if spec.contains([':', '/']) {
         return Some(false);
     }
+    // One word with no operator is a range only when it is a version,
+    // whole or partial (`1`, `1.x`, `v1.4.2`, `1.4.2-rc.1`). Any other
+    // plain word is a dist-tag, however much it looks like a version
+    // (`v2-latest`, `18-canary`): npm refuses a tag that reads as a range.
+    // The verdict stops at a plain word: npm reads build metadata and a
+    // stray `*` out of a range (`1+build`), so a word that holds either
+    // and is no version is left to the range reader.
+    let word_with = |more: &[char]| {
+        spec.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || more.contains(&c))
+    };
+    if word_with(&['+', '*']) {
+        match partial_version(spec) {
+            // A wildcard in every part (`x`, `x.x`, `X.x.x`) is the range
+            // `*` spelled out.
+            Some(PartialVersion::Any) => return range_admits("*", version),
+            None if word_with(&[]) => return Some(false),
+            _ => {}
+        }
+    }
     range_admits(spec, version)
+}
+
+/// What [`partial_version`] found a one-word specifier to be.
+enum PartialVersion {
+    /// Every part is a wildcard and nothing follows them.
+    Any,
+    /// Any other version, whole or partial.
+    Other,
+}
+
+/// Reads `word` as one version in npm's range grammar: leading `v`s
+/// (any number before a partial or wildcard version, at most one before
+/// three numbers), then one to three dot parts that are each a number or
+/// a wildcard (`x`, `X`, `*`), and after three parts an optional
+/// prerelease or build tail. `None` for any other word. Compared with
+/// node-semver's `validRange` (7.3.8 to 7.8.6) over 1.1 million words
+/// built from a version's characters: none that reads `None` here and
+/// holds no `+` or `*` is a range there.
+fn partial_version(word: &str) -> Option<PartialVersion> {
+    let unprefixed = word.trim_start_matches('v');
+    let prefix = word.len() - unprefixed.len();
+    let (core, tail) = match unprefixed.find(['-', '+']) {
+        Some(at) => (&unprefixed[..at], Some(&unprefixed[at + 1..])),
+        None => (unprefixed, None),
+    };
+    let wildcard = |part: &str| matches!(part, "x" | "X" | "*");
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() > 3 || !parts.iter().all(|part| wildcard(part) || number(part)) {
+        return None;
+    }
+    // `vv1.4.2` is no range to npm, though `vv1.4` and `vv1.4.x` are.
+    if prefix > 1 && parts.len() == 3 && parts.iter().all(|part| number(part)) {
+        return None;
+    }
+    match tail {
+        Some(tail) if parts.len() < 3 || tail.is_empty() => None,
+        None if parts.iter().all(|part| wildcard(part)) => Some(PartialVersion::Any),
+        _ => Some(PartialVersion::Other),
+    }
 }
 
 /// Whether the pnpm the project runs matches build decisions against a
@@ -1080,8 +1133,88 @@ mod tests {
             ("catalog:", None),
             ("catalog:default", None),
             ("^1.0.0-beta.1", None),
+            // A wildcard range is no tag, however many parts it spells.
+            ("x", Some(true)),
+            ("X", Some(true)),
+            ("x.x", Some(true)),
+            ("X.x.x", Some(true)),
+            ("*.*", Some(true)),
+            ("x.1", None),
+            ("x.x.x-beta", None),
+            ("1.4.2-rc.1", None),
+            ("1.4.2+build", None),
+            // A word that is no version is a tag, whatever it starts with.
+            ("xenial", Some(false)),
+            ("x.beta", Some(false)),
+            ("x.x.x.x", Some(false)),
+            ("v2-latest", Some(false)),
+            ("18-canary", Some(false)),
+            ("1-legacy", Some(false)),
+            ("1.4-beta", Some(false)),
+            ("1.4.2-", Some(false)),
+            // npm takes one `v` before three numbers, and any number
+            // before a partial version.
+            ("vv1.4.2", Some(false)),
+            ("vv1.4.2-rc.1", Some(false)),
+            ("vv1.4", None),
+            ("vvx", Some(true)),
+            // Ranges to some npm releases; this reader cannot follow them.
+            ("1+build", None),
+            ("1*1.4.2", None),
         ] {
             assert_eq!(override_applies(spec, "1.4.2"), want, "{spec:?}");
+        }
+    }
+
+    /// What real pnpm does with an override keyed `left-pad@1.3.0`, per
+    /// specifier of a direct dependency locked at 1.3.0 (pnpm 9.15.9 and
+    /// 10.28.0; 8.15.9 on a 6.0 lock agrees): it moves the dependency to
+    /// the override's value for each range here and leaves it alone for
+    /// each of the others, where a lock rewritten for the override fails
+    /// `pnpm install --frozen-lockfile` (#2526). A range must never read
+    /// as "left alone": vendored mode refuses on that answer.
+    #[test]
+    fn override_applies_as_real_pnpm_does() {
+        for spec in [
+            "1.3.0",
+            "^1.3.0",
+            "~1.3.0",
+            "1.x",
+            "1.x.x",
+            "1.X",
+            "*",
+            "x",
+            "X",
+            "x.x",
+            "x.x.x",
+            ">=1.0.0",
+            ">= 1.0.0",
+            ">=1 <2",
+            "1.2.0 - 1.3.0",
+            "^1.2.0 || ^2.0.0",
+            "v1.3.0",
+            "=1.3.0",
+            "1.3",
+            "1",
+            "<2",
+            " ^1.3.0",
+        ] {
+            assert_eq!(override_applies(spec, "1.3.0"), Some(true), "{spec:?}");
+        }
+        for spec in [
+            "latest",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+            "npm:left-pad@1.3.0",
+            "npm:left-pad@^1.3.0",
+        ] {
+            assert_eq!(override_applies(spec, "1.3.0"), Some(false), "{spec:?}");
+        }
+        // vue's `v2-latest` tag, locked at 2.7.16 (pnpm 10.28.0): left alone.
+        assert_eq!(override_applies("v2-latest", "2.7.16"), Some(false));
+        // Ranges pnpm 10.28.0 applies the override to and this reader
+        // cannot follow: never "left alone".
+        for spec in ["x.1", "1.3.0+build", "x.x.x-beta"] {
+            assert_eq!(override_applies(spec, "1.3.0"), None, "{spec:?}");
         }
     }
 

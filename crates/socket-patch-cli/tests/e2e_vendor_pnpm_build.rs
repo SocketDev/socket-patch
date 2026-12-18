@@ -3021,6 +3021,172 @@ fn pnpm_vendor_refuses_quoted_scoped_alias_references() {
     }
 }
 
+/// #2526: pnpm applies a `name@version` override only to a dependency whose
+/// specifier is a semver range that admits the version. A dist-tag, a
+/// registry tarball URL and an `npm:` alias of the package's own name are
+/// no range, so pnpm leaves such a dependency alone. Vendoring used to
+/// rewrite its lock entry all the same and report success over a lock whose
+/// frozen install fails with ERR_PNPM_OUTDATED_LOCKFILE (and whose plain
+/// install puts the registry copy back). It must refuse the package with
+/// the lock, package.json and `.socket/vendor` untouched, and the untouched
+/// lock still frozen-installs. A caret range, what `pnpm add` writes, is
+/// the control: it vendors, and a fresh checkout's frozen offline install
+/// lands the patched bytes.
+#[test]
+fn pnpm_vendor_refuses_a_specifier_pnpm_would_not_override() {
+    if !has_corepack_pm(PNPM_PRIMARY) {
+        println!("SKIP: `corepack {PNPM_PRIMARY}` unavailable");
+        return;
+    }
+    let pm = PNPM_PRIMARY;
+    let tarball_url = format!("https://registry.npmjs.org/{DEP}/-/{DEP}-{DEP_VERSION}.tgz");
+    let alias = format!("npm:{DEP}@{DEP_VERSION}");
+    let caret = format!("^{DEP_VERSION}");
+    let purl = format!("pkg:npm/{DEP}@{DEP_VERSION}");
+
+    for (spec, overridden) in [
+        ("latest", false),
+        (tarball_url.as_str(), false),
+        (alias.as_str(), false),
+        (caret.as_str(), true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let pkg_doc = serde_json::json!({
+            "name": "declared-by",
+            "version": "0.0.0",
+            "private": true,
+            "dependencies": { DEP: spec },
+        });
+        let pkg_before = format!("{}\n", serde_json::to_string_pretty(&pkg_doc).unwrap());
+        std::fs::write(proj.join("package.json"), &pkg_before).unwrap();
+
+        let store = tmp.path().join("pnpm-store");
+        let install = corepack(
+            &proj,
+            pm,
+            &["install", "--store-dir", store.to_str().unwrap()],
+        );
+        if !install.status.success() {
+            assert!(!pnpm_required(), "fixture install failed: {install:?}");
+            println!("SKIP: fixture `pnpm install` failed: {install:?}");
+            return;
+        }
+        let lock_path = proj.join("pnpm-lock.yaml");
+        let lock_before = std::fs::read_to_string(&lock_path).unwrap();
+        // pnpm quotes a specifier that starts with a YAML indicator.
+        let locked = |quote: &str| {
+            format!("        specifier: {quote}{spec}{quote}\n        version: {DEP_VERSION}\n")
+        };
+        assert!(
+            lock_before.contains(&locked("")) || lock_before.contains(&locked("'")),
+            "`{spec}`: pnpm locks {DEP}@{DEP_VERSION} under the declared specifier:\n{lock_before}"
+        );
+
+        let installed = proj.join("node_modules").join(DEP).join("index.js");
+        let orig = std::fs::read(&installed)
+            .unwrap_or_else(|e| panic!("`{spec}`: installed {}: {e}", installed.display()));
+        let patched: Vec<u8> = [MARKER.as_bytes(), orig.as_slice()].concat();
+        stage_patch(&proj, &purl, "package/index.js", &orig, &patched);
+        let cwd = proj.to_str().unwrap();
+
+        let (code, stdout, stderr) =
+            run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+        let env = parse_envelope(&stdout);
+        let fresh = tmp.path().join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+
+        if overridden {
+            assert_eq!(
+                code, 0,
+                "`{spec}`: a range vendors.\n{env}\nstderr:\n{stderr}"
+            );
+            assert_eq!(env["summary"]["applied"], 1, "`{spec}`: {env}");
+            for file in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
+                if proj.join(file).exists() {
+                    std::fs::copy(proj.join(file), fresh.join(file)).unwrap();
+                }
+            }
+            common::fs_tree::copy_tree(&proj.join(".socket"), &fresh.join(".socket"));
+            let fresh_store = tmp.path().join("fresh-pnpm-store");
+            let ci = corepack(
+                &fresh,
+                pm,
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--offline",
+                    "--store-dir",
+                    fresh_store.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                ci.status.success(),
+                "`{spec}`: fresh frozen offline install of the vendored lock.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&ci.stdout),
+                String::from_utf8_lossy(&ci.stderr),
+            );
+            assert_eq!(
+                std::fs::read(fresh.join("node_modules").join(DEP).join("index.js")).unwrap(),
+                patched,
+                "`{spec}`: the fresh checkout installs the patched bytes"
+            );
+            continue;
+        }
+
+        assert_ne!(code, 0, "`{spec}`: the refusal fails the run.\n{env}");
+        assert_eq!(
+            env["summary"]["applied"], 0,
+            "`{spec}`: a specifier pnpm would not override must not vendor.\n{env}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("vendor_lock_entry_unsupported")
+                && stdout.contains(&format!("through the specifier `{spec}`")),
+            "`{spec}`: the refusal names the specifier: {env}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            lock_before,
+            "`{spec}`: lock untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("package.json")).unwrap(),
+            pkg_before,
+            "`{spec}`: package.json untouched"
+        );
+        assert!(
+            !proj.join("pnpm-workspace.yaml").exists(),
+            "`{spec}`: no workspace file is created"
+        );
+        assert!(
+            !proj.join(format!(".socket/vendor/npm/{UUID}")).exists(),
+            "`{spec}`: a refused vendor leaves no artifact"
+        );
+
+        // The untouched lock still frozen-installs from a fresh checkout.
+        for file in ["package.json", "pnpm-lock.yaml"] {
+            std::fs::copy(proj.join(file), fresh.join(file)).unwrap();
+        }
+        let ci = corepack(
+            &fresh,
+            pm,
+            &[
+                "install",
+                "--frozen-lockfile",
+                "--store-dir",
+                store.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            ci.status.success(),
+            "`{spec}`: fresh frozen install of the untouched lock.\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&ci.stdout),
+            String::from_utf8_lossy(&ci.stderr),
+        );
+    }
+}
+
 /// #1597: pnpm 10.34.2+ matches build approvals against the id it installs
 /// a package as, and the vendored copy installs as
 /// `sp-build@file:.socket/vendor/npm/<uuid>/…`. A name-keyed approval used

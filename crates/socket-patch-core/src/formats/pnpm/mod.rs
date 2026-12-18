@@ -38,7 +38,8 @@ mod version;
 pub(crate) mod workspace;
 
 pub(crate) use version::{
-    governing_override_sources, range_admits, registry_route_settings, RegistryRouteSettings,
+    governing_override_sources, override_applies, range_admits, registry_route_settings,
+    RegistryRouteSettings,
 };
 pub use version::{
     matches_file_id_build_keys, pinned_override_sources, registry_route_pins,
