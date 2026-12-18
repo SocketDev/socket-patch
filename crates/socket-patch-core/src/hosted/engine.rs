@@ -202,6 +202,46 @@ pub fn quiet_candidates(
         .collect()
 }
 
+/// The selected gem patches that are in place through the project whose
+/// manifest the Gemfile loads ([`RewriteResult::gem_loaded_in_place_uuids`]),
+/// as skips of this run: that project's scan wired the gem and the lock
+/// here takes it from the patch source, so this run writes nothing for it
+/// and there is nothing left to do. Reported under
+/// [`super::render::REDIRECT_GEM_LOADED_PROJECT_OWNS`] and not as a patch no
+/// lockfile entry pins (#2908). Leaves out a patch this run confirmed or
+/// already skips for a reason of its own. Candidate order.
+pub fn loaded_wired_skips(
+    candidates: &[Candidate],
+    selected: &[(String, String)],
+    confirmed: &[(String, String)],
+    skipped: &[SkippedPatch],
+    rewrite: &RewriteResult,
+) -> Vec<SkippedPatch> {
+    let selected: HashSet<&str> = selected.iter().map(|(_, uuid)| uuid.as_str()).collect();
+    candidates
+        .iter()
+        .filter(|c| {
+            rewrite
+                .gem_loaded_in_place_uuids
+                .contains(&c.dep.patch_uuid)
+        })
+        .filter(|c| selected.contains(c.dep.patch_uuid.as_str()))
+        .filter(|c| !confirmed.iter().any(|(_, uuid)| *uuid == c.dep.patch_uuid))
+        .filter(|c| !skipped.iter().any(|s| s.uuid == c.dep.patch_uuid))
+        .map(|c| SkippedPatch {
+            purl: c.purl.clone(),
+            uuid: c.dep.patch_uuid.clone(),
+            reason: super::render::REDIRECT_GEM_LOADED_PROJECT_OWNS.to_string(),
+            detail: Some(
+                "already on its hosted patch through the project whose manifest the Gemfile \
+                 loads: that project's hosted scan gave the gem its patch source and the \
+                 lock here takes the gem from it, so nothing is written for it here"
+                    .to_string(),
+            ),
+        })
+        .collect()
+}
+
 /// A selected patch that was not redirected, and why (the `skipped[]`
 /// entries of the `redirect` block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2764,26 +2804,50 @@ pub(crate) async fn gem_loaded_projects(
     gemfile: &str,
 ) -> Vec<crate::formats::gem::loaded_project::LoadedProject> {
     use crate::formats::gem::loaded_project::{self, LoadedProject};
-    use crate::formats::gem::manifest::eval_gemfile_paths;
-    let mut seen: BTreeSet<String> = BTreeSet::from([own_manifest.to_string()]);
-    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string())]);
-    let mut projects = Vec::new();
-    while let Some((dir, text)) = queue.pop_front() {
-        let (mut paths, _) = eval_gemfile_paths(&text);
-        paths.sort();
-        for path in paths {
+    use crate::formats::gem::manifest::eval_gemfile_calls;
+    // Each manifest reached, with whether some way to it is made of calls
+    // Bundler is sure to make, and its text once read.
+    let mut reached: BTreeMap<String, (bool, Option<String>)> =
+        BTreeMap::from([(own_manifest.to_string(), (true, None))]);
+    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string(), true)]);
+    let mut projects: Vec<LoadedProject> = Vec::new();
+    while let Some((dir, text, always)) = queue.pop_front() {
+        // By path; of two calls with one path, the one sure to be made.
+        let mut paths: BTreeMap<String, bool> = BTreeMap::new();
+        for call in eval_gemfile_calls(&text).0 {
+            let sure = always && call.always_made(&text);
+            *paths.entry(call.path).or_default() |= sure;
+        }
+        for (path, always) in paths {
             let manifest = loaded_project::loaded_path(&dir, &path);
-            if seen.len() > GEM_LOADED_FILES || !seen.insert(manifest.clone()) {
+            if let Some((was, text)) = reached.get_mut(&manifest) {
+                // Reached before under a condition, and now by calls that
+                // are sure to be made: it is always loaded, and so is
+                // what it loads in turn. Once per manifest.
+                if always && !*was {
+                    *was = true;
+                    for project in projects.iter_mut().filter(|p| p.manifest == manifest) {
+                        project.always_loaded = !project.undecodable;
+                    }
+                    if let Some(text) = text.clone() {
+                        queue.push_back((loaded_project::manifest_dir(&manifest), text, true));
+                    }
+                }
+                continue;
+            }
+            if reached.len() > GEM_LOADED_FILES {
                 continue;
             }
             let manifest_text = read_advisory(view, unreadable, &manifest).await;
+            reached.insert(manifest.clone(), (always, manifest_text.clone()));
             // The project's own lock is no other project's.
             let lock = loaded_project::project_lock(&manifest).filter(|lock| lock != own_lock);
             if let Some(lock) = lock {
                 let declared = manifest_text.as_deref();
                 match read_pom_text(view, unreadable, &lock).await {
                     Ok(Some(lock_text)) => {
-                        projects.push(LoadedProject::new(&manifest, lock, &lock_text, declared));
+                        let project = LoadedProject::new(&manifest, lock, &lock_text, declared);
+                        projects.push(project.loaded_always(always));
                     }
                     Err(Undecodable) => {
                         projects.push(LoadedProject::undecodable(&manifest, lock, declared));
@@ -2792,7 +2856,7 @@ pub(crate) async fn gem_loaded_projects(
                 }
             }
             if let Some(text) = manifest_text {
-                queue.push_back((loaded_project::manifest_dir(&manifest), text));
+                queue.push_back((loaded_project::manifest_dir(&manifest), text, always));
             }
         }
     }
@@ -7356,6 +7420,7 @@ mod tests {
         );
         let root = locking(&out.files, "rack").unwrap();
         assert!(root.declares.contains("rack"), "{root:?}");
+        assert!(root.always_loaded, "a call of its own: {root:?}");
         assert_eq!(
             read(&out.files, "rake"),
             Some(("shared/gems.rb".into(), "shared/gems.locked".into()))
@@ -7372,6 +7437,63 @@ mod tests {
             None,
             "a lock outside the repository is not read"
         );
+
+        // #2908: a manifest loaded under a condition is a project like
+        // any other, but it is not sure to be part of the Gemfile: under a
+        // modifier, inside a conditional, or through a file loaded so. Of
+        // two calls with one path, one sure to be made is enough.
+        for (conditional, always) in [
+            (
+                "eval_gemfile \"../../Gemfile\" if ENV[\"MONOREPO\"]\n",
+                false,
+            ),
+            (
+                "if ENV[\"MONOREPO\"]\n  eval_gemfile \"../../Gemfile\"\nend\n",
+                false,
+            ),
+            (
+                "group :test do\n  eval_gemfile \"../../Gemfile\"\nend\n",
+                true,
+            ),
+            (
+                "eval_gemfile \"../../Gemfile\" if ENV[\"X\"]\neval_gemfile \"../../Gemfile\"\n",
+                true,
+            ),
+        ] {
+            let mut out = CandidateFiles::default();
+            out.files.insert("Gemfile".into(), conditional.into());
+            read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+            let root = locking(&out.files, "rack").expect(conditional);
+            assert_eq!(root.always_loaded, always, "{conditional}");
+        }
+        std::fs::write(
+            nested.join("Gemfile.common"),
+            "eval_gemfile \"../../Gemfile\"\n",
+        )
+        .unwrap();
+        let mut out = CandidateFiles::default();
+        let through = "eval_gemfile \"Gemfile.common\" unless ENV[\"ALONE\"]\n";
+        out.files.insert("Gemfile".into(), through.into());
+        read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+        let root = locking(&out.files, "rack").expect("loaded through Gemfile.common");
+        assert!(!root.always_loaded, "{root:?}");
+        // Reached first through the conditional file, then by a call of
+        // its own further down the queue: the surer way counts, whichever
+        // is read first.
+        std::fs::write(
+            nested.join("shared/gems.rb"),
+            "eval_gemfile \"../../../Gemfile\"\n",
+        )
+        .unwrap();
+        let mut out = CandidateFiles::default();
+        let both = "eval_gemfile \"Gemfile.common\" unless ENV[\"ALONE\"]\n\
+                    eval_gemfile \"shared/gems.rb\"\n";
+        out.files.insert("Gemfile".into(), both.into());
+        read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+        let root = locking(&out.files, "rack").expect("loaded both ways");
+        assert!(root.always_loaded, "{root:?}");
+        std::fs::remove_file(nested.join("shared/gems.rb")).unwrap();
+        std::fs::write(nested.join("Gemfile.common"), "gem \"puma\"\n").unwrap();
 
         // A loaded file's own loads are followed, against its directory,
         // and a lock that is not text names a project all the same.
@@ -8816,6 +8938,43 @@ mod tests {
             2,
             "the two builds are reported; the source is not"
         );
+
+        // #2908: the builds are in place through the project whose
+        // manifest the Gemfile loads. Each selected build is a skip under
+        // that project's code, and so not a patch nothing pins; the
+        // source, which the run did not select, is not reported.
+        let wired = RewriteResult {
+            gem_loaded_in_place_uuids: [GEM_DARWIN, GEM_LINUX, GEM_SOURCE]
+                .map(str::to_string)
+                .into(),
+            ..RewriteResult::default()
+        };
+        let through_loaded = loaded_wired_skips(&candidates, &selected, &[], &[], &wired);
+        let reported: Vec<(&str, &str)> = through_loaded
+            .iter()
+            .map(|skip| (skip.uuid.as_str(), skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (GEM_DARWIN, "redirect_gem_loaded_project_owns_gem"),
+                (GEM_LINUX, "redirect_gem_loaded_project_owns_gem"),
+            ]
+        );
+        assert_eq!(through_loaded[0].purl, selected[0].0);
+        assert!(unconfirmed_candidates(&candidates, &[], &through_loaded, &quiet).is_empty());
+        // A build the run confirmed or already skips keeps that outcome,
+        // and a gem that is not wired through the loaded project is not
+        // reported this way.
+        let confirmed = [selected[0].clone()];
+        let after = loaded_wired_skips(&candidates, &selected, &confirmed, &[], &wired);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, GEM_LINUX);
+        assert!(
+            loaded_wired_skips(&candidates, &selected, &[], &through_loaded, &wired).is_empty()
+        );
+        let unwired = RewriteResult::default();
+        assert!(loaded_wired_skips(&candidates, &selected, &[], &[], &unwired).is_empty());
 
         // A withdrawn source: the builds stand alone, and the gem rewriter
         // leaves the gem where it is.

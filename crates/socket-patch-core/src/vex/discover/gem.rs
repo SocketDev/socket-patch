@@ -394,7 +394,6 @@ async fn loaded_manifests(
     text: &str,
 ) -> (Vec<LoadedManifest>, Option<String>) {
     use crate::formats::gem::manifest::eval_gemfile_calls;
-    use crate::formats::gem::ruby::block_stack;
 
     let mut seen: BTreeSet<String> = BTreeSet::from([rel.to_string()]);
     let mut loaded: Vec<LoadedManifest> = Vec::new();
@@ -413,13 +412,7 @@ async fn loaded_manifests(
         let mut found = Vec::new();
         for call in eval_gemfile_calls(text).0 {
             let path = call.path.as_str();
-            if !call.plain
-                || path.starts_with(['/', '~'])
-                || std::path::Path::new(path).is_absolute()
-                || block_stack(text, call.line_start)
-                    .iter()
-                    .any(|frame| !frame.group)
-            {
+            if !call.always_made(text) {
                 continue;
             }
             let rel = spelled_from(dir, path);

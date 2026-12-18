@@ -9311,6 +9311,79 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         [] as [&str; 0],
         "an updated nested lock is not warned about: {env}"
     );
+    // #2908: both gems are on their hosted patch in the nested project
+    // now, through the root Gemfile. The nested scan says that, and no
+    // longer names the root scan and the `bundle install` made above, or
+    // calls the gems patches no lockfile entry pins.
+    assert_eq!(
+        warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem"),
+        [] as [&str; 0],
+        "the way on is not named once it has been followed: {nested_env}"
+    );
+    let mut reported: Vec<(&str, &str, &str)> = nested_env["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["purl"].as_str().unwrap(),
+                event["action"].as_str().unwrap(),
+                event["errorCode"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    reported.sort_unstable();
+    let through_root = "redirect_gem_loaded_project_owns_gem";
+    assert_eq!(
+        reported,
+        [
+            (tiny_purl.as_str(), "skipped", through_root),
+            (
+                &*format!("pkg:gem/{DEP}@{DEP_VERSION}"),
+                "skipped",
+                through_root
+            ),
+        ],
+        "each gem is reported as the root project's: {nested_env}"
+    );
+    let (code, stdout, stderr) = run_socket(
+        &nested,
+        &[
+            "scan",
+            "--mode",
+            "hosted",
+            "--yes",
+            "--cwd",
+            nested.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ],
+    );
+    assert_eq!(code, 0, "nested re-scan, human:\n{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("2 packages are already on hosted patches; nothing to rewrite."),
+        "the summary counts both gems as hosted:\n{stdout}\n{stderr}"
+    );
+    for gone in [
+        "Not hosted",
+        "No patches could be switched to hosted",
+        "no lockfile entry pinning",
+        "Run the hosted scan in the project of",
+    ] {
+        assert!(
+            !stdout.contains(gone) && !stderr.contains(gone),
+            "{gone:?} is not said of a gem on its patch:\n{stdout}\n{stderr}"
+        );
+    }
+    assert_eq!(
+        pairs(),
+        scanned,
+        "the human re-scan writes nothing either:\n{stdout}\n{stderr}"
+    );
 
     // #2907: the unwind in the nested project. Both gems have their patch
     // source in the root Gemfile and the nested lock follows it. A

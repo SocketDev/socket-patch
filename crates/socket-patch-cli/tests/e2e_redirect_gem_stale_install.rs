@@ -9611,6 +9611,135 @@ async fn nested_project_scan_replaces_the_stale_copy_of_a_gem_the_loaded_gemfile
     );
 }
 
+/// #2908: once the root project's scan has wired a gem and the nested
+/// lock takes it from that patch source, the gem is on its hosted patch
+/// in the nested project too. The nested scan used to call it "Not
+/// hosted ... no lockfile entry pinning it could be rewritten", repeat a
+/// remedy that had already been followed (the root scan, then `bundle
+/// install`), and count its advisories as left to patch, on every run.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_reports_a_gem_the_loaded_gemfile_wires_as_hosted() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    // The patch fixes one advisory, so the closing count has something
+    // to count.
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [{ "purl": PURL, "patches": [{
+                "uuid": UUID, "purl": PURL, "tier": "free",
+                "cveIds": ["CVE-2026-0001"], "ghsaIds": [], "severity": "high",
+                "title": "gem stale-install fixture"
+            }] }],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (_mono, nested, _gem_dir) =
+        nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+
+    // Every run says the same: the first, which also replaces the stale
+    // copy in the nested gem home, and the ones after it.
+    for run in ["first scan", "re-scan"] {
+        for dry_run in [false, true] {
+            let what = format!("{run}, dry_run={dry_run}");
+            let dry: &[&str] = if dry_run { &["--dry-run"] } else { &[] };
+
+            let json = [&["--json"], dry].concat();
+            let args = scan_args(&nested, &uri, &json);
+            let (code, stdout, stderr) = common::run_with_env(&nested, &args, &[]);
+            let env = common::parse_json_envelope(&stdout);
+            assert_eq!(code, 0, "{what}: {env}\nstderr:\n{stderr}");
+            let events: Vec<(&str, &str, &str)> = env["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    (
+                        event["action"].as_str().unwrap(),
+                        event["purl"].as_str().unwrap(),
+                        event["errorCode"].as_str().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                events,
+                [("skipped", PURL, "redirect_gem_loaded_project_owns_gem")],
+                "{what}: the gem is the loaded project's, not an unpinned patch: {env}"
+            );
+            assert!(
+                env["events"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("already on its hosted patch"),
+                "{what}: {env}"
+            );
+            assert_eq!(
+                warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem"),
+                [] as [&str; 0],
+                "{what}: no remedy is named once it has been followed: {env}"
+            );
+
+            // The copy the dry run would replace is still the upstream one.
+            let args = scan_args(&nested, &uri, dry);
+            let (code, stdout, stderr) = common::run_with_env(&nested, &args, &[]);
+            assert_eq!(code, 0, "{what}:\n{stdout}\n{stderr}");
+            assert!(
+                stdout.contains("1 package is already on hosted patches; nothing to rewrite."),
+                "{what}: the summary counts the gem as hosted:\n{stdout}\n{stderr}"
+            );
+            for gone in [
+                "Not hosted",
+                "No patches could be switched to hosted",
+                "no lockfile entry pinning it could be rewritten",
+                "Run the hosted scan in the project of",
+            ] {
+                assert!(
+                    !stdout.contains(gone) && !stderr.contains(gone),
+                    "{what}: {gone:?} is not said of a gem on its patch:\n{stdout}\n{stderr}"
+                );
+            }
+            assert!(
+                stdout.contains("Nothing left to patch."),
+                "{what}: the gem's advisory is not counted as left:\n{stdout}\n{stderr}"
+            );
+        }
+    }
+
+    // Do no harm: a nested lock that names the patch registry under
+    // another grant than the root Gemfile does is not in step with it (a
+    // frozen install there finds the sources changed), so `bundle
+    // install` is still ahead. The gem is not called hosted, and the
+    // warning that names the way on is given as before.
+    let lock = std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap();
+    let rotated = lock.replace(&format!("/{TOKEN}/"), "/an-earlier-grant/");
+    assert_ne!(rotated, lock, "the lock names the grant (test premise)");
+    std::fs::write(nested.join("Gemfile.lock"), &rotated).unwrap();
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        env["events"][0]["errorCode"], "redirect_unconfirmed",
+        "a lock on another grant is not in place: {env}"
+    );
+    let warned = warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem");
+    assert_eq!(warned.len(), 1, "{env}");
+    assert!(
+        warned[0].contains("run `bundle install` here"),
+        "{warned:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        rotated,
+        "the scan leaves the nested lock to Bundler"
+    );
+}
+
 /// #2921, the other half of the guard: a copy the run may not replace
 /// (`--no-gem-install-refresh`) is flagged `redirect_gem_stale_install`
 /// with the files to remove, in `--json` and in the human run.

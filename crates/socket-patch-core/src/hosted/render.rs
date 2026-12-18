@@ -88,6 +88,12 @@ pub fn redirect_json_block(
 /// granted, but no lockfile entry pinning it could be rewritten.
 pub const REDIRECT_UNCONFIRMED: &str = "redirect_unconfirmed";
 
+/// The reason of a `skipped` row for a gem left to the project whose
+/// manifest the Gemfile loads, once it is in place through that project
+/// ([`super::engine::loaded_wired_skips`]). The same code as the warning
+/// given while the way on is still to follow.
+pub const REDIRECT_GEM_LOADED_PROJECT_OWNS: &str = crate::formats::gem::loaded_project::HOSTED_CODE;
+
 #[cfg(test)]
 mod tests {
     use super::*;

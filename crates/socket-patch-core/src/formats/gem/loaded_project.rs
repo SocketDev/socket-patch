@@ -60,6 +60,19 @@ pub(crate) struct LoadedProject {
     /// a lock that could not be read.
     #[serde(default)]
     pub remotes: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>>,
+    /// Where the loaded manifest's own literal `gem` calls take each gem
+    /// from: by gem name, the URL of each call's `source:` option, and
+    /// `None` for a call that has none or one that is not a plain string.
+    /// Empty when the manifest could not be read.
+    #[serde(default)]
+    pub sources: BTreeMap<String, Vec<Option<String>>>,
+    /// Every `eval_gemfile` call on the way to the manifest is one
+    /// Bundler is sure to make
+    /// ([`EvalGemfileCall::always_made`](super::manifest::EvalGemfileCall::always_made)).
+    /// A manifest loaded under a condition counts as a project like any
+    /// other, but what it declares is not sure to be part of the Gemfile.
+    #[serde(default)]
+    pub always_loaded: bool,
 }
 
 impl LoadedProject {
@@ -82,12 +95,15 @@ impl LoadedProject {
                 .or_default()
                 .insert(spec.version.to_string());
         }
-        let declares = manifest_text
-            .map(|text| {
-                let declared = super::declarations::declarations(text).literal;
-                declared.into_iter().map(|decl| decl.name).collect()
-            })
+        let declared = manifest_text
+            .map(|text| super::declarations::declarations(text).literal)
             .unwrap_or_default();
+        let mut sources: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+        for decl in &declared {
+            let url = decl.source().and_then(|(_, url)| url).map(str::to_string);
+            sources.entry(decl.name.clone()).or_default().push(url);
+        }
+        let declares = declared.into_iter().map(|decl| decl.name).collect();
         let mut remotes: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>> = BTreeMap::new();
         for section in parsed.gem_sections() {
             let locked: BTreeSet<(&str, &str)> = section
@@ -113,7 +129,16 @@ impl LoadedProject {
             declares,
             undecodable: false,
             remotes,
+            sources,
+            always_loaded: false,
         }
+    }
+
+    /// The project as one every call on the way to it is sure to load, or
+    /// not.
+    pub(crate) fn loaded_always(mut self, always: bool) -> Self {
+        self.always_loaded = always;
+        self
     }
 
     /// The project of `manifest` whose lock is there but is not UTF-8
@@ -123,6 +148,27 @@ impl LoadedProject {
             undecodable: true,
             ..Self::new(manifest, lock, "", manifest_text)
         }
+    }
+
+    /// Whether the loaded manifest itself gives `name` its source, and
+    /// that source is one of `remotes`: every literal `gem` call of it
+    /// there (at least one) has a `source:` option whose URL is among
+    /// them. Bundler compares a lock with the sources the Gemfile names,
+    /// so a lock whose section for the gem names `remotes` is in step
+    /// with this manifest exactly then. Never for a manifest that could
+    /// not be read, one that gives the gem its source any other way (a
+    /// `source` block, a file it loads), or one the Gemfile is not sure
+    /// to load.
+    pub(crate) fn declares_from(&self, name: &str, remotes: &[&str]) -> bool {
+        self.always_loaded
+            && self.sources.get(name).is_some_and(|calls| {
+                !calls.is_empty()
+                    && calls.iter().all(|url| {
+                        url.as_deref().is_some_and(|url| {
+                            remotes.iter().any(|remote| super::same_remote(remote, url))
+                        })
+                    })
+            })
     }
 
     /// Whether the project's lock takes `name` at `version` from a
@@ -359,6 +405,32 @@ pub(crate) fn locking(
     locking_among(projects, name, version)
 }
 
+/// Whether the loaded manifests give `name` its source and that source is
+/// one of `remotes` ([`LoadedProject::declares_from`]): the project that
+/// locks `name` at `version` does, and no other loaded project's manifest
+/// declares the gem any other way. Two loaded manifests that name
+/// different sources for one gem are a Gemfile Bundler refuses.
+pub(crate) fn declared_only_from(
+    files: &BTreeMap<String, String>,
+    (name, version): (&str, &str),
+    remotes: &[&str],
+) -> bool {
+    let Some(text) = files.get(LOADED_PROJECTS_KEY) else {
+        return false;
+    };
+    let projects: Vec<LoadedProject> = serde_json::from_str(text).unwrap_or_default();
+    let agree = projects.iter().all(|project| {
+        let calls = project.sources.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        calls.iter().all(|url| {
+            let named = |url: &str| remotes.iter().any(|remote| super::same_remote(remote, url));
+            url.as_deref().is_some_and(named)
+        })
+    });
+    agree
+        && locking_among(projects, name, version)
+            .is_some_and(|project| project.declares_from(name, remotes))
+}
+
 /// [`locking`] over the loaded `projects` themselves, as they were read.
 pub(crate) fn locking_among(
     projects: Vec<LoadedProject>,
@@ -422,6 +494,88 @@ mod tests {
         ] {
             assert_eq!(lock(other), None, "{other}");
         }
+    }
+
+    /// #2908: a lock is in step with the loaded manifest for a gem when
+    /// every literal declaration of the gem there names a source the
+    /// lock's section for the gem names.
+    #[test]
+    fn a_loaded_manifest_gives_a_gem_its_source_only_through_its_own_calls() {
+        let patch = "https://patch.test/gem/tok/uuid/";
+        let project = |manifest: Option<&str>| {
+            let lock = "../../Gemfile.lock".to_string();
+            LoadedProject::new("../../Gemfile", lock, LOCK, manifest).loaded_always(true)
+        };
+        let wired = format!(
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\ngem \"tilt\", \"2.10.0\", \
+             source: \"{patch}\", require: false\n"
+        );
+        let root = project(Some(&wired));
+        assert!(root.declares_from("tilt", &[patch]));
+        // A trailing slash is not part of the remote.
+        assert!(root.declares_from("tilt", &["https://patch.test/gem/tok/uuid"]));
+        assert!(root.declares_from("tilt", &["https://rubygems.org/", patch]));
+        // Another grant's URL is another source to Bundler.
+        assert!(!root.declares_from("tilt", &["https://patch.test/gem/other/uuid/"]));
+        assert!(!root.declares_from("tilt", &[]));
+        // A call with no `source:`, and a gem with no call at all.
+        assert!(!root.declares_from("sinatra", &[patch]));
+        assert!(!root.declares_from("rack", &[patch]));
+        // Two calls must both name it; one that does not could win.
+        let twice = format!("{wired}gem \"tilt\"\n");
+        assert!(!project(Some(&twice)).declares_from("tilt", &[patch]));
+        // A `source:` that is not a plain string, a `source` block, and a
+        // manifest that could not be read say nothing this can go by.
+        let computed = "gem \"tilt\", source: PATCH_SOURCE\n";
+        assert!(!project(Some(computed)).declares_from("tilt", &[patch]));
+        let block = format!("source \"{patch}\" do\n  gem \"tilt\"\nend\n");
+        assert!(!project(Some(&block)).declares_from("tilt", &[patch]));
+        assert!(!project(None).declares_from("tilt", &[patch]));
+        // A manifest loaded under a condition may not be part of the
+        // Gemfile at all.
+        assert!(!root
+            .clone()
+            .loaded_always(false)
+            .declares_from("tilt", &[patch]));
+        // The record survives the round trip the planner reads it through.
+        let mut files = BTreeMap::new();
+        record(&mut files, std::slice::from_ref(&root));
+        let read = locking(&files, "tilt", "2.10.0").expect("the root locks tilt");
+        assert!(read.declares_from("tilt", &[patch]));
+        assert!(declared_only_from(&files, ("tilt", "2.10.0"), &[patch]));
+        assert!(!declared_only_from(&files, ("tilt", "2.10.0"), &[]));
+        // Another loaded project that declares the gem some other way,
+        // sure to be loaded or not, makes the Gemfile's source for it
+        // something this cannot name.
+        let lock = "../shared/Gemfile.lock".to_string();
+        for other in [
+            "gem \"tilt\"\n",
+            "gem \"tilt\", source: \"https://other.test/\"\n",
+        ] {
+            let second = LoadedProject::new("../shared/Gemfile", lock.clone(), LOCK, Some(other));
+            let mut files = BTreeMap::new();
+            record(&mut files, &[root.clone(), second]);
+            assert!(
+                !declared_only_from(&files, ("tilt", "2.10.0"), &[patch]),
+                "{other}"
+            );
+        }
+        // One that does not declare the gem, or names the same source,
+        // changes nothing.
+        for other in ["gem \"rack\"\n", wired.as_str()] {
+            let second = LoadedProject::new("../shared/Gemfile", lock.clone(), LOCK, Some(other));
+            let mut files = BTreeMap::new();
+            record(&mut files, &[root.clone(), second]);
+            assert!(
+                declared_only_from(&files, ("tilt", "2.10.0"), &[patch]),
+                "{other}"
+            );
+        }
+        assert!(!declared_only_from(
+            &BTreeMap::new(),
+            ("tilt", "2.10.0"),
+            &[patch]
+        ));
     }
 
     #[test]

@@ -449,6 +449,15 @@ pub(crate) async fn rewrite(
         });
     }
     skipped.extend(done.unattributed.iter().cloned());
+    // Gems in place through the project whose manifest the Gemfile loads.
+    let through_loaded = engine::loaded_wired_skips(
+        &candidates,
+        &selected,
+        &done.confirmed,
+        &skipped,
+        &done.rewrite,
+    );
+    skipped.extend(through_loaded);
     let quiet = engine::quiet_candidates(&candidates, &selected, &done.rewrite);
     let unconfirmed =
         engine::unconfirmed_candidates(&candidates, &done.confirmed, &skipped, &quiet);
