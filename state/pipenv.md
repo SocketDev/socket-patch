@@ -1,14 +1,15 @@
 [agent] Progress ledger for the scheduled Pipenv bug-hunt routine (label pm:pipenv).
 
-Last run: 2026-12-16 ~18:55Z, main `af71205` (release v5.2.0; main was rewritten after `f42e0f8`), newest Pipenv 2026.14.1 (2026-12-16). Linux only. The pre-compaction history is in the branch history (state/pipenv.md before 2026-11-26).
+Last run: 2026-12-18 ~18:52Z, main `585a105` (release v5.2.0), newest Pipenv 2026.14.1. Linux only. The pre-compaction history is in the branch history (state/pipenv.md before 2026-11-26).
 
 ## Coverage matrix
 
-One row per workflow, one column per mode. SHAs from oldest to newest: `cfc870f` < `7beca2f` < `cd7c5c5` (v5.2.0 + 5 commits) < `b0a1c72` < `19f77cf` < `c93ae85` < `f42e0f8` < `af71205` (rewritten main).
+One row per workflow, one column per mode. SHAs from oldest to newest: `cfc870f` < `7beca2f` < `cd7c5c5` (v5.2.0 + 5 commits) < `b0a1c72` < `19f77cf` < `c93ae85` < `f42e0f8` < `af71205` (rewritten main) < `585a105`.
 
 | Workflow | agent | hosted | vendored |
 | --- | --- | --- | --- |
-| Common path: scan, lock-only `sync` + fresh `install --deploy`, stale warning + remedy, vex, rollback byte-exact | pass 2026.14.1 / 2023.12.1 / 2022.12.19 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14); 2026.12.6 `c93ae85` (2026-12-12, incl. #2688 artifact_id spellings: tags, whole file name, all-dashes, `tar-gz`); 2026.12.6 / 2025.0.4 / 2018.11.26 (py3.8) `19f77cf` (2026-12-10); 2026.12.6 `b0a1c72`; 2026.12.4 `cd7c5c5`; uv-made `.venv` (LF RECORD) 2026.12.1 `cd7c5c5`; 2026.12.1 `cfc870f`; RECORD rewrite (#2417: in-place row, added-file row, uninstall / force-reinstall, byte-exact rollback) pass 2026.12.1 + 2020.11.15 `7beca2f` | pass 2026.14.1 / 2023.12.1 / 2022.12.19 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14, incl. stale remedy); 2026.12.6 / 2022.12.19 (+`[docs]`) `c93ae85` (2026-12-12, incl. stale remedy, #2688 id spellings); 2026.12.6 / 2025.0.4 / 2018.11.26 `19f77cf` (2026-12-10, incl. remedy UPSTREAM 2/2); 2026.12.6 `b0a1c72`; 2026.12.4 / 2025.1.3 / 2024.4.1 `cd7c5c5`; 2018.11.26 / 2023.12.1 / 2026.12.1 `cd7c5c5` (incl. rollback remedy UPSTREAM); 2020.11.15 / 2024.4.1 / 2025.0.4 `7beca2f`; 2022.12.19 `cfc870f` | pass 2026.14.1 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14); 2026.12.6 / 2022.12.19 (+`[docs]`) / 2018.11.26 (py3.8, warm-venv remedy) `c93ae85` (2026-12-12); 2026.12.6 `19f77cf` (2026-12-10); 2026.12.6 `b0a1c72`; 2026.12.4 / 2023.12.1 / 2026.12.1 `cd7c5c5`; 2020.11.15 / 2024.4.1 `7beca2f`; 2022.12.19 `cfc870f` |
+| Common path: scan, lock-only `sync` + fresh `install --deploy`, stale warning + remedy, vex, rollback byte-exact | pass 2026.14.1 `585a105` (2026-12-18); 2026.14.1 / 2023.12.1 / 2022.12.19 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14); 2026.12.6 `c93ae85` (2026-12-12, incl. #2688 artifact_id spellings: tags, whole file name, all-dashes, `tar-gz`); 2026.12.6 / 2025.0.4 / 2018.11.26 (py3.8) `19f77cf` (2026-12-10); 2026.12.6 `b0a1c72`; 2026.12.4 `cd7c5c5`; uv-made `.venv` (LF RECORD) 2026.12.1 `cd7c5c5`; 2026.12.1 `cfc870f`; RECORD rewrite (#2417: in-place row, added-file row, uninstall / force-reinstall, byte-exact rollback) pass 2026.12.1 + 2020.11.15 `7beca2f` | pass 2026.14.1 `585a105` (2026-12-18, incl. stale remedy); 2026.14.1 / 2023.12.1 / 2022.12.19 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14, incl. stale remedy); 2026.12.6 / 2022.12.19 (+`[docs]`) `c93ae85` (2026-12-12, incl. stale remedy, #2688 id spellings); 2026.12.6 / 2025.0.4 / 2018.11.26 `19f77cf` (2026-12-10, incl. remedy UPSTREAM 2/2); 2026.12.6 `b0a1c72`; 2026.12.4 / 2025.1.3 / 2024.4.1 `cd7c5c5`; 2018.11.26 / 2023.12.1 / 2026.12.1 `cd7c5c5` (incl. rollback remedy UPSTREAM); 2020.11.15 / 2024.4.1 / 2025.0.4 `7beca2f`; 2022.12.19 `cfc870f` | pass 2026.14.1 `585a105` (2026-12-18); 2026.14.1 `af71205` (2026-12-16); 2026.13.1 `f42e0f8` (2026-12-14); 2026.12.6 / 2022.12.19 (+`[docs]`) / 2018.11.26 (py3.8, warm-venv remedy) `c93ae85` (2026-12-12); 2026.12.6 `19f77cf` (2026-12-10); 2026.12.6 `b0a1c72`; 2026.12.4 / 2023.12.1 / 2026.12.1 `cd7c5c5`; 2020.11.15 / 2024.4.1 `7beca2f`; 2022.12.19 `cfc870f` |
+| Zero-padded registry release (certifi 2015.04.28; Pipenv locks `==2015.4.28`, wheel installs `2015.04.28`, sdist `2015.4.28`) | wheel pass but a phantom lockfile-only row; sdist not queried under the registry spelling: #2953 (commented) `585a105` (2026-12-18) | **fail #2971** (refused, exit 0; lock-only finds nothing), same on v5.2.0 | **fail #2971** (`pypi_pipenv_version_mismatch`, exit 1), same on v5.2.0 |
 | Pipenv 2018.11.26 / 11.x common path | 2018.11.26 py3.8 pass `19f77cf` (2026-12-10) | 2018.11.26 py3.8 pass `cfc870f`; 11.10.4 blocked 2026-12-02 (no py3.6/3.7 in sandbox, Pipenv 11 cannot create a venv on 3.8) | 2018.11.26 pass `cfc870f`; 7–11 refused (documented) |
 | Patch mirror (`--patch-mirror-url`, experimental) | n/a | auth-required mirror pass 2026.12.4 `cd7c5c5` (401 → `redirect_mirror_unverified`, `NETRC` deploy PATCHED; `SOCKET_PATCH_MIRROR_AUTHORIZATION` HEAD clean; vex / list / rollback with the setting); base with a path prefix + trailing slash pass 2026.12.1 `cd7c5c5` (deploy through the mirror, idempotent, list / vex / rollback); a pin on the mirror host outside its base fails closed (`redirect_pin_on_unconfigured_host`) `cd7c5c5`; pass 2026.12.1 `cfc870f`: fresh pin, lock-only `--deploy` PATCHED, idempotent rescan, `redirect_pin_on_unconfigured_host` without the mirror, patch.socket.dev pin moved onto the mirror, rollback byte-exact; no-mirror list/remove/rollback silence is #2272 (commented) | takeover of a mirrored pin with the mirror: pass 2026.12.1 `cfc870f` (revert byte-exact); without it: "user-declared file reference" (#2272 comment) |
 | Relock (`pipenv install <other>` keeps the pin, `pipenv lock` drops it, documented) | n/a | pass 2026.12.4 `cd7c5c5`; 2026.12.1 `cfc870f` | pass 2026.12.1 `cfc870f` |
@@ -30,15 +31,15 @@ One row per workflow, one column per mode. SHAs from oldest to newest: `cfc870f`
 
 ## Backlog
 
-1. #2825: re-verify once fixed (pylock-only refusal reason for hosted / vendored / vex on 2026.9 vs 2026.10+; vendored `vendor --check` remedy).
-2. #2460 and #2343 (#2343 still reproduces on `af71205` with 2026.14.1): re-verify once fixed (both split releases patched, hosted + vendored + re-run idempotency; the split-version stale + reinstall remedies and the base-site `pipenv requirements` remedy).
-3. Agent variant selection with two wheel records of one release (a compiled package, e.g. two platform wheels + sdist) on a Pipenv venv, after #2688.
-4. A Pipenv project with a leftover `.pdm-python` or `PDM_PYTHON` set (#2310's PDM discovery now runs ahead of the Pipenv branch): agent must still patch the Pipenv venv.
-5. Superseded record with an apply that runs without the mirror setting (CI env missing `SOCKET_PATCH_MIRROR_URL`): confirm the failure names the setting.
-6. Pipenv 2026.13 `pylock_name` preference when reading; custom indexes from pylock (#6880).
-7. Pipenv 11.10.4 (`path` form) hosted: needs a py3.6 interpreter (uv offers none here; try a pyenv build).
-8. #2272: re-verify for Pipfile.lock once fixed.
-9. #1050 GC on the #1122 pylock-wired shape; the #1142 named-category-with-packages-left variant; `report` command on a Pipenv project (needs a mock route).
+1. #2971 / #2953: re-verify once fixed (certifi 2015.04.28: hosted and vendored on a wheel venv, a lock-only hosted scan, agent over an sdist-built copy, the phantom lockfile-only row). Also try another zero-padded release (old `regex`, e.g. 2016.01.10) and a Pipenv 2018 lock.
+2. #2825: re-verify once fixed (pylock-only refusal reason for hosted / vendored / vex on 2026.9 vs 2026.10+; vendored `vendor --check` remedy).
+3. #2460 and #2343 (#2343 still reproduces on `af71205` with 2026.14.1): re-verify once fixed.
+4. Agent variant selection with two wheel records of one release (a compiled package, e.g. two platform wheels + sdist) on a Pipenv venv, after #2688.
+5. A Pipenv project with a leftover `.pdm-python` or `PDM_PYTHON` set (#2310's PDM discovery runs ahead of the Pipenv branch): agent must still patch the Pipenv venv.
+6. Superseded record with an apply that runs without the mirror setting (CI env missing `SOCKET_PATCH_MIRROR_URL`): confirm the failure names the setting.
+7. Pipenv 2026.13 `pylock_name` preference when reading; custom indexes from pylock (#6880).
+8. Pipenv 11.10.4 (`path` form) hosted: needs a py3.6 interpreter (try a pyenv build).
+9. #2272: re-verify for Pipfile.lock once fixed. #1050 GC on the #1122 pylock-wired shape; `report` on a Pipenv project.
 
 ## Known non-bugs
 
