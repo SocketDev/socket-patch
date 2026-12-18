@@ -2462,10 +2462,11 @@ async fn eject_refused(
             ));
     }
     for (purl, code, why) in refused {
-        report_vendor_failure(common, purl, why);
-        env.record(
-            PatchEvent::new(PatchAction::Failed, purl.clone()).with_error(*code, why.clone()),
-        );
+        // Each refusal arrives as its backend wrote it (the Bazel
+        // workspace's, a gem's, the JVM gate's), lock text and all.
+        let why = socket_patch_core::utils::redact::redact_message(why.clone());
+        report_vendor_failure(common, purl, &why);
+        env.record(PatchEvent::new(PatchAction::Failed, purl.clone()).with_error(*code, why));
     }
     env.mark_error(EnvelopeError::new(
         "eject_refused",
@@ -2544,10 +2545,7 @@ async fn run_eject(
         vendor::refusals::bazel_workspace_refusals(&common.cwd, &pairs)
             .await
             .into_iter()
-            .map(|(purl, code, detail)| {
-                let detail = socket_patch_core::utils::redact::redact_message(detail);
-                (purl.to_string(), code, format!("kept hosted: {detail}"))
-            })
+            .map(|(purl, code, detail)| (purl.to_string(), code, format!("kept hosted: {detail}")))
             .collect();
     if !declined.is_empty() {
         return eject_refused(
