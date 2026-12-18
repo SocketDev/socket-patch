@@ -5592,6 +5592,340 @@ async fn refresh_reports_progress_lines_and_the_archive_to_commit() {
     );
 }
 
+/// What a `bundle pristine` that failed on the lock's checksum leaves of
+/// the upstream gem in `home` (#2950): the gemspec and the archive RubyGems
+/// installed it from, and no gem dir. Returns (gem dir, archive, gemspec).
+fn leave_archive_without_gem_dir(home: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let gem_dir = install_real_gem(home, UPSTREAM_LIB);
+    std::fs::remove_dir_all(&gem_dir).unwrap();
+    let leaf = format!("{DEP}-{DEP_VERSION}");
+    (
+        gem_dir,
+        home.join("cache").join(format!("{leaf}.gem")),
+        home.join("specifications").join(format!("{leaf}.gemspec")),
+    )
+}
+
+/// #2950: a project gem home that lost the gem dir of a wired gem and kept
+/// its upstream archive makes every `bundle install` fail on the lock's
+/// checksum (Bundler installs from that archive before it fetches). The
+/// scan replaces the archive with the verified patched gem and leaves the
+/// rest as it is: the next `bundle install` installs the patched gem from
+/// it. The same run's `--vex` attests the gem once the probe re-verified
+/// the archive, and a re-scan has nothing left to say.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_replaces_the_archive_of_a_gem_left_without_its_gem_dir() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = project_home(&proj);
+    let (gem_dir, archive, spec) = leave_archive_without_gem_dir(&home);
+    let spec_before = std::fs::read(&spec).unwrap();
+
+    let vex_path = proj.join("out.vex.json");
+    let uri = server.uri();
+    let args = scan_args(
+        &proj,
+        &uri,
+        &[
+            "--json",
+            "--vex",
+            vex_path.to_str().unwrap(),
+            "--vex-product",
+            "pkg:gem/app@1.0.0",
+        ],
+    );
+    let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty(),
+        "nothing is left stale: {env}"
+    );
+    let notes = warnings_with_code(&env, "redirect_gem_install_refreshed");
+    assert_eq!(notes.len(), 1, "{env}");
+    assert!(
+        notes[0].contains(&archive.display().to_string())
+            && notes[0].contains("no gem directory")
+            && notes[0].contains("`bundle install` installs the gem from it"),
+        "{notes:?}"
+    );
+    assert_eq!(
+        std::fs::read(&archive).unwrap(),
+        patched,
+        "the archive Bundler installs the gem from is the patched one"
+    );
+    assert_eq!(std::fs::read(&spec).unwrap(), spec_before);
+    assert!(!gem_dir.exists(), "the scan installs nothing itself");
+    assert!(
+        !home.join(".socket-patch-refresh").exists(),
+        "no stage left"
+    );
+    let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
+    assert!(
+        doc.contains(PURL),
+        "attested as a fresh checkout is:\n{doc}"
+    );
+
+    // Human re-scan: nothing to replace, nothing to warn about.
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        !stderr.contains("unpatched") && !stderr.contains("eplaced"),
+        "a re-scan has nothing to refresh or to warn about:\n{stderr}"
+    );
+}
+
+/// The human run names the gem and the one command left to run, and does
+/// not call the home's archive a file to commit. A leftover archive with
+/// no gemspec beside it is the same hazard, and is replaced the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_leftover_archive_is_reported_with_the_install_to_run() {
+    for keep_gemspec in [true, false] {
+        let server = MockServer::start().await;
+        let patched = real_gem(PATCHED_LIB);
+        mount_api_for(&server, None, &sha256_of(&patched)).await;
+        serve_patched_gem(&server, patched.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let (_, archive, spec) = leave_archive_without_gem_dir(&project_home(&proj));
+        if !keep_gemspec {
+            std::fs::remove_file(&spec).unwrap();
+        }
+
+        let uri = server.uri();
+        let (code, stdout, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &[]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "1 gem has no gem directory beside the unpatched archive in the gem home; \
+                 replaced the archive with the patched gem: {DEP} {DEP_VERSION}. Run `bundle \
+                 install` to install it."
+            )),
+            "gemspec kept: {keep_gemspec}\n{stderr}"
+        );
+        assert!(!stderr.contains("still"), "{stderr}");
+        assert!(
+            !stdout.contains(&format!("{DEP}-{DEP_VERSION}.gem")),
+            "a gem home's archive is not a file to commit:\n{stdout}"
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), patched);
+    }
+}
+
+/// A leftover archive that already is the patched gem (the state the scan
+/// leaves, before `bundle install` runs) is healthy: nothing is fetched,
+/// replaced or warned about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patched_archive_without_a_gem_dir_stays_quiet() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let (_, archive, _) = leave_archive_without_gem_dir(&project_home(&proj));
+    std::fs::write(&archive, &patched).unwrap();
+
+    let uri = server.uri();
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), patched);
+}
+
+/// Where the patched gem cannot be had, nothing is changed and the warning
+/// names the hazard and the files whose removal lets `bundle install`
+/// fetch the patched gem. The same run's `--vex` does not attest a gem
+/// whose only archive on disk is the upstream one. `--dry-run` only says
+/// what a wet run would replace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_archive_that_is_not_replaced_is_warned_about_and_not_attested() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let (gem_dir, archive, spec) = leave_archive_without_gem_dir(&project_home(&proj));
+    let upstream = real_gem(UPSTREAM_LIB);
+    let gemfile = std::fs::read(proj.join("Gemfile")).unwrap();
+    let uri = server.uri();
+
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json", "--dry-run"]),
+        &[],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    let would = warnings_with_code(&env, "redirect_gem_install_would_refresh");
+    assert_eq!(would.len(), 1, "{env}");
+    assert!(
+        would[0].contains(&archive.display().to_string()) && would[0].contains("would replace"),
+        "{would:?}"
+    );
+    let (code, _, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--dry-run"]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "1 gem has no gem directory beside the unpatched archive in the gem home; would \
+             replace the archive with the patched gem: {DEP} {DEP_VERSION}."
+        )) && !stderr.contains("Run `bundle install` to install it"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), upstream);
+    assert_eq!(std::fs::read(proj.join("Gemfile")).unwrap(), gemfile);
+
+    // The patch registry serves no archive: the wet run changes nothing.
+    let vex_path = proj.join("out.vex.json");
+    let args = scan_args(
+        &proj,
+        &uri,
+        &[
+            "--json",
+            "--vex",
+            vex_path.to_str().unwrap(),
+            "--vex-product",
+            "pkg:gem/app@1.0.0",
+        ],
+    );
+    let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    let warnings = stale_warnings(&env);
+    assert_eq!(warnings.len(), 1, "{env}\n{stderr}");
+    for needle in [
+        format!(
+            "its gem home still holds its unpatched archive at {} with no gem directory, which \
+             was not replaced (",
+            archive.display()
+        ),
+        "`bundle install` fails on the lock's checksum or brings the unpatched gem back"
+            .to_string(),
+        format!(
+            "Re-run `socket-patch scan` to retry, or remove {}, {} and run `bundle install`",
+            spec.display(),
+            archive.display()
+        ),
+    ] {
+        assert!(
+            warnings[0].contains(&needle),
+            "missing {needle:?}: {warnings:?}"
+        );
+    }
+    assert!(
+        !warnings[0].contains(&gem_dir.display().to_string()),
+        "a gem dir that is not there is not something to remove: {warnings:?}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), upstream);
+    assert!(spec.exists() && !gem_dir.exists());
+    if let Ok(doc) = std::fs::read_to_string(&vex_path) {
+        assert!(
+            !doc.contains(PURL),
+            "not attested over the upstream archive:\n{doc}"
+        );
+    }
+    assert_ne!(code, 0, "nothing to attest fails the VEX step:\n{stdout}");
+
+    // The human run: one warning, with the remedy as a command.
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    for needle in [
+        "Warning: 1 gem still has unpatched files or archives on disk after the switch to \
+         hosted patches."
+            .to_string(),
+        format!(
+            "run `rm -f {} {} && bundle install`",
+            shell_word(&spec),
+            shell_word(&archive)
+        ),
+    ] {
+        assert!(stderr.contains(&needle), "missing {needle:?}:\n{stderr}");
+    }
+}
+
+/// A shared gem home is not this project's to change: its leftover archive
+/// is named and left alone, and replaced only on `--gem-refresh-shared`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_archive_in_a_shared_gem_home_is_left_alone_unless_asked() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = tmp.path().join("system-home");
+    let bin_dir = tmp.path().join("fake-bin");
+    stage_system_home_copy(&home, &bin_dir);
+    let (_, archive, _) = leave_archive_without_gem_dir(&home);
+    let path_env = [("PATH", bin_dir.to_str().unwrap())];
+
+    let uri = server.uri();
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &path_env);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    let warnings = stale_warnings(&env);
+    assert_eq!(warnings.len(), 1, "{env}");
+    for needle in [
+        "Other projects may load that shared gem home, so it was left alone",
+        "`--gem-refresh-shared`",
+    ] {
+        assert!(
+            warnings[0].contains(needle),
+            "missing {needle:?}: {warnings:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&archive).unwrap(), real_gem(UPSTREAM_LIB));
+
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &path_env);
+    assert_eq!(code, 0, "{stderr}");
+    for needle in [
+        format!(
+            "  - Shared gem home {} (left alone, other projects may load it): {DEP} {DEP_VERSION}.",
+            home.display()
+        ),
+        "Bundler installs a gem that has no gem directory from the archive left in its gem home."
+            .to_string(),
+    ] {
+        assert!(stderr.contains(&needle), "missing {needle:?}:\n{stderr}");
+    }
+    assert!(
+        !stderr.contains("reuses an installed gem"),
+        "no installed gem is there to reuse:\n{stderr}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), real_gem(UPSTREAM_LIB));
+
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json", "--gem-refresh-shared"]),
+        &path_env,
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert_eq!(std::fs::read(&archive).unwrap(), patched);
+}
+
 /// `--dry-run` writes nothing and says what a wet run would refresh.
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_dry_run_only_says_what_it_would_replace() {
