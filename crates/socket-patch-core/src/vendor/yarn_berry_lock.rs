@@ -63,6 +63,7 @@ use crate::utils::fs::{
 };
 use crate::utils::line_endings::LineEndings;
 use crate::utils::npm_range::npm_range_admits;
+use crate::utils::redact::redact_url;
 use crate::utils::uri::encode_uri_component;
 
 #[cfg(test)]
@@ -1494,6 +1495,24 @@ struct BerryTargetScan {
     alias_keys: Vec<String>,
 }
 
+/// A lock key as a refusal quotes it. Berry keys a git or tarball
+/// dependency by its URL, userinfo included, and the gate holds that key
+/// as a value: it is redacted as one here ([`redact_url`], which cuts each
+/// authority's userinfo up to its last `@`). [`refused`] redacts the URLs
+/// of the finished sentence, but must guess there where a URL ends, and a
+/// password can hold a character it stops at (`|`, a space).
+fn shown_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if !key.contains("://") {
+        return key.into();
+    }
+    // Yarn wraps a key in one quote pair; left on, the closing quote would
+    // read as the end of a secret query value and be cut with it.
+    match key.strip_prefix('"').and_then(|k| k.strip_suffix('"')) {
+        Some(inner) => format!("\"{}\"", redact_url(inner)).into(),
+        None => redact_url(key),
+    }
+}
+
 /// Find the one replaceable entry for `name@version` — refusing fail-closed
 /// on anything a bare-name resolutions entry would also move (other versions
 /// of the name, non-npm protocols, ambiguous duplicates) — and collect the
@@ -1505,7 +1524,8 @@ fn scan_berry_target(
     version: &str,
 ) -> Result<BerryTargetScan, Box<VendorOutcome>> {
     // A lock key holds the URL of a git or tarball dependency, userinfo
-    // included: every refusal that quotes one is built redacted.
+    // included: every refusal that quotes one is built redacted, over the
+    // key already redacted as a value ([`shown_key`]).
     let conflict = |detail: String| Err(Box::new(refused("vendor_override_conflict", detail)));
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut alias_keys: Vec<String> = Vec::new();
@@ -1532,7 +1552,7 @@ fn scan_berry_target(
             return conflict(format!(
                 "lock entry `{}` mixes `{name}` with other descriptors; refusing the \
                  ambiguous rewrite",
-                block.key
+                shown_key(&block.key)
             ));
         }
         if parsed.iter().all(|(_, r)| r.starts_with("npm:")) {
@@ -1547,7 +1567,7 @@ fn scan_berry_target(
                     "yarn.lock also resolves {name}@{v} (`{}`); the name-keyed \
                      resolutions entry vendoring writes would move that version too — \
                      refusing",
-                    block.key
+                    shown_key(&block.key)
                 ));
             }
         } else if parsed
@@ -1560,7 +1580,7 @@ fn scan_berry_target(
                 "lock entry `{}` resolves {name} through a protocol vendor cannot own \
                  (workspace:/patch:/portal:/link:, or a file: outside .socket/vendor) — \
                  refusing",
-                block.key
+                shown_key(&block.key)
             ));
         }
     }
@@ -5185,6 +5205,10 @@ __metadata:
             )),
             "{detail}"
         );
+        // An ssh login name is no secret, in a key as in prose.
+        let key = "left-pad@git+ssh://git@git.corp.example/left-pad.git#v1.3.1";
+        let detail = detail_of(entry(key, "1.3.1"));
+        assert!(detail.contains(&format!("`\"{key}\"`")), "{detail}");
         // No URL in the key: another version of the name from the registry.
         let detail = detail_of(entry("left-pad@npm:^1.2.0", "1.2.0"));
         assert!(
