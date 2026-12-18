@@ -35,6 +35,8 @@ mod rollback_json;
 use std::collections::HashMap;
 use std::path::Path;
 
+#[path = "in_process_rollback_hosted/gem_loaded.rs"]
+mod gem_loaded;
 #[path = "vex_e2e_common/mod.rs"]
 mod vex_e2e_common;
 #[path = "vex_pipenv_pip_steps/mod.rs"]
