@@ -1,0 +1,21 @@
+# Yarn berry rows: a descriptor declared outside the lock's dependency maps (#2966)
+
+`extrow.sh <label> <port> <mode> <undo...> -- <pkg>[=<file>]...` runs one project under
+`$ROWS_HOME/proj/<label>/proj` against `../hapi.py`: the scan, an immutable install, the undo, the lock
+against the pre-scan lock, an immutable install again. `YBJS` picks the Yarn release (`npm i
+@yarnpkg/cli-dist@<v>`; create the project with the same one: 4.19 migrates a 4.9 lock and rc file).
+
+The projects of the 12-18 15Z entry, each with `nodeLinker: node-modules`, `enableGlobalCache: false` and
+`unsafeHttpWhitelist: ["127.0.0.1"]`:
+
+| Label | `package.json` dependencies | Besides | Patched |
+|---|---|---|---|
+| `berry-ext` | `@babel/parser: 7.20.0`, `@babel/types: ^7.20.0`, `got: 9.6.0` | nothing: Yarn's built-in extensions | `@babel/types@<locked>=lib/index.js`, `got@9.6.0=source/index.js` |
+| `berry-parent` | `got: 9.6.0`, `ms: ^2.1.3` | `proj/<label>/.yarnrc.yml`: `packageExtensions: {"got@*": {dependencies: {ms: "^2.1.0"}}}` | `ms@2.1.3` |
+| `berry-own` | the same | the same extension in the project's own rc file (the control) | `ms@2.1.3` |
+| `berry-prune` | `bufferutil: 4.0.8`, `ms: 2.1.3` | own rc: `enableScripts: false`, `packageExtensions: {"ms@*": {dependencies: {semver: "^7.3.5"}}}` | `bufferutil@4.0.8` |
+| `berry-prune-cat` (Yarn 4.19) | `bufferutil: 4.0.8`, `semver: "catalog:"` | own rc: `enableScripts: false`, `catalog: {semver: ^7.3.5}` | `bufferutil@4.0.8` |
+| `berry-take` (Yarn 4.19) | root `mkdirp: "catalog:"`, member `mkdirp: ^0.5.5` | own rc: `catalog: {mkdirp: 0.5.6}`; `PRE` runs `scan --mode vendored` after the hosted scan | `mkdirp@0.5.6` |
+
+Yarn's built-in extensions: `grep -o '\["[^"]*",{dependencies:{[^}]*}' node_modules/@yarnpkg/cli-dist/bin/yarn.js`.
+`hapi.py` cannot serve an `@types/*` package (its tarball's top directory is not `package/`).
