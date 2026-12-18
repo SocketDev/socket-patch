@@ -19388,6 +19388,222 @@ source = { registry = "https://pypi.org/simple" }
         );
     }
 
+    /// A lock as yarn 4.10+ writes it for two workspaces that take left-pad
+    /// from catalogs: each workspace entry keeps the `catalog:` spelling,
+    /// whichever rc file holds the catalog. `entries` are further lock
+    /// entries.
+    fn berry_catalog_workspaces_lock(entries: &str) -> String {
+        format!(
+            "{}\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  \
+             resolution: \"app@workspace:.\"\n  dependencies:\n    left-pad: \"catalog:\"\n  \
+             languageName: unknown\n  linkType: soft\n\n\
+             \"member@workspace:packages/member\":\n  version: 0.0.0-use.local\n  \
+             resolution: \"member@workspace:packages/member\"\n  dependencies:\n    \
+             left-pad: \"catalog:legacy\"\n  languageName: unknown\n  linkType: soft\n{entries}",
+            berry_lock("10c0")
+        )
+    }
+
+    /// #2968: yarn merges the catalogs of every rc file above the project
+    /// and of the home folder, so the project's own `.yarnrc.yml` may hold
+    /// none of the catalog a workspace names. The lock still spells the
+    /// dependency `left-pad@catalog:`, and with one entry of the package
+    /// that is the entry yarn resolves it to: the selector is routed, a
+    /// re-run changes nothing, and a pin written before the fix is healed.
+    #[test]
+    fn yarn_berry_pin_routes_a_catalog_the_project_rc_does_not_hold() {
+        let checksum = format!("10c0/{}", "7".repeat(128));
+        let url = berry_hosted_url("left-pad", "left-pad", "1.3.0");
+        let ovr = berry_override("left-pad", "1.3.0", &url, &checksum);
+        let routed = json!({
+            "left-pad@npm:^1.3.0": url,
+            "left-pad@catalog:": url,
+            "left-pad@catalog:legacy": url,
+        });
+        for yarnrc in [
+            None,
+            Some("nodeLinker: node-modules\n"),
+            // The project's file holds one of the two catalogs.
+            Some("catalog:\n  left-pad: ^1.3.0\n  is-number: 1.3.0\n"),
+            Some("catalogs:\n  legacy:\n    is-number: 1.3.0\n"),
+        ] {
+            let with_rc = |lock: String, manifest: String| {
+                let mut files = berry_files(lock, manifest);
+                if let Some(rc) = yarnrc {
+                    files.insert(".yarnrc.yml".to_string(), rc.to_string());
+                }
+                files
+            };
+            let files = with_rc(berry_catalog_workspaces_lock(""), berry_catalog_manifest());
+            let mut first = RewriteResult::default();
+            rewrite_yarn_berry(&files, std::slice::from_ref(&ovr), &mut first);
+            assert!(
+                first.warnings.is_empty(),
+                "{yarnrc:?}: {:?}",
+                first.warnings
+            );
+            let manifest: Value = serde_json::from_str(&first.files["package.json"]).unwrap();
+            assert_eq!(manifest["resolutions"], routed, "{yarnrc:?}: {manifest}");
+            assert!(first.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
+            let pinned_lock = first.files["yarn.lock"].clone();
+
+            let rerun_files = with_rc(pinned_lock.clone(), first.files["package.json"].clone());
+            let mut rerun = RewriteResult::default();
+            rewrite_yarn_berry(&rerun_files, std::slice::from_ref(&ovr), &mut rerun);
+            assert!(
+                rerun.warnings.is_empty(),
+                "{yarnrc:?}: {:?}",
+                rerun.warnings
+            );
+            assert!(rerun.files.is_empty(), "{yarnrc:?}: {:?}", rerun.files);
+            assert!(rerun.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
+
+            let old_manifest = serde_json::to_string_pretty(&json!({
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {"left-pad": "catalog:"},
+                "resolutions": {"left-pad@npm:^1.3.0": url},
+            }))
+            .unwrap()
+                + "\n";
+            let mut healed = RewriteResult::default();
+            rewrite_yarn_berry(
+                &with_rc(pinned_lock, old_manifest),
+                std::slice::from_ref(&ovr),
+                &mut healed,
+            );
+            assert!(
+                healed.warnings.is_empty(),
+                "{yarnrc:?}: {:?}",
+                healed.warnings
+            );
+            assert!(!healed.files.contains_key("yarn.lock"), "{yarnrc:?}");
+            let manifest: Value = serde_json::from_str(&healed.files["package.json"]).unwrap();
+            assert_eq!(manifest["resolutions"], routed, "{yarnrc:?}: {manifest}");
+        }
+    }
+
+    /// #2968: with a second entry of the package in the lock, a catalog
+    /// the project's rc file does not hold may resolve to either one.
+    /// Routing it would move the workspace to the patched release; leaving
+    /// it out is the pin yarn drops. The package is refused and nothing is
+    /// written. A catalog the project's own file does hold decides it.
+    #[test]
+    fn yarn_berry_pin_refuses_an_unread_catalog_beside_another_entry() {
+        let checksum = format!("10c0/{}", "7".repeat(128));
+        let url = berry_hosted_url("left-pad", "left-pad", "1.3.0");
+        let ovr = berry_override("left-pad", "1.3.0", &url, &checksum);
+        let lock = berry_catalog_workspaces_lock(&format!(
+            "\n\"left-pad@npm:^1.0.0\":\n  version: 1.1.0\n  \
+             resolution: \"left-pad@npm:1.1.0\"\n  checksum: 10c0/{}\n  languageName: node\n  \
+             linkType: hard\n",
+            "5".repeat(128)
+        ));
+        for yarnrc in [
+            None,
+            // One of the two catalogs is still unread.
+            Some("catalog:\n  left-pad: ^1.3.0\n"),
+            Some("catalogs:\n  legacy:\n    left-pad: ^1.0.0\n"),
+        ] {
+            let mut files = berry_files(lock.clone(), berry_catalog_manifest());
+            if let Some(rc) = yarnrc {
+                files.insert(".yarnrc.yml".to_string(), rc.to_string());
+            }
+            let mut r = RewriteResult::default();
+            rewrite_yarn_berry(&files, std::slice::from_ref(&ovr), &mut r);
+            let codes: Vec<_> = r.warnings.iter().map(|w| w.code.as_str()).collect();
+            assert_eq!(
+                codes,
+                ["redirect_yarn_berry_catalog_unresolved"],
+                "{yarnrc:?}: {:?}",
+                r.warnings
+            );
+            let unread = if yarnrc.is_some_and(|rc| rc.starts_with("catalog:")) {
+                "`left-pad@catalog:legacy`"
+            } else {
+                "`left-pad@catalog:`"
+            };
+            assert!(
+                r.warnings[0].detail.contains(unread),
+                "{yarnrc:?}: {}",
+                r.warnings[0].detail
+            );
+            assert!(r.files.is_empty(), "{yarnrc:?}: {:?}", r.files);
+            assert!(r.edits.is_empty(), "{yarnrc:?}");
+            assert!(!r.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
+            assert!(r.yarn_berry_uuids.contains(&ovr.patch_uuid));
+        }
+
+        // Both catalogs are in the project's file: the default one locks
+        // the other entry, the named one this entry.
+        let mut files = berry_files(lock, berry_catalog_manifest());
+        files.insert(
+            ".yarnrc.yml".to_string(),
+            "catalog:\n  left-pad: ^1.0.0\ncatalogs:\n  legacy:\n    left-pad: ^1.3.0\n".into(),
+        );
+        let mut r = RewriteResult::default();
+        rewrite_yarn_berry(&files, std::slice::from_ref(&ovr), &mut r);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let manifest: Value = serde_json::from_str(&r.files["package.json"]).unwrap();
+        assert_eq!(
+            manifest["resolutions"],
+            json!({"left-pad@npm:^1.3.0": url, "left-pad@catalog:legacy": url}),
+            "{manifest}"
+        );
+    }
+
+    /// #2968: a catalog selector an earlier pin routed says which entry
+    /// the catalog resolves to, so a second entry of the package added
+    /// later (another range, another release) leaves the pin as it is, and
+    /// a pin of that other release does not take the selector over.
+    #[test]
+    fn yarn_berry_routed_catalog_selector_survives_a_second_entry() {
+        let checksum = format!("10c0/{}", "7".repeat(128));
+        let url = berry_hosted_url("left-pad", "left-pad", "1.3.0");
+        let ovr = berry_override("left-pad", "1.3.0", &url, &checksum);
+        let files = berry_files(berry_catalog_workspaces_lock(""), berry_catalog_manifest());
+        let mut first = RewriteResult::default();
+        rewrite_yarn_berry(&files, std::slice::from_ref(&ovr), &mut first);
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+
+        let later_lock = format!(
+            "{}\n\n\"left-pad@npm:^1.0.0\":\n  version: 1.1.0\n  \
+             resolution: \"left-pad@npm:1.1.0\"\n  checksum: 10c0/{}\n  languageName: node\n  \
+             linkType: hard\n",
+            first.files["yarn.lock"].trim_end(),
+            "5".repeat(128)
+        );
+        let later = berry_files(later_lock, first.files["package.json"].clone());
+        let mut rerun = RewriteResult::default();
+        rewrite_yarn_berry(&later, std::slice::from_ref(&ovr), &mut rerun);
+        assert!(rerun.warnings.is_empty(), "{:?}", rerun.warnings);
+        assert!(rerun.files.is_empty(), "{:?}", rerun.files);
+        assert!(rerun.confirmed_yarn_berry_uuids.contains(&ovr.patch_uuid));
+
+        // A patch of the other release: both catalog selectors are the
+        // first pin's, so this one routes its own range only.
+        let other_url = berry_hosted_url("left-pad", "left-pad", "1.1.0");
+        let other = DepOverride {
+            patch_uuid: "22222222-2222-4222-8222-222222222222".into(),
+            ..berry_override("left-pad", "1.1.0", &other_url, &checksum)
+        };
+        let mut both = RewriteResult::default();
+        rewrite_yarn_berry(&later, &[ovr.clone(), other.clone()], &mut both);
+        assert!(both.warnings.is_empty(), "{:?}", both.warnings);
+        let manifest: Value = serde_json::from_str(&both.files["package.json"]).unwrap();
+        assert_eq!(
+            manifest["resolutions"],
+            json!({
+                "left-pad@npm:^1.3.0": url,
+                "left-pad@catalog:": url,
+                "left-pad@catalog:legacy": url,
+                "left-pad@npm:^1.0.0": other_url,
+            }),
+            "{manifest}"
+        );
+        assert!(both.confirmed_yarn_berry_uuids.contains(&other.patch_uuid));
+    }
+
     /// A user-authored catalog selector is the user's pin: the hosted
     /// redirect refuses rather than overwrite it.
     #[test]

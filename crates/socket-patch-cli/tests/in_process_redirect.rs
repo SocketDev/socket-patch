@@ -1140,6 +1140,94 @@ async fn yarn_berry_catalog_dependency_is_pinned_and_rolled_back() {
     );
 }
 
+/// #2968: the catalog of a `"catalog:"` dependency is in the `.yarnrc.yml`
+/// of the directory above the project, which yarn merges into the
+/// project's own. The lock spells the dependency `<name>@catalog:` all the
+/// same, so the pin routes that selector (without it yarn drops the pin:
+/// YN0028 under `--immutable`), and `rollback` restores both files.
+#[tokio::test]
+#[serial]
+async fn yarn_berry_catalog_in_an_rc_file_above_the_project_is_routed() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
+    mock_reference_with_berry_url(&server, &hosted_url).await;
+    mock_view(&server).await;
+    let tarball = upstream_tarball();
+    mock_npm_registry(
+        &server,
+        &vlt_hosted_common::sha512_sri(&tarball),
+        Some(tarball),
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join(".yarnrc.yml"),
+        format!("catalog:\n  {NAME}: ^{VERSION}\n"),
+    )
+    .unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir(&proj).unwrap();
+    // The lock as yarn writes it: the workspace entry keeps `catalog:`.
+    write_berry_project_spelled(&proj, |lock| {
+        let plain = format!("    {NAME}: \"npm:^{VERSION}\"\n");
+        assert!(lock.contains(&plain), "{lock}");
+        lock.replace(&plain, &format!("    {NAME}: \"catalog:\"\n"))
+    });
+    let pkg_path = proj.join("package.json");
+    std::fs::write(
+        &pkg_path,
+        format!(
+            "{{\n  \"name\": \"consumer\",\n  \"version\": \"0.0.0\",\n  \
+             \"dependencies\": {{\n    \"{NAME}\": \"catalog:\"\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(proj.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+    let pristine_pkg = std::fs::read_to_string(&pkg_path).unwrap();
+    let lock_path = proj.join("yarn.lock");
+    let pristine_lock = std::fs::read_to_string(&lock_path).unwrap();
+
+    let env =
+        run_redirect_subprocess_with(&proj, &server.uri(), &["--patch-server-url", &server.uri()]);
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    assert!(warning_codes(&env).is_empty(), "{env:#}");
+    let pkg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    assert_eq!(
+        pkg["resolutions"],
+        serde_json::json!({
+            format!("{NAME}@npm:^{VERSION}"): hosted_url,
+            format!("{NAME}@catalog:"): hosted_url,
+        }),
+        "the catalog descriptor is routed: {pkg}"
+    );
+
+    let (code, env) = rollback_json_with_origin(&proj, &server, &server.uri());
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_eq!(
+        rollback_json::hosted_reverted(&env),
+        serde_json::json!([PURL]),
+        "{env:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        pristine_pkg,
+        "rollback drops both selectors"
+    );
+    let restored = std::fs::read_to_string(&lock_path).unwrap();
+    let checksum = berry_checksum_of(&restored);
+    assert_eq!(
+        restored,
+        pristine_lock.replace(
+            &format!("10c0/{}", "3".repeat(128)),
+            &format!("10c0/{checksum}")
+        ),
+        "rollback restores the expanded npm: key"
+    );
+}
+
 /// #962: the user ran `yarn patch` / `yarn patch-commit -s` over a hosted
 /// pin, so a `patch:` lock entry and a `resolutions` descriptor wrap the
 /// hosted tarball URL. Restoring the base entry to its `npm:` descriptor
