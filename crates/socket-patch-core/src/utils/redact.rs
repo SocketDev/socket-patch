@@ -457,39 +457,15 @@ fn url_end(text: &str, mut sep: usize) -> usize {
     }
 }
 
-/// Where the next `://` that a vlt lock key spells starts in `text`, at
-/// or after `from`, with its length and its DepID grammar. `:` is `_c` and
-/// `/` is `+` in the tilde grammar. The legacy one writes `%3A` and `§`,
-/// and its decoder reads `%2F` as `§` and a hex digit in either case, so
-/// those spell it too.
-fn next_dep_id_scheme_sep(text: &str, from: usize) -> Option<(usize, usize, DepIdEra)> {
-    const TILDE: &str = "_c++";
-    let tilde = text[from..]
-        .find(TILDE)
-        .map(|i| (from + i, TILDE.len(), DepIdEra::Tilde));
-    let legacy = text[from..].match_indices("%3").find_map(|(i, _)| {
-        let rest = &text.as_bytes()[from + i..];
-        if !rest.get(2)?.eq_ignore_ascii_case(&b'A') {
-            return None;
-        }
-        let mut len = 3;
-        for _ in 0..2 {
-            let tail = &rest[len..];
-            len += if tail.starts_with("§".as_bytes()) {
-                '§'.len_utf8()
-            } else if tail.len() >= 3 && tail[..3].eq_ignore_ascii_case(b"%2F") {
-                3
-            } else {
-                return None;
-            };
-        }
-        Some((from + i, len, DepIdEra::Legacy))
-    });
-    [tilde, legacy]
-        .into_iter()
-        .flatten()
-        .min_by_key(|(at, ..)| *at)
-}
+/// How each DepID grammar of a vlt lock spells the `://` of a URL a key
+/// holds: `:` is `_c` and `/` is `+`, or `%3A` (in either hex case) and
+/// `§`. These are the spellings vlt writes. The legacy decoder also reads
+/// `%2F` for `§`, but `%3A%2F%2F` is how any URL inside a query string is
+/// spelled, and that one is not a lock key.
+const DEP_ID_SCHEME_SEPS: [(DepIdEra, &[&str]); 2] = [
+    (DepIdEra::Tilde, &["_c++"]),
+    (DepIdEra::Legacy, &["%3A§§", "%3a§§"]),
+];
 
 /// A character that a DepID segment of `era` never holds as it is, so a
 /// segment quoted in free text ends there: the grammar's field delimiter,
@@ -516,32 +492,57 @@ fn ends_dep_id_segment(c: char, era: DepIdEra) -> bool {
 }
 
 /// `text` with every URL that a vlt lock key spells in it
-/// ([`next_dep_id_scheme_sep`]) redacted as [`redact_url`] redacts the URL
+/// ([`DEP_ID_SCHEME_SEPS`]) redacted as [`redact_url`] redacts the URL
 /// itself. The rest of the key stays as the lock has it, so the message
 /// still names the entry: `git~git_phttp_c++<redacted>@host+repo.git~v1`.
+///
+/// Each grammar is read in a pass of its own: a segment of one can run
+/// into a key of the other, and would end inside its separator.
+fn redact_dep_id_urls(text: &str) -> Cow<'_, str> {
+    let mut shown = Cow::Borrowed(text);
+    for (era, seps) in DEP_ID_SCHEME_SEPS {
+        let redacted = match redact_dep_id_urls_of(&shown, era, seps) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(redacted) => Some(redacted),
+        };
+        if let Some(redacted) = redacted {
+            shown = Cow::Owned(redacted);
+        }
+    }
+    shown
+}
+
+/// [`redact_dep_id_urls`] for the keys of one grammar, whose `://` is
+/// one of `seps`.
 ///
 /// The segment around a separator is decoded, redacted and encoded again;
 /// one with nothing to redact is left byte for byte. Trailing sentence
 /// punctuation is not part of it, as for a URL. A legacy segment that
 /// does not decode (a malformed `%` escape) keeps nothing after its
 /// separator.
-fn redact_dep_id_urls(text: &str) -> Cow<'_, str> {
+fn redact_dep_id_urls_of<'a>(text: &'a str, era: DepIdEra, seps: &[&str]) -> Cow<'a, str> {
+    let ends = |c: char| ends_dep_id_segment(c, era);
+    let next_sep = |from: usize| {
+        seps.iter()
+            .filter_map(|sep| Some((from + text[from..].find(sep)?, sep.len())))
+            .min()
+    };
     let mut out = String::new();
     // `text[..copied]` is in `out`; segments are looked for from `at`.
     let (mut copied, mut at) = (0, 0);
-    while let Some((sep, sep_len, era)) = next_dep_id_scheme_sep(text, at) {
-        let ends = |c: char| ends_dep_id_segment(c, era);
+    while let Some((sep, sep_len)) = next_sep(at) {
+        let after = sep + sep_len;
         let start = text[at..sep]
             .char_indices()
             .rev()
             .find(|(_, c)| ends(*c))
             .map_or(at, |(i, c)| at + i + c.len_utf8());
-        let end = sep + text[sep..].find(ends).unwrap_or(text.len() - sep);
+        let end = after + text[after..].find(ends).unwrap_or(text.len() - after);
         let end = (start
             + text[start..end]
                 .trim_end_matches(['.', ',', ';', ':'])
                 .len())
-        .max(sep + sep_len);
+        .max(after);
         let shown = match decode_segment(&text[start..end], era) {
             Some(url) if url.contains("://") => match redact_url(&url) {
                 Cow::Borrowed(_) => None,
@@ -551,7 +552,9 @@ fn redact_dep_id_urls(text: &str) -> Cow<'_, str> {
                 ),
             },
             Some(_) => None,
-            None => Some(format!("{}{REDACTED}", &text[start..sep + sep_len])),
+            None if end > after => Some(format!("{}{REDACTED}", &text[start..after])),
+            // Nothing follows the separator: nothing to keep back.
+            None => None,
         };
         if let Some(shown) = shown {
             out.push_str(&text[copied..start]);
@@ -1149,13 +1152,20 @@ mod tests {
             redact_urls_in("remote·http%3A§§u%3Ap@h%3A8080§x-1.3.0.tgz%3Ftoken%3DS3CRET%26v%3D2"),
             "remote·http%3A§§<redacted>@h%3A8080§x-1.3.0.tgz%3Ftoken%3D<redacted>%26v%3D2"
         );
-        // `%2F` for `§`, and a hex digit in lower case: the legacy
-        // decoder reads both.
+        // A hex digit in lower case.
         assert_eq!(
-            redact_urls_in(
-                "git·git%2Bhttp%3a%2F§u%3Ap@h%2fx.git·v1 and remote·http%3A%2f%2Fu%3Ap@h"
-            ),
-            "git·git%2Bhttp%3A§§<redacted>@h§x.git·v1 and remote·http%3A§§<redacted>@h"
+            redact_urls_in("remote·http%3a§§u%3ap@h§x.tgz"),
+            "remote·http%3A§§<redacted>@h§x.tgz"
+        );
+        // A key of one grammar beside a key of the other, with nothing
+        // between them that ends a segment of the first.
+        assert_eq!(
+            redact_urls_in("remote~https_c++a.example+a.tgz,remote·http%3A§§u%3Ap@h§b.tgz"),
+            "remote~https_c++a.example+a.tgz,remote·http%3A§§<redacted>@h§b.tgz"
+        );
+        assert_eq!(
+            redact_urls_in("remote·http%3A§§cb.example~https_c++u_cp@h"),
+            "remote·http%3A§§cb.example~https_c++<redacted>@h"
         );
         // A registry named by its URL.
         assert_eq!(
@@ -1187,10 +1197,13 @@ mod tests {
         );
         // A legacy segment with a malformed escape keeps nothing after
         // its separator.
+        let cut = "remote·http%3A§§<redacted> is outside vlt's node grammar";
         assert_eq!(
             redact_urls_in("remote·http%3A§§u%3Ap@h§x%ZZ is outside vlt's node grammar"),
-            "remote·http%3A§§<redacted> is outside vlt's node grammar"
+            cut
         );
+        // Read again (a refusal can pass the redactor twice), it stays.
+        assert!(matches!(redact_urls_in(cut), Cow::Borrowed(_)));
     }
 
     #[test]
@@ -1206,8 +1219,11 @@ mod tests {
             "file~.socket+vendor+npm+7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d+left-pad-1.3.0+node__modules+left-pad",
             // `__` is an escaped `_`, so this spells `a_c//b@c`.
             "a__c++b@c",
-            // One slash, and a colon with no slash, spell no `://`.
+            // One `§`, and a colon with none, spell no `://`.
             "x%3A§u%3Ap@h and 100%3Ap@h",
+            // A URL inside a query string is no lock key: it keeps its
+            // own spelling, whatever its escapes decode to.
+            "https://h/cb?next=https%3A%2F%2Fapp.example%2Fcaf%E9",
             "built with my_c++_toolchain in /srv/proj_c++/build",
         ] {
             assert!(matches!(redact_urls_in(text), Cow::Borrowed(_)), "{text}");
