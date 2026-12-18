@@ -5469,7 +5469,10 @@ mod tests {
         let root = tmp.path();
         let leaf = format!("{GEM_LEAF}-arm64-darwin");
         let _env = ruby_only_prebuild(root, &leaf);
-        let archive = root.join("vendor/cache").join(format!("{leaf}.gem"));
+        let archive = root
+            .join("vendor")
+            .join("cache")
+            .join(format!("{leaf}.gem"));
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         std::fs::write(&archive, b"unverified prebuild").unwrap();
         let mut confirmed = one_confirmed();
@@ -5516,7 +5519,7 @@ mod tests {
         let root = tmp.path();
         let leaf = format!("{GEM_LEAF}-x86_64-linux");
         let _env = ruby_only_prebuild(root, &leaf);
-        let cache = root.join("vendor/cache");
+        let cache = root.join("vendor").join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join(format!("{leaf}.gem")), b"patched").unwrap();
         let listed = cache.join(format!("{leaf}-gnu.gem"));
@@ -5645,7 +5648,10 @@ mod tests {
         assert!(patched.unjudged_purls.is_empty());
         assert!(patched.gems.is_empty());
 
-        let archive = root.join("vendor/cache").join(format!("{leaf}.gem"));
+        let archive = root
+            .join("vendor")
+            .join("cache")
+            .join(format!("{leaf}.gem"));
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         std::fs::write(&archive, b"upstream prebuild").unwrap();
         for stale in [false, true] {

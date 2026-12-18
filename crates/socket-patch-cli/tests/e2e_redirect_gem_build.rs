@@ -8599,7 +8599,14 @@ async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_da
     );
 
     // The command it names updates the lock, and the scan is quiet again.
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    // Bundler <= 2.0 persisted `BUNDLE_FROZEN: "true"` into the checkout's
+    // `.bundle/config` on the frozen installs above; a developer's
+    // unfrozen install runs from the committed config.
+    let update_next = || {
+        copy_dir_recursive(&fx.proj.join(".bundle"), &dir.join(".bundle"));
+        bundle_env(&dir, &["install"], &NEXT)
+    };
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -8667,7 +8674,7 @@ async fn gem_hosted_scan_and_rollback_name_a_dual_boot_lock_they_leave_out_of_da
         "the second lock is out of date after the rollback (test premise):\n{}",
         text(&broken)
     );
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -8745,7 +8752,14 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
     let dir = stage_fresh_checkout(&fx, "dual-boot-mode-switch");
     std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
     std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into the checkout's
+    // `.bundle/config` on a frozen install; a developer's unfrozen install
+    // runs from the committed config.
+    let update_next = || {
+        copy_dir_recursive(&fx.proj.join(".bundle"), &dir.join(".bundle"));
+        bundle_env(&dir, &["install"], &NEXT)
+    };
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let hosted_next_lock = next_lock(&dir);
     assert!(
@@ -8802,7 +8816,7 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
 
     // The command it names updates the lock, and a vendored re-run is
     // quiet.
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -8866,7 +8880,7 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
         "the second lock is out of date after the hosted scan (test premise):\n{}",
         text(&broken)
     );
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -9019,12 +9033,38 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
     // What an earlier release left: the nested scan adds a line for the
     // transitive gem. Outside a git checkout it still does, since a
     // project file above the scanned project is read only inside one.
+    //
+    // Bundler < 2.2 has no such line to leave. It lists every source in
+    // one GEM section, in the order the Gemfile declares them, and
+    // refuses any other list under frozen mode. A scan that cannot read
+    // the sources the nested Gemfile loads cannot write that list, so it
+    // changes nothing there.
     let nested_env = scan(&nested, "nested scan outside a checkout");
     let duplicated = std::fs::read_to_string(nested.join("Gemfile")).unwrap();
-    assert!(
-        duplicated.starts_with(LOADS_ROOT) && duplicated.contains(&tiny_url),
-        "the line of an earlier scan (test premise):\n{duplicated}\n{nested_env}"
-    );
+    let earlier_line = fx.bundler.at_least(2, 2);
+    if earlier_line {
+        assert!(
+            duplicated.starts_with(LOADS_ROOT) && duplicated.contains(&tiny_url),
+            "the line of an earlier scan (test premise):\n{duplicated}\n{nested_env}"
+        );
+    } else {
+        assert_eq!(
+            duplicated, LOADS_ROOT,
+            "bundler {} gets no line: {nested_env}",
+            fx.bundler.version
+        );
+        assert_eq!(
+            std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+            fx.pristine_lock,
+            "bundler {} keeps its lock: {nested_env}",
+            fx.bundler.version
+        );
+        assert_eq!(
+            warning_details(&nested_env, "redirect_gem_lock_unconvergeable").len(),
+            1,
+            "the scan says why it left the nested project alone: {nested_env}"
+        );
+    }
     let init = Command::new("git")
         .args(["init", "-q"])
         .current_dir(&mono)
@@ -9039,113 +9079,115 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         "the root Gemfile names both patch sources:\n{root_gemfile}\n{env}"
     );
 
-    // The line of the earlier scan is now a second declaration. The scan
-    // leaves it as it is and names the rollback that takes it out.
-    let nested_env = scan(&nested, "nested scan over the earlier line");
-    assert_eq!(
-        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
-        duplicated,
-        "the earlier line is not rewritten: {nested_env}"
-    );
-    let left = warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem");
     let tiny_purl = format!("pkg:gem/{TRANSITIVE}@1.0.0");
-    assert!(
-        left.iter().any(|detail| detail.starts_with(&format!(
-            "Gemfile holds the line an earlier hosted scan added for {TRANSITIVE}"
-        )) && detail
-            .contains(&format!("Run `socket-patch rollback {tiny_purl}` here"))),
-        "{nested_env}"
-    );
     let upstream = format!("{api}/upstream");
-
-    // #2904: a plain `vendor` would move the nested project's hosted gems
-    // to vendored mode. The gem is the root project's there too, so the
-    // eject is refused whole, dry or wet, and the pair keeps its hosted
-    // wiring. The way on starts with the rollback of the line: a managed
-    // block in the root Gemfile beside it would be a second declaration.
-    let hosted_lock = std::fs::read(nested.join("Gemfile.lock")).unwrap();
-    for dry_run in [true, false] {
-        let mut argv = vec![
-            "vendor",
-            "--json",
-            "--yes",
-            "--cwd",
-            nested.to_str().expect("utf8 tmp path"),
-            "--api-url",
-            &api,
-            "--org",
-            ORG,
-            "--api-token",
-            "fake",
-            "--patch-server-url",
-            &api,
-        ];
-        if dry_run {
-            argv.push("--dry-run");
-        }
-        let label = format!("nested vendor eject (dry_run={dry_run})");
-        let (code, stdout, stderr) =
-            run_socket_env(&nested, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
-        let env: serde_json::Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|e| panic!("{label}: not JSON: {e}\n{stdout}\n{stderr}"));
-        assert_eq!(code, 1, "{label} must refuse: {env}\n{stderr}");
-        assert_eq!(env["error"]["code"], "eject_refused", "{label}: {env}");
-        let events = env["events"].as_array().expect("events");
-        assert_eq!(events.len(), 1, "{label}: {env}");
-        assert_eq!(
-            events[0]["errorCode"], "vendor_gem_loaded_project_owns_gem",
-            "{label}: {env}"
-        );
-        let detail = events[0]["error"].as_str().unwrap_or_default();
-        assert!(
-            detail.starts_with(&format!(
-                "Gemfile holds the line a hosted scan added for {TRANSITIVE}"
-            )) && detail.contains(&format!(
-                "Run `socket-patch rollback {tiny_purl}` here to take the line out"
-            )),
-            "{label}: {env}"
-        );
+    if earlier_line {
+        // The line of the earlier scan is now a second declaration. The scan
+        // leaves it as it is and names the rollback that takes it out.
+        let nested_env = scan(&nested, "nested scan over the earlier line");
         assert_eq!(
             std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
             duplicated,
-            "{label}: the Gemfile keeps its hosted line"
+            "the earlier line is not rewritten: {nested_env}"
         );
-        assert_eq!(
-            std::fs::read(nested.join("Gemfile.lock")).unwrap(),
-            hosted_lock,
-            "{label}: the lock keeps its hosted pin"
-        );
+        let left = warning_details(&nested_env, "redirect_gem_loaded_project_owns_gem");
         assert!(
-            !nested.join(".socket/vendor").exists(),
-            "{label}: nothing is vendored"
+            left.iter().any(|detail| detail.starts_with(&format!(
+                "Gemfile holds the line an earlier hosted scan added for {TRANSITIVE}"
+            )) && detail
+                .contains(&format!("Run `socket-patch rollback {tiny_purl}` here"))),
+            "{nested_env}"
+        );
+
+        // #2904: a plain `vendor` would move the nested project's hosted gems
+        // to vendored mode. The gem is the root project's there too, so the
+        // eject is refused whole, dry or wet, and the pair keeps its hosted
+        // wiring. The way on starts with the rollback of the line: a managed
+        // block in the root Gemfile beside it would be a second declaration.
+        let hosted_lock = std::fs::read(nested.join("Gemfile.lock")).unwrap();
+        for dry_run in [true, false] {
+            let mut argv = vec![
+                "vendor",
+                "--json",
+                "--yes",
+                "--cwd",
+                nested.to_str().expect("utf8 tmp path"),
+                "--api-url",
+                &api,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &api,
+            ];
+            if dry_run {
+                argv.push("--dry-run");
+            }
+            let label = format!("nested vendor eject (dry_run={dry_run})");
+            let (code, stdout, stderr) =
+                run_socket_env(&nested, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+            let env: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("{label}: not JSON: {e}\n{stdout}\n{stderr}"));
+            assert_eq!(code, 1, "{label} must refuse: {env}\n{stderr}");
+            assert_eq!(env["error"]["code"], "eject_refused", "{label}: {env}");
+            let events = env["events"].as_array().expect("events");
+            assert_eq!(events.len(), 1, "{label}: {env}");
+            assert_eq!(
+                events[0]["errorCode"], "vendor_gem_loaded_project_owns_gem",
+                "{label}: {env}"
+            );
+            let detail = events[0]["error"].as_str().unwrap_or_default();
+            assert!(
+                detail.starts_with(&format!(
+                    "Gemfile holds the line a hosted scan added for {TRANSITIVE}"
+                )) && detail.contains(&format!(
+                    "Run `socket-patch rollback {tiny_purl}` here to take the line out"
+                )),
+                "{label}: {env}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+                duplicated,
+                "{label}: the Gemfile keeps its hosted line"
+            );
+            assert_eq!(
+                std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+                hosted_lock,
+                "{label}: the lock keeps its hosted pin"
+            );
+            assert!(
+                !nested.join(".socket/vendor").exists(),
+                "{label}: nothing is vendored"
+            );
+        }
+
+        let (code, stdout, stderr) = run_socket_env(
+            &nested,
+            &[
+                "rollback",
+                &tiny_purl,
+                "--json",
+                "--cwd",
+                nested.to_str().expect("utf8 tmp path"),
+                "--api-url",
+                &api,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &api,
+            ],
+            &[("SOCKET_RUBYGEMS_URL", &upstream)],
+        );
+        assert_eq!(code, 0, "rollback of the earlier line: {stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
+            LOADS_ROOT,
+            "the rollback takes the earlier line out: {stdout}"
         );
     }
-
-    let (code, stdout, stderr) = run_socket_env(
-        &nested,
-        &[
-            "rollback",
-            &tiny_purl,
-            "--json",
-            "--cwd",
-            nested.to_str().expect("utf8 tmp path"),
-            "--api-url",
-            &api,
-            "--org",
-            ORG,
-            "--api-token",
-            "fake",
-            "--patch-server-url",
-            &api,
-        ],
-        &[("SOCKET_RUBYGEMS_URL", &upstream)],
-    );
-    assert_eq!(code, 0, "rollback of the earlier line: {stdout}\n{stderr}");
-    assert_eq!(
-        std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
-        LOADS_ROOT,
-        "the rollback takes the earlier line out: {stdout}"
-    );
 
     // The nested Gemfile is the root one, edits and all: nothing is
     // declared there a second time.
@@ -9192,6 +9234,10 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
     );
     let frozen_root = bundle_env(&mono, &["install"], &[("BUNDLE_FROZEN", "true")]);
     assert!(frozen_root.status.success(), "{}", text(&frozen_root));
+    // Bundler <= 2.0 persisted `BUNDLE_FROZEN: "true"` into the root's
+    // `.bundle/config` on the frozen installs above; a developer's
+    // unfrozen install runs from the committed config.
+    copy_dir_recursive(&fx.proj.join(".bundle"), &mono.join(".bundle"));
     let update = bundle_env(
         &mono,
         &["install"],

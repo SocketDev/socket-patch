@@ -5833,7 +5833,15 @@ fn gem_vendor_and_revert_name_a_dual_boot_lock_they_leave_out_of_date() {
         return;
     };
     let cwd = proj.to_str().unwrap();
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on a frozen install; a developer's unfrozen install runs from the
+    // committed config.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
     let bundle_next = |frozen: bool| {
+        if !frozen {
+            std::fs::write(&bundle_config, &committed_config).unwrap();
+        }
         let mut cmd = Command::new("bundle");
         cmd.arg("install").current_dir(&proj);
         hermetic::scrub_socket_vars(&mut cmd);
@@ -5980,6 +5988,11 @@ fn gem_vendor_nested_project_that_loads_the_root_gemfile_still_installs() {
             bundle(&nested, &["install"], false).status.success(),
             "{what}: nested installs"
         );
+        // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into
+        // `.bundle/config` on a frozen install; the developer's unfrozen
+        // install after the vendor runs is made from the committed config.
+        let bundle_config = nested.join(".bundle/config");
+        let committed_config = std::fs::read(&bundle_config).unwrap();
         assert!(
             bundle(&nested, &["install"], true).status.success(),
             "{what}: and frozen"
@@ -6087,6 +6100,7 @@ fn gem_vendor_nested_project_that_loads_the_root_gemfile_still_installs() {
             "{what}: {stdout}"
         );
 
+        std::fs::write(&bundle_config, &committed_config).unwrap();
         let install = bundle(&nested, &["install"], false);
         let frozen = bundle(&nested, &["install"], true);
         if !install.status.success() || !frozen.status.success() {
@@ -6165,6 +6179,8 @@ fn gem_vendor_nested_project_with_a_block_of_its_own_is_shown_the_way_out() {
     let config = bundler.config_local_args("path", "vendor/bundle");
     assert!(bundle(&nested, &argv(&config), false).status.success());
     assert!(bundle(&nested, &["install"], false).status.success());
+    let bundle_config = nested.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
     std::fs::copy(
         proj.join(".socket/manifest.json"),
         nested.join(".socket/manifest.json"),
@@ -6259,6 +6275,10 @@ fn gem_vendor_nested_project_with_a_block_of_its_own_is_shown_the_way_out() {
         NESTED,
         "the rollback takes the block out"
     );
+    // Bundler <= 2.0 persisted `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on the frozen install above; a developer's unfrozen install runs
+    // from the committed config.
+    std::fs::write(&bundle_config, &committed_config).unwrap();
     let install = bundle(&nested, &["install"], false);
     assert!(
         install.status.success(),
