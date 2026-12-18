@@ -804,11 +804,6 @@ fn leftover_gem_archive(purl: &str, gem_dir: &Path, leaf: &str, project_local: b
     }
 }
 
-/// Whether nothing is at `path`. Only "not found" says so.
-fn is_absent(path: &Path) -> bool {
-    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
 /// Post-rewrite stale-materialization probe for gem redirects: `bundle
 /// install` never refetches an already-materialized gem (see the "Gem
 /// stale-install guard" section of CLI_CONTRACT.md). Read-only: what it
@@ -839,7 +834,9 @@ fn is_absent(path: &Path) -> bool {
 ///   lock's checksum leaves that, with the gemspec: Bundler then installs
 ///   the gem from the leftover archive before it fetches, so every `bundle
 ///   install` fails on the checksum, or brings the unpatched gem back
-///   where the lock has none. The refresh replaces that archive alone.
+///   where the lock has none. The refresh replaces that archive alone. A
+///   gem with an installed copy of any build in any of the homes is not
+///   judged this way: Bundler uses that copy.
 /// * A committed `vendor/cache/<leaf>.gem` whose sha256 is not a patched
 ///   artifact's is stale too (bundler installs from it first): folded into
 ///   a project-local warning's delete list, or warned alone.
@@ -1288,42 +1285,37 @@ async fn gem_stale_install_warnings(
     // Pass 2b: a gem home that lost the gem dir of a build the lock names
     // and kept its archive (fn docs). Stale on positive evidence alone: a
     // readable regular file that is not a patched artifact's, where nothing
-    // at all is at the gem dir (under either Linux spelling). A platform
-    // build no lock entry names is never a refresh target.
+    // at all is at the gem dir (`gem_refresh::leftover_archive`). A
+    // platform build no lock entry names is never a refresh target. A gem
+    // with an installed copy of any build in any of the homes is left out:
+    // Bundler uses that copy and installs nothing from the archive.
+    let installed_gems: std::collections::BTreeSet<&str> = found_per_home
+        .iter()
+        .flat_map(|(found, _)| found.iter().zip(&stripped))
+        .filter(|(dirs, _)| !dirs.is_empty())
+        .map(|(_, base)| base.as_str())
+        .collect();
     let mut leftover_seen = std::collections::BTreeSet::new();
     for home in &homes {
-        let Some(home_root) = home.gems_dir.parent() else {
-            continue;
-        };
         for (index, (purl, _, _)) in candidates.iter().enumerate() {
+            if installed_gems.contains(stripped[index].as_str()) {
+                continue;
+            }
             let builds: Vec<GemBuild> = match unlocked[index] {
                 true => GemBuild::ruby(purl).into_iter().collect(),
                 false => named[index].clone(),
             };
             for build in &builds {
-                // One path segment, as a gem dir's name is.
-                let one_segment = !build.leaf.contains('\\')
-                    && matches!(
-                        Path::new(&build.leaf).components().collect::<Vec<_>>()[..],
-                        [std::path::Component::Normal(_)]
-                    );
-                if unnamed_leaves.contains(&build.leaf) || !one_segment {
+                if unnamed_leaves.contains(&build.leaf) {
                     continue;
                 }
                 let Some(want_shas) = patched_shas(purl, &build.leaf) else {
                     continue;
                 };
-                let gem_dir = home.gems_dir.join(&build.leaf);
-                let alias = socket_patch_core::formats::gem::linux_gnu_alias(&build.leaf);
-                if !is_absent(&gem_dir)
-                    || alias.is_some_and(|alias| !is_absent(&home.gems_dir.join(alias)))
-                {
+                let Some(archive) = gem_refresh::leftover_archive(&home.gems_dir, &build.leaf)
+                else {
                     continue;
-                }
-                let archive = home_root.join("cache").join(format!("{}.gem", build.leaf));
-                if !std::fs::symlink_metadata(&archive).is_ok_and(|meta| meta.is_file()) {
-                    continue;
-                }
+                };
                 // Unreadable → no positive evidence, never a guess.
                 let Some(got) = file_sha256_hex(&archive).await else {
                     continue;
@@ -1335,6 +1327,7 @@ async fn gem_stale_install_warnings(
                 if !leftover_seen.insert(archive) {
                     continue;
                 }
+                let gem_dir = home.gems_dir.join(&build.leaf);
                 let gem = leftover_gem_archive(purl, &gem_dir, &build.leaf, home.project_local);
                 out.warnings.push(gem_stale_warning(&gem, None));
                 out.gems.push(gem);
@@ -1417,6 +1410,9 @@ struct GemRefreshed {
     /// An installed copy was replaced with the patched gem, or the upstream
     /// archive beside one patched in place was.
     replaced_installs: bool,
+    /// The archive of a gem that has no gem dir was replaced
+    /// (`StaleGem::leftover`): `bundle install` is still to run for it.
+    replaced_leftover: bool,
 }
 
 /// What became of the copies of the switched gems that Bundler already
@@ -1424,7 +1420,9 @@ struct GemRefreshed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GemCopies {
     /// None was found stale (unpatched, or patched in place beside its
-    /// upstream archive) and none was replaced.
+    /// upstream archive) and none was replaced; or the archive of a gem
+    /// that has no gem dir was, and `bundle install` is still to install
+    /// that gem.
     Untouched,
     /// Every stale one was brought in line with the patched gem.
     Refreshed,
@@ -1436,6 +1434,9 @@ impl GemRefreshed {
     fn copies(&self) -> GemCopies {
         if self.summary.is_some() {
             GemCopies::Stale
+        } else if self.replaced_leftover {
+            // A gem is still to be installed: the reinstall step stands.
+            GemCopies::Untouched
         } else if self.replaced_installs {
             GemCopies::Refreshed
         } else {
@@ -1615,6 +1616,7 @@ async fn refresh_stale_gems(
             pass.replaced_archives().map(Path::to_path_buf).collect()
         },
         replaced_installs: !common.dry_run && pass.refreshed_an_install(),
+        replaced_leftover: !common.dry_run && pass.replaced_a_leftover_archive(),
     }
 }
 
@@ -7437,6 +7439,24 @@ mod tests {
             super::format_gem_hold_note(&edits[4..], &confirmed, "scan", false),
             None
         );
+    }
+
+    /// #2950: a run that replaced an installed copy and the archive of a
+    /// gem with no gem dir has a gem left to install, so it does not say
+    /// that there is nothing to reinstall.
+    #[test]
+    fn a_replaced_leftover_archive_keeps_the_reinstall_step() {
+        let refreshed = super::GemRefreshed {
+            replaced_installs: true,
+            ..super::GemRefreshed::default()
+        };
+        assert_eq!(refreshed.copies(), GemCopies::Refreshed);
+        let with_leftover = super::GemRefreshed {
+            replaced_installs: true,
+            replaced_leftover: true,
+            ..super::GemRefreshed::default()
+        };
+        assert_eq!(with_leftover.copies(), GemCopies::Untouched);
     }
 
     #[test]

@@ -6075,7 +6075,8 @@ with the patched one and says so:
 ```
 
 It installs nothing itself: the `bundle install` it names installs the patched gem from the
-replaced archive.
+replaced archive. `rollback` and `remove` run before that install put the upstream archive back
+the same way, so the restored lock installs too.
 
 They are replaced with the patched `.gem` the lock pins, checked against that sha256 first. A gem
 with a native extension is installed into a staging directory by RubyGems, with the Ruby that

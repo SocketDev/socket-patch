@@ -5716,6 +5716,11 @@ async fn a_replaced_leftover_archive_is_reported_with_the_install_to_run() {
             !stdout.contains(&format!("{DEP}-{DEP_VERSION}.gem")),
             "a gem home's archive is not a file to commit:\n{stdout}"
         );
+        assert!(
+            stdout.contains("Reinstall from the updated lockfile")
+                && !stdout.contains("nothing to reinstall"),
+            "the gem is still to be installed:\n{stdout}"
+        );
         assert_eq!(std::fs::read(&archive).unwrap(), patched);
     }
 }
@@ -5746,6 +5751,55 @@ async fn a_patched_archive_without_a_gem_dir_stays_quiet() {
         "{env}"
     );
     assert_eq!(std::fs::read(&archive).unwrap(), patched);
+}
+
+/// A gem that is installed in one of the project's gem homes is the copy
+/// Bundler uses: an upstream archive left without a gem dir in another of
+/// them (the tree of an earlier Ruby) is installed from by nothing, and is
+/// neither replaced nor warned about, nor does it keep the gem out of the
+/// same run's `--vex`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_archive_beside_an_installed_copy_elsewhere_stays_quiet() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    install_real_gem(&project_home(&proj), PATCHED_LIB);
+    let earlier = proj
+        .join("vendor")
+        .join("bundle")
+        .join("ruby")
+        .join("3.2.0");
+    let (_, archive, _) = leave_archive_without_gem_dir(&earlier);
+
+    let vex_path = proj.join("out.vex.json");
+    let uri = server.uri();
+    let args = scan_args(
+        &proj,
+        &uri,
+        &[
+            "--json",
+            "--vex",
+            vex_path.to_str().unwrap(),
+            "--vex-product",
+            "pkg:gem/app@1.0.0",
+        ],
+    );
+    let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), real_gem(UPSTREAM_LIB));
+    let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
+    assert!(doc.contains(PURL), "the installed copy is attested:\n{doc}");
 }
 
 /// Where the patched gem cannot be had, nothing is changed and the warning
@@ -6214,6 +6268,88 @@ async fn refresh_after_rollback_restores_the_upstream_gem() {
     assert!(
         warnings_with_code(&env, "upstream_gem_stale_cache").is_empty()
             && warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
+        "nothing is left on the patched build: {env}"
+    );
+}
+
+/// The unwind of #2950's repair: the scan left the patched archive in a
+/// gem home with no gem dir, for the `bundle install` that follows it. A
+/// `rollback` run before that install puts the lock back on the upstream
+/// checksum, so it brings that archive back to the upstream gem too: else
+/// `bundle install` would fail on the checksum of the patched one.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_restores_the_archive_of_a_gem_left_without_its_gem_dir() {
+    let server = MockServer::start().await;
+    let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    serve_upstream_gem(&server, &upstream).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let (gem_dir, archive, spec) = leave_archive_without_gem_dir(&project_home(&proj));
+
+    let uri = server.uri();
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        std::fs::read(&archive).unwrap(),
+        patched,
+        "the scan replaced the leftover archive"
+    );
+    std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+
+    let rubygems = format!("{uri}/upstream");
+    let rollback = |extra: &[&'static str]| {
+        let mut args = vec![
+            "rollback",
+            PURL,
+            "--cwd",
+            proj.to_str().unwrap(),
+            "--api-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            uri.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        common::run_with_env(&proj, &args, &[("SOCKET_RUBYGEMS_URL", rubygems.as_str())])
+    };
+
+    let (code, stdout, stderr) = rollback(&["--dry-run"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "1 gem has no gem directory beside the patched archive in the gem home; would \
+             replace the archive with the upstream gem: {DEP} {DEP_VERSION}."
+        )),
+        "{stdout}\n{stderr}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), patched);
+
+    let (code, stdout, stderr) = rollback(&["--json"]);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        !lock.contains("/patch-registry/"),
+        "the lock is back on upstream:\n{lock}"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), upstream);
+    assert!(spec.exists() && !gem_dir.exists());
+    let notes = warnings_with_code(&env, "upstream_gem_install_refreshed");
+    assert_eq!(notes.len(), 1, "{env}");
+    assert!(
+        notes[0].contains(&archive.display().to_string()) && notes[0].contains("no gem directory"),
+        "{notes:?}"
+    );
+    assert!(
+        warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
         "nothing is left on the patched build: {env}"
     );
 }
