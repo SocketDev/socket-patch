@@ -6165,6 +6165,113 @@ async fn gem_hosted_scan_refreshes_an_agent_patched_warm_install_with_a_checksum
     scan_refreshes_a_warm_install("warm-refresh-agent-checksums", true, true).await;
 }
 
+/// #2950, against the real bundler: a checkout that had the upstream gem
+/// installed pulls the pair a hosted scan wrote, and `bundle pristine` is
+/// run there. On a lock with `CHECKSUMS` Bundler deletes the gem dir, fails
+/// on the checksum of the upstream archive it reinstalls from, and leaves
+/// that archive and the gemspec behind, so every later `bundle install`
+/// fails the same way. The scan replaces the leftover archive with the
+/// patched gem, and the `bundle install` it names then installs the
+/// patched gem.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.6 for the CHECKSUMS lock); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_scan_repairs_the_gem_home_a_failed_pristine_emptied() {
+    let Some(fx) = redirect_scanned_project(
+        "pristine-leftover",
+        Spelling::Gemfile,
+        true,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    let dir = stage_warm_install(&fx, "pulled");
+    let leaf = format!("{DEP}-{DEP_VERSION}");
+    let lib = fresh_installed_lib(&dir, &leaf, "vuln_gem.rb");
+    assert_eq!(
+        std::fs::read(&lib).unwrap(),
+        orig_lib().into_bytes(),
+        "premise: the upstream gem is installed before the pull"
+    );
+    // The pull: the pair as the scan of the other checkout wrote it.
+    for name in [fx.gemfile_name, fx.lock_name] {
+        std::fs::copy(fx.proj.join(name), dir.join(name)).unwrap();
+    }
+    let keep = bundle(&dir, &["install"]);
+    assert!(
+        keep.status.success() && std::fs::read(&lib).unwrap() == orig_lib().into_bytes(),
+        "premise: `bundle install` keeps the upstream gem it already has:\n{}",
+        String::from_utf8_lossy(&keep.stderr)
+    );
+    let gem_dir = lib
+        .parent()
+        .and_then(Path::parent)
+        .expect("<gem dir>/lib/<file>")
+        .to_path_buf();
+    let home = gem_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("<home>/gems/<leaf>");
+    let archive = home.join("cache").join(format!("{leaf}.gem"));
+    let pristine = bundle(&dir, &["pristine"]);
+    assert!(
+        !pristine.status.success() && !gem_dir.exists() && archive.is_file(),
+        "premise: the failed `bundle pristine` removes the gem dir and keeps the upstream \
+         archive (bundler {}):\nstdout:\n{}\nstderr:\n{}",
+        fx.bundler.version,
+        String::from_utf8_lossy(&pristine.stdout),
+        String::from_utf8_lossy(&pristine.stderr)
+    );
+    let stuck = bundle(&dir, &["install"]);
+    assert!(
+        !stuck.status.success(),
+        "premise: `bundle install` cannot get out of that state by itself"
+    );
+
+    let api = fx._server.uri();
+    let (code, stdout, stderr) = run_hosted_scan(&dir, &api);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("not JSON: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}"));
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    let warnings: Vec<(&str, &str)> = env["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some((w["code"].as_str()?, w["detail"].as_str()?)))
+        .collect();
+    assert!(
+        warnings.iter().any(|(code, detail)| {
+            *code == "redirect_gem_install_refreshed" && detail.contains("no gem directory")
+        }) && !warnings
+            .iter()
+            .any(|(code, _)| *code == "redirect_gem_stale_install"),
+        "the scan replaces the leftover archive: {env}"
+    );
+    let lock = std::fs::read_to_string(dir.join(fx.lock_name)).unwrap();
+    assert!(
+        lock.contains(&format!(
+            "{DEP} ({DEP_VERSION}) sha256={}",
+            sha256_hex(&std::fs::read(&archive).unwrap())
+        )),
+        "the archive is the patched gem the lock pins:\n{lock}"
+    );
+
+    let install = bundle(&dir, &["install"]);
+    assert!(
+        install.status.success(),
+        "`bundle install` after the scan:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_patched_install(&fx, &dir);
+    let frozen = bundle_env(&dir, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(frozen.status.success(), "a frozen install passes too");
+}
+
 /// The vendored half of the patch API for the fixture's patch: the
 /// patched `.gem` (the last `build_gem` of `DEP` left it in the stage dir)
 /// and the stub gemspec `gem spec --ruby` derives from it, beside the
