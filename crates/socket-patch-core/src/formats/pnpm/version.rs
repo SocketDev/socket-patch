@@ -637,22 +637,29 @@ enum PartialVersion {
     Other,
 }
 
-/// Reads `word` as one version in npm's range grammar: any leading `v`s,
-/// then one to three dot parts that are each a number or a wildcard
-/// (`x`, `X`, `*`), and after three parts an optional prerelease or build
-/// tail. `None` for any other word. Checked against node-semver 7.8's
-/// `validRange` over 127,000 words: none that reads `None` here and
+/// Reads `word` as one version in npm's range grammar: leading `v`s
+/// (any number before a partial or wildcard version, at most one before
+/// three numbers), then one to three dot parts that are each a number or
+/// a wildcard (`x`, `X`, `*`), and after three parts an optional
+/// prerelease or build tail. `None` for any other word. Compared with
+/// node-semver's `validRange` (7.3.8 to 7.8.6) over 1.1 million words
+/// built from a version's characters: none that reads `None` here and
 /// holds no `+` or `*` is a range there.
 fn partial_version(word: &str) -> Option<PartialVersion> {
-    let word = word.trim_start_matches('v');
-    let (core, tail) = match word.find(['-', '+']) {
-        Some(at) => (&word[..at], Some(&word[at + 1..])),
-        None => (word, None),
+    let unprefixed = word.trim_start_matches('v');
+    let prefix = word.len() - unprefixed.len();
+    let (core, tail) = match unprefixed.find(['-', '+']) {
+        Some(at) => (&unprefixed[..at], Some(&unprefixed[at + 1..])),
+        None => (unprefixed, None),
     };
     let wildcard = |part: &str| matches!(part, "x" | "X" | "*");
     let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let parts: Vec<&str> = core.split('.').collect();
     if parts.len() > 3 || !parts.iter().all(|part| wildcard(part) || number(part)) {
+        return None;
+    }
+    // `vv1.4.2` is no range to npm, though `vv1.4` and `vv1.4.x` are.
+    if prefix > 1 && parts.len() == 3 && parts.iter().all(|part| number(part)) {
         return None;
     }
     match tail {
@@ -1145,8 +1152,13 @@ mod tests {
             ("1-legacy", Some(false)),
             ("1.4-beta", Some(false)),
             ("1.4.2-", Some(false)),
-            // npm reads these as ranges; this reader cannot follow them.
-            ("vv1.4.2", None),
+            // npm takes one `v` before three numbers, and any number
+            // before a partial version.
+            ("vv1.4.2", Some(false)),
+            ("vv1.4.2-rc.1", Some(false)),
+            ("vv1.4", None),
+            ("vvx", Some(true)),
+            // Ranges to some npm releases; this reader cannot follow them.
             ("1+build", None),
             ("1*1.4.2", None),
         ] {
