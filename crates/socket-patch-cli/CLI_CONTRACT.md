@@ -1430,10 +1430,10 @@ A build input the installed copy does not hold (a precompiled gem never shipped 
 build removed `ports/**`) is written into the copy even when the record replaces existing content:
 that content was checked in the source gem. `rollback` removes such a file again. Its absence
 also does not count against the ruby-platform record (`?platform=ruby`, or no qualifier) when a
-release variant is matched to the installed copy, as a missing file otherwise does; a record
-qualified for another platform is matched as before. When the manifest holds a record whose
-`platform` qualifier names a platform gem copy's own platform (`x86_64-linux` and
-`x86_64-linux-gnu` are one) and that record matches the copy, it is the copy's only record. It
+release variant is matched to the installed copy, as a missing file otherwise does. When the
+manifest holds a record whose `platform` qualifier names a platform gem copy's own platform
+(`x86_64-linux` and `x86_64-linux-gnu` are one) and that record matches the copy, it is the
+copy's only record. It
 alone is applied to the copy: the ruby-platform record of the same version is not applied on
 top. Every other reader follows `apply` in this: `apply --check`, `vex`, `rollback` and the
 lookup of `get` / `scan` do not judge the ruby-platform record on that copy either. With no
@@ -1448,42 +1448,44 @@ such a copy by content. It is not applied on top, and `apply --check`, `vex`, `r
 lookup of `get` / `scan` do not count it there: with no other installed copy to match, it is
 `package_not_installed`, and `vex` attests the installed gem through the ruby-platform record's
 patch alone. An unqualified record beside a `?platform=ruby` one is the `ruby` build's as well.
-With no ruby-platform record among the matches, the records are matched by content as before.
+With no ruby-platform record in the manifest, the copy takes none of the platform records either:
+each names a build the copy is not (below).
 
 **A record written for another build of the gem.** A copy's gemspec names its platform
 (`s.platform`; none for the source gem, which is `ruby`). A record whose `platform` qualifier
 names another one (`?platform=arm64-darwin` on an `x86_64-linux` copy, a musl record on a glibc
-copy, a platform gem's record on a copy built from source) **is not the copy's when it lists a
-file only the other build holds as recorded**: a file it replaces that the copy does not hold, or
-compiled code (a shared library, a jar, a class file) that the copy does not hold as recorded,
-which is a replaced one with neither side's content and an added one that is absent or has other
-content. The builds of a version pack the same Ruby and C sources, so the one file a record is
-otherwise matched by does not tell them apart, while a record written for a precompiled gem also
-lists that gem's own binaries; compiled code is one build's alone, so not even a binary a record
-adds is written into another build's copy. Other content in a file both builds hold (an edit, an
-earlier patch) is no such sign: that copy is matched and reported as before, by the first
-replaced file and the mismatch policy. A record of another build that lists shared files alone
-says the same of the copy as of its own, and is applied by content as before. A file the copy
-holds but that cannot be read, and an entry that fixes the permissions alone of a file the copy
-does not hold, are no such sign either. `apply`, `apply --check`, `vex` and the download narrowing
-of `scan` and `get` (without `--all-releases`) share the rule; `apply --force` asks no file, here
-as elsewhere. `rollback` selects records by it too, but a copy no record matches is still tried
-against every record of its release, as before, so that a copy it cannot restore is reported. A copy with no
-gemspec to name its build is matched by the first replaced file, as before. A record the rule
-keeps from a copy is reported as any record with no matching copy is: `package_not_installed`
+copy, a platform gem's record on a copy built from source; glibc Linux with and without `-gnu` is
+one platform) **is never the copy's**, whatever its files say. The builds of a version pack the
+same Ruby and C sources, so the one file a record is otherwise matched by does not tell them
+apart, and the record attests a platform the copy is not; a record that lists shared files alone
+is another build's all the same. No flag relaxes this (`--force` included): nothing of such a
+record is written to the copy. `apply`, `apply --check`, `vex`, `rollback`'s record selection and
+the download narrowing of `scan` and `get` (without `--all-releases`) share the rule. A record the
+rule keeps from a copy is reported as any record with no matching copy is: `package_not_installed`
 when another record was applied to the copy (what a manifest written with `scan --all-releases`
 gives: the copy takes its own platform's record), and when none was, the copy fails as
-`no_matching_variant`. When every record of the release is another build's by this rule, that
-error says so in place of the edited-copy text: it names the copy's build, the builds the manifest
-holds a patch for, the file that tells the copy from the first of them and the remedy,
-`socket-patch scan --mode agent --all-releases` where the manifest is written, which records the
-patch of every build that has one (a manifest written on a Mac and applied on a Linux runner is
-the usual case). `apply --check` reports the same drift with the same sentence, naming every
-installed build that has no record, and does not offer `socket-patch apply` or `bundle pristine`
-for it. When only some records of the release are another build's and the rest are kept from the
-copy for a reason of their own, the copy is installed all the same: it fails as
-`no_matching_variant`, naming its build and the other build's record, and no record of the
-release is `package_not_installed`.
+`no_matching_variant`. When every record of the release is another build's, that error says so in
+place of the edited-copy text: it names the copy's build, the builds the manifest holds a patch
+for, what tells the copy from the first of them (a file of the record the copy does not hold, or
+compiled code there that is another build's; for a record of shared files alone, that a patch
+written for one build is never applied to another) and the remedy, `socket-patch scan --mode agent
+--all-releases` where the manifest is written, which records the patch of every build that has one
+(a manifest written on a Mac and applied on a Linux runner is the usual case). `apply --check`
+reports the same drift with the same sentence, naming every installed build that has no record,
+and does not offer `socket-patch apply` or `bundle pristine` for it. When only some records of the
+release are another build's and the rest are kept from the copy for a reason of their own, the
+copy is installed all the same: it fails as `no_matching_variant`, naming its build and the other
+build's record, and no record of the release is `package_not_installed`. The download narrowing
+leaves such a record out; when every patch of the gem on offer was written for another platform,
+nothing is recorded for the gem, the run does not fail because of it, and a `release_narrowing`
+warning says that no patch is for the platform of the installed gem. `--all-releases` records it
+all the same. `rollback` still undoes such a record where an earlier version wrote it to the copy:
+a copy no record matches is tried against every record of its release, as before, so that a copy
+it cannot restore is reported, and beside a record that is the copy's it takes one that left a
+file of its own there (a file that no record of the copy lists holds its patched content). A copy
+whose gem home has no gemspec to name its build is matched by its files, as before. A gem home
+that holds several builds of one version (`x-1.0/` beside `x-1.0-x86_64-linux/`) is narrowed on
+every one of them, so each build's own patch is recorded.
 
 **A platform record that brings its binaries.** A record for a precompiled copy's own platform
 that replaces or adds a shared library (`.so`, `.bundle`, `.dylib`, `.dll`) is the diff of the
@@ -1611,7 +1613,8 @@ such a file). A copy patched this way holds the same files as one installed from
 `java` platform gem that Socket's backend builds.
 
 A record qualified for a platform names the archive it was written for, and gets none of this:
-the copy's own (`?platform=java`), or another one that was matched to the copy. Every file of it
+the copy's own (`?platform=java`), or another one that was matched to a copy with no gemspec.
+Every file of it
 is required, in `apply`, `apply --check`, `vex` and `rollback` alike: one the copy does not hold
 is the usual missing file, and one it adds is created wherever it goes.
 

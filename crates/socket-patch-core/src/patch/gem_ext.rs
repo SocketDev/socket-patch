@@ -5435,10 +5435,11 @@ pub async fn copy_is_of_record_platform(pkg_path: &Path, key: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnotherBuild<'f> {
     /// The first of the record's files, by name, that only the other
-    /// build holds as the record expects.
-    pub file: &'f str,
+    /// build holds as the record expects. `None` for a record that lists
+    /// files both builds hold alone: the gemspecs alone tell it apart.
+    pub file: Option<&'f str>,
     /// `true`: the copy does not hold the file. `false`: it is compiled
-    /// code the copy holds with other content.
+    /// code the copy holds with other content, or there is no such file.
     pub absent: bool,
     /// The platform the record names (`arm64-darwin`).
     pub recorded: String,
@@ -5451,12 +5452,14 @@ pub struct AnotherBuild<'f> {
 /// `None` for a record that may be the copy's, which is then matched as
 /// any record is.
 ///
+/// A record that names a platform (not `ruby`) is another build's
+/// whenever the copy's gemspec names another one
+/// ([`record_is_of_another_platform`]): `Some` for every such record.
 /// The builds of one gem version pack the same Ruby and C sources, so
 /// the one file a record is otherwise matched by does not tell them
 /// apart, while a record written for a precompiled gem also lists that
-/// gem's own binaries. So a record that names a platform (not `ruby`) is
-/// asked for more when the copy's gemspec names another one. It is not
-/// the copy's when
+/// gem's own binaries. The evidence named is the first file that shows
+/// it, when there is one:
 ///
 /// - it replaces a file the copy does not hold (an entry that fixes a
 ///   file's permissions alone does not count: the engine leaves it out
@@ -5468,10 +5471,10 @@ pub struct AnotherBuild<'f> {
 ///   written into another build's copy.
 ///
 /// Other content in a file both builds hold (a Ruby file edited in
-/// place, or one an earlier patch wrote) is not such a sign: it is left
-/// to the usual match and the mismatch policy. A record of another build
-/// that lists shared files alone says the same of this copy as of its
-/// own, and passes.
+/// place, or one an earlier patch wrote) is not such a sign. A record of
+/// another build that lists shared files alone is another build's all
+/// the same, with no file named: what it attests (`?platform=`) is not
+/// true of this copy.
 ///
 /// A copy whose gemspec cannot say which build it is (no RubyGems
 /// install, an unreadable gemspec, one that names another gem than its
@@ -5483,10 +5486,10 @@ pub async fn another_builds_record<'f>(
 ) -> Option<AnotherBuild<'f>> {
     let is_gem = crate::crawlers::types::Ecosystem::from_purl(key)
         == Some(crate::crawlers::types::Ecosystem::Gem);
-    if !is_gem || is_ruby_platform_record(key) {
+    if !is_gem {
         return None;
     }
-    let recorded = crate::utils::purl::purl_qualifier(key, "platform")?;
+    let recorded = crate::utils::purl::gem_platform_qualifier(key)?;
     let copy = GemCopy::of(pkg_path)?;
     let spec_text = crate::utils::fs::read_regular_to_string(&copy.spec_path)
         .await
@@ -5532,13 +5535,61 @@ pub async fn another_builds_record<'f>(
             _ => continue,
         };
         return Some(AnotherBuild {
-            file: name,
+            file: Some(name),
             absent,
             recorded: recorded.to_string(),
             installed,
         });
     }
-    None
+    Some(AnotherBuild {
+        file: None,
+        absent: false,
+        recorded: recorded.to_string(),
+        installed,
+    })
+}
+
+/// Whether the manifest record `key` was written for another platform's
+/// gem than the copy at `pkg_path`: the record names a platform
+/// (`?platform=x86_64-linux`), and the copy's gemspec says it is the
+/// `ruby` platform's or a different platform's.
+///
+/// Such a record is never the copy's. The gems of one version share their
+/// Ruby code and their sources, so the record's first file can match the
+/// copy all the same, while its compiled files are another machine's:
+/// applied, they are missing or hold other bytes, and the patch fails on
+/// a copy the ruby-platform record patches. Every reader that picks
+/// records for a copy asks this before it asks a file (`scan`, `apply`,
+/// `apply --check`, `vex`, `rollback`). `rollback` still undoes one that
+/// an earlier version wrote to such a copy: it tries every record of a
+/// copy none of them matches, and takes one that left a file of its own
+/// there
+/// ([`other_platform_records_written`](crate::patch::apply::other_platform_records_written)).
+///
+/// `false` when the gemspec cannot say: a dir that is no RubyGems
+/// install, or a copy whose gemspec is unreadable or names another gem
+/// than its dir. The files decide for such a copy, as before.
+pub async fn record_is_of_another_platform(pkg_path: &Path, key: &str) -> bool {
+    use crate::crawlers::types::Ecosystem;
+    if Ecosystem::from_purl(key) != Some(Ecosystem::Gem)
+        || crate::utils::purl::gem_platform_qualifier(key).is_none()
+    {
+        return false;
+    }
+    let Some(copy) = GemCopy::of(pkg_path) else {
+        return false;
+    };
+    let Ok(spec_text) = crate::utils::fs::read_regular_to_string(&copy.spec_path).await else {
+        return false;
+    };
+    let facts = SpecFacts::of(&spec_text, &copy.full_name);
+    if facts.release.is_none() {
+        return false;
+    }
+    match facts.platform {
+        None => true,
+        Some(platform) => !names_platform(key, &platform),
+    }
 }
 
 /// Whether the manifest record `key` (a purl) is the one written for gems
@@ -10042,10 +10093,11 @@ mod tests {
     }
 
     /// A record that names another platform than the copy's gemspec does
-    /// is not the copy's when it lists a file only the other build holds
-    /// as recorded (#2520): the builds of a version share their sources,
-    /// so the one file a record is otherwise matched by does not tell
-    /// them apart.
+    /// is not the copy's (#2520), and the first file only the other build
+    /// holds as recorded is named as the evidence: the builds of a version
+    /// share their sources, so the one file a record is otherwise matched
+    /// by does not tell them apart. A record of shared files alone is
+    /// another build's too, with no file named.
     #[tokio::test]
     async fn a_record_of_another_build_is_told_by_its_own_files() {
         use crate::patch::apply::select_installed_variants;
@@ -10075,7 +10127,7 @@ mod tests {
                 let another = another_builds_record(&dir, linux, &record).await;
                 let selected = select_installed_variants(&dir, &[(linux, &record)]).await;
                 assert_eq!(another.is_none(), selected == [0], "{record:?}");
-                another.map(|a| (a.file.to_string(), a.absent))
+                another.map(|a| (a.file.map(str::to_string), a.absent))
             }
         };
 
@@ -10084,7 +10136,7 @@ mod tests {
         assert_eq!(
             another_builds_record(&copy.gem_dir, linux, &lacks).await,
             Some(AnotherBuild {
-                file: "lib/a/3.4/a.so",
+                file: Some("lib/a/3.4/a.so"),
                 absent: true,
                 recorded: "x86_64-linux-gnu".to_string(),
                 installed: "arm64-darwin".to_string(),
@@ -10092,14 +10144,14 @@ mod tests {
         );
         assert_eq!(
             told(with("lib/a/only_there.rb", replaces(b"x"))).await,
-            Some(("lib/a/only_there.rb".to_string(), true))
+            Some((Some("lib/a/only_there.rb".to_string()), true))
         );
         // Compiled code at the copy's own path, built for the other
         // platform: replaced, or added over what is there.
         for info in [replaces(b"another build"), adds()] {
             assert_eq!(
                 told(with("lib/a/3.4/a.bundle", info)).await,
-                Some(("lib/a/3.4/a.bundle".to_string(), false))
+                Some((Some("lib/a/3.4/a.bundle".to_string()), false))
             );
         }
         // Compiled code the record adds is one build's alone: it is not
@@ -10107,25 +10159,27 @@ mod tests {
         for path in ["lib/a/3.5/a.so", "lib/a/a.jar"] {
             assert_eq!(
                 told(with(path, adds())).await,
-                Some((path.to_string(), true)),
+                Some((Some(path.to_string()), true)),
             );
         }
 
-        // A record of shared files alone says the same of this copy as of
-        // its own, and one that adds a source file does too.
-        assert_eq!(told(sources.clone()).await, None);
-        assert_eq!(told(with("lib/a/new.rb", adds())).await, None);
-        // Other content in a file both builds hold is no sign of another
-        // build: an edit, or an earlier patch, is the usual match's and
-        // the mismatch policy's to judge.
+        // A record of shared files alone is another build's all the same,
+        // and so is one that adds a source file: no file of it is named.
+        let shared_only = Some((None, false));
+        assert_eq!(told(sources.clone()).await, shared_only);
+        assert_eq!(told(with("lib/a/new.rb", adds())).await, shared_only);
+        // Other content in a file both builds hold names no file either:
+        // an edit, or an earlier patch, says nothing of the build.
         let edited: HashMap<String, PatchFileInfo> =
             [("ext/a/a.c".to_string(), replaces(b"int b;"))].into();
         assert_eq!(
-            another_builds_record(&copy.gem_dir, linux, &edited).await,
-            None
+            another_builds_record(&copy.gem_dir, linux, &edited)
+                .await
+                .map(|a| a.file),
+            Some(None)
         );
 
-        // Nor is what the engine reports itself or leaves out: a path
+        // Nor does what the engine reports itself or leaves out: a path
         // that cannot be read as a file, an unsafe key, and an entry that
         // fixes the permissions alone of a file the copy does not hold.
         use crate::manifest::schema::FileMode;
@@ -10141,8 +10195,10 @@ mod tests {
         ] {
             let record = with(path, info);
             assert_eq!(
-                another_builds_record(&copy.gem_dir, linux, &record).await,
-                None,
+                another_builds_record(&copy.gem_dir, linux, &record)
+                    .await
+                    .map(|a| a.file),
+                Some(None),
                 "{path}"
             );
         }
@@ -10158,7 +10214,7 @@ mod tests {
                 after_hash: compute_git_sha256_from_bytes(PREBUILT),
                 mode: Some(FileMode::parse("0755").unwrap()),
             };
-            assert_eq!(told(with("lib/a/3.4/a.bundle", loose)).await, None);
+            assert_eq!(told(with("lib/a/3.4/a.bundle", loose)).await, shared_only);
         }
 
         // Not asked: the copy's own record (`-gnu` or not is one
@@ -10605,6 +10661,76 @@ mod tests {
         assert!(!copy_is_of_record_platform(tmp.path(), ruby).await);
     }
 
+    /// A record that names a platform is another gem's than a copy whose
+    /// gemspec says it is the `ruby` platform's or a different platform's.
+    /// `-gnu` is one platform with its plain spelling; musl is not glibc.
+    /// With no gemspec nothing says, and the files decide.
+    #[tokio::test]
+    async fn record_of_another_platform_is_not_the_copys() {
+        let record = |platform: &str| format!("pkg:gem/a@1?platform={platform}");
+        let tmp = tempfile::tempdir().unwrap();
+        let install = |platform: Option<&str>| {
+            let full_name = match platform {
+                Some(platform) => format!("a-1-{platform}"),
+                None => "a-1".to_string(),
+            };
+            let home = tmp.path().join(platform.unwrap_or("ruby"));
+            let dir = home.join("gems").join(&full_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(home.join("specifications")).unwrap();
+            std::fs::write(
+                home.join("specifications")
+                    .join(format!("{full_name}.gemspec")),
+                "Gem::Specification.new do |s|\n  s.name = \"a\".freeze\n  \
+                 s.version = \"1\".freeze\nend\n",
+            )
+            .unwrap();
+            dir
+        };
+
+        // A build of the source gem: every platform's record is another's.
+        let ruby = install(None);
+        for platform in ["x86_64-linux", "x86_64-linux-gnu", "arm64-darwin", "java"] {
+            assert!(
+                record_is_of_another_platform(&ruby, &record(platform)).await,
+                "{platform}"
+            );
+        }
+        assert!(!record_is_of_another_platform(&ruby, "pkg:gem/a@1").await);
+        assert!(!record_is_of_another_platform(&ruby, &record("ruby")).await);
+
+        // A platform gem's copy: its own platform's record is its own, in
+        // either spelling of glibc Linux.
+        let linux = install(Some("x86_64-linux"));
+        assert!(!record_is_of_another_platform(&linux, &record("x86_64-linux")).await);
+        assert!(!record_is_of_another_platform(&linux, &record("x86_64-linux-gnu")).await);
+        assert!(record_is_of_another_platform(&linux, &record("x86_64-linux-musl")).await);
+        assert!(record_is_of_another_platform(&linux, &record("aarch64-linux")).await);
+        assert!(record_is_of_another_platform(&linux, &record("java")).await);
+        // The ruby-platform record is matched to it by its files.
+        assert!(!record_is_of_another_platform(&linux, "pkg:gem/a@1").await);
+
+        let musl = install(Some("x86_64-linux-musl"));
+        assert!(record_is_of_another_platform(&musl, &record("x86_64-linux")).await);
+        assert!(record_is_of_another_platform(&musl, &record("x86_64-linux-gnu")).await);
+        assert!(!record_is_of_another_platform(&musl, &record("x86_64-linux-musl")).await);
+
+        let java = install(Some("java"));
+        assert!(!record_is_of_another_platform(&java, &record("java")).await);
+        assert!(record_is_of_another_platform(&java, &record("x86_64-linux")).await);
+
+        // Nothing says which gem the dir is: no gemspec, a dir that is no
+        // RubyGems install, a record of another ecosystem.
+        let bare = tmp.path().join("bare/gems/a-1");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!record_is_of_another_platform(&bare, &record("java")).await);
+        assert!(!record_is_of_another_platform(tmp.path(), &record("java")).await);
+        assert!(
+            !record_is_of_another_platform(&ruby, "pkg:pypi/a@1?artifact_id=a-1-py3-none-any.whl")
+                .await
+        );
+    }
+
     /// A `ruby`-platform copy's own record is the ruby-platform one, as
     /// a platform gem's is the one that names its platform: the builds of
     /// a version share their Ruby sources, so a file alone matches such a
@@ -10655,12 +10781,14 @@ mod tests {
         assert_eq!(select().await, [1]);
 
         // No ruby-platform record among them: none is the copy's own, and
-        // the selection is left as it is.
+        // each names a platform the gemspec says the copy is not, so none
+        // is matched (`record_is_of_another_platform`).
         assert!(own_platform_records(&dir, [darwin, linux]).await.is_empty());
         let platforms = [(darwin, &record), (linux, &record)];
-        assert_eq!(
-            crate::patch::apply::select_installed_variants(&dir, &platforms).await,
-            [0, 1]
+        assert!(
+            crate::patch::apply::select_installed_variants(&dir, &platforms)
+                .await
+                .is_empty()
         );
 
         // An unqualified record beside `?platform=ruby`: both are the

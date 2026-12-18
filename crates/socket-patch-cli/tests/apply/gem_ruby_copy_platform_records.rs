@@ -17,12 +17,13 @@
 //!     written are the `ruby` record's, every run;
 //!   * `apply --check`, `vex` and `rollback` read the same one record;
 //!   * a copy that already holds a platform record's patch is left as it
-//!     is and can still be rolled back;
+//!     is (no matching variant) and can still be rolled back;
 //!   * an unqualified record beside the `?platform=ruby` one is the
 //!     `ruby` build's too, and a stale one for other bytes changes
 //!     nothing: the platform records stay out either way;
 //!   * with no `ruby` record in the manifest, a platform record that
-//!     lists Ruby files alone is still applied by content;
+//!     lists Ruby files alone is still not applied: it names another
+//!     platform's gem;
 //!   * a copy with no gemspec says nothing of its build, and is matched
 //!     by content as before.
 
@@ -223,9 +224,12 @@ fn check_vex_and_rollback_read_the_ruby_record_alone() {
 }
 
 /// A copy an earlier release patched with a platform record's bytes
-/// (each build's patched file differs) is in a state the manifest
-/// describes. It is left as it is: the `ruby` record is not written over
-/// another record's patch, and `rollback` still restores the copy.
+/// (each build's patched file differs). That record names a platform the
+/// gemspec says the copy is not, so it is not the copy's
+/// (`record_is_of_another_platform`), and the copy's own `ruby` record is
+/// for other bytes: `apply` leaves the file as it is and reports no
+/// matching variant, and `rollback` still restores the copy, since the
+/// other platform's record wrote its file there.
 #[test]
 fn copy_holding_a_platform_records_patch_is_left_alone() {
     let tmp = tempfile::tempdir().unwrap();
@@ -235,12 +239,12 @@ fn copy_holding_a_platform_records_patch_is_left_alone() {
     write_records(root, &every_record(), true);
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_eq!(code, 0, "stdout={stdout}");
+    assert_eq!(code, 1, "stdout={stdout}");
     let v = parse_json_envelope(&stdout);
     assert_envelope_invariants(&v, "apply");
     assert!(event_purls(&v, "applied").is_empty(), "{v:#}");
     assert!(
-        has_event(&v, "skipped", "already_patched", &purl("x86_64-linux-gnu")),
+        has_event(&v, "failed", "no_matching_variant", BASE),
         "{v:#}"
     );
     assert_eq!(std::fs::read(&file).unwrap(), held);
@@ -309,23 +313,24 @@ fn unqualified_record_for_other_bytes_does_not_let_platform_records_in() {
 }
 
 /// With no `ruby` record, a platform record that lists Ruby files alone
-/// says the same of this copy as of its own: applied by content, as
-/// before.
+/// is still another platform's gem's: it is not applied to this copy,
+/// and `apply` says the manifest holds no patch of the copy's build.
 #[test]
-fn platform_records_alone_are_still_applied_by_content() {
+fn platform_records_alone_are_not_applied_to_a_ruby_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let file = ruby_copy(root);
     write_records(root, &["arm64-darwin"], false);
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_eq!(code, 0, "stdout={stdout}");
+    assert_eq!(code, 1, "stdout={stdout}");
     let v = parse_json_envelope(&stdout);
-    assert_eq!(event_purls(&v, "applied"), [purl("arm64-darwin")], "{v:#}");
-    assert_eq!(
-        std::fs::read(&file).unwrap(),
-        patched("arm64-darwin", false)
+    assert!(event_purls(&v, "applied").is_empty(), "{v:#}");
+    assert!(
+        has_event(&v, "failed", "no_matching_variant", BASE),
+        "{v:#}"
     );
+    assert_eq!(std::fs::read(&file).unwrap(), PRISTINE);
 }
 
 /// A copy with no gemspec does not say which build it is: every record

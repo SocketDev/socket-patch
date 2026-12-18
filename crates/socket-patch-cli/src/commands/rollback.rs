@@ -6,7 +6,9 @@ use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::cleanup_blobs::ArtifactReferences;
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{select_installed_variants, VariantSelector};
+use socket_patch_core::patch::apply::{
+    other_platform_records_written, select_installed_variants, VariantSelector,
+};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::rollback::{
     cannot_rollback_error, rollback_package_patch, verify_file_rollback, RollbackResult,
@@ -3728,22 +3730,40 @@ pub(crate) async fn rollback_patches_inner(
         let mut chosen: Vec<(&PathBuf, Vec<&str>)> = Vec::new();
         let mut unmatched: Vec<&PathBuf> = Vec::new();
         for path in &paths {
-            let matched = selector.select(path, &candidates).await;
+            let mut matched = selector.select(path, &candidates).await;
             if matched.is_empty() {
                 unmatched.push(path);
             } else {
+                // A record of another platform's gem that an earlier
+                // version wrote to this copy is undone with the copy's own.
+                matched.extend(other_platform_records_written(path, &candidates, &matched).await);
                 chosen.push((path, matched.iter().map(|&i| candidates[i].0).collect()));
             }
         }
         for path in unmatched {
             // A gem build matching no variant beside a sibling build that
             // does holds another distribution: nothing of this patch was
-            // ever written there.
+            // ever written there, unless an earlier version took a record
+            // of another platform's gem for its own and wrote a file of
+            // it there. That record is undone on this copy too, before the
+            // sibling's rollback drops it from the manifest.
             let sibling_matched = chosen
                 .iter()
                 .any(|(other, _)| *other != path && other.parent() == path.parent());
-            if sibling_matched && purls.iter().all(|p| p.starts_with("pkg:gem/")) {
-                continue;
+            //
+            // The same holds for a copy with no matching sibling, such as a
+            // `ruby` build that an earlier version patched with a platform
+            // record's bytes: the records that wrote a file there are its
+            // rollback, and the rest are another build's.
+            if purls.iter().all(|p| p.starts_with("pkg:gem/")) {
+                let written = other_platform_records_written(path, &candidates, &[]).await;
+                if !written.is_empty() {
+                    chosen.push((path, written.iter().map(|&i| candidates[i].0).collect()));
+                    continue;
+                }
+                if sibling_matched {
+                    continue;
+                }
             }
             // No variant matches the installed distribution (e.g. a
             // locally-modified file). Fall back to attempting every

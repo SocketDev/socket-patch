@@ -14,17 +14,19 @@
 //! Behaviors pinned (all offline, the real binary over a synthetic
 //! `vendor/bundle` tree whose copies have their gemspecs):
 //!   * a record written for another platform than the copy's gemspec
-//!     names is not the copy's when it lists a file only the other build
-//!     holds as recorded (a replaced file the copy lacks, compiled code
-//!     the copy holds as another build or that the record adds), so the
-//!     copy is refused as `no_matching_variant` with nothing written;
+//!     names is never the copy's, so the copy is refused as
+//!     `no_matching_variant` with nothing written; the first file only
+//!     the other build holds as recorded (a replaced file the copy lacks,
+//!     compiled code the copy holds as another build or that the record
+//!     adds) is named as the evidence;
 //!   * the failure names both builds, the file that tells them apart and
 //!     `scan --all-releases`, in place of the engine's "File not found" or
 //!     "File hash does not match";
 //!   * `apply --check` reports the same drift and does not offer `apply`;
-//!   * a record of another build that lists Ruby files alone is still
-//!     applied by content, over an earlier Socket patch too, and an
-//!     edited copy under it keeps the edited-copy report;
+//!   * a record of another build that lists Ruby files alone is refused
+//!     all the same (it attests a platform the copy is not), over an
+//!     earlier Socket patch and on an edited copy too, with the same
+//!     remedy;
 //!   * with the copy's own platform's record in the manifest too (what
 //!     `scan --all-releases` writes), that record is applied and the
 //!     other build's is skipped as not installed.
@@ -301,10 +303,11 @@ fn check_does_not_offer_apply_for_another_builds_record() {
     assert!(!event_codes(&v).iter().any(|c| c == "not_applied"), "{v:#}");
 }
 
-/// A record of another build that lists Ruby files alone says the same
-/// of this copy as of its own: it is applied by content, as before.
+/// A record of another build that lists Ruby files alone is another
+/// build's all the same: it attests a platform the copy is not, so it is
+/// refused with nothing written.
 #[test]
-fn ruby_only_record_of_another_build_is_still_applied() {
+fn ruby_only_record_of_another_build_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (ruby, so) = linux_copy(root);
@@ -319,21 +322,19 @@ fn ruby_only_record_of_another_build_is_still_applied() {
     write_manifest(root, Value::Object(patches));
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_eq!(code, 0, "stdout={stdout}");
-    let v = parse_json_envelope(&stdout);
-    assert_eq!(event_purls(&v, "applied"), [purl], "{v:#}");
-    assert_eq!(
-        std::fs::read(&ruby).unwrap(),
-        patched(NOKOGIRI_LINUX_PRISTINE)
+    assert_refused_as_another_build(
+        code,
+        &stdout,
+        &(ruby, so),
+        "arm64-darwin",
+        "a patch written for one build is never applied to another",
     );
-    assert_eq!(std::fs::read(&so).unwrap(), GLIBC_SO);
 }
 
-/// The mismatch policy still reaches a Ruby-only record of another build:
-/// a file that holds an earlier Socket patch is overwritten with the
-/// warning, as before the every-build check existed.
+/// A Ruby-only record of another build does not reach the mismatch
+/// policy: a file that holds an earlier Socket patch is left as it is.
 #[test]
-fn ruby_only_record_of_another_build_replaces_an_earlier_patch() {
+fn ruby_only_record_of_another_build_leaves_an_earlier_patch() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     // The file the record is matched by already holds this patch; a
@@ -359,21 +360,27 @@ fn ruby_only_record_of_another_build_replaces_an_earlier_patch() {
     stage_blob(root, &git_sha256(&earlier), &earlier);
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_eq!(code, 0, "stdout={stdout}");
+    assert_eq!(code, 1, "stdout={stdout}");
     let v = parse_json_envelope(&stdout);
-    assert_eq!(event_purls(&v, "applied"), [purl.clone()], "{v:#}");
+    assert!(event_purls(&v, "applied").is_empty(), "{v:#}");
     assert!(
-        has_event(&v, "skipped", "content_mismatch_overwritten", &purl),
+        !has_event(&v, "skipped", "content_mismatch_overwritten", &purl),
         "{v:#}"
     );
-    assert_eq!(std::fs::read(&version).unwrap(), patched(version_before));
+    assert_eq!(event_codes(&v), [NO_VARIANT], "{v:#}");
+    assert!(no_variant_text(&v).contains("--all-releases"), "{v:#}");
+    assert_eq!(std::fs::read(&version).unwrap(), earlier);
+    assert_eq!(
+        std::fs::read(&ruby).unwrap(),
+        patched(NOKOGIRI_LINUX_PRISTINE)
+    );
 }
 
-/// An edited copy under a Ruby-only record of another build is an edited
-/// copy: the report names `bundle pristine`, not a scan that would
-/// change nothing.
+/// An edited copy under a Ruby-only record of another build is refused
+/// as another build's: `bundle pristine` would not make the record its
+/// own, so the report names the scan that records the copy's own patch.
 #[test]
-fn edited_copy_under_another_builds_ruby_only_record_keeps_its_report() {
+fn edited_copy_under_another_builds_ruby_only_record_is_another_builds() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (ruby, _) = linux_copy(root);
@@ -392,8 +399,8 @@ fn edited_copy_under_another_builds_ruby_only_record_keeps_its_report() {
     assert_eq!(code, 1, "stdout={stdout}");
     assert_eq!(std::fs::read(&ruby).unwrap(), edited);
     let text = no_variant_text(&parse_json_envelope(&stdout));
-    assert!(text.contains("`bundle pristine nokogiri`"), "{text}");
-    assert!(!text.contains("--all-releases"), "{text}");
+    assert!(text.contains("--all-releases"), "{text}");
+    assert!(!text.contains("bundle pristine"), "{text}");
 }
 
 /// Compiled code is one build's alone: a binary another build's record

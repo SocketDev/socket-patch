@@ -4685,6 +4685,13 @@ async fn apply_patches_inner(
                         Some(p) => p,
                         None => continue,
                     };
+                    // A gem record written for another platform's gem is
+                    // never this copy's, under any flag: its Ruby code and
+                    // sources match the copy, and its compiled files are
+                    // another machine's.
+                    if gem_ext::record_is_of_another_platform(pkg_path, variant_purl).await {
+                        continue;
+                    }
                     // A PyPI record made from another artifact of the
                     // release than the one this copy was installed from
                     // is the copy's only when every file it lists is,
@@ -4700,21 +4707,6 @@ async fn apply_patches_inner(
                         )
                         .await
                         .is_some()
-                    {
-                        continue;
-                    }
-
-                    // A gem record that names another platform than the
-                    // copy's gemspec does is not the copy's when it
-                    // lists a file only the other build holds as
-                    // recorded: the builds of a version share their
-                    // sources, and a record written for one of them
-                    // lists its binaries too (#2520). `--force` asks no
-                    // file, as for the gate below.
-                    if !args.force
-                        && gem_ext::another_builds_record(pkg_path, variant_purl, &patch.files)
-                            .await
-                            .is_some()
                     {
                         continue;
                     }
@@ -6587,7 +6579,8 @@ struct OtherBuilds {
     /// The platforms the release's records name, sorted.
     recorded: Vec<String>,
     /// What tells a copy from the first of those builds: the file of its
-    /// record the copy does not hold, or holds as another build's.
+    /// record the copy does not hold, or holds as another build's (or,
+    /// for a record of shared files alone, that it is another build's).
     evidence: String,
 }
 
@@ -6627,14 +6620,18 @@ impl OtherBuilds {
                 all = false;
                 continue;
             };
-            let file = another
-                .file
-                .strip_prefix("package/")
-                .unwrap_or(another.file);
-            let evidence = if another.absent {
-                format!("the copy does not hold {file}")
-            } else {
-                format!("{file} there is another build's")
+            let evidence = match another.file {
+                Some(file) => {
+                    let file = file.strip_prefix("package/").unwrap_or(file);
+                    if another.absent {
+                        format!("the copy does not hold {file}")
+                    } else {
+                        format!("{file} there is another build's")
+                    }
+                }
+                // A record of files every build holds: only the gemspecs
+                // tell the builds apart.
+                None => "a patch written for one build is never applied to another".to_string(),
             };
             recorded.insert(another.recorded, evidence);
             installed = Some(another.installed);

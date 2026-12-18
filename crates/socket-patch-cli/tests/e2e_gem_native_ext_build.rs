@@ -4604,13 +4604,42 @@ fn a_jar_the_patch_replaces_whole_is_written_and_attested() {
     }
 }
 
-/// The per-file rule is for the record of the `ruby` platform gem. A
-/// record qualified for a platform names the archive it was written for,
-/// the copy's own `java` included: every file of it is required, so a file
-/// the copy lacks fails the patch like any missing file, and a file it
-/// adds is created wherever it goes.
+/// The per-file rule is for the record of the `ruby` platform gem. The
+/// record qualified for the copy's own `java` platform names the archive
+/// it was written for: every file of it is required, so a file the copy
+/// lacks fails the patch like any missing file, and a file it adds is
+/// created wherever it goes. A record qualified for another platform is
+/// the patch of another gem: it is not this copy's, whatever files it
+/// names.
 #[test]
 fn a_record_qualified_for_a_platform_is_applied_whole_on_a_java_gem() {
+    // Another platform's record, of a Ruby file alone: no installed gem is
+    // the one it patches. The copy fails as matching no record, under the
+    // base purl, with the scan that records its own build's patch.
+    {
+        let purl = "pkg:gem/sp_native@1.0.0?platform=x86_64-linux";
+        let gem = JavaGem::new();
+        gem.record(purl, &[("lib/sp_native.rb", Some(LIB_RB), PATCHED_RB)]);
+        for args in [&["apply", "--json"][..], &["apply", "--json", "--dry-run"]] {
+            let (code, stdout, stderr) = gem.run(args);
+            assert_eq!(code, 1, "{purl} {args:?}: {stdout}\n{stderr}");
+            assert_eq!(
+                gem.event(&stdout, "pkg:gem/sp_native@1.0.0"),
+                ("failed".to_string(), "no_matching_variant".to_string()),
+                "{purl} {args:?}: {stdout}"
+            );
+            assert!(
+                stdout.contains("--all-releases"),
+                "{purl} {args:?}: {stdout}"
+            );
+            gem.assert_vendor(&gem.pristine, &format!("{purl} {args:?}"));
+        }
+        let (code, stdout, _) = gem.run(&["apply", "--check", "--json"]);
+        assert_ne!(code, 0, "{purl}: {stdout}");
+        assert!(!gem.attested(), "{purl}: vex attested another gem's patch");
+        gem.assert_no_ruby_ran();
+    }
+
     // A file the copy does not hold: the usual failure, nothing written.
     // Under the copy's own record it is that record's failure. A record
     // that names another platform is not the copy's at all (#2520): the
