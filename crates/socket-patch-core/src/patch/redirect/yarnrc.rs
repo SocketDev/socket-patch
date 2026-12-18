@@ -358,8 +358,9 @@ impl RcLayout {
         // `..` (`--cwd ..`) is the folder the run started in, which is
         // below it (#2859). The filesystem root is left out by the folder
         // a level names, since its spelling can end in `..` too.
+        let cwd = working_directory_through_links(project);
         out.extend(
-            crate::utils::relpath::ancestors_keeping_spelling(project)
+            crate::utils::relpath::ancestors_keeping_spelling(cwd.as_deref().unwrap_or(project))
                 .skip(1)
                 .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
                 .filter(|(named, _)| named.parent().is_some())
@@ -379,6 +380,26 @@ impl RcLayout {
             None => Some(cwd.join(value)),
         }
     }
+}
+
+/// The working directory of a yarn run in `project`, when `project`
+/// reaches it through a symlink (`--cwd link`, or a linked level above
+/// the project): yarn walks up from `process.cwd()`, and on Unix the OS
+/// reports a process's working directory with every link resolved. So
+/// the rc files yarn reads above the project are those above the link's
+/// target, never those above the link (#2967). `None` for a path that
+/// names its directory without a link, which keeps its spelling, and for
+/// one that does not resolve.
+///
+/// Windows keeps the working directory as the path it was set to, so the
+/// spelling is the answer there.
+fn working_directory_through_links(project: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let real = std::fs::canonicalize(project).ok()?;
+    let (named, _) = crate::utils::relpath::ancestors_keeping_spelling(project).next()?;
+    (real != named).then_some(real)
 }
 
 const GLOBAL_FOLDER_KEY: &str = "global-folder";

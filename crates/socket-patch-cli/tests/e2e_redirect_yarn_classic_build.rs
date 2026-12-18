@@ -259,6 +259,12 @@ enum Mirror {
     ProjectRcBom,
     /// The `.yarnrc` of the project's parent directory (#1013).
     ParentRc,
+    /// [`Mirror::ParentRc`], with the project named to the scan through a
+    /// symlink in another directory (`--cwd link`): yarn run in the link
+    /// reads the rc files above the project, not those above the link
+    /// (#2967). The scan takes the project's own path where the platform
+    /// has no such links.
+    ParentRcLinkedCwd,
     /// `YARN_YARN_OFFLINE_MIRROR` (#1013).
     Env,
     /// Workspace member `a`'s `.yarnrc`, which yarn 1 reads only when it
@@ -335,7 +341,7 @@ async fn classic_hosted_project(
             )
             .unwrap();
         }
-        Mirror::ParentRc => {
+        Mirror::ParentRc | Mirror::ParentRcLinkedCwd => {
             std::fs::write(
                 tmp.path().join(".yarnrc"),
                 format!("yarn-offline-mirror {mirror_dir:?}\n"),
@@ -531,6 +537,15 @@ async fn classic_hosted_project(
     // The hosted rewrite: scan (with --vex) or get <uuid> (no --vex — get
     // has none by contract), same engine either way.
     let api_url = server.uri();
+    // The directory of the link has no rc file above it, and is not below
+    // the directory of the parent rc.
+    let links = tempfile::tempdir().unwrap();
+    let mut cwd = proj.clone();
+    #[cfg(unix)]
+    if mirror == Mirror::ParentRcLinkedCwd {
+        cwd = links.path().join("linked");
+        std::os::unix::fs::symlink(&proj, &cwd).unwrap();
+    }
     let argv: Vec<&str> = match driver {
         HostedDriver::Scan => vec![
             "scan",
@@ -539,7 +554,7 @@ async fn classic_hosted_project(
             "--json",
             "--yes",
             "--cwd",
-            proj.to_str().unwrap(),
+            cwd.to_str().unwrap(),
             "--api-url",
             &api_url,
             "--org",
@@ -559,7 +574,7 @@ async fn classic_hosted_project(
             "--json",
             "--yes",
             "--cwd",
-            proj.to_str().unwrap(),
+            cwd.to_str().unwrap(),
             "--api-url",
             &api_url,
             "--org",
@@ -1095,13 +1110,19 @@ async fn classic_offline_mirror_refuses_hosted_and_keeps_installs_working() {
 /// #1078 / #1013: yarn 1 also takes the mirror from a BOM-prefixed project
 /// `.yarnrc`, an ancestor directory's `.yarnrc` and a `YARN_*` env var, so
 /// each refuses the hosted rewrite like the plain project rc above (the
-/// fixture asserts no redirect, no attestation, an untouched lock).
+/// fixture asserts no redirect, no attestation, an untouched lock). #2967:
+/// the ancestor is the project's own, also when `--cwd` names the project
+/// through a symlink.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn classic_offline_mirror_outside_project_rc_refuses_hosted() {
     for (tag, mirror) in [
         ("offline-mirror-bom", Mirror::ProjectRcBom),
         ("offline-mirror-parent", Mirror::ParentRc),
+        (
+            "offline-mirror-parent-linked-cwd",
+            Mirror::ParentRcLinkedCwd,
+        ),
         ("offline-mirror-env", Mirror::Env),
     ] {
         let Some(fx) =
