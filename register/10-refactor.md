@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-18 · 263 charter runs · `main` at 95ba6b5._
+_Updated 2026-12-18 · 264 charter runs · `main` at 95ba6b5._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-18 · 263 charter runs · `main` at 95ba6b5._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 366 leads, L01 to L897 | — | in the entries | rejected (363) or already fixed (L05, L11, L12) |
+| 371 leads, L01 to L902 | — | in the entries | rejected (368) or already fixed (L05, L11, L12) |
 | 37 leads, L04 to L798, #2448, #2551 | — | named in the PRs | fixed (28 PRs, #2261 to #2893) |
 | 11 leads, L758 to L776 | — | entries 12-15 | fixed (#2887); Go, Composer: filed #2859 |
 | L791 to L793 | — | #2884 | fixed (#2886): Cargo; Maven: filed #2884 |
@@ -30,7 +30,6 @@ _Updated 2026-12-18 · 263 charter runs · `main` at 95ba6b5._
 | L818, L819 | — | #2899 | fixed (#2913); L819: filed #2944 |
 | L837, L887, L888 | — | #2526 | in PR #2945; old pnpm's ranges: filed #2526 |
 | L890, L892, L893 | — | #2678 | in PR #2947; L893 (a vlt store path): filed #2949 |
-| L898 | a bare `(code, detail)` pair printed unredacted | core `vendor/` | to verify (after #2947: entry 12-18 03Z) |
 | L796, L813, L815 to L817, L820 to L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 100 leads, L119 to L889, L797 | — | in the entries | filed as comments, #905, #2292 to #2933; L889: #2324; L829: decision; L797: #2787; L855 to L857, L859, L863: #2929; L868: #2933 |
 | 78 leads, L08 to L895 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895. L130, L131: #2419 |
@@ -41,7 +40,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| gems, Go, pnpm routes and overrides; vendored, 12 tools, after add, lock, update, remove, `cargo vendor`; the eject and each step after it; a newer hosted pin over an agent record; pnpm 13.0 and tar-integrity locks; a patch update on 21 hosted fixtures; a failed write (hosted, agent); a pnpm dependency by tag, URL, alias and 25 ranges on five pnpm releases; a vlt lock key and store path in every output, the redactor's callers; a credentialed git copy beside a hosted pin on five tools | 11-25 to 12-18 | 332b3e8 to 95ba6b5 | PRs, issues; rest clean |
+| gems, Go, pnpm routes and overrides; vendored, 12 tools, after add, lock, update, remove, `cargo vendor`; the eject and each step after it; a newer hosted pin over an agent record; pnpm 13.0 and tar-integrity locks; a patch update on 21 hosted fixtures; a failed write (hosted, agent); a pnpm dependency by tag, URL, alias and 25 ranges on five pnpm releases; credentialed URLs (a vlt key and path, the redactor's callers, a git copy beside a hosted pin, 14 non-npm locks, mirror variables); the `socket.yml` policy on 21 fixtures; #2882 by two builds; `catalog:` on three tools | 11-25 to 12-18 | 332b3e8 to 95ba6b5 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB: a review subagent must not build), no `CARGO_TARGET_DIR`.
@@ -50,7 +49,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - For a test that can't fail, grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites, then `--ignored`.
 - Notify the owner of harm issues. A fix built at the PR cap: `git format-patch` into `entries/refactor/<ts>.patch`; later, its red tests on the new `main`, then `git am --3way`. `main`'s binary: `git stash` the production files under the tests.
 - A read or write around the group commit, a dry run that writes: the tracer and hook of entry 12-14 11:57Z. A `--cwd` spelling against the absolute one: `reldrive.py`, and again inside `git init`, through `..`, as the default `.` and as a bare name. A walk fix keeps the start's spelling: path scoping and skip lists compare by it (#2887).
-- Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). A pass rebuilds `target/debug/socket-patch`: run no CLI suite beside one. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). A hosted run writes nothing outside the project: keep the record and name the undo (#2886). Widen `apply`: widen each undo; run the undo where the config never was (#2911). Wiring that names a parent: move it, then the check, dry and wet runs (#2924). Run an issue's "read, not run" list first. A hosted Maven or NuGet scan needs a copy in `MAVEN_REPO_LOCAL` / `NUGET_PACKAGES`. An update: diff it against a first scan of the newer patch, then run each undo (#2933). Rows: `tools/rows/pnpm/`, `composer/`, `update/` (a second uuid per patch, other bytes, `get`, dry runs), `vex/`, `twobin/` (two builds).
+- Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). A pass rebuilds `target/debug/socket-patch`: run no CLI suite beside one. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). A hosted run writes nothing outside the project: keep the record and name the undo (#2886). Widen `apply`: widen each undo; run the undo where the config never was (#2911). Wiring that names a parent: move it, then the check, dry and wet runs (#2924). Run an issue's "read, not run" list first. A hosted Maven or NuGet scan needs a copy in `MAVEN_REPO_LOCAL` / `NUGET_PACKAGES`. An update: diff it against a first scan of the newer patch, then run each undo (#2933). Rows: `tools/rows/pnpm/`, `composer/`, `update/`, `vex/`, `twobin/` (two builds), `bench/` (any of 21 tools, staged; `serve` is its patch API), `catalog/`.
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` for `git log -S`.
 - Here: node, npm, pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.24, gcc, cargo. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. Composer clones (its dist is refused: install a `file://` zip of `git archive` at the locked reference); after a patch, `COMPOSER_DISCARD_CHANGES=true` (#2387). `dockerd` starts Docker: its suites, .NET 6 to 10 and scala-cli run; `docker cp` an image's `/usr/share/dotnet` for `SOCKET_PATCH_DOTNET`. A tool release: `npm i pnpm@<v>`, `@yarnpkg/cli-dist@<v>`, `@socketsecurity/socket-patch@<v>`; uv: the fetch in `scripts/uv-vex-matrix.sh`. Not here: deno, bazel, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner, formatters but prettier and rubocop (`gem install`; `uvx`: refused), a case-insensitive filesystem. A downloaded binary (`npx`, `.bin/`) is refused: hand-write its files.
 - Ask the tool what it reads, which release runs: `cargo metadata` (`--no-deps --offline` needs no index), `uv run python`, `find_spec`, `bundle exec ruby -e`, `go list -m`, `mvn dependency:list`, `go mod edit -json` over generated files and a `go.work`. An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`, or roll back.

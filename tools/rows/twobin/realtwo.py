@@ -54,6 +54,9 @@ def tree_diff(a, b, rel=""):
             # a record's own write time is not a difference
             try:
                 ta, tb = open(pa, encoding="utf-8").read(), open(pb, encoding="utf-8").read()
+                # nor is the work directory: pnpm 7 and 8 write a `file:`
+                # specifier of a single-project lock as an absolute path
+                ta, tb = (t.replace(w, "@W@") if w else t for t, w in ((ta, WORK[0]), (tb, WORK[1])))
                 same = TIME.sub("@TIME@", ta) == TIME.sub("@TIME@", tb)
             except (UnicodeDecodeError, OSError):
                 same = False
@@ -63,6 +66,7 @@ def tree_diff(a, b, rel=""):
 
 
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z")
+WORK = ["", ""]  # the two builds' work directories for the row being compared
 
 
 def canon(text):
@@ -179,6 +183,7 @@ def main():
                         why.append("stdout")
                     if canon(a[2]) != canon(b[2]):
                         why.append("stderr")
+                    WORK[0], WORK[1] = os.path.dirname(a[3]), os.path.dirname(b[3])
                     td = tree_diff(a[3], b[3])
                     if td:
                         why.append("tree: " + "; ".join(td[:4]) + (" (+%d)" % (len(td) - 4) if len(td) > 4 else ""))
