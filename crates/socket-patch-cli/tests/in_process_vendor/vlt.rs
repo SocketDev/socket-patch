@@ -585,6 +585,33 @@ fn vendor_vlt_out_of_sync() {
     assert!(detail.contains("run `vlt install` first"), "{detail}");
 }
 
+/// The out-of-sync refusal quotes the declared specifier. One that is a
+/// URL is shown as every other message shows a URL: without its
+/// credential, in the `--json` event and in the `Cannot vendor` line.
+#[test]
+fn vendor_vlt_refusal_shows_no_credential_of_a_url_it_quotes() {
+    const USERINFO: &str = "s3cr3tT0kenValue123";
+    let spec = format!("git+https://ci-user:{USERINFO}@git.corp.example/left-pad.git#v1.3.0");
+    let tmp = tempfile::tempdir().unwrap();
+    project(
+        tmp.path(),
+        &direct_lock(),
+        &ROOT_PKG.replace("\"1.3.0\"", &format!("\"{spec}\"")),
+        "~npm~left-pad@1.3.0",
+    );
+    let shown = "declares dependencies.left-pad as \
+                 `git+https://<redacted>@git.corp.example/left-pad.git#v1.3.0`";
+    let detail = assert_refused(tmp.path(), "vendor_vlt_lock_out_of_sync");
+    assert!(detail.contains(shown), "{detail}");
+    for args in [&["vendor"][..], &["vendor", "--dry-run"]] {
+        let (code, stdout, stderr) = socket_human(tmp.path(), args);
+        let output = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(code, 1, "{args:?}: {output}");
+        assert!(!output.contains(USERINFO), "{args:?}: {output}");
+        assert!(output.contains(shown), "{args:?}: {output}");
+    }
+}
+
 #[test]
 fn vendor_vlt_refuses_absent_version() {
     let mut lock = direct_lock();

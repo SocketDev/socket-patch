@@ -530,6 +530,35 @@ mod tests {
             .collect()
     }
 
+    /// A refusal decided before the engine runs is the refusal the
+    /// engine would build, word for word: both quote lock text, and
+    /// neither shows the credential of a URL in it.
+    #[test]
+    fn a_refusal_is_redacted_as_the_engines_own_is() {
+        const PURL: &str = "pkg:npm/left-pad@1.3.0";
+        const CODE: &str = "vendor_lock_entry_unsupported";
+        for (quoted, shown) in [
+            (
+                "declares left-pad as `git+https://ci-user:s3cr3t@git.corp.example/left-pad.git`",
+                "declares left-pad as `git+https://<redacted>@git.corp.example/left-pad.git`",
+            ),
+            (
+                "also installs left-pad from \
+                 git~git_phttps_c++ci-user_cs3cr3t@git.corp.example+left-pad.git~v1.3.0, a git",
+                "also installs left-pad from \
+                 git~git_phttps_c++<redacted>@git.corp.example+left-pad.git~v1.3.0, a git",
+            ),
+        ] {
+            let mut out = VendorRefusals::new();
+            refuse(&mut out, PURL, CODE, quoted);
+            assert_eq!(out[PURL].detail, shown);
+            match crate::vendor::common::refused(CODE, quoted) {
+                crate::vendor::VendorOutcome::Refused { detail, .. } => assert_eq!(detail, shown),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     /// One refusal for a gem whose patches are all refused alike, under
     /// the ruby gem's patch where it is one of them (#2436).
     #[test]

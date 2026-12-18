@@ -460,6 +460,154 @@ fn vendored_every_vlt_era_manifestless_evidence_cells() {
     }
 }
 
+/// Run `args` in `root`; `(exit code, stdout, stderr)`.
+fn run_raw(root: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = hosted::scrubbed_cli();
+    cmd.args(args).current_dir(root);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run socket-patch");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A git or tarball dependency's lock key is its URL in vlt's encoding,
+/// with the userinfo and the query in full. `vendor` and `vex` name such
+/// a node when it installs the vendored release too. No output of either
+/// shows the URL's credentials, in either DepID grammar, and each still
+/// names the node (#2678).
+#[test]
+fn a_vlt_lock_key_is_named_without_the_credential_of_its_url() {
+    const USERINFO: &str = "s3cr3tT0kenValue123";
+    const QUERY: &str = "q8Zx7SigValue456";
+    const PRODUCT: &str = "pkg:generic/consumer@1.0.0";
+    let git = format!("git+http://ci-user:{USERINFO}@127.0.0.1:18440/left-pad.git#v1.3.0");
+    let remote =
+        format!("http://ci-user:{USERINFO}@127.0.0.1:18440/left-pad-1.3.0.tgz?token={QUERY}");
+    let tmp = tempfile::tempdir().unwrap();
+    for (era, tag) in [(Era::V1, "v1"), (Era::V0, "v0")] {
+        // The declared specifier, the node's key as vlt writes it, and
+        // the key as a message shows it.
+        let (importer, rows) = match era {
+            Era::V1 => (
+                "file~_d",
+                [
+                    (
+                        &git,
+                        format!(
+                            "git~git_phttp_c++ci-user_c{USERINFO}@127.0.0.1_c18440+left-pad.git~v1.3.0"
+                        ),
+                        "git~git_phttp_c++<redacted>@127.0.0.1_c18440+left-pad.git~v1.3.0",
+                    ),
+                    (
+                        &remote,
+                        format!(
+                            "remote~http_c++ci-user_c{USERINFO}@127.0.0.1_c18440+left-pad-1.3.0.tgz_mtoken={QUERY}"
+                        ),
+                        "remote~http_c++<redacted>@127.0.0.1_c18440+left-pad-1.3.0.tgz_mtoken=<redacted>",
+                    ),
+                ],
+            ),
+            _ => (
+                "file·.",
+                [
+                    (
+                        &git,
+                        format!(
+                            "git·git%2Bhttp%3A§§ci-user%3A{USERINFO}@127.0.0.1%3A18440§left-pad.git·v1.3.0"
+                        ),
+                        "git·git%2Bhttp%3A§§<redacted>@127.0.0.1%3A18440§left-pad.git·v1.3.0",
+                    ),
+                    (
+                        &remote,
+                        format!(
+                            "remote·http%3A§§ci-user%3A{USERINFO}@127.0.0.1%3A18440§left-pad-1.3.0.tgz%3Ftoken%3D{QUERY}"
+                        ),
+                        "remote·http%3A§§<redacted>@127.0.0.1%3A18440§left-pad-1.3.0.tgz%3Ftoken%3D<redacted>",
+                    ),
+                ],
+            ),
+        };
+        for (n, (spec, key, shown)) in rows.iter().enumerate() {
+            let root = tmp.path().join(format!("{tag}-{n}"));
+            std::fs::create_dir_all(&root).unwrap();
+            vendored_project(&root, era);
+            // `vlt install` after the project gains a second dependency
+            // on the release, from outside the registry: its node, and
+            // the root's edge to it.
+            let lock = hosted::read(&root, VLT_LOCK)
+                .replacen(
+                    "\"nodes\": {\n",
+                    &format!("\"nodes\": {{\n    \"{key}\": [0,\"{NAME}\"],\n"),
+                    1,
+                )
+                .replacen(
+                    "\"edges\": {\n",
+                    &format!("\"edges\": {{\n    \"{importer} lp\": \"prod {spec} {key}\",\n"),
+                    1,
+                );
+            assert!(lock.contains(&format!("\"{key}\": [")) && lock.contains(" lp\": \"prod "));
+            std::fs::write(root.join(VLT_LOCK), lock).unwrap();
+            let package_json = hosted::read(&root, "package.json").replacen(
+                "\"dependencies\": {",
+                &format!("\"dependencies\": {{\n    \"lp\": \"{spec}\","),
+                1,
+            );
+            assert!(package_json.contains("\"lp\": "));
+            std::fs::write(root.join("package.json"), package_json).unwrap();
+
+            let fixture = prebuilt_common::Server::project(&root);
+            let env = [("SOCKET_VENDOR_URL", fixture.uri.as_str())];
+            for (args, names_the_node) in [
+                (&["vex", "--offline", "--product", PRODUCT][..], true),
+                (
+                    &["vex", "--offline", "--product", PRODUCT, "--verbose"],
+                    true,
+                ),
+                (
+                    &[
+                        "vex",
+                        "--offline",
+                        "--product",
+                        PRODUCT,
+                        "--json",
+                        "--output",
+                        "out.vex.json",
+                    ],
+                    true,
+                ),
+                (
+                    &["vex", "--offline", "--product", PRODUCT, "--silent"],
+                    false,
+                ),
+                (&["vendor"], true),
+                (&["vendor", "--dry-run"], true),
+                (&["vendor", "--json"], true),
+                (&["vendor", "--silent"], true),
+            ] {
+                let (code, stdout, stderr) = run_raw(&root, args, &env);
+                let output = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+                assert_eq!(code, 1, "[{tag}] {args:?}: {output}");
+                for hidden in [USERINFO, QUERY] {
+                    assert!(
+                        !output.contains(hidden),
+                        "[{tag}] {args:?} shows a credential of the node's URL:\n{output}"
+                    );
+                }
+                assert_eq!(
+                    output.contains(shown),
+                    names_the_node,
+                    "[{tag}] {args:?} names the node as {shown}:\n{output}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn vendored_vlt_checkout_runs_the_shared_manifestless_matrix() {
     let tmp = tempfile::tempdir().unwrap();

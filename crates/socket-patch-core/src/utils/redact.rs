@@ -499,6 +499,7 @@ pub fn redact_message(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendor::vlt_lock_text::{decode_segment, encode_segment, DepIdEra};
 
     const UUID: &str = "7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
     const TOKEN: &str = "0f1e2d3c-4b5a-4968-8776-655443322110";
@@ -951,5 +952,168 @@ mod tests {
         assert_eq!(url_hostname("https://u@[::1]:8443/x"), Some("[::1]"));
         assert_eq!(url_hostname("https://h.example?q"), Some("h.example"));
         assert_eq!(url_hostname("https://u@:80/x"), None);
+    }
+
+    /// A vlt lock names a git or remote-tarball node by a DepID, which is
+    /// the dependency's URL in vlt's encoding (`:` as `_c` or `%3A`, `/`
+    /// as `+` or `§`). A message that quotes one shows no more of the
+    /// URL's credentials than one that quotes the URL.
+    #[test]
+    fn a_quoted_vlt_dep_id_keeps_no_url_credential() {
+        const USERINFO: &str = "s3cr3tT0kenValue123";
+        const QUERY: &str = "q8Zx7SigValue456";
+        let git = format!("git+http://ci-user:{USERINFO}@127.0.0.1:18440/left-pad.git");
+        let remote =
+            format!("http://ci-user:{USERINFO}@127.0.0.1:18440/left-pad-1.3.0.tgz?token={QUERY}");
+        let mut leaked = Vec::new();
+        for era in [DepIdEra::Tilde, DepIdEra::Legacy] {
+            let d = era.delimiter();
+            for id in [
+                format!("git{d}{}{d}v1.3.0", encode_segment(&git, era)),
+                format!("remote{d}{}", encode_segment(&remote, era)),
+            ] {
+                let shown = redact_message(format!(
+                    "vlt-lock.json also installs left-pad from {id}, a git, remote tarball or \
+                     local directory dependency that vendoring cannot rewire"
+                ));
+                if shown.contains(USERINFO) || shown.contains(QUERY) {
+                    leaked.push(id);
+                }
+            }
+        }
+        for url in [&git, &remote] {
+            let shown = redact_message(format!("lock entry `{url}` installs it"));
+            eprintln!("control: {shown}");
+            assert!(
+                !shown.contains(USERINFO) && !shown.contains(QUERY),
+                "{shown}"
+            );
+        }
+        assert!(leaked.is_empty(), "printed whole: {leaked:#?}");
+    }
+
+    #[test]
+    fn a_vlt_dep_id_keeps_everything_but_the_credential() {
+        // Userinfo and a secret query value, in both grammars; the port,
+        // the path and the other fields stay as the lock spells them.
+        assert_eq!(
+            redact_urls_in(
+                "also installs left-pad from \
+                 git~git_phttp_c++ci-user_cs3cr3t@127.0.0.1_c18440+left-pad.git~v1.3.0, a git"
+            ),
+            "also installs left-pad from \
+             git~git_phttp_c++<redacted>@127.0.0.1_c18440+left-pad.git~v1.3.0, a git"
+        );
+        assert_eq!(
+            redact_urls_in("remote~http_c++u_cp@h_c8080+x-1.3.0.tgz_mtoken=S3CRET&v=2."),
+            "remote~http_c++<redacted>@h_c8080+x-1.3.0.tgz_mtoken=<redacted>&v=2."
+        );
+        assert_eq!(
+            redact_urls_in(
+                "node `git·git%2Bhttp%3A§§ci-user%3As3cr3t@127.0.0.1%3A18440§left-pad.git·v1.3.0`"
+            ),
+            "node `git·git%2Bhttp%3A§§<redacted>@127.0.0.1%3A18440§left-pad.git·v1.3.0`"
+        );
+        assert_eq!(
+            redact_urls_in("remote·http%3A§§u%3Ap@h%3A8080§x-1.3.0.tgz%3Ftoken%3DS3CRET%26v%3D2"),
+            "remote·http%3A§§<redacted>@h%3A8080§x-1.3.0.tgz%3Ftoken%3D<redacted>%26v%3D2"
+        );
+        // A registry named by its URL.
+        assert_eq!(
+            redact_urls_in("resolves left-pad@1.3.0 as ~https_c++u_cp@npm.corp+~left-pad@1.3.0,"),
+            "resolves left-pad@1.3.0 as ~https_c++<redacted>@npm.corp+~left-pad@1.3.0,"
+        );
+        // The grant token of a Socket-served URL.
+        assert_eq!(
+            redact_urls_in(&format!(
+                "remote~https_c++patch.socket.dev+patch+npm+left-pad+1.3.0+{TOKEN}+{UUID}+x.tgz"
+            )),
+            format!(
+                "remote~https_c++patch.socket.dev+patch+npm+left-pad+1.3.0+<redacted>+{UUID}+x.tgz"
+            )
+        );
+        // An edge names its target by key and its spec by the URL itself.
+        assert_eq!(
+            redact_urls_in(
+                "edge `file~_d lp` (\"prod git+http://u:p@h/x.git#v1 \
+                 git~git_phttp_c++u_cp@h+x.git~v1\") drifted"
+            ),
+            "edge `file~_d lp` (\"prod git+http://<redacted>@h/x.git#v1 \
+             git~git_phttp_c++<redacted>@h+x.git~v1\") drifted"
+        );
+        // What wraps a quoted key is not part of it.
+        assert_eq!(
+            redact_urls_in("(remote~http_c++u_cp@h+x.tgz depends on it; `remote~http_c++u_cp@h+y.tgz`)"),
+            "(remote~http_c++<redacted>@h+x.tgz depends on it; `remote~http_c++<redacted>@h+y.tgz`)"
+        );
+        // A legacy segment with a malformed escape keeps nothing after
+        // its separator.
+        assert_eq!(
+            redact_urls_in("remote·http%3A§§u%3Ap@h§x%ZZ is outside vlt's node grammar"),
+            "remote·http%3A§§<redacted> is outside vlt's node grammar"
+        );
+    }
+
+    #[test]
+    fn a_vlt_dep_id_without_a_credential_is_left_alone() {
+        for text in [
+            "also installs left-pad from remote~https_c++registry.npmjs.org+left-pad+-+left-pad-1.3.0.tgz, a git",
+            // An ssh login name is not a secret.
+            "git~git_pssh_c++git@github.com+o+r.git~main",
+            "git·git%2Bssh%3A§§git@github.com§o§r.git·main",
+            // No URL at all.
+            "from git~github_cfoo+left-pad~v1.3.0",
+            "a modifier variant instance (~npm~left-pad@1.3.0~_croot_s_g_s#left-pad)",
+            "file~.socket+vendor+npm+7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d+left-pad-1.3.0+node__modules+left-pad",
+            // `__` is an escaped `_`, so this spells `a_c//b@c`.
+            "a__c++b@c",
+            "built with my_c++_toolchain in /srv/proj_c++/build",
+        ] {
+            assert!(matches!(redact_urls_in(text), Cow::Borrowed(_)), "{text}");
+        }
+    }
+
+    /// The two spellings of one URL lose the same credentials: a key
+    /// segment reads as the redacted URL, encoded.
+    #[test]
+    fn a_vlt_dep_id_is_redacted_as_the_url_it_spells() {
+        let urls = [
+            "git+https://ghp_TOKEN@github.com/o/r.git",
+            "https://user:p%40ss@h.example:8443/a/b.tgz?X-Amz-Signature=abc&x=1#frag",
+            "https://h/fetch?url=https://u:p@inner/x&apiKey=K",
+            "http://u:p@[::1]:8080/x.tgz",
+            "https://us_er:pa~ss@h/x.tgz",
+            "git+ssh://git@github.com/o/r.git",
+            "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        ];
+        for era in [DepIdEra::Tilde, DepIdEra::Legacy] {
+            let d = era.delimiter();
+            for url in urls {
+                let shown = redact_urls_in(&format!("node remote{d}{}", encode_segment(url, era)))
+                    .into_owned();
+                let want = encode_segment(&redact_url(url), era)
+                    .replace(&encode_segment(REDACTED, era), REDACTED);
+                assert_eq!(shown, format!("node remote{d}{want}"), "{url}");
+                assert_eq!(
+                    decode_segment(&want, era).as_deref(),
+                    Some(&*redact_url(url)),
+                    "{url}: the key still decodes to the redacted URL"
+                );
+            }
+        }
+    }
+
+    /// The `://` URLs are read first, so a credential that happens to
+    /// hold a key's separator is still cut whole.
+    #[test]
+    fn a_credential_that_holds_a_dep_id_separator_is_cut_whole() {
+        assert_eq!(
+            redact_urls_in("https://us:p_c++x@y@host/z"),
+            "https://<redacted>@host/z"
+        );
+        assert_eq!(
+            redact_urls_in("https://h/x?token=abc_c++d@e_secret end"),
+            "https://h/x?token=<redacted> end"
+        );
     }
 }
