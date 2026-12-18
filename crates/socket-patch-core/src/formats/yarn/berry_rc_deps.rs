@@ -10,7 +10,8 @@
 //!   stanza does not list it.
 //!
 //! The hosted pin routes a catalog's spellings
-//! ([`BerryCatalogs::selectors`]). The undo paths, which drop from a
+//! ([`BerryCatalogs::selectors`], and [`BerryCatalogs::unlisted`] for a
+//! catalog another rc file holds). The undo paths, which drop from a
 //! restored key the descriptors nothing declares any more, keep both
 //! kinds ([`rc_declared_descriptors`]).
 
@@ -112,6 +113,24 @@ impl BerryCatalogs {
             self.named.get(catalog)?
         };
         Some(format!("{name}@{}", normalized_range(table, name)?))
+    }
+
+    /// The `name@catalog:` / `name@catalog:<named>` descriptors among
+    /// `lock_declared` (`berry_prune::declared_descriptors`) that these
+    /// catalogs do not list. Yarn resolved each one when it wrote the
+    /// lock, so its catalog entry is in an rc file not read here: yarn
+    /// merges the catalogs of every rc file above the project and of the
+    /// home folder, package by package, the closest file winning.
+    pub(crate) fn unlisted(&self, lock_declared: &BTreeSet<String>, name: &str) -> Vec<String> {
+        lock_declared
+            .iter()
+            .filter(|descriptor| {
+                split_pattern(descriptor)
+                    .is_some_and(|(n, range)| n == name && range.starts_with("catalog:"))
+                    && self.expand(descriptor).is_none()
+            })
+            .cloned()
+            .collect()
     }
 }
 

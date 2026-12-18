@@ -227,10 +227,22 @@ struct BerryRedirectFixture {
     /// The root `package.json` BEFORE the hosted rewrite (#404 option C
     /// pins through its `resolutions`, so a revert restores both files).
     registry_pkg: Vec<u8>,
-    /// The dependency is declared `"catalog:"` (#632): `.yarnrc.yml` keeps
-    /// the catalog in every checkout.
-    catalog: bool,
+    /// Where the catalog of a `"catalog:"` dependency is declared; every
+    /// checkout keeps it there.
+    catalog: Catalog,
     _server: MockServer,
+}
+
+/// How the fixture declares its dependency.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Catalog {
+    /// A plain version, no catalog.
+    None,
+    /// `"catalog:"`, the catalog in the project's own `.yarnrc.yml` (#632).
+    ProjectRc,
+    /// `"catalog:"`, the catalog in the `.yarnrc.yml` of the directory
+    /// above the project, which yarn merges into the project's (#2968).
+    ParentRc,
 }
 
 /// Which CLI front door drives the hosted engine. Both consume the SAME
@@ -256,16 +268,16 @@ async fn berry_hosted_project(
     tamper_served_tarball: bool,
     driver: HostedDriver,
 ) -> Option<BerryRedirectFixture> {
-    berry_hosted_project_with(tag, tamper_served_tarball, driver, false).await
+    berry_hosted_project_with(tag, tamper_served_tarball, driver, Catalog::None).await
 }
 
 /// [`berry_hosted_project`], with the dependency declared through the
-/// default yarn catalog when `catalog` is set (#632).
+/// default yarn catalog of the rc file `catalog` names.
 async fn berry_hosted_project_with(
     tag: &str,
     tamper_served_tarball: bool,
     driver: HostedDriver,
-    catalog: bool,
+    catalog: Catalog,
 ) -> Option<BerryRedirectFixture> {
     if !has_corepack_pm(yarn_berry()) {
         skip!(
@@ -286,10 +298,22 @@ async fn berry_hosted_project_with(
         proj.join("package.json"),
         format!(
             r#"{{"name":"redirect-berry-capstone","version":"0.0.0","private":true,"dependencies":{{"{DEP}":"{}"}}}}"#,
-            if catalog { "catalog:" } else { DEP_VERSION }
+            if catalog == Catalog::None {
+                DEP_VERSION
+            } else {
+                "catalog:"
+            }
         ),
     )
     .unwrap();
+    if catalog == Catalog::ParentRc {
+        // Above the project and above every later checkout of it.
+        std::fs::write(
+            tmp.path().join(".yarnrc.yml"),
+            format!("catalog:\n  {DEP}: {DEP_VERSION}\n"),
+        )
+        .unwrap();
+    }
     std::fs::write(
         proj.join(".yarnrc.yml"),
         format!(
@@ -551,11 +575,11 @@ async fn berry_hosted_project_with(
                 && v.as_str() == Some(hosted_url.as_str()))),
         "package.json must route {DEP} to the hosted tarball: {root_pkg}"
     );
-    if catalog {
+    if catalog != Catalog::None {
         assert_eq!(
             root_pkg["resolutions"][format!("{DEP}@catalog:")],
             hosted_url.as_str(),
-            "#632: the catalog descriptor yarn matches is routed too: {root_pkg}"
+            "#632, #2968: the catalog descriptor yarn matches is routed too: {root_pkg}"
         );
     }
     assert!(
@@ -605,9 +629,11 @@ fn fresh_yarnrc(fx: &BerryRedirectFixture) -> String {
     )
 }
 
-/// The `.yarnrc.yml` default catalog of a `"catalog:"` fixture (#632).
-fn catalog_yarnrc(catalog: bool) -> String {
-    if catalog {
+/// The default catalog a project's own `.yarnrc.yml` holds (#632): none
+/// when the dependency is not a catalog one, or when the directory above
+/// the project holds the catalog.
+fn catalog_yarnrc(catalog: Catalog) -> String {
+    if catalog == Catalog::ProjectRc {
         format!("catalog:\n  {DEP}: {DEP_VERSION}\n")
     } else {
         String::new()
@@ -787,6 +813,28 @@ async fn berry_redirect_fresh_checkout_installs_patched_bytes() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn berry_redirect_catalog_dependency_fresh_checkout_installs() {
+    if !yarn_berry_has_catalogs() {
+        return;
+    }
+    catalog_dependency_fresh_checkout_installs("catalog", Catalog::ProjectRc).await;
+}
+
+/// #2968: the same dependency with its catalog in the `.yarnrc.yml` of the
+/// directory above the project (one rc file shared by several projects).
+/// The project's own file holds no catalog, and the pin must still route
+/// `<name>@catalog:`: without it the fresh `--immutable` install fails
+/// YN0028 and a mutable one drops the pin.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn berry_redirect_parent_rc_catalog_dependency_fresh_checkout_installs() {
+    if !yarn_berry_has_catalogs() {
+        return;
+    }
+    catalog_dependency_fresh_checkout_installs("catalog-above", Catalog::ParentRc).await;
+}
+
+/// Whether the yarn under test has catalogs (4.10+); prints why not.
+fn yarn_berry_has_catalogs() -> bool {
     let release = yarn_berry().strip_prefix("yarn@").unwrap_or(yarn_berry());
     let minor: Vec<u32> = release
         .split('.')
@@ -797,12 +845,19 @@ async fn berry_redirect_catalog_dependency_fresh_checkout_installs() {
         // Not a skip of an available toolchain: catalogs do not exist before
         // yarn 4.10, so there is nothing to exercise.
         println!("SKIP berry catalog e2e: {release} predates yarn catalogs (4.10)");
-        return;
+        return false;
     }
-    let Some(fx) = berry_hosted_project_with("catalog", false, HostedDriver::Scan, true).await
-    else {
-        return;
-    };
+    true
+}
+
+/// Pin a `"catalog:"` dependency, then install a fresh checkout
+/// `--immutable --check-cache`: it must get the patched bytes from the
+/// hosted tarball. `None` = skipped.
+async fn catalog_dependency_fresh_checkout_installs(
+    tag: &str,
+    catalog: Catalog,
+) -> Option<BerryRedirectFixture> {
+    let fx = berry_hosted_project_with(tag, false, HostedDriver::Scan, catalog).await?;
 
     let (fresh, ci) = fresh_checkout_yarn_install(&fx);
     assert!(
@@ -818,6 +873,7 @@ async fn berry_redirect_catalog_dependency_fresh_checkout_installs() {
         "fresh install of the catalog dependency must be the patched content"
     );
     assert_patch_host_got_no_auth(&fx).await;
+    Some(fx)
 }
 
 /// get-driven hosted twin (v4.0): `get <uuid> --mode hosted --json --yes`

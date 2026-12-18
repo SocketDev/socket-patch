@@ -669,7 +669,15 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   is re-keyed by it. A dependency declared through a yarn catalog (`"catalog:"`,
   yarn 4.10+) is matched before yarn expands the catalog, so each `.yarnrc.yml`
   catalog that resolves to the locked range is routed too (`"left-pad@catalog:"`,
-  `"left-pad@catalog:<name>"`). Yarn then fetches it without npm registry credentials and
+  `"left-pad@catalog:<name>"`). A catalog may also sit in an rc file above the
+  project or in the home folder, which yarn merges into the project's own. The
+  lock still spells such a dependency `left-pad@catalog:`, and when the pinned
+  entry is the package's only lock entry that selector is routed as well. When
+  the lock holds another entry of the package, the catalog could resolve to
+  either one: the package is left alone with a
+  `redirect_yarn_berry_catalog_unresolved` warning, which adding the catalog
+  entry to the project's own `.yarnrc.yml` clears (a pin already in place,
+  which the run does not change, stays as it is). Yarn then fetches it without npm registry credentials and
   hardened mode accepts it. The re-keyed entry is written the way yarn writes
   it, with its fields in yarn's order and its `bin:` map taken from the served
   tarball's own `package.json`. Yarn's npm resolver gives a package that runs
