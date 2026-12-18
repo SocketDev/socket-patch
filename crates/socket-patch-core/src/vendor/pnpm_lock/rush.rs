@@ -2572,6 +2572,49 @@ mod tests {
         );
     }
 
+    /// The same reference after a newer patch: the re-vendor found it on
+    /// the older tarball and recorded it with no original, and no earlier
+    /// record names it. It still follows the entry back, and the revert
+    /// finishes: before, it restored the lock and then kept the artifact
+    /// for a record it reported as left alone.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_references_added_since() {
+        let repo = Repo::new("pnpm10");
+        let (_, prev, _) = expect_done(repo.vendor(MINIMIST_008).await);
+        let prev = prev.unwrap();
+        let lock = repo.read(RUSH_COMMON_LOCK_REL);
+        let vendored_ref = lock
+            .lines()
+            .find(|l| l.starts_with("      minimist: file:"))
+            .expect("mkdirp's ref is vendored")
+            .to_string();
+        let variant = format!("\n  mkdirp@0.5.1(peer@1.0.0):\n    dependencies:\n{vendored_ref}\n");
+        repo.write(
+            RUSH_COMMON_LOCK_REL,
+            &format!("{}\n{variant}", lock.trim_end_matches('\n')),
+        );
+        let newer = ("minimist", "0.0.8", "0a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d");
+        let (result, entry, _) = expect_done(repo.vendor(newer).await);
+        assert!(result.success, "{:?}", result.error);
+        let mut merged = entry.unwrap();
+        crate::vendor::state::carry_forward_wiring(&prev, &mut merged);
+
+        let outcome = revert_npm_any(&merged, repo.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let lock = repo.read(RUSH_COMMON_LOCK_REL);
+        assert!(!lock.contains(".socket/vendor"), "{lock}");
+        assert!(
+            lock.contains("  mkdirp@0.5.1(peer@1.0.0):\n    dependencies:\n      minimist: 0.0.8"),
+            "{lock}"
+        );
+        assert!(!repo
+            .root()
+            .join(".socket/vendor/npm")
+            .join(newer.2)
+            .exists());
+    }
+
     /// A build decision that names the registry package stops matching the
     /// vendored id: it is not carried over, so it is named.
     #[tokio::test]

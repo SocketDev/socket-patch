@@ -9079,6 +9079,138 @@ snapshots:
         assert!(!fx.root().join(".socket/vendor").exists());
     }
 
+    /// A newer patch finds a dependent's reference on the older tarball
+    /// and records it with no original. No earlier record gives one when
+    /// the dependent was vendored since (its block moved to its tarball's
+    /// key) or added since (pnpm wrote the reference). The sweep restores
+    /// such a reference, so its record is not drift: before, the revert
+    /// put every byte back, then kept the artifact and the ledger entry
+    /// for a record it reported as left alone.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_refs_recorded_with_no_original() {
+        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        const PARENT_TGZ: &str =
+            "file:.socket/vendor/npm/1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e/parent-pkg-1.0.0.tgz";
+        let with_dependent = |lock: &str, key: &str, reference: &str| {
+            let entry = format!("\n\n  {key}:\n    resolution: {{integrity: sha512-AAAA}}");
+            let lock = lock.replace("\n\nsnapshots:\n", &format!("{entry}\n\nsnapshots:\n"));
+            format!("{lock}\n  {key}:\n    dependencies:\n      left-pad: {reference}\n")
+        };
+        // The dependent's key before vendoring (if it was there) and at
+        // the newer patch.
+        for (tag, at_first, at_newer) in [
+            (
+                "vendored since",
+                Some("parent-pkg@1.0.0"),
+                format!("parent-pkg@{PARENT_TGZ}"),
+            ),
+            ("added since", None, "newdep@1.0.0".to_string()),
+        ] {
+            let before = match at_first {
+                Some(key) => with_dependent(P1_BEFORE_LOCK, key, "1.3.0"),
+                None => P1_BEFORE_LOCK.to_string(),
+            };
+            let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+            let (_, prev, _) = expect_done(fx.vendor(false).await);
+            let prev = prev.unwrap();
+            let lock = fx.read(PNPM_LOCK).await;
+            let lock = match at_first {
+                Some(key) => lock.replace(&format!("{key}:"), &format!("{at_newer}:")),
+                None => with_dependent(&lock, &at_newer, &format!("file:{}", fx.rel_tgz())),
+            };
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &lock)
+                .await
+                .unwrap();
+
+            fx.record.uuid = NEWER_UUID.to_string();
+            let (_, newer, _) = expect_done(fx.vendor(false).await);
+            let mut merged = newer.unwrap();
+            super::super::state::carry_forward_wiring(&prev, &mut merged);
+
+            let outcome = revert_pnpm(&merged, fx.root(), false).await;
+            assert!(outcome.success, "{tag}: {:?}", outcome.error);
+            assert!(outcome.warnings.is_empty(), "{tag}: {:?}", outcome.warnings);
+            assert_eq!(
+                fx.read(PNPM_LOCK).await,
+                with_dependent(P1_BEFORE_LOCK, &at_newer, "1.3.0"),
+                "{tag}"
+            );
+            let newer_dir = fx.root().join(".socket/vendor/npm").join(NEWER_UUID);
+            assert!(
+                !newer_dir.exists(),
+                "{tag}: the artifact outlived the revert"
+            );
+        }
+    }
+
+    /// The same for a workspace importer added since: the newer patch
+    /// records its entry with no original, and the sweep restores it from
+    /// the range its package.json declares. With no range to read, the
+    /// entry stays on the tarball and the record is still drift.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_an_importer_added_since() {
+        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        let lib = |spec: &str, version: &str| {
+            format!(
+                "\n\n  packages/lib:\n    dependencies:\n      left-pad:\n        \
+                 specifier: {spec}\n        version: {version}\n\npackages:\n"
+            )
+        };
+        for declared in [true, false] {
+            let mut fx = fixture_with(P7_BEFORE_PKG, P7_BEFORE_LOCK).await;
+            let (_, prev, _) = expect_done(fx.vendor(false).await);
+            let prev = prev.unwrap();
+            let rel = fx.rel_tgz();
+            let vendored = fx.read(PNPM_LOCK).await.replace(
+                "\n\npackages:\n",
+                &lib(&format!("file:../../{rel}"), &format!("file:{rel}")),
+            );
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &vendored)
+                .await
+                .unwrap();
+            if declared {
+                let dir = fx.root().join("packages/lib");
+                tokio::fs::create_dir_all(&dir).await.unwrap();
+                let manifest = r#"{"name": "lib", "dependencies": {"left-pad": "^1.3.0"}}"#;
+                tokio::fs::write(dir.join(PACKAGE_JSON), manifest)
+                    .await
+                    .unwrap();
+            }
+
+            fx.record.uuid = NEWER_UUID.to_string();
+            let (_, newer, _) = expect_done(fx.vendor(false).await);
+            let mut merged = newer.unwrap();
+            super::super::state::carry_forward_wiring(&prev, &mut merged);
+
+            let outcome = revert_pnpm(&merged, fx.root(), false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            let newer_dir = fx.root().join(".socket/vendor/npm").join(NEWER_UUID);
+            if declared {
+                assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                assert_eq!(
+                    fx.read(PNPM_LOCK).await,
+                    P7_BEFORE_LOCK.replace("\n\npackages:\n", &lib("^1.3.0", "1.3.0"))
+                );
+                assert_eq!(fx.read(PACKAGE_JSON).await, P7_BEFORE_PKG);
+                assert!(!newer_dir.exists(), "the artifact outlived the revert");
+                continue;
+            }
+            assert_warning(
+                &outcome.warnings,
+                "vendor_lock_entry_drifted",
+                "importer dep `packages/lib|left-pad` has no recorded pre-vendor original",
+            );
+            assert!(outcome.kept_artifact);
+            assert!(newer_dir.exists(), "the artifact the importer installs");
+            let spec = format!("file:.socket/vendor/npm/{NEWER_UUID}/left-pad-1.3.0.tgz");
+            let live = fx.read(PNPM_LOCK).await;
+            assert!(
+                live.contains(&format!("  packages/lib:\n    dependencies:\n      left-pad:\n        specifier: file:../../.socket/vendor/npm/{NEWER_UUID}/left-pad-1.3.0.tgz\n        version: {spec}\n")),
+                "the importer is left on the tarball:\n{live}"
+            );
+        }
+    }
+
     /// The same for a workspace importer added after vendoring: its
     /// `specifier:` goes back to the range its own package.json declares.
     /// When that range cannot be read the revert refuses before any write,
