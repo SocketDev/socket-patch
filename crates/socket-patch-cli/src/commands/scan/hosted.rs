@@ -754,6 +754,7 @@ fn stale_installed_gem(
         installed: Some((gem_dir.to_path_buf(), project_local)),
         cache_archive: project_cache_gem.map(Path::to_path_buf),
         in_place,
+        leftover: false,
     }
 }
 
@@ -785,7 +786,27 @@ fn stale_cache_gem(purl: &str, cache_path: &Path) -> StaleGem {
         installed: None,
         cache_archive: Some(cache_path.to_path_buf()),
         in_place: false,
+        leftover: false,
     }
+}
+
+/// A gem home that holds the stale archive of a wired gem and no gem
+/// directory of it ([`StaleGem::leftover`]): `gem_dir` is where the gem
+/// would be installed.
+fn leftover_gem_archive(purl: &str, gem_dir: &Path, leaf: &str, project_local: bool) -> StaleGem {
+    StaleGem {
+        purl: purl.to_string(),
+        leaf: leaf.to_string(),
+        installed: Some((gem_dir.to_path_buf(), project_local)),
+        cache_archive: None,
+        in_place: false,
+        leftover: true,
+    }
+}
+
+/// Whether nothing is at `path`. Only "not found" says so.
+fn is_absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Post-rewrite stale-materialization probe for gem redirects: `bundle
@@ -812,6 +833,13 @@ fn stale_cache_gem(purl: &str, cache_path: &Path) -> StaleGem {
 ///   warned.
 /// * Stale needs positive evidence (readable bytes that hash to something
 ///   other than the patched state), never missing or unreadable files.
+/// * A gem home with no gem directory of a build the lock names, and an
+///   archive of it in `cache/` whose sha256 is not a patched artifact's,
+///   is stale as well (#2950). A `bundle pristine` that fails on the
+///   lock's checksum leaves that, with the gemspec: Bundler then installs
+///   the gem from the leftover archive before it fetches, so every `bundle
+///   install` fails on the checksum, or brings the unpatched gem back
+///   where the lock has none. The refresh replaces that archive alone.
 /// * A committed `vendor/cache/<leaf>.gem` whose sha256 is not a patched
 ///   artifact's is stale too (bundler installs from it first): folded into
 ///   a project-local warning's delete list, or warned alone.
@@ -1255,6 +1283,63 @@ async fn gem_stale_install_warnings(
         // Every variant installed in this dir: VEX matches its exemptions
         // qualifier-insensitively, so one left out would re-exempt the dir.
         out.stale_purls.extend(j.purls.iter().cloned());
+    }
+
+    // Pass 2b: a gem home that lost the gem dir of a build the lock names
+    // and kept its archive (fn docs). Stale on positive evidence alone: a
+    // readable regular file that is not a patched artifact's, where nothing
+    // at all is at the gem dir (under either Linux spelling). A platform
+    // build no lock entry names is never a refresh target.
+    let mut leftover_seen = std::collections::BTreeSet::new();
+    for home in &homes {
+        let Some(home_root) = home.gems_dir.parent() else {
+            continue;
+        };
+        for (index, (purl, _, _)) in candidates.iter().enumerate() {
+            let builds: Vec<GemBuild> = match unlocked[index] {
+                true => GemBuild::ruby(purl).into_iter().collect(),
+                false => named[index].clone(),
+            };
+            for build in &builds {
+                // One path segment, as a gem dir's name is.
+                let one_segment = !build.leaf.contains('\\')
+                    && matches!(
+                        Path::new(&build.leaf).components().collect::<Vec<_>>()[..],
+                        [std::path::Component::Normal(_)]
+                    );
+                if unnamed_leaves.contains(&build.leaf) || !one_segment {
+                    continue;
+                }
+                let Some(want_shas) = patched_shas(purl, &build.leaf) else {
+                    continue;
+                };
+                let gem_dir = home.gems_dir.join(&build.leaf);
+                let alias = socket_patch_core::formats::gem::linux_gnu_alias(&build.leaf);
+                if !is_absent(&gem_dir)
+                    || alias.is_some_and(|alias| !is_absent(&home.gems_dir.join(alias)))
+                {
+                    continue;
+                }
+                let archive = home_root.join("cache").join(format!("{}.gem", build.leaf));
+                if !std::fs::symlink_metadata(&archive).is_ok_and(|meta| meta.is_file()) {
+                    continue;
+                }
+                // Unreadable → no positive evidence, never a guess.
+                let Some(got) = file_sha256_hex(&archive).await else {
+                    continue;
+                };
+                if want_shas.iter().any(|want| want.eq_ignore_ascii_case(&got)) {
+                    continue;
+                }
+                out.stale_purls.insert((*purl).to_string());
+                if !leftover_seen.insert(archive) {
+                    continue;
+                }
+                let gem = leftover_gem_archive(purl, &gem_dir, &build.leaf, home.project_local);
+                out.warnings.push(gem_stale_warning(&gem, None));
+                out.gems.push(gem);
+            }
+        }
     }
 
     // Pass 3: standalone vendor/cache staleness — a committed archive whose
