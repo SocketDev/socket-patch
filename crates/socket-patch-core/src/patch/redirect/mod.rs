@@ -5073,13 +5073,17 @@ pub const YARNRC_REL: &str = ".yarnrc";
 /// yarn reads outside the project (`outer`, see [`yarnrc`]). `false` in
 /// either registry, or an empty value, means no mirror. A mirror that
 /// only an install run from a workspace member uses
-/// ([`yarnrc::OuterYarnMirror::member`]) counts too (#1115).
+/// ([`yarnrc::OuterYarnMirror::member`]) counts too (#1115), and so does
+/// one that only an install started inside a symlinked project uses
+/// ([`yarnrc::OuterYarnMirror::linked`], #2967).
 pub fn yarn_classic_offline_mirror(
     yarnrc: Option<&str>,
     npmrc: Option<&str>,
     outer: &yarnrc::OuterYarnMirror,
 ) -> Option<yarnrc::MirrorSetting> {
-    yarnrc::effective_mirror(yarnrc, npmrc, outer).or_else(|| outer.member.clone())
+    yarnrc::effective_mirror(yarnrc, npmrc, outer)
+        .or_else(|| outer.member.clone())
+        .or_else(|| outer.linked.clone())
 }
 
 /// The project-level refusal of the yarn classic hosted rewriter: a
@@ -20960,6 +20964,12 @@ source = { registry = "https://pypi.org/simple" }
             // uses.
             OuterYarnMirror {
                 member: Some(setting("/w/root/packages/a/.yarnrc")),
+                ..Default::default()
+            },
+            // #2967: a mirror only an install started inside a symlinked
+            // project uses.
+            OuterYarnMirror {
+                linked: Some(setting("/w/repo/.yarnrc")),
                 ..Default::default()
             },
         ];

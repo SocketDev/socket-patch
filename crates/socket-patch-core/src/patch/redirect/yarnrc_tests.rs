@@ -731,3 +731,167 @@ fn a_project_through_dotdot_reads_no_rc_below_it() {
         resolve_outer_yarn_mirror_for_process(&app),
     );
 }
+
+/// #2967: a project named through a symlink (`--cwd link`, or a link at a
+/// level between the project and the rc file). Yarn 1 started inside it
+/// (`cd link && yarn install`) reads the rc files above the directory the
+/// link leads to, because the OS reports a process's working directory
+/// with its links resolved; `yarn --cwd link` reads those above the link.
+/// A mirror either run uses is found: the first as
+/// [`OuterYarnMirror::linked`], the second in the file layers, which
+/// inside a git checkout never leave it. For `.yarnrc` and `.npmrc`.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_symlinked_project_reads_the_rc_files_above_its_target_too() {
+    use std::os::unix::fs::symlink;
+    for (checkout, rc, text) in [
+        (true, ".yarnrc", "yarn-offline-mirror \"./mirror\"\n"),
+        (false, ".yarnrc", "yarn-offline-mirror \"./mirror\"\n"),
+        (true, ".npmrc", "yarn-offline-mirror=./mirror\n"),
+        (false, ".npmrc", "yarn-offline-mirror=./mirror\n"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(d.path()).unwrap();
+        let home = tmp.join("home");
+        let repo = tmp.join("work").join("repo");
+        let app = repo.join("apps").join("web");
+        let links = tmp.join("links");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        if checkout {
+            std::fs::create_dir(repo.join(".git")).unwrap();
+        }
+        std::fs::write(repo.join(rc), text).unwrap();
+        // Beside the links, where only `yarn --cwd <link>` looks.
+        std::fs::write(links.join(rc), text.replace("./mirror", "./other")).unwrap();
+        symlink(&app, links.join("web")).unwrap();
+        symlink(repo.join("apps"), links.join("apps")).unwrap();
+        let _env = crate::test_env::EnvGuard::many([
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(home.as_os_str())),
+        ]);
+        let file = |outer: &OuterYarnMirror| match rc {
+            ".yarnrc" => outer.yarn.file.clone(),
+            _ => outer.npm.file.clone(),
+        };
+        let at = |what: &str| format!("{rc}, checkout: {checkout}: {what}");
+
+        // The real path: one reading, and nothing for a linked run.
+        let real = resolve_outer_yarn_mirror_for_process(&app);
+        assert_eq!(
+            file(&real).map(|setting| setting.value),
+            path("./mirror"),
+            "{}",
+            at("the real path")
+        );
+        assert_eq!(real.linked, None, "{}", at("the real path"));
+
+        for linked in [links.join("web"), links.join("apps").join("web")] {
+            let at = at(&linked.display().to_string());
+            let outer = resolve_outer_yarn_mirror_for_process(&linked);
+            // A yarn started inside the link.
+            let found = outer
+                .linked
+                .clone()
+                .unwrap_or_else(|| panic!("{at}: no mirror for a run inside the link"));
+            assert_eq!(Some(found.value.clone()), path("./mirror"), "{at}");
+            assert!(
+                found
+                    .origin
+                    .starts_with(&format!("{}, as read by", repo.join(rc).display())),
+                "{at}: {}",
+                found.origin
+            );
+            // `yarn --cwd <link>`: the file beside the links, which a
+            // run bounded by the checkout does not read.
+            assert_eq!(
+                file(&outer).map(|setting| setting.value),
+                if checkout { None } else { path("./other") },
+                "{at}"
+            );
+            // Either way the project has a mirror.
+            assert!(
+                crate::patch::redirect::yarn_classic_offline_mirror(None, None, &outer).is_some(),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// #2967: a `false` in the project's own rc file turns a mirror above
+/// the link's target off for the run started inside the link too, as it
+/// does for the real path.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_symlinked_project_that_turns_the_mirror_off_has_none() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let tmp = std::fs::canonicalize(d.path()).unwrap();
+    let home = tmp.join("home");
+    let repo = tmp.join("work").join("repo");
+    let app = repo.join("app");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".yarnrc"), "yarn-offline-mirror \"./mirror\"\n").unwrap();
+    std::fs::write(app.join(".yarnrc"), "yarn-offline-mirror false\n").unwrap();
+    symlink(&app, tmp.join("link")).unwrap();
+    let _env = crate::test_env::EnvGuard::many([
+        ("HOME", Some(home.as_os_str())),
+        ("USERPROFILE", Some(home.as_os_str())),
+    ]);
+    let outer = resolve_outer_yarn_mirror_for_process(&tmp.join("link"));
+    assert_eq!(outer.linked, None);
+    let yarnrc = std::fs::read_to_string(app.join(".yarnrc")).unwrap();
+    assert_eq!(
+        crate::patch::redirect::yarn_classic_offline_mirror(Some(&yarnrc), None, &outer),
+        None
+    );
+}
+
+/// #2967: the run started inside a symlinked project is resolved under
+/// the rules of the real path. A workspace member linked from outside
+/// the checkout is named and never read, so its mirror value is unknown.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_symlinked_project_never_reads_a_member_outside_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let tmp = std::fs::canonicalize(d.path()).unwrap();
+    let home = tmp.join("home");
+    let repo = tmp.join("repo");
+    let ext = tmp.join("outside").join("ext");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join("packages")).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(ext.join("package.json"), r#"{"name":"ext"}"#).unwrap();
+    std::fs::write(
+        ext.join(".yarnrc"),
+        "yarn-offline-mirror \"./ext-mirror\"\n",
+    )
+    .unwrap();
+    symlink(&ext, repo.join("packages").join("ext")).unwrap();
+    symlink(&repo, tmp.join("link")).unwrap();
+    let _env = crate::test_env::EnvGuard::many([
+        ("HOME", Some(home.as_os_str())),
+        ("USERPROFILE", Some(home.as_os_str())),
+    ]);
+    let real = resolve_outer_yarn_mirror_for_process(&repo);
+    let linked = resolve_outer_yarn_mirror_for_process(&tmp.join("link"));
+    let unknown = path("<unknown>");
+    assert_eq!(real.member.as_ref().map(|s| s.value.clone()), unknown);
+    assert_eq!(real.linked, None);
+    assert_eq!(linked.linked.as_ref().map(|s| s.value.clone()), unknown);
+    assert_eq!(linked.linked, real.member);
+}
