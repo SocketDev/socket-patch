@@ -8752,7 +8752,14 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
     let dir = stage_fresh_checkout(&fx, "dual-boot-mode-switch");
     std::os::unix::fs::symlink("Gemfile", dir.join("Gemfile.next")).unwrap();
     std::fs::write(dir.join("Gemfile.next.lock"), &fx.pristine_lock).unwrap();
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into the checkout's
+    // `.bundle/config` on a frozen install; a developer's unfrozen install
+    // runs from the committed config.
+    let update_next = || {
+        copy_dir_recursive(&fx.proj.join(".bundle"), &dir.join(".bundle"));
+        bundle_env(&dir, &["install"], &NEXT)
+    };
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let hosted_next_lock = next_lock(&dir);
     assert!(
@@ -8809,7 +8816,7 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
 
     // The command it names updates the lock, and a vendored re-run is
     // quiet.
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -8873,7 +8880,7 @@ async fn gem_mode_switch_names_a_dual_boot_lock_left_on_the_other_modes_source()
         "the second lock is out of date after the hosted scan (test premise):\n{}",
         text(&broken)
     );
-    let update = bundle_env(&dir, &["install"], &NEXT);
+    let update = update_next();
     assert!(update.status.success(), "{}", text(&update));
     let fixed = bundle_env(&dir, &["install"], &FROZEN_NEXT);
     assert!(fixed.status.success(), "{}", text(&fixed));
@@ -9072,9 +9079,9 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         "the root Gemfile names both patch sources:\n{root_gemfile}\n{env}"
     );
 
+    let tiny_purl = format!("pkg:gem/{TRANSITIVE}@1.0.0");
+    let upstream = format!("{api}/upstream");
     if earlier_line {
-        let tiny_purl = format!("pkg:gem/{TRANSITIVE}@1.0.0");
-        let upstream = format!("{api}/upstream");
         // The line of the earlier scan is now a second declaration. The scan
         // leaves it as it is and names the rollback that takes it out.
         let nested_env = scan(&nested, "nested scan over the earlier line");
