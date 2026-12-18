@@ -5121,6 +5121,78 @@ __metadata:
         );
     }
 
+    /// Yarn 4 locks a URL as `package.json` writes it, and a password can
+    /// hold a character at which a URL quoted in prose is taken to end
+    /// (`|`, a space): the redactor of prose stops there, short of the `@`.
+    /// The gate holds the key as a value, so it shows it redacted as one.
+    /// A key that holds no URL is quoted byte for byte.
+    #[test]
+    fn a_refusal_hides_a_password_at_which_a_url_in_prose_ends() {
+        const SECRET: &str = "s3cr3tT0kenValue123";
+        let entry = |key: &str, version: &str| {
+            format!(
+                "\"{key}\":\n  version: {version}\n  resolution: \"{key}\"\n  \
+                 checksum: 10c0/abc\n  languageName: node\n  linkType: hard\n"
+            )
+        };
+        let detail_of = |lock: String| {
+            let err = scan_berry_target(&scan_blocks(&lock), "left-pad", "1.3.0")
+                .err()
+                .expect("an entry of the name that is not the registry's is refused");
+            let VendorOutcome::Refused { code, detail } = *err else {
+                panic!("a refusal");
+            };
+            assert_eq!(code, "vendor_override_conflict");
+            detail
+        };
+        // `, ` also splits the key into two descriptors, so that row is
+        // the gate's other refusal of a URL key ("mixes").
+        for odd in ["|", "]", "}", "<", ">", "`", " ", ", "] {
+            let key = format!(
+                "left-pad@git+https://ci-user:pa{odd}{SECRET}@git.corp.example/left-pad.git#v1.3.1"
+            );
+            let detail = detail_of(entry(&key, "1.3.1"));
+            assert!(!detail.contains(SECRET), "{odd:?}: {detail}");
+            assert!(
+                detail.contains(
+                    "`\"left-pad@git+https://<redacted>@git.corp.example/left-pad.git#v1.3.1\"`"
+                ),
+                "{odd:?}: {detail}"
+            );
+        }
+        // A tarball URL: the userinfo and the secret query value go, and
+        // the key's closing quote stays.
+        let key = format!(
+            "left-pad@https://ci-user:pa|{SECRET}@git.corp.example/left-pad-1.3.1.tgz?token={SECRET}"
+        );
+        let detail = detail_of(entry(&key, "1.3.1"));
+        assert!(!detail.contains(SECRET), "{detail}");
+        assert!(
+            detail.contains(
+                "`\"left-pad@https://<redacted>@git.corp.example/left-pad-1.3.1.tgz?token=<redacted>\"`"
+            ),
+            "{detail}"
+        );
+        // Two descriptors of one commit share an entry: both are cut.
+        let remote = format!("git+https://ci-user:pa|{SECRET}@git.corp.example/left-pad.git");
+        let key = format!("left-pad@{remote}#commit=abc, left-pad@{remote}#v1.3.1");
+        let detail = detail_of(entry(&key, "1.3.1"));
+        assert!(!detail.contains(SECRET), "{detail}");
+        let shown = "git+https://<redacted>@git.corp.example/left-pad.git";
+        assert!(
+            detail.contains(&format!(
+                "`\"left-pad@{shown}#commit=abc, left-pad@{shown}#v1.3.1\"`"
+            )),
+            "{detail}"
+        );
+        // No URL in the key: another version of the name from the registry.
+        let detail = detail_of(entry("left-pad@npm:^1.2.0", "1.2.0"));
+        assert!(
+            detail.contains("also resolves left-pad@1.2.0 (`\"left-pad@npm:^1.2.0\"`)"),
+            "{detail}"
+        );
+    }
+
     /// The vendored backend splits berry keys with the ONE berry splitter
     /// (`split_berry_key_patterns`, which the redirect and the lock
     /// inventory's `berry_entries` use). The classic splitter reads berry's

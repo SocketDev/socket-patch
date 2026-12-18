@@ -2410,6 +2410,10 @@ async fn berry_hosted_to_vendored_takeover_runs_package_gates_first() {
 /// dependency from a git remote by its URL, userinfo included. The
 /// vendored backend's own refusal (no hosted pin) shows that URL
 /// redacted; the one raised before the takeover's restore must too.
+///
+/// The second password holds a `|`. Yarn 4.12.0 locks it as it is written,
+/// and a URL quoted in prose is taken to end at one: neither caller may
+/// show it.
 #[tokio::test]
 async fn berry_takeover_refusal_shows_no_credential_of_a_lock_key() {
     const TOKEN: &str = "s3cr3tT0kenValue123";
@@ -2422,67 +2426,69 @@ async fn berry_takeover_refusal_shows_no_credential_of_a_lock_key() {
         npm_tgz("left-pad", "1.3.0", ORIG_INDEX),
     )
     .await;
-    // The entry Yarn 4.12.0 writes for a workspace member that declares
-    // `"left-pad": "git+http://ci-user:<token>@<host>/left-pad.git#v1.3.1"`.
-    let remote = format!("git+http://ci-user:{TOKEN}@git.corp.example/left-pad.git");
-    let git_entry = format!(
-        "\n\"left-pad@{remote}#v1.3.1\":\n  version: 1.3.1\n  \
-         resolution: \"left-pad@{remote}#commit=d6d58dcd7e43ea56d7b5d038b6c51ed361bbc147\"\n  \
-         checksum: 10c0/{}\n  languageName: node\n  linkType: hard\n",
-        "5".repeat(128)
-    );
     let uri = server.uri();
-    for hosted in [false, true] {
-        for output in [&[][..], &["--json"], &["--silent"]] {
-            let ctx = format!("hosted={hosted} {output:?}");
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path();
-            stage_berry_project(root, BERRY_WIN_PKG, &berry_win_lock());
-            if hosted {
-                let (exit, env) = hosted_scan_cli_with(root, &uri, &[]);
-                assert_eq!(exit, 0, "{ctx}: hosted scan: {env:#}");
-                assert_eq!(hosted_pin_count(&env), 1, "{ctx}: {env:#}");
+    for password in [TOKEN.to_string(), format!("pa|{TOKEN}")] {
+        // The entry Yarn 4.12.0 writes for a workspace member that declares
+        // `"left-pad": "git+http://ci-user:<password>@<host>/left-pad.git#v1.3.1"`.
+        let remote = format!("git+http://ci-user:{password}@git.corp.example/left-pad.git");
+        let git_entry = format!(
+            "\n\"left-pad@{remote}#v1.3.1\":\n  version: 1.3.1\n  \
+             resolution: \"left-pad@{remote}#commit=d6d58dcd7e43ea56d7b5d038b6c51ed361bbc147\"\n  \
+             checksum: 10c0/{}\n  languageName: node\n  linkType: hard\n",
+            "5".repeat(128)
+        );
+        for hosted in [false, true] {
+            for output in [&[][..], &["--json"], &["--silent"]] {
+                let ctx = format!("password={password} hosted={hosted} {output:?}");
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                stage_berry_project(root, BERRY_WIN_PKG, &berry_win_lock());
+                if hosted {
+                    let (exit, env) = hosted_scan_cli_with(root, &uri, &[]);
+                    assert_eq!(exit, 0, "{ctx}: hosted scan: {env:#}");
+                    assert_eq!(hosted_pin_count(&env), 1, "{ctx}: {env:#}");
+                }
+                let lock = std::fs::read_to_string(root.join("yarn.lock")).unwrap();
+                std::fs::write(root.join("yarn.lock"), lock + &git_entry).unwrap();
+                let before = berry_wiring_snapshot(root);
+                let mut args = vec![
+                    "scan",
+                    "--mode",
+                    "vendored",
+                    "--yes",
+                    "--cwd",
+                    root.to_str().unwrap(),
+                    "--api-url",
+                    &uri,
+                    "--org",
+                    "test-org",
+                    "--api-token",
+                    "fake-token",
+                ];
+                args.extend_from_slice(output);
+                let env = online_env(&uri, &uri);
+                let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let (exit, stdout, stderr) = run_cli(root, &args, &env);
+                let text = format!("{stdout}\n{stderr}");
+                assert_eq!(exit, 1, "{ctx}: the refusal fails the run: {text}");
+                assert!(
+                    text.contains("resolves left-pad through a protocol vendor cannot own"),
+                    "{ctx}: refused on the git entry: {text}"
+                );
+                assert!(
+                    !text.contains(TOKEN),
+                    "{ctx}: the refusal shows the credential of the entry's URL: {text}"
+                );
+                assert!(
+                    text.contains("git+http://<redacted>@git.corp.example/left-pad.git#v1.3.1"),
+                    "{ctx}: the entry is still named: {text}"
+                );
+                assert_eq!(
+                    berry_wiring_snapshot(root),
+                    before,
+                    "{ctx}: nothing is rewired"
+                );
             }
-            let lock = std::fs::read_to_string(root.join("yarn.lock")).unwrap();
-            std::fs::write(root.join("yarn.lock"), lock + &git_entry).unwrap();
-            let before = berry_wiring_snapshot(root);
-            let mut args = vec![
-                "scan",
-                "--mode",
-                "vendored",
-                "--yes",
-                "--cwd",
-                root.to_str().unwrap(),
-                "--api-url",
-                &uri,
-                "--org",
-                "test-org",
-                "--api-token",
-                "fake-token",
-            ];
-            args.extend_from_slice(output);
-            let env = online_env(&uri, &uri);
-            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let (exit, stdout, stderr) = run_cli(root, &args, &env);
-            let text = format!("{stdout}\n{stderr}");
-            assert_eq!(exit, 1, "{ctx}: the refusal fails the run: {text}");
-            assert!(
-                text.contains("resolves left-pad through a protocol vendor cannot own"),
-                "{ctx}: refused on the git entry: {text}"
-            );
-            assert!(
-                !text.contains(TOKEN),
-                "{ctx}: the refusal shows the credential of the entry's URL: {text}"
-            );
-            assert!(
-                text.contains("git+http://<redacted>@git.corp.example/left-pad.git#v1.3.1"),
-                "{ctx}: the entry is still named: {text}"
-            );
-            assert_eq!(
-                berry_wiring_snapshot(root),
-                before,
-                "{ctx}: nothing is rewired"
-            );
         }
     }
 }
