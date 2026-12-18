@@ -5982,6 +5982,10 @@ the source out of the root `Gemfile` first, names the nested lock
 run the `bundle install` it names to finish. Such a run always rolls back a
 project before the ones that load its manifest, wherever they sit in the
 checkout, and `--dry-run` previews the same outcome without writing anything.
+This holds on every Bundler. A lock of Bundler before 2.2 lists every source
+in one `GEM` section, so only the `Gemfile` says which gem a patch source
+serves. The run reads the nested project's pins before it changes the root
+`Gemfile`, and restores the nested lock from that.
 
 The rule reads the loaded files as the scan does: literal `eval_gemfile` paths,
 followed through the files they load, and a file above the nested project only

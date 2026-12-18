@@ -1686,6 +1686,9 @@ struct BelowNotes {
     /// The project directories a preview over several has already
     /// previewed without a failure ([`roll_back_projects`]).
     previewed: Vec<PathBuf>,
+    /// The hosted Bundler pins the project held when a run over several
+    /// began ([`earlier_gem_pins`]).
+    earlier_gem_pins: Vec<socket_patch_core::vex::discover::PatchedRef>,
 }
 
 /// Where a run that found nothing at `--cwd` gets its advice from.
@@ -1906,6 +1909,8 @@ pub async fn run(args: RollbackArgs) -> i32 {
 /// alone while a loaded manifest still gives it its patch source (#2907).
 /// A preview writes nothing, so each directory's preview is told which
 /// ones before it were previewed without a failure.
+/// A run that writes reads each such project's hosted gem pins before the
+/// first directory is unwound ([`earlier_gem_pins`]).
 async fn roll_back_projects(
     args: RollbackArgs,
     below: crate::commands::projects_below::Below,
@@ -1945,7 +1950,12 @@ async fn roll_back_projects(
     let mut code = 0;
     let mut failed: Vec<&str> = Vec::new();
     let mut previewed: Vec<PathBuf> = Vec::new();
-    for (shown, mut common) in dirs {
+    // Read before the first directory is unwound: see [`earlier_gem_pins`].
+    let mut earlier: Vec<Vec<socket_patch_core::vex::discover::PatchedRef>> = Vec::new();
+    for (_, common) in &dirs {
+        earlier.push(earlier_gem_pins(common).await);
+    }
+    for ((shown, mut common), earlier_gem_pins) in dirs.into_iter().zip(earlier) {
         if loud {
             println!("{}", heading(shown));
         }
@@ -1958,6 +1968,7 @@ async fn roll_back_projects(
         };
         let notes = BelowNotes {
             previewed: previewed.clone(),
+            earlier_gem_pins,
             ..BelowNotes::default()
         };
         let project_code = Box::pin(run_project(child, notes)).await;
@@ -1986,6 +1997,39 @@ async fn roll_back_projects(
         );
     }
     code
+}
+
+/// The hosted pins a Bundler project holds before a run over several
+/// directories unwinds any of them, when its manifest loads another
+/// project's with `eval_gemfile`; none for any other project.
+///
+/// The loaded project is unwound first ([`loaded_first`]), which takes the
+/// patch sources out of the manifest both projects read. A lock of
+/// Bundler 2.2 or later still says which gem each source serves, in a
+/// section per source. A lock of Bundler < 2.2 lists every source in one
+/// section and leaves that to the manifest, so after the loaded project's
+/// unwind this project's lock names patch sources that nothing ties to a
+/// gem, and its own unwind would refuse them as contested wiring (#2955).
+/// What the lock and the manifests said before the run is the tie. A
+/// preview writes nothing, so it needs none.
+async fn earlier_gem_pins(
+    common: &GlobalArgs,
+) -> Vec<socket_patch_core::vex::discover::PatchedRef> {
+    use socket_patch_core::patch::redirect::upstream::gem_loaded_project_roots;
+    use socket_patch_core::vex::discover::WiringMode;
+    let root = common.project_root();
+    if common.dry_run
+        || !crate::commands::project_state_in_scope(common)
+        || gem_loaded_project_roots(&root).await.is_empty()
+    {
+        return Vec::new();
+    }
+    let discovery = crate::commands::discover_wiring(common, &root).await;
+    let pins = discovery.refs.into_iter().chain(discovery.shadowed);
+    pins.filter(|pin| {
+        pin.mode == WiringMode::Hosted && Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
+    })
+    .collect()
 }
 
 /// `dirs` with each Bundler project after the ones in `dirs` whose
@@ -2128,7 +2172,8 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
     // The hosted pins the lockfiles wire (read-only discovery; the restore
     // re-reads every file under the lock before it writes).
     let hosted_inventory = if project_state {
-        crate::commands::hosted_inventory(&args.common, &ledger_root).await
+        crate::commands::hosted_inventory_after(&args.common, &ledger_root, &below.earlier_gem_pins)
+            .await
     } else {
         Default::default()
     };
