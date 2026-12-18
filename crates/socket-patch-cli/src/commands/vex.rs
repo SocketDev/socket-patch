@@ -525,6 +525,9 @@ pub(crate) struct VexWriteSummary {
     /// How many of them say `affected` ([`unbuilt_by_bazel`]).
     pub affected: usize,
     pub failed: Vec<FailedPatch>,
+    /// The purls in `failed` that a hosted pin wires, each with the uuid
+    /// of the patch the pin delivers (as [`VexGenError::hosted`]).
+    pub hosted: Vec<(String, String)>,
     /// The built document — returned so the standalone `vex` command can
     /// emit its per-subcomponent envelope without rebuilding.
     pub doc: Document,
@@ -687,6 +690,18 @@ pub async fn run(args: VexArgs) -> i32 {
             if args.common.json {
                 emit_envelope_success(&summary, params.dry_run, grype.as_ref());
             } else if !args.common.silent {
+                // Under the "Warning: omitting ..." lines: a document was
+                // written, so no error follows to carry the remedy.
+                let gems = StaleHostedGems::among(
+                    &common,
+                    &manifest_path,
+                    &summary.failed,
+                    &summary.hosted,
+                )
+                .await;
+                if let Some(hint) = omitted_stale_gems_hint(&summary.failed, &gems) {
+                    eprintln!("{hint}");
+                }
                 let count = summary.statements;
                 match &output {
                     Some(path) if summary.wrote_file => {
@@ -1791,6 +1806,16 @@ async fn generate_vex(
         Vec::new()
     };
 
+    // The omitted patches a hosted pin wires, with the pin's patch.
+    let hosted_pins_of = |failed: &[FailedPatch]| -> Vec<(String, String)> {
+        failed
+            .iter()
+            .filter_map(|f| {
+                let wiring = plan.hosted.get(&f.purl)?;
+                Some((f.purl.clone(), wiring.uuid.clone()))
+            })
+            .collect()
+    };
     let doc = match build_document_with(
         manifest,
         &Attested {
@@ -1809,14 +1834,7 @@ async fn generate_vex(
         None => {
             track_vex_failed("no_applicable_patches", &params.telemetry(common)).await;
             let message = "No applied patches with vulnerability metadata to attest.".to_string();
-            let hosted = outcome
-                .failed
-                .iter()
-                .filter_map(|f| {
-                    let wiring = plan.hosted.get(&f.purl)?;
-                    Some((f.purl.clone(), wiring.uuid.clone()))
-                })
-                .collect();
+            let hosted = hosted_pins_of(&outcome.failed);
             return Err(VexGenError {
                 code: "no_applicable_patches",
                 message,
@@ -1914,6 +1932,7 @@ async fn generate_vex(
     Ok(VexWriteSummary {
         statements: doc.statements.len(),
         affected: doc.statements.iter().filter(says_affected).count(),
+        hosted: hosted_pins_of(&outcome.failed),
         failed: outcome.failed,
         doc,
         warnings: Vec::new(),
@@ -3327,6 +3346,56 @@ impl StaleHostedGems {
             bare_scan_is_hosted,
         }
     }
+
+    /// Why no reinstall brings the patched gems in, and what does, up to
+    /// (not including) the closing ", then run `socket-patch vex` again.".
+    fn remedy(&self) -> String {
+        let remedy = if self.bare_scan_is_hosted {
+            format!(
+                "Run `socket-patch scan` to replace the installed copies (for a gem home \
+                 outside the project, run `{}` instead, or add `--gem-refresh-shared` to the \
+                 scan)",
+                crate::commands::gem_refresh::LOCAL_PATH_REMEDY
+            )
+        } else {
+            format!(
+                "Remove each gem's `specifications/<name>-<version>.gemspec` and \
+                 `cache/<name>-<version>.gem` from its gem home (and its archive in \
+                 `vendor/cache`, if the project keeps one) and run `bundle install`. Other \
+                 projects may load a gem home outside the project, so for one run `{}` instead",
+                crate::commands::gem_refresh::LOCAL_PATH_REMEDY
+            )
+        };
+        format!(
+            "Bundler keeps a gem it has already installed, so `bundle install`, `bundle install \
+             --redownload` and `bundle pristine` do not bring in the patched gem. {remedy}"
+        )
+    }
+}
+
+/// What to do about the hosted gems a WRITTEN document left out because
+/// their installed copies are still the upstream builds, said under the
+/// omission warnings (#2951): the run exits 0 and no error follows, so
+/// without this the `not_applied` line is all the user gets, and the
+/// reinstalls it suggests do nothing or remove the gem. The gems are
+/// named, since other omissions may share the warning line; the remedy is
+/// the one [`nothing_attested_hint`] gives when nothing attests.
+fn omitted_stale_gems_hint(failed: &[FailedPatch], gems: &StaleHostedGems) -> Option<String> {
+    let stale: Vec<&str> = failed
+        .iter()
+        .filter(|f| f.reason == "not_applied" && gems.purls.contains(&f.purl))
+        .map(|f| f.purl.as_str())
+        .collect();
+    let are = match stale.len() {
+        0 => return None,
+        1 => "is a hosted gem whose installed copy is still the upstream build",
+        _ => "are hosted gems whose installed copies are still the upstream builds",
+    };
+    Some(format!(
+        "{} {are}. {}, then run `socket-patch vex` again.",
+        crate::ui::folded(&crate::ui::build_names(&stale), NAMES_SHOWN),
+        gems.remedy(),
+    ))
 }
 
 /// What to do about a document nothing could go into, said under the
@@ -3355,27 +3424,11 @@ fn nothing_attested_hint(failed: &[FailedPatch], gems: &StaleHostedGems) -> Opti
         ));
     }
     if !gem_copies.is_empty() {
-        let remedy = if gems.bare_scan_is_hosted {
-            format!(
-                "Run `socket-patch scan` to replace the installed copies (for a gem home \
-                 outside the project, run `{}` instead, or add `--gem-refresh-shared` to the \
-                 scan)",
-                crate::commands::gem_refresh::LOCAL_PATH_REMEDY
-            )
-        } else {
-            format!(
-                "Remove each gem's `specifications/<name>-<version>.gemspec` and \
-                 `cache/<name>-<version>.gem` from its gem home (and its archive in \
-                 `vendor/cache`, if the project keeps one) and run `bundle install`. Other \
-                 projects may load a gem home outside the project, so for one run `{}` instead",
-                crate::commands::gem_refresh::LOCAL_PATH_REMEDY
-            )
-        };
         remedies.push(format!(
             "{} patched packages are hosted gems whose installed copies are still the upstream \
-             builds. Bundler keeps a gem it has already installed, so `bundle install`, `bundle \
-             install --redownload` and `bundle pristine` do not bring in the patched gem. {remedy}",
+             builds. {}",
             of(gem_copies.len()),
+            gems.remedy(),
         ));
     }
     if !remedies.is_empty() {
@@ -3934,6 +3987,77 @@ mod tests {
         )
         .unwrap()
         .starts_with("The patched packages are not installed here."));
+    }
+
+    /// #2951: a document that was written carries no error to hang the
+    /// remedy on, so the stale hosted gems it left out get it under the
+    /// omission warning, named, with the same two remedies.
+    #[test]
+    fn a_written_document_names_the_remedy_for_the_stale_hosted_gems_it_left_out() {
+        let stale = |purls: &[&str], bare_scan_is_hosted| StaleHostedGems {
+            purls: purls.iter().map(|purl| purl.to_string()).collect(),
+            bare_scan_is_hosted,
+        };
+        let omitted = [
+            failed("pkg:gem/mustermann@3.1.1", "not_applied"),
+            failed("pkg:gem/sinatra@4.2.2", "not_applied"),
+            failed("pkg:npm/a@1.0.0", "not_applied"),
+            failed("pkg:npm/b@1.0.0", "hash_mismatch"),
+        ];
+        let both = ["pkg:gem/mustermann@3.1.1", "pkg:gem/sinatra@4.2.2"];
+        assert_eq!(
+            omitted_stale_gems_hint(&omitted, &stale(&both, true)).as_deref(),
+            Some(
+                "mustermann@3.1.1, sinatra@4.2.2 are hosted gems whose installed copies are \
+                 still the upstream builds. Bundler keeps a gem it has already installed, so \
+                 `bundle install`, `bundle install --redownload` and `bundle pristine` do not \
+                 bring in the patched gem. Run `socket-patch scan` to replace the installed \
+                 copies (for a gem home outside the project, run `bundle config set --local \
+                 path vendor/bundle && bundle install` instead, or add `--gem-refresh-shared` \
+                 to the scan), then run `socket-patch vex` again."
+            )
+        );
+
+        // One gem; and a project where a bare scan is not a hosted one.
+        assert_eq!(
+            omitted_stale_gems_hint(&omitted, &stale(&both[1..], false)).as_deref(),
+            Some(
+                "sinatra@4.2.2 is a hosted gem whose installed copy is still the upstream \
+                 build. Bundler keeps a gem it has already installed, so `bundle install`, \
+                 `bundle install --redownload` and `bundle pristine` do not bring in the \
+                 patched gem. Remove each gem's `specifications/<name>-<version>.gemspec` and \
+                 `cache/<name>-<version>.gem` from its gem home (and its archive in \
+                 `vendor/cache`, if the project keeps one) and run `bundle install`. Other \
+                 projects may load a gem home outside the project, so for one run `bundle \
+                 config set --local path vendor/bundle && bundle install` instead, then run \
+                 `socket-patch vex` again."
+            )
+        );
+
+        // Past the names an omission line shows, the rest are counted.
+        let many: Vec<FailedPatch> = (0..5)
+            .map(|n| failed(&format!("pkg:gem/g{n}@1.0.0"), "not_applied"))
+            .collect();
+        let purls: Vec<&str> = many.iter().map(|f| f.purl.as_str()).collect();
+        assert!(omitted_stale_gems_hint(&many, &stale(&purls, true))
+            .unwrap()
+            .starts_with("g0@1.0.0, g1@1.0.0, g2@1.0.0 and 2 more are hosted gems"));
+
+        // Nothing for omissions with another cause: a gem that is not a
+        // stale hosted copy (agent mode patches it, or it is vendored), a
+        // hosted gem that is not installed, any other ecosystem.
+        assert_eq!(
+            omitted_stale_gems_hint(&omitted, &StaleHostedGems::default()),
+            None
+        );
+        assert_eq!(
+            omitted_stale_gems_hint(
+                &[failed("pkg:gem/sinatra@4.2.2", "package_not_found")],
+                &stale(&both, true)
+            ),
+            None
+        );
+        assert_eq!(omitted_stale_gems_hint(&[], &stale(&both, true)), None);
     }
 
     /// Which omitted packages are stale hosted gems, and whether the scan

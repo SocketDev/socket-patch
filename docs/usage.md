@@ -357,6 +357,15 @@ In a project that also holds agent-mode or vendored patches, where a scan with n
 `--mode` is not a hosted one, the line names the files to remove before
 `bundle install` instead.
 
+The same remedy is printed when other patches do attest and the document is
+written. The run exits 0 then, so it comes under the warning and names the gems:
+
+```text
+Warning: omitting 2 packages from VEX: the patched files still hold the original content (not_applied): mustermann@3.1.1, sinatra@4.2.2
+mustermann@3.1.1, sinatra@4.2.2 are hosted gems whose installed copies are still the upstream builds. Bundler keeps a gem it has already installed, so `bundle install`, `bundle install --redownload` and `bundle pristine` do not bring in the patched gem. Run `socket-patch scan` to replace the installed copies (for a gem home outside the project, run `bundle config set --local path vendor/bundle && bundle install` instead, or add `--gem-refresh-shared` to the scan), then run `socket-patch vex` again.
+Wrote OpenVEX document with 1 statement to vex.json
+```
+
 `--verbose` prints a line per patch, and `--json` reports each one as its own
 `skipped` event. Warnings of one kind are folded the same way: the first in full,
 then a line naming the packages the rest are about.
