@@ -787,7 +787,10 @@ pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror 
         .or_else(|| resolve_member_yarn_mirror(&env, root_user, &members, read));
     outer.linked = working_directory_through_links(&project).and_then(|real| {
         let members = yarn_classic_workspace_members(&real);
-        resolve_linked_yarn_mirror(&env, root_user, &real, &members, read)
+        // A member linked from outside the checkout is never read, here
+        // either.
+        linked_member_outside(&real, &members)
+            .or_else(|| resolve_linked_yarn_mirror(&env, root_user, &real, &members, read))
     });
     outer
 }

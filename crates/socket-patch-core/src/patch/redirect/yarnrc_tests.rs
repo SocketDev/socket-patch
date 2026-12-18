@@ -851,3 +851,47 @@ fn a_symlinked_project_that_turns_the_mirror_off_has_none() {
         None
     );
 }
+
+/// #2967: the run started inside a symlinked project is resolved under
+/// the rules of the real path. A workspace member linked from outside
+/// the checkout is named and never read, so its mirror value is unknown.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_symlinked_project_never_reads_a_member_outside_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let tmp = std::fs::canonicalize(d.path()).unwrap();
+    let home = tmp.join("home");
+    let repo = tmp.join("repo");
+    let ext = tmp.join("outside").join("ext");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(repo.join("packages")).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(ext.join("package.json"), r#"{"name":"ext"}"#).unwrap();
+    std::fs::write(
+        ext.join(".yarnrc"),
+        "yarn-offline-mirror \"./ext-mirror\"\n",
+    )
+    .unwrap();
+    symlink(&ext, repo.join("packages").join("ext")).unwrap();
+    symlink(&repo, tmp.join("link")).unwrap();
+    let _env = crate::test_env::EnvGuard::many([
+        ("HOME", Some(home.as_os_str())),
+        ("USERPROFILE", Some(home.as_os_str())),
+    ]);
+    let real = resolve_outer_yarn_mirror_for_process(&repo);
+    let linked = resolve_outer_yarn_mirror_for_process(&tmp.join("link"));
+    let unknown = path("<unknown>");
+    assert_eq!(real.member.as_ref().map(|s| s.value.clone()), unknown);
+    assert_eq!(real.linked, None);
+    assert_eq!(linked.linked.as_ref().map(|s| s.value.clone()), unknown);
+    assert_eq!(linked.linked, real.member);
+}
