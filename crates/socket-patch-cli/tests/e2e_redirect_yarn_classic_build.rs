@@ -260,10 +260,10 @@ enum Mirror {
     /// The `.yarnrc` of the project's parent directory (#1013).
     ParentRc,
     /// [`Mirror::ParentRc`], with the project named to the scan through a
-    /// symlink in another directory (`--cwd link`): yarn run in the link
-    /// reads the rc files above the project, not those above the link
-    /// (#2967). The scan takes the project's own path where the platform
-    /// has no such links.
+    /// symlink in another directory (`--cwd link`): yarn started inside
+    /// the link reads the rc files above the project, not those above the
+    /// link (#2967). The scan takes the project's own path where the
+    /// platform has no such links.
     ParentRcLinkedCwd,
     /// `YARN_YARN_OFFLINE_MIRROR` (#1013).
     Env,
@@ -1111,8 +1111,8 @@ async fn classic_offline_mirror_refuses_hosted_and_keeps_installs_working() {
 /// `.yarnrc`, an ancestor directory's `.yarnrc` and a `YARN_*` env var, so
 /// each refuses the hosted rewrite like the plain project rc above (the
 /// fixture asserts no redirect, no attestation, an untouched lock). #2967:
-/// the ancestor is the project's own, also when `--cwd` names the project
-/// through a symlink.
+/// the project's ancestor counts also when `--cwd` names the project
+/// through a symlink in another directory.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn classic_offline_mirror_outside_project_rc_refuses_hosted() {

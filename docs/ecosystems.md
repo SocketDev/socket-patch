@@ -652,10 +652,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   resolved the way yarn 1 resolves it: the project's `.yarnrc` / `.npmrc`,
   the user's (`~/.yarnrc`, which `yarn config set` writes, and `~/.npmrc`),
   `<prefix>/etc/yarnrc` / `npmrc`, every ancestor directory's, and the
-  `YARN_*` / `npm_config_*` environment variables. The ancestors are those
-  of the project directory itself: when `--cwd` names it through a symlink
-  (on Linux and macOS), they are the directories above the link's target,
-  which are the ones yarn run in the link reads. A file saved with a UTF-8
+  `YARN_*` / `npm_config_*` environment variables. When `--cwd` names
+  the project through a symlink (on Linux and macOS), the ancestors of the
+  link's target count as well as the link's own: `cd <link> && yarn install`
+  reads the first, `yarn --cwd <link> install` the second, and a mirror
+  either run would use is refused. A file saved with a UTF-8
   BOM counts too, and `false` in a higher-precedence layer turns the mirror
   off. In a workspace, a mirror that yarn 1 run in a member directory
   would use is refused the same way, since installs run there read the

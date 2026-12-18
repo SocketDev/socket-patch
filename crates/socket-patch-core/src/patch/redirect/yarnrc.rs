@@ -68,6 +68,13 @@ pub struct OuterYarnMirror {
     /// whose own `.yarnrc` / `.npmrc` the root's layers never read (#1115).
     /// See [`resolve_member_yarn_mirror`].
     pub member: Option<MirrorSetting>,
+    /// The mirror yarn 1 uses when it is started inside a project that
+    /// `--cwd` names through a symlink (`cd link && yarn install`), or
+    /// inside one of that project's workspace members. Such a run reads
+    /// the rc files above the link's target, which the layers above,
+    /// read for `yarn --cwd link`, never do (#2967). See
+    /// [`resolve_linked_yarn_mirror`].
+    pub linked: Option<MirrorSetting>,
 }
 
 /// The mirror yarn 1 uses for a project, if any: per registry the env
@@ -268,6 +275,7 @@ pub fn resolve_outer_yarn_mirror(
             .or_else(|| unread_rc_above(project)),
         },
         member: None,
+        linked: None,
     }
 }
 
@@ -358,9 +366,8 @@ impl RcLayout {
         // `..` (`--cwd ..`) is the folder the run started in, which is
         // below it (#2859). The filesystem root is left out by the folder
         // a level names, since its spelling can end in `..` too.
-        let cwd = working_directory_through_links(project);
         out.extend(
-            crate::utils::relpath::ancestors_keeping_spelling(cwd.as_deref().unwrap_or(project))
+            crate::utils::relpath::ancestors_keeping_spelling(project)
                 .skip(1)
                 .take_while(|(_, dir)| bound.as_ref().is_none_or(|b| b.contains(dir)))
                 .filter(|(named, _)| named.parent().is_some())
@@ -382,17 +389,18 @@ impl RcLayout {
     }
 }
 
-/// The working directory of a yarn run in `project`, when `project`
-/// reaches it through a symlink (`--cwd link`, or a linked level above
-/// the project): yarn walks up from `process.cwd()`, and on Unix the OS
-/// reports a process's working directory with every link resolved. So
-/// the rc files yarn reads above the project are those above the link's
-/// target, never those above the link (#2967). `None` for a path that
-/// names its directory without a link, which keeps its spelling, and for
-/// one that does not resolve.
+/// The working directory of a yarn started inside `project` (`cd link &&
+/// yarn install`), when `project` reaches its directory through a symlink
+/// (the link itself, or a linked level above the project). On Unix the OS
+/// reports a process's working directory with every link resolved, and
+/// yarn walks up from `process.cwd()`: such a run reads the rc files above
+/// the link's target, where `yarn --cwd link` reads those above the link
+/// (#2967). `None` for a path that names its directory without a link,
+/// where the two runs read the same files, and for one that does not
+/// resolve.
 ///
 /// Windows keeps the working directory as the path it was set to, so the
-/// spelling is the answer there.
+/// spelling is every run's there.
 fn working_directory_through_links(project: &Path) -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
@@ -612,22 +620,56 @@ pub fn resolve_member_yarn_mirror(
     read: impl Fn(&Path) -> Option<String>,
 ) -> Option<MirrorSetting> {
     members.iter().find_map(|member| {
-        let outer = resolve_outer_yarn_mirror(env, root_user, member, &read);
-        let yarnrc = read(&member.join(super::YARNRC_REL));
-        let npmrc = read(&member.join(super::npmrc::NPMRC_REL));
-        let mut setting = effective_mirror(yarnrc.as_deref(), npmrc.as_deref(), &outer)?;
-        let origin =
-            if setting.origin == super::YARNRC_REL || setting.origin == super::npmrc::NPMRC_REL {
-                member.join(&setting.origin).display().to_string()
-            } else {
-                setting.origin
-            };
+        let mut setting = mirror_of_a_run_in(env, root_user, member, &read)?;
         setting.origin = format!(
-            "{origin}, as read by yarn run in the workspace member {}",
+            "{}, as read by yarn run in the workspace member {}",
+            setting.origin,
             member.display()
         );
         Some(setting)
     })
+}
+
+/// The mirror yarn 1 uses when it runs in `dir`, if any: `dir`'s own
+/// `.yarnrc` / `.npmrc` as the project files, layered with the config
+/// yarn reads outside them. Its origin is spelled as the full path of the
+/// file that set it.
+fn mirror_of_a_run_in(
+    env: &NpmConfigEnv,
+    root_user: bool,
+    dir: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<MirrorSetting> {
+    let outer = resolve_outer_yarn_mirror(env, root_user, dir, &read);
+    let yarnrc = read(&dir.join(super::YARNRC_REL));
+    let npmrc = read(&dir.join(super::npmrc::NPMRC_REL));
+    let mut setting = effective_mirror(yarnrc.as_deref(), npmrc.as_deref(), &outer)?;
+    if setting.origin == super::YARNRC_REL || setting.origin == super::npmrc::NPMRC_REL {
+        setting.origin = dir.join(&setting.origin).display().to_string();
+    }
+    Some(setting)
+}
+
+/// The mirror yarn 1 uses when it is started inside the directory `real`
+/// that a symlinked project path leads to
+/// ([`working_directory_through_links`]), or inside one of its workspace
+/// `members` (absolute directories below `real`), if any (#2967). The
+/// project's own run comes first, then the members in the given order.
+pub fn resolve_linked_yarn_mirror(
+    env: &NpmConfigEnv,
+    root_user: bool,
+    real: &Path,
+    members: &[PathBuf],
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<MirrorSetting> {
+    let mut setting = mirror_of_a_run_in(env, root_user, real, &read)
+        .or_else(|| resolve_member_yarn_mirror(env, root_user, members, &read))?;
+    setting.origin = format!(
+        "{}, as read by yarn started inside {}, the directory the project path links to",
+        setting.origin,
+        real.display()
+    );
+    Some(setting)
 }
 
 /// The workspace members yarn 1 installs for a classic `yarn.lock` at
@@ -731,8 +773,9 @@ pub const MEMBER_SEARCH_DIR_BUDGET: usize = 20_000;
 
 /// [`resolve_outer_yarn_mirror`] for this process, reading regular files
 /// only, with [`OuterYarnMirror::member`] from the project's yarn classic
-/// workspace members. A relative `project` is taken against the process
-/// cwd, as yarn run there would (its ancestors must be walkable).
+/// workspace members and [`OuterYarnMirror::linked`] for a `project`
+/// named through a symlink. A relative `project` is taken against the
+/// process cwd, as yarn run there would (its ancestors must be walkable).
 pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror {
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
     let env = NpmConfigEnv::from_process();
@@ -742,6 +785,10 @@ pub fn resolve_outer_yarn_mirror_for_process(project: &Path) -> OuterYarnMirror 
     let members = yarn_classic_workspace_members(&project);
     outer.member = linked_member_outside(&project, &members)
         .or_else(|| resolve_member_yarn_mirror(&env, root_user, &members, read));
+    outer.linked = working_directory_through_links(&project).and_then(|real| {
+        let members = yarn_classic_workspace_members(&real);
+        resolve_linked_yarn_mirror(&env, root_user, &real, &members, read)
+    });
     outer
 }
 
