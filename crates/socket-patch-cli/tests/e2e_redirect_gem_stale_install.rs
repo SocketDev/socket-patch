@@ -3158,6 +3158,184 @@ async fn standalone_vex_sends_a_stale_hosted_gem_to_the_scan_that_replaces_it() 
     );
 }
 
+/// #2951: the same checkout once another patch of the project attests. The
+/// document is written and the run exits 0, so the omission warning is all
+/// the user gets: it has to name the scan too. A teammate's new gem patch
+/// pulled onto installed gems is this case, not the one where nothing
+/// attests.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_vex_names_the_scan_for_a_stale_hosted_gem_beside_an_attested_patch() {
+    use vex_e2e_common::{assert_attested, assert_not_attested, run_vex, Marker, VexRun};
+    const NPM_UUID: &str = "3b4c5d6e-7f80-4192-a3b4-c5d6e7f8091a";
+    const NPM_PURL: &str = "pkg:npm/left-pad@1.3.0";
+    const NPM_GHSA: &str = "GHSA-npm-beside-gem";
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{NPM_UUID}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(vex_e2e_common::patch_view(
+                NPM_UUID,
+                NPM_PURL,
+                &[("package/index.js", &"b".repeat(64))],
+                &[(NPM_GHSA, &["CVE-2026-5555"])],
+            )),
+        )
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Machine A: scan and commit the pair.
+    let a = tmp.path().join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    write_manifest_pair(&a);
+    let (code, _, stderr) = common::run_with_env(&a, &scan_args(&a, &uri, &[]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // Machine B: the same commit over a gem installed before it, beside a
+    // hosted npm pin on a tree with nothing installed, which attests from
+    // its lock.
+    let proj = tmp.path().join("b");
+    std::fs::create_dir_all(&proj).unwrap();
+    for file in ["Gemfile", "Gemfile.lock"] {
+        std::fs::copy(a.join(file), proj.join(file)).unwrap();
+    }
+    std::fs::write(
+        proj.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#,
+    )
+    .unwrap();
+    let npm_lock = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "left-pad": "1.3.0" } },
+            "node_modules/left-pad": {
+                "version": "1.3.0",
+                "resolved": format!(
+                    "{uri}/patch/npm/left-pad/1.3.0/{TOKEN}/{NPM_UUID}/left-pad-1.3.0.tgz"
+                ),
+                "integrity": "sha512-UEFUQ0hFRHBhdGNoZWRQQVRDSEVEcGF0Y2hlZA==",
+            }
+        }
+    });
+    std::fs::write(proj.join("package-lock.json"), npm_lock.to_string()).unwrap();
+    let home = project_home(&proj);
+    let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+
+    let bin = vex_e2e_common::binary();
+    let run = |human: bool| VexRun {
+        api_url: Some(uri.clone()),
+        api_token: Some("fake".into()),
+        org: Some(ORG.into()),
+        patch_server_url: Some(uri.clone()),
+        product: Some("pkg:gem/app@1.0.0".into()),
+        human,
+        ..VexRun::default()
+    };
+    let npm_vulns: [(&str, &[&str]); 1] = [(NPM_GHSA, &["CVE-2026-5555"])];
+
+    // `--json` is as it was: the omission is a `skipped` event of a
+    // document that was written.
+    let out = run_vex(&bin, &proj, &run(false));
+    assert_eq!(out.code, Some(0), "{out}");
+    assert_not_attested(&out.envelope, PURL, "not_applied");
+    assert_attested(
+        out.doc(),
+        NPM_PURL,
+        NPM_UUID,
+        Marker::Redirected,
+        &npm_vulns,
+    );
+
+    let out = run_vex(&bin, &proj, &run(true));
+    assert_eq!(out.code, Some(0), "{out}");
+    assert!(
+        out.stderr.contains(&format!(
+            "Warning: omitting {PURL} from VEX: the patched files still hold the original \
+             content (not_applied)"
+        )),
+        "the omission is named:\n{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(&format!(
+            "{DEP}@{DEP_VERSION} is a hosted gem whose installed copy is still the upstream \
+             build. Bundler keeps a gem it has already installed, so `bundle install`, `bundle \
+             install --redownload` and `bundle pristine` do not bring in the patched gem. Run \
+             `socket-patch scan` to replace the installed copies (for a gem home outside the \
+             project, run `bundle config set --local path vendor/bundle && bundle install` \
+             instead, or add `--gem-refresh-shared` to the scan), then run `socket-patch vex` \
+             again."
+        )),
+        "a written document names the scan for the gem it left out:\n{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("Reinstall from the lockfile")
+            && !out.stderr.contains("socket-patch apply"),
+        "no remedy that leaves or breaks the install:\n{}",
+        out.stderr
+    );
+    assert!(
+        out.stdout
+            .contains("Wrote OpenVEX document with 1 statement"),
+        "{out}"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "vex writes nothing");
+
+    // `--silent` mutes the warning and what is said under it.
+    let mut silent = run(true);
+    silent.extra_args.push("--silent".into());
+    let out = run_vex(&bin, &proj, &silent);
+    assert_eq!(out.code, Some(0), "{out}");
+    assert_eq!(out.stderr, "", "{out}");
+
+    // The scan the hint names: no `--mode`, the project's own.
+    let args = [
+        "scan",
+        "--yes",
+        "--cwd",
+        proj.to_str().expect("utf8 tmp path"),
+        "--api-url",
+        &uri,
+        "--org",
+        ORG,
+        "--api-token",
+        "fake",
+    ];
+    let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{stdout}\n{stderr}");
+
+    // With the copy replaced both attest, and nothing is left to say.
+    let out = run_vex(&bin, &proj, &run(true));
+    assert_eq!(out.code, Some(0), "{out}");
+    assert!(
+        !out.stderr.contains("hosted gem") && !out.stderr.contains("omitting"),
+        "{out}"
+    );
+    assert_attested(
+        out.doc(),
+        PURL,
+        UUID,
+        Marker::Redirected,
+        &[(GHSA, &["CVE-2026-4444"])],
+    );
+    assert_attested(
+        out.doc(),
+        NPM_PURL,
+        NPM_UUID,
+        Marker::Redirected,
+        &npm_vulns,
+    );
+}
+
 /// The machine's platform in the platform-build arm, and one the lock also
 /// names (another machine's).
 const PLATFORM: &str = "arm64-darwin";
