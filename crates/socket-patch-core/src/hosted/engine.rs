@@ -203,7 +203,7 @@ pub fn quiet_candidates(
 }
 
 /// The selected gem patches that are in place through the project whose
-/// manifest the Gemfile loads ([`RewriteResult::gem_loaded_wired_uuids`]),
+/// manifest the Gemfile loads ([`RewriteResult::gem_loaded_in_place_uuids`]),
 /// as skips of this run: that project's scan wired the gem and the lock
 /// here takes it from the patch source, so this run writes nothing for it
 /// and there is nothing left to do. Reported under
@@ -220,7 +220,11 @@ pub fn loaded_wired_skips(
     let selected: HashSet<&str> = selected.iter().map(|(_, uuid)| uuid.as_str()).collect();
     candidates
         .iter()
-        .filter(|c| rewrite.gem_loaded_wired_uuids.contains(&c.dep.patch_uuid))
+        .filter(|c| {
+            rewrite
+                .gem_loaded_in_place_uuids
+                .contains(&c.dep.patch_uuid)
+        })
         .filter(|c| selected.contains(c.dep.patch_uuid.as_str()))
         .filter(|c| !confirmed.iter().any(|(_, uuid)| *uuid == c.dep.patch_uuid))
         .filter(|c| !skipped.iter().any(|s| s.uuid == c.dep.patch_uuid))
@@ -8858,7 +8862,7 @@ mod tests {
         // that project's code, and so not a patch nothing pins; the
         // source, which the run did not select, is not reported.
         let wired = RewriteResult {
-            gem_loaded_wired_uuids: [GEM_DARWIN, GEM_LINUX, GEM_SOURCE]
+            gem_loaded_in_place_uuids: [GEM_DARWIN, GEM_LINUX, GEM_SOURCE]
                 .map(str::to_string)
                 .into(),
             ..RewriteResult::default()

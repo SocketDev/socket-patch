@@ -9710,6 +9710,34 @@ async fn nested_project_scan_reports_a_gem_the_loaded_gemfile_wires_as_hosted() 
             );
         }
     }
+
+    // Do no harm: a nested lock that names the patch registry under
+    // another grant than the root Gemfile does is not in step with it (a
+    // frozen install there finds the sources changed), so `bundle
+    // install` is still ahead. The gem is not called hosted, and the
+    // warning that names the way on is given as before.
+    let lock = std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap();
+    let rotated = lock.replace(&format!("/{TOKEN}/"), "/an-earlier-grant/");
+    assert_ne!(rotated, lock, "the lock names the grant (test premise)");
+    std::fs::write(nested.join("Gemfile.lock"), &rotated).unwrap();
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        env["events"][0]["errorCode"], "redirect_unconfirmed",
+        "a lock on another grant is not in place: {env}"
+    );
+    let warned = warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem");
+    assert_eq!(warned.len(), 1, "{env}");
+    assert!(
+        warned[0].contains("run `bundle install` here"),
+        "{warned:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        rotated,
+        "the scan leaves the nested lock to Bundler"
+    );
 }
 
 /// #2921, the other half of the guard: a copy the run may not replace

@@ -5927,6 +5927,12 @@ writes nothing for the gem. In `--json` its event is `skipped` with
 says it is already on its hosted patch through the loaded project. A fresh
 install of the nested project takes the patched gem from the lock.
 
+"Updated" means in step with the root `Gemfile`, as Bundler checks it: the
+nested lock names the same source URL as the `source:` option on the gem's
+line in the root `Gemfile`. A nested lock that names the patch source under
+an older access grant, after a root scan refreshed the URL, still needs
+`bundle install`, and the warning keeps saying so.
+
 `bundle install` keeps a copy it had already installed, though, so the nested
 project's own gem home can still hold the unpatched gem after its lock is
 updated. Once the nested lock and the loaded project's lock both take the gem

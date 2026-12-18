@@ -3419,7 +3419,7 @@ async fn run_redirect_selected_untracked(
             // this run. Its platform builds count once, like a pinned
             // gem's.
             let through_loaded_count =
-                hosted_package_count(&through_loaded, &rewrite.gem_loaded_wired_uuids);
+                hosted_package_count(&through_loaded, &rewrite.gem_loaded_in_place_uuids);
             println!(
                 "{}",
                 format_hosted_summary(
