@@ -1939,8 +1939,15 @@ pub async fn revert_rush_pnpm_opts(
         };
         let mut dirty = false;
         let mut blocks: Option<RefBlocks> = None;
+        // Recorded with no original: these wait for the sweep below, as in
+        // the pnpm revert.
+        let mut held_back: Vec<&WiringRecord> = Vec::new();
         for rec in records.iter().rev() {
             if rec.kind == refs.kind {
+                if rec.original.is_none() && rec.key.is_some() {
+                    held_back.push(*rec);
+                    continue;
+                }
                 let cached = blocks.get_or_insert_with(|| RefBlocks::of(&lines, refs.section));
                 refs.restore(
                     &mut lines,
@@ -1994,6 +2001,18 @@ pub async fn revert_rush_pnpm_opts(
                 };
                 dirty |= restore_dep_map_refs(&mut lines, "snapshots", name, version, false, &ours);
             }
+        }
+        let version = target.as_ref().map(|(_, version)| version.as_str());
+        let swept = (!held_back.is_empty()).then(|| RefBlocks::of(&lines, refs.section));
+        for (rec, swept) in held_back.into_iter().zip(swept.iter().cycle()) {
+            refs.swept(version).restore(
+                &mut lines,
+                swept,
+                rec,
+                &entry.uuid,
+                &mut dirty,
+                &mut outcome.warnings,
+            );
         }
         // A reference into the artifact that survives the restore names an
         // entry the lock no longer holds, which pnpm rejects. The
@@ -2570,6 +2589,49 @@ mod tests {
             lock.contains("  mkdirp@0.5.1(peer@1.0.0):\n    dependencies:\n      minimist: 0.0.8"),
             "{lock}"
         );
+    }
+
+    /// The same reference after a newer patch: the re-vendor found it on
+    /// the older tarball and recorded it with no original, and no earlier
+    /// record names it. It still follows the entry back, and the revert
+    /// finishes: before, it restored the lock and then kept the artifact
+    /// for a record it reported as left alone.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_references_added_since() {
+        let repo = Repo::new("pnpm10");
+        let (_, prev, _) = expect_done(repo.vendor(MINIMIST_008).await);
+        let prev = prev.unwrap();
+        let lock = repo.read(RUSH_COMMON_LOCK_REL);
+        let vendored_ref = lock
+            .lines()
+            .find(|l| l.starts_with("      minimist: file:"))
+            .expect("mkdirp's ref is vendored")
+            .to_string();
+        let variant = format!("\n  mkdirp@0.5.1(peer@1.0.0):\n    dependencies:\n{vendored_ref}\n");
+        repo.write(
+            RUSH_COMMON_LOCK_REL,
+            &format!("{}\n{variant}", lock.trim_end_matches('\n')),
+        );
+        let newer = ("minimist", "0.0.8", "0a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d");
+        let (result, entry, _) = expect_done(repo.vendor(newer).await);
+        assert!(result.success, "{:?}", result.error);
+        let mut merged = entry.unwrap();
+        crate::vendor::state::carry_forward_wiring(&prev, &mut merged);
+
+        let outcome = revert_npm_any(&merged, repo.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let lock = repo.read(RUSH_COMMON_LOCK_REL);
+        assert!(!lock.contains(".socket/vendor"), "{lock}");
+        assert!(
+            lock.contains("  mkdirp@0.5.1(peer@1.0.0):\n    dependencies:\n      minimist: 0.0.8"),
+            "{lock}"
+        );
+        assert!(!repo
+            .root()
+            .join(".socket/vendor/npm")
+            .join(newer.2)
+            .exists());
     }
 
     /// A build decision that names the registry package stops matching the

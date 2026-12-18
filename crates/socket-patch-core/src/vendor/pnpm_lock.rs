@@ -197,7 +197,7 @@ impl PnpmDialect {
 
     /// The dialect's dependency-ref records: a v9 snapshot's ref, a legacy
     /// packages block's dep ref.
-    fn dep_refs(self) -> DepRefs {
+    fn dep_refs(self) -> DepRefs<'static> {
         match self {
             Self::Modern => DepRefs {
                 kind: KIND_LOCK_SNAPSHOT_REF,
@@ -206,6 +206,7 @@ impl PnpmDialect {
                 noun: "snapshot-ref",
                 dep_maps_only: false,
                 parse: parse_vendor_path,
+                registry: None,
             },
             Self::Legacy => DepRefs {
                 kind: super::pnpm_lock_legacy::KIND_LOCK_PKG_DEP_REF,
@@ -214,6 +215,7 @@ impl PnpmDialect {
                 noun: "dep-ref",
                 dep_maps_only: true,
                 parse: super::path::parse_vendor_path_or_machine_absolute,
+                registry: None,
             },
         }
     }
@@ -1647,10 +1649,23 @@ pub(super) async fn revert_pnpm_dialect(
     // every record (a package most of the lock depends on has that many).
     let refs = dialect.dep_refs();
     let mut ref_blocks: Option<RefBlocks> = None;
+    // A reference recorded with no original was already on an older
+    // tarball of this package when the patch was updated: pnpm wrote it
+    // for a dependent or importer added since vendoring, or the
+    // dependent's own block was rekeyed since. The sweep below puts every
+    // such reference back, so these records wait for it: only one still
+    // on the tarball afterwards was left alone.
+    let mut held_back: Vec<&WiringRecord> = Vec::new();
     for rec in entry.wiring.iter().rev() {
         match rec.file.as_str() {
             PNPM_LOCK => {
                 if let Some(lines) = lock_lines.as_mut() {
+                    let swept = rec.kind == refs.kind
+                        || (dialect == PnpmDialect::Modern && rec.kind == KIND_LOCK_IMPORTER_DEP);
+                    if swept && rec.original.is_none() && rec.key.is_some() {
+                        held_back.push(rec);
+                        continue;
+                    }
                     if rec.kind == refs.kind {
                         let blocks =
                             ref_blocks.get_or_insert_with(|| RefBlocks::of(lines, refs.section));
@@ -1689,21 +1704,56 @@ pub(super) async fn revert_pnpm_dialect(
         }
     }
 
-    // References added since vendoring, which no record names.
+    // References added since vendoring, which no record names, and then
+    // the ones whose record holds no original.
     let mut stranded: Vec<String> = Vec::new();
-    if let (Some(lines), Some((name, version))) = (
-        lock_lines.as_mut(),
-        super::npm_common::parse_npm_purl(&entry.base_purl),
-    ) {
-        lock_dirty |= restore_unrecorded_refs(
-            dialect,
-            lines,
-            (&name, &version),
-            &entry.uuid,
-            project_root,
-            &mut stranded,
-        )
-        .await;
+    if let Some(lines) = lock_lines.as_mut() {
+        let registry = super::npm_common::parse_npm_purl(&entry.base_purl);
+        if let Some((name, version)) = &registry {
+            lock_dirty |= restore_unrecorded_refs(
+                dialect,
+                lines,
+                (name, version),
+                &entry.uuid,
+                project_root,
+                &mut stranded,
+            )
+            .await;
+        }
+        let version = registry.as_ref().map(|(_, version)| version.as_str());
+        // Read only when a record waited: most reverts hold none back.
+        let blocks = (!held_back.is_empty()).then(|| RefBlocks::of(lines, refs.section));
+        for (rec, blocks) in held_back.into_iter().zip(blocks.iter().cycle()) {
+            if rec.kind == refs.kind {
+                refs.swept(version).restore(
+                    lines,
+                    blocks,
+                    rec,
+                    &entry.uuid,
+                    &mut lock_dirty,
+                    &mut outcome.warnings,
+                );
+            } else if let Some(key) = rec.key.as_deref() {
+                // An importer the sweep could not restore refuses the
+                // revert below, as one with no record does: its record
+                // must not turn that refusal into a partial restore.
+                let refuses = !stranded.is_empty()
+                    && !outcome.drift_skipped()
+                    && !outcome.lock_entry_removed();
+                if refuses {
+                    continue;
+                }
+                revert_importer_dep(
+                    lines,
+                    rec,
+                    key,
+                    &entry.uuid,
+                    version,
+                    &mut lock_dirty,
+                    &mut outcome.warnings,
+                );
+            }
+        }
     }
     // A restore that left no record alone has put the registry entry back,
     // so a reference into the artifact that survives it names an entry the
@@ -4460,7 +4510,9 @@ fn revert_lock_record(
     };
     match rec.kind.as_str() {
         KIND_LOCK_OVERRIDES => revert_overrides_line(lines, rec, key, entry_uuid, dirty, warnings),
-        KIND_LOCK_IMPORTER_DEP => revert_importer_dep(lines, rec, key, entry_uuid, dirty, warnings),
+        KIND_LOCK_IMPORTER_DEP => {
+            revert_importer_dep(lines, rec, key, entry_uuid, None, dirty, warnings)
+        }
         KIND_LOCK_PACKAGE => revert_block(
             lines,
             rec,
@@ -4623,6 +4675,7 @@ fn revert_importer_dep(
     rec: &WiringRecord,
     key: &str,
     entry_uuid: &str,
+    registry: Option<&str>,
     dirty: &mut bool,
     warnings: &mut Vec<VendorWarning>,
 ) {
@@ -4643,6 +4696,7 @@ fn revert_importer_dep(
         key,
         dep,
         entry_uuid,
+        registry,
         label: "importer dep",
         parse: parse_vendor_path,
     };
@@ -4688,6 +4742,10 @@ pub(super) struct DepPair<'a> {
     pub(super) key: &'a str,
     pub(super) dep: &'a str,
     pub(super) entry_uuid: &'a str,
+    /// The registry version, given when a record with no original is
+    /// replayed after the revert's sweep of unrecorded references: such a
+    /// record is done once its `version:` is back on it.
+    pub(super) registry: Option<&'a str>,
     /// Warning prefix (`importer dep` / `root dep`).
     pub(super) label: &'a str,
     /// The ownership parse: [`parse_vendor_path`], or for pnpm <= 8 locks
@@ -4728,10 +4786,16 @@ impl DepPair<'_> {
             v.and_then(|v| v.get(f)).and_then(Value::as_str)
         }
         let original = rec.original.as_ref();
-        if original.is_some()
-            && field(original, "specifier") == Some(live_spec)
-            && field(original, "version") == Some(live_ver)
-        {
+        let converged = match original {
+            Some(_) => {
+                field(original, "specifier") == Some(live_spec)
+                    && field(original, "version") == Some(live_ver)
+            }
+            // Back on the registry release, where the sweep puts it. A
+            // specifier still on the tarball is the still-wired guard's.
+            None => self.registry == Some(live_ver),
+        };
+        if converged {
             return;
         }
         let ours = field(rec.new.as_ref(), "version") == Some(live_ver)
@@ -4878,7 +4942,8 @@ pub(super) fn revert_block(
 
 /// The dependency-ref records of a pnpm dialect ([`PnpmDialect::dep_refs`]):
 /// one per dependent that resolved the vendored package.
-struct DepRefs {
+#[derive(Clone, Copy)]
+struct DepRefs<'a> {
     /// The `WiringRecord.kind`.
     kind: &'static str,
     /// The section whose blocks hold the refs.
@@ -4889,6 +4954,8 @@ struct DepRefs {
     noun: &'static str,
     dep_maps_only: bool,
     parse: fn(&str) -> Option<super::path::VendorPathParts>,
+    /// As [`DepPair::registry`].
+    registry: Option<&'a str>,
 }
 
 /// A section's blocks by key, as `[header, end)` line ranges. Valid while
@@ -4914,7 +4981,16 @@ impl RefBlocks {
     }
 }
 
-impl DepRefs {
+impl DepRefs<'_> {
+    /// These records' restore once the revert's sweep has run: one with
+    /// no original is done when its reference is back on `version`.
+    fn swept(self, version: Option<&str>) -> DepRefs<'_> {
+        DepRefs {
+            registry: version,
+            ..self
+        }
+    }
+
     /// Restore one dependent's ref to this entry. The record is keyed by
     /// the dependent's block key AT VENDOR TIME, which a later vendor or
     /// revert of the dependent itself rekeys (`debug@4.3.4` ⇄
@@ -4955,6 +5031,7 @@ impl DepRefs {
             key,
             dep,
             entry_uuid,
+            registry: self.registry,
             label: self.label,
             dep_maps_only: self.dep_maps_only,
             parse: self.parse,
@@ -5028,6 +5105,8 @@ struct DepRef<'a> {
     key: &'a str,
     dep: &'a str,
     entry_uuid: &'a str,
+    /// As [`DepPair::registry`].
+    registry: Option<&'a str>,
     /// Warning prefix (`snapshot ref` / `dep ref`).
     label: &'a str,
     /// Only look inside `dependencies:` / `optionalDependencies:` maps (the
@@ -5067,8 +5146,10 @@ impl DepRef<'_> {
         let rec = self.rec;
         // ALREADY CONVERGED: the live ref already equals the recorded
         // pre-vendor original — an earlier partial revert (or the user, by
-        // hand) already restored it. Not drift.
-        if rec.original.as_ref().and_then(Value::as_str) == Some(rest) {
+        // hand) already restored it. Not drift. With no original recorded
+        // it is the registry version, where the sweep put it.
+        let original = rec.original.as_ref().and_then(Value::as_str);
+        if original.or(self.registry) == Some(rest) {
             return true;
         }
         let written = rec
@@ -5084,7 +5165,7 @@ impl DepRef<'_> {
             ));
             return true;
         }
-        let Some(original) = rec.original.as_ref().and_then(Value::as_str) else {
+        let Some(original) = original else {
             warnings.push(drifted(format!(
                 "{} `{}` has no recorded pre-vendor original; left as-is",
                 self.label, self.key
@@ -9079,6 +9160,148 @@ snapshots:
         assert!(!fx.root().join(".socket/vendor").exists());
     }
 
+    /// A newer patch finds a dependent's reference on the older tarball
+    /// and records it with no original. No earlier record gives one when
+    /// the dependent was vendored since (its block moved to its tarball's
+    /// key) or added since (pnpm wrote the reference). The sweep restores
+    /// such a reference, so its record is not drift: before, the revert
+    /// put every byte back, then kept the artifact and the ledger entry
+    /// for a record it reported as left alone.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_refs_recorded_with_no_original() {
+        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        const PARENT_TGZ: &str =
+            "file:.socket/vendor/npm/1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e/parent-pkg-1.0.0.tgz";
+        let with_dependent = |lock: &str, key: &str, reference: &str| {
+            let entry = format!("\n\n  {key}:\n    resolution: {{integrity: sha512-AAAA}}");
+            let lock = lock.replace("\n\nsnapshots:\n", &format!("{entry}\n\nsnapshots:\n"));
+            format!("{lock}\n  {key}:\n    dependencies:\n      left-pad: {reference}\n")
+        };
+        // The dependent's key before vendoring (if it was there) and at
+        // the newer patch.
+        for (tag, at_first, at_newer) in [
+            (
+                "vendored since",
+                Some("parent-pkg@1.0.0"),
+                format!("parent-pkg@{PARENT_TGZ}"),
+            ),
+            ("added since", None, "newdep@1.0.0".to_string()),
+        ] {
+            let before = match at_first {
+                Some(key) => with_dependent(P1_BEFORE_LOCK, key, "1.3.0"),
+                None => P1_BEFORE_LOCK.to_string(),
+            };
+            let mut fx = fixture_with(P1_BEFORE_PKG, &before).await;
+            let (_, prev, _) = expect_done(fx.vendor(false).await);
+            let prev = prev.unwrap();
+            let lock = fx.read(PNPM_LOCK).await;
+            let lock = match at_first {
+                Some(key) => lock.replace(&format!("{key}:"), &format!("{at_newer}:")),
+                None => with_dependent(&lock, &at_newer, &format!("file:{}", fx.rel_tgz())),
+            };
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &lock)
+                .await
+                .unwrap();
+
+            fx.record.uuid = NEWER_UUID.to_string();
+            let (_, newer, _) = expect_done(fx.vendor(false).await);
+            let mut merged = newer.unwrap();
+            super::super::state::carry_forward_wiring(&prev, &mut merged);
+
+            let outcome = revert_pnpm(&merged, fx.root(), false).await;
+            assert!(outcome.success, "{tag}: {:?}", outcome.error);
+            assert!(outcome.warnings.is_empty(), "{tag}: {:?}", outcome.warnings);
+            assert_eq!(
+                fx.read(PNPM_LOCK).await,
+                with_dependent(P1_BEFORE_LOCK, &at_newer, "1.3.0"),
+                "{tag}"
+            );
+            let newer_dir = fx.root().join(".socket/vendor/npm").join(NEWER_UUID);
+            assert!(
+                !newer_dir.exists(),
+                "{tag}: the artifact outlived the revert"
+            );
+        }
+    }
+
+    /// The same for a workspace importer added since: the newer patch
+    /// records its entry with no original, and the sweep restores it from
+    /// the range its package.json declares. With no range to read the
+    /// revert refuses before any write, as it does for an importer with no
+    /// record: before, it restored the registry entry under an importer
+    /// still on the tarball, a lock pnpm rejects.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_an_importer_added_since_or_refuses_whole() {
+        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        let lib = |spec: &str, version: &str| {
+            format!(
+                "\n\n  packages/lib:\n    dependencies:\n      left-pad:\n        \
+                 specifier: {spec}\n        version: {version}\n\npackages:\n"
+            )
+        };
+        for declared in [true, false] {
+            let mut fx = fixture_with(P7_BEFORE_PKG, P7_BEFORE_LOCK).await;
+            let (_, prev, _) = expect_done(fx.vendor(false).await);
+            let prev = prev.unwrap();
+            let rel = fx.rel_tgz();
+            let vendored = fx.read(PNPM_LOCK).await.replace(
+                "\n\npackages:\n",
+                &lib(&format!("file:../../{rel}"), &format!("file:{rel}")),
+            );
+            tokio::fs::write(fx.root().join(PNPM_LOCK), &vendored)
+                .await
+                .unwrap();
+            if declared {
+                let dir = fx.root().join("packages/lib");
+                tokio::fs::create_dir_all(&dir).await.unwrap();
+                let manifest = r#"{"name": "lib", "dependencies": {"left-pad": "^1.3.0"}}"#;
+                tokio::fs::write(dir.join(PACKAGE_JSON), manifest)
+                    .await
+                    .unwrap();
+            }
+
+            fx.record.uuid = NEWER_UUID.to_string();
+            let (_, newer, _) = expect_done(fx.vendor(false).await);
+            let mut merged = newer.unwrap();
+            super::super::state::carry_forward_wiring(&prev, &mut merged);
+            let (lock, pkg) = (fx.read(PNPM_LOCK).await, fx.read(PACKAGE_JSON).await);
+            let ws = fx.read(PNPM_WORKSPACE).await;
+
+            let outcome = revert_pnpm(&merged, fx.root(), false).await;
+            let newer_dir = fx.root().join(".socket/vendor/npm").join(NEWER_UUID);
+            if declared {
+                assert!(outcome.success, "{:?}", outcome.error);
+                assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                assert_eq!(
+                    fx.read(PNPM_LOCK).await,
+                    P7_BEFORE_LOCK.replace("\n\npackages:\n", &lib("^1.3.0", "1.3.0"))
+                );
+                assert_eq!(fx.read(PACKAGE_JSON).await, P7_BEFORE_PKG);
+                assert!(!newer_dir.exists(), "the artifact outlived the revert");
+                continue;
+            }
+            assert!(!outcome.success, "an unrestorable reference must refuse");
+            assert!(!outcome.kept_artifact);
+            let error = outcome.error.unwrap_or_default();
+            assert!(
+                error.contains("packages/lib") && error.contains("nothing was reverted"),
+                "{error}"
+            );
+            assert!(outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "vendor_lock_still_wired_revert_blocked"));
+            assert_eq!(fx.read(PNPM_LOCK).await, lock, "lock untouched");
+            assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "manifest untouched");
+            assert_eq!(
+                fx.read(PNPM_WORKSPACE).await,
+                ws,
+                "workspace file untouched"
+            );
+            assert!(newer_dir.exists(), "artifact kept");
+        }
+    }
+
     /// The same for a workspace importer added after vendoring: its
     /// `specifier:` goes back to the range its own package.json declares.
     /// When that range cannot be read the revert refuses before any write,
@@ -11301,7 +11524,9 @@ snapshots:
 
     /// Records stripped of their recorded `original`: the fragment is ours
     /// but there is nothing to splice back — warn "left as-is" for the
-    /// importer dep, the packages block, and the snapshot ref.
+    /// importer dep, the packages block, and the snapshot ref. (With the
+    /// packages block left, the registry entry is not back, so no sweep
+    /// restores the two references either.)
     #[tokio::test]
     async fn stripped_originals_warn_left_as_is_for_importer_package_and_ref() {
         let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
@@ -13177,6 +13402,7 @@ snapshots:
             &rec,
             ".|left-pad",
             UUID,
+            None,
             &mut dirty,
             &mut warnings,
         );
@@ -13210,6 +13436,7 @@ snapshots:
             &rec,
             ".|left-pad",
             UUID,
+            None,
             &mut dirty,
             &mut warnings,
         );

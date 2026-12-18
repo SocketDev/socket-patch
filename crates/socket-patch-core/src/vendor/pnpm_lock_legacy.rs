@@ -1166,6 +1166,7 @@ fn revert_root_dep_pair(
         key,
         dep,
         entry_uuid,
+        registry: None,
         label: "root dep",
         parse: parse_vendor_path_or_machine_absolute,
     };
@@ -3027,6 +3028,61 @@ packages:
         );
     }
 
+    /// A dependent added after vendoring has its reference written by
+    /// pnpm as the `file:` spec. A newer patch records it with no original,
+    /// and no earlier record gives one. The reference still goes back with
+    /// the entry and the revert finishes: before, it restored the lock and
+    /// then kept the artifact for a record it reported as left alone.
+    #[tokio::test]
+    async fn revert_after_a_newer_patch_restores_a_dep_ref_added_since() {
+        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        let newdep = |reference: &str| {
+            format!(
+                "  /newdep/1.0.0:\n    resolution: {{integrity: sha512-AAAA}}\n    \
+                 dependencies:\n      left-pad: {reference}\n    dev: false\n\n"
+            )
+        };
+        let mut fx = fixture_with(T_BEFORE_PKG, T7_BEFORE_LOCK).await;
+        let (_, prev, _) = expect_done(fx.vendor(false).await);
+        let prev = prev.unwrap();
+        let wired = fx.read(PNPM_LOCK).await;
+        let spec = wired
+            .lines()
+            .find_map(|l| l.strip_prefix("      left-pad: "))
+            .expect("the consumer's ref is vendored")
+            .to_string();
+        let first_entry_end = "    dev: false\n\n";
+        let with_newdep = wired.replacen(
+            first_entry_end,
+            &format!("{first_entry_end}{}", newdep(&spec)),
+            1,
+        );
+        tokio::fs::write(fx.root().join(PNPM_LOCK), &with_newdep)
+            .await
+            .unwrap();
+
+        fx.record.uuid = NEWER_UUID.to_string();
+        let (_, newer, _) = expect_done(fx.vendor(false).await);
+        let mut merged = newer.unwrap();
+        super::super::state::carry_forward_wiring(&prev, &mut merged);
+
+        let outcome = revert_pnpm_legacy(&merged, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(
+            fx.read(PNPM_LOCK).await,
+            T7_BEFORE_LOCK.replace(
+                "  file:consumer:\n",
+                &format!("{}  file:consumer:\n", newdep("1.3.0"))
+            )
+        );
+        assert!(!fx
+            .root()
+            .join(".socket/vendor/npm")
+            .join(NEWER_UUID)
+            .exists());
+    }
+
     /// A same-name override that is NOT an ownable pin refuses fail-closed.
     #[tokio::test]
     async fn conflicting_override_refuses() {
@@ -4650,7 +4706,7 @@ packages:
         let wired_lock = fx.read(PNPM_LOCK).await;
 
         type Mutate = fn(&mut WiringRecord);
-        let cases: [(&str, Mutate, &str); 10] = [
+        let cases: [(&str, Mutate, &str); 9] = [
             (KIND_LOCK_ROOT_DEP, |r| r.key = None, "has no key"),
             (
                 KIND_LOCK_ROOT_DEP,
@@ -4688,11 +4744,6 @@ packages:
                 |r| r.key = Some("no-pipe".to_string()),
                 "malformed dep-ref key `no-pipe`",
             ),
-            (
-                KIND_LOCK_PKG_DEP_REF,
-                |r| r.original = None,
-                "no recorded pre-vendor original",
-            ),
         ];
         for (kind, mutate, want) in cases {
             let mut tampered = entry.clone();
@@ -4705,6 +4756,27 @@ packages:
             assert_drift_keep(&fx, &tampered, want, 1).await;
             rewire(&fx, &wired_pkg, &wired_lock).await;
         }
+    }
+
+    /// A dep-ref record that lost its original is the one tampered record
+    /// that is not left alone: with the entry's other records intact the
+    /// registry entry comes back, and the reference goes back with it, as
+    /// one no record names does. Nothing then needs the artifact.
+    #[tokio::test]
+    async fn a_dep_ref_record_with_no_original_goes_back_with_the_entry_v54() {
+        let (fx, mut entry) = vendored(T7_BEFORE_LOCK).await;
+        let rec = entry
+            .wiring
+            .iter_mut()
+            .find(|r| r.kind == KIND_LOCK_PKG_DEP_REF)
+            .unwrap();
+        rec.original = None;
+        let outcome = revert_pnpm_legacy(&entry, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(!outcome.kept_artifact);
+        assert_eq!(fx.read(PNPM_LOCK).await, T7_BEFORE_LOCK);
+        assert!(!fx.root().join(fx.rel_tgz()).exists());
     }
 
     /// SECURITY + allowlist guards: a path-traversal-shaped uuid refuses
