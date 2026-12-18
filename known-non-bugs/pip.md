@@ -130,3 +130,4 @@ Moved from state/pip.md on 2026-11-26 when the state file was compacted. Search 
 - pip ignores `--no-binary` (even `:all:`) for a direct wheel path, so a vendored `./….whl` line installs under it; the `pypi_uv_no_binary` refusal protects uv only (pip 26.3.1, 2026-12-16).
 - Hosted rollback of a requirements.txt with a private `--index-url` re-derives the restored `--hash` values from PyPI's JSON API (documented upstream restore source; matches an index that mirrors PyPI's files). Not filed (2026-12-16).
 - Agent `apply` over a local build (`1.16.0+cu1`) under `six==1.16.0` says "not installed on this host" and exits 0, while `six==1.16` exits 1 over any installed copy: tracked by #2900 (needs a decision) and #2899; not re-filed (2026-12-17).
+- Hosted scan reporting `redirect_unattributable` for every package with a mock: the grant URL must use the hosted shape `/patch/pypi/<name>/<ver>/<grant>/<uuid>/<wheel>`. Harness artifact (2026-12-18).

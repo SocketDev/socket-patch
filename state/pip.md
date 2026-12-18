@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pip / requirements.txt bug-hunt routine (label pm:pip).
 
-Last run: 2026-12-17, main `c38dfe7`, latest release v5.2.0, newest pip 26.3.1 (CPython 3.8–3.14 covered). Open bughunt issues: #2922, #2852, #2763, #2641, #2572, #2524, #2438, #2357, #2329, #2302, #2272, #977 (needs-human). Harness: `mock.py PORT WHEEL UUID [UUID2…]` (entry 20261217: org API `SOCKET_API_URL` + `SOCKET_PATCH_SERVER_URL`, token `fake`, org `o`; batch / by-package / view / blob / `POST …/package` grant with sha256 hex + `sha512-<base64>`, hosted wheel; six 1.16.0 only, each uuid appends `# SOCKET-PATCH-MARKER <i>`; batch answers with the last uuid, so run a second instance with only the old uuid for agent-then-newer shapes). Vendored builds from the grant's wheel; no PyPI JSON mock needed. Older harnesses: entries 20261216, 20261215, 20261214. `vex` needs `--product pkg:generic/x` outside a git remote. The sandbox user site holds six 1.17.0 and apt holds six 1.16.0: use a project `.venv`.
+Last run: 2026-12-18, main `95ba6b5`, latest release v5.2.0, newest pip 26.3.1 (CPython 3.8–3.14 covered). Open bughunt issues: #2953, #2922, #2852, #2763, #2641, #2572, #2524, #2438, #2357, #2329, #2302, #2272, #977 (needs-human). Harness: `mock.py PORT NAME VER FILE BEFORE_FILE UUID [UUID2…]` (entry 20261218; grant URL must be `/patch/pypi/<name>/<ver>/<grant>/<uuid>/<wheel>` or hosted says `redirect_unattributable`; view needs `vulnerabilities` for vex). `vex` needs `--product pkg:generic/x` outside a git remote. The sandbox user site holds six 1.17.0 and apt holds six 1.16.0: use a project `.venv`.
 
 ## Coverage matrix
 
@@ -39,8 +39,7 @@ v5.2.0 is tagged; cells dated before 2026-11-11 are stale. Linux only.
 | Hosted / vendored, release with a manylinux-wheel record + an sdist record (markupsafe 2.1.5) | n/a | pass: platform pin skipped, sdist pinned on wheel, sdist-built and egg-info (pip 20.3.4/py3.8) copies; install, vex, rollback (26.3/py3.12, 20.3.4/py3.8, 2026-12-07) | egg-info copy (pip 20.3.4) → both records vendored, check 1 → #2524 (commented 2026-12-07) |
 | Hosted `--json` `details.pinChanged` (#2307) | n/a | pass (26.3/py3.12, 2026-12-01); pylock re-exported beside hosted requirements.txt → null (documented) | n/a |
 | Agent stale-patch skip (#2515, new since v5.2.0): root pin moved, markers, `-r` include, installed evidence, qualified / mixed-case purl, `scan --prune` | pass (26.3/py3.12, 2026-12-08); second project env (`.tox/py311`) still patched → prune strands it → fail #2572 | n/a | n/a |
-| Agent stale skip, no-venv shared interpreter (user site + apt copy) | pass (2026-12-09) | n/a | n/a |
-| `--update` hint from its own PyPI wheel (#2563) | pass (2026-12-09) | n/a | n/a |
+| Agent stale skip no-venv shared interpreter; `--update` hint (#2563) | pass (2026-12-09) | n/a | n/a |
 | Agent, project declared only in `requirements/*.txt` or `requirements-*.txt` (no root requirements.txt / pyproject / in-project venv), interpreter on PATH (venv on PATH or system) | fail #2641 (scan "No packages found", apply exit 1; also v5.1.0 / v5.2.0; 2026-12-10). With `.venv` or `VIRTUAL_ENV`: pass | n/a | n/a |
 | Agent stale evidence from the interpreter on PATH (#2603): transitive dep (python-dateutil → six), `-r` include, pyproject range, undeclared package with a venv on PATH | pass (26.3/py3.12, 2026-12-10); a venv on PATH counts as the project's own env (documented) | n/a | n/a |
 | Agent record superseded by a hosted pin (#2593) | pass (26.3/py3.12, 2026-12-10); false-marker pin still supersedes (backlog 2d) | n/a | n/a |
@@ -53,11 +52,13 @@ v5.2.0 is tagged; cells dated before 2026-11-11 are stale. Linux only.
 | Agent → hosted with differing patch bytes (#2620, 1d): warm venv warning, vex withholds `hash_mismatch`, rollback reinstall advice works, force-reinstall gets new uuid | pass (26.3.1, 2026-12-17) | pass | n/a |
 | `--no-binary` / `--only-binary` in requirements.txt or `uv.toml [pip]` (new in #2815) | n/a | `--no-binary psycopg2` / `lxml,psycopg2` pass; `:all:` + `--only-binary six` → fail #2852 (2026-12-15) | same → fail #2852 (regression from 3f18367; v5.2.0 passes) |
 | Dotted / mixed-case / `_` names (`Zope.Event`, `jaraco_functools`, pip-compile `zope-event` + hashes): common path, hosted → vendored takeover (#2838), rollback by `_` / `-` / qualified purl (#2843), re-runs | pass: agent → hosted drops the superseded record, install-hook `apply` green (#2620; 26.3.1, 2026-12-16) | pass: pin, `--require-hashes` install, vex, rollback, idempotent re-scan (26.3.1/py3.13, 2026-12-16) | pass: one ledger entry per package after takeover, `--require-hashes` fresh install (26.3.1/py3.13, 22.3.1/py3.11, 20.3.4/py3.8), byte-identical revert (2026-12-16) |
+| Installed copy whose METADATA respells the release (certifi 2015.04.28 sdist → `Version: 2015.4.28`, #2913) under `certifi==2015.04.28` | `apply` / `--check` with an existing record pass; **`scan --mode agent` skips it "not installed" → fail #2953** (also v5.2.0; 2026-12-18) | pass: pin, `--force-reinstall`, vex, rollback (26.3.1, 2026-12-18) | pass: vendor, install, check, vex, revert (2026-12-18) |
 | macOS / Windows | blocked (probe workflows off by maintainer decision) | blocked | blocked |
 
 ## Backlog
 
-1. #2922, #2852, #2763, #2641, #2572, #2524, #2438, #2357, #2272, #2302, #2329: re-verify once fixed. Main c38dfe7 holds no fix for any of them (no commit since 0f72d1d references one).
+1. #2953, #2922, #2852, #2763, #2641, #2572, #2524, #2438, #2357, #2272, #2302, #2329: re-verify once fixed. Main 95ba6b5 holds no fix for any of them.
+1a. #2913 neighbours: `pip freeze` pin `certifi==2015.4.28` over the sdist copy (batch queries only the installed spelling: needs an exact-match mock); uv `--no-binary` cache reuse; pip 20.3.4/py3.8 sdist spelling.
 1b. Parse-reuse regression sweep (6eb0230, 93173a1, f84dcee, d035a74): still to do: mirror with the setting, pylock-only, `scan --prune` stale skip (#2572 shape).
 1c. #2922 neighbours: unreadable include + `--require-hashes` only on the root line (no hashes anywhere) and a `-c ${VAR}` constraints include; `vendor --revert` / rollback of the appended `(transitive)` line.
 2a. `get` of a stale version; `get` under a respelled pin (`six==1.16`, #2893 narrowing) in hosted / vendored.
@@ -66,7 +67,7 @@ v5.2.0 is tagged; cells dated before 2026-11-11 are stale. Linux only.
 2d. `patch_superseded` over a hosted pin whose marker is false for this interpreter (contrived, not filed 2026-12-10); try a realistic marker-split wiring.
 3. Agent RECORD: real SIGKILL mid-apply; Windows `Lib/site-packages` once probes return.
 4. Maintainer questions still open (details in history): hosted rollback restoring an unpinned root as `==X`; `vendor --revert` vs `rollback` on a one-sided `state.json` merge; residual probe reading only `*.txt` / `*.lock`.
-5. Friction (not filed; entries 20261209 / 20261128–30 / 20261217): `--target` wheel classed standalone; uv-managed Python aliased site-packages listed twice; vendored `--user` vex warns about a shadowed apt copy; mirror-host warning says "set --patch-mirror-url" when set; misleading vendored rollback lines over a `pip lock` pylock; hosted `--no-binary` include warning on a plain pip project.
+5. Friction (not filed; details in entries 20261209 / 20261128–30 / 20261217): `--target` standalone, aliased site-packages twice, `--user` vex shadow warning, mirror-host warning wording, pylock rollback lines, `--no-binary` include warning.
 
 ## Known non-bugs
 
