@@ -2544,7 +2544,10 @@ async fn run_eject(
         vendor::refusals::bazel_workspace_refusals(&common.cwd, &pairs)
             .await
             .into_iter()
-            .map(|(purl, code, detail)| (purl.to_string(), code, format!("kept hosted: {detail}")))
+            .map(|(purl, code, detail)| {
+                let detail = socket_patch_core::utils::redact::redact_message(detail);
+                (purl.to_string(), code, format!("kept hosted: {detail}"))
+            })
             .collect();
     if !declined.is_empty() {
         return eject_refused(
