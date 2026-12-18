@@ -1,0 +1,144 @@
+From 0371047116ce2d2f4213b1c3d996bb9dd288190b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 17:21:52 +0000
+Subject: [PATCH] Test a berry pin and a berry refusal's remedy
+
+Two tests, both red here.
+
+The hosted pin of a `catalog:` dependency routes the catalog
+descriptor only when the catalog is in the project's own
+.yarnrc.yml. With the catalog in an rc file above the project,
+which yarn merges, the scan reports the package as pinned and
+writes a pin yarn drops: `yarn install --immutable` fails YN0028
+and a plain install is unpatched.
+
+The cacheKey refusal names one remedy for every key. A yarn 2 or 3
+lock (`8`, `8c0`) cannot follow it: no compression setting of
+theirs reaches `10c0`.
+
+Assisted-by: Claude Code
+---
+ .../tests/in_process_redirect.rs              | 67 +++++++++++++++++++
+ .../src/formats/yarn/berry_gates.rs           | 28 ++++++++
+ 2 files changed, 95 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/in_process_redirect.rs b/crates/socket-patch-cli/tests/in_process_redirect.rs
+index cbd54134..65d663be 100644
+--- a/crates/socket-patch-cli/tests/in_process_redirect.rs
++++ b/crates/socket-patch-cli/tests/in_process_redirect.rs
+@@ -1140,6 +1140,73 @@ async fn yarn_berry_catalog_dependency_is_pinned_and_rolled_back() {
+     );
+ }
+ 
++/// A catalog can sit in a `.yarnrc.yml` above the project: yarn merges the
++/// rc files from the project's directory up, then the home folder's, and
++/// resolves `"catalog:"` through whichever declares it. The lock is the
++/// same as with the catalog in the project's own file (#632), so the pin
++/// has to route `<name>@catalog:` here too, or not report the package as
++/// pinned: yarn drops a pin that leaves the catalog descriptor unrouted
++/// (`yarn install --immutable` fails YN0028, a plain install writes the
++/// registry entry back and installs the unpatched release).
++#[tokio::test]
++#[serial]
++async fn yarn_berry_catalog_in_an_rc_file_above_the_project_is_routed_or_not_pinned() {
++    let server = MockServer::start().await;
++    mock_discovery(&server).await;
++    let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
++    mock_reference_with_berry_url(&server, &hosted_url).await;
++    mock_view(&server).await;
++    let tarball = upstream_tarball();
++    mock_npm_registry(
++        &server,
++        &vlt_hosted_common::sha512_sri(&tarball),
++        Some(tarball),
++    )
++    .await;
++
++    let tmp = tempfile::tempdir().unwrap();
++    let project = tmp.path().join("app");
++    std::fs::create_dir(&project).unwrap();
++    // The lock as yarn writes it: the workspace keeps the `catalog:`
++    // spelling, the entry is keyed by what the catalog expands to.
++    write_berry_project_spelled(&project, |lock| {
++        lock.replace(
++            &format!("{NAME}: \"npm:^{VERSION}\""),
++            &format!("{NAME}: \"catalog:\""),
++        )
++    });
++    let pkg_path = project.join("package.json");
++    std::fs::write(
++        &pkg_path,
++        format!(
++            "{{\n  \"name\": \"consumer\",\n  \"version\": \"0.0.0\",\n  \
++             \"dependencies\": {{\n    \"{NAME}\": \"catalog:\"\n  }}\n}}\n"
++        ),
++    )
++    .unwrap();
++    std::fs::write(project.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
++    std::fs::write(
++        tmp.path().join(".yarnrc.yml"),
++        format!("catalog:\n  {NAME}: ^{VERSION}\n"),
++    )
++    .unwrap();
++
++    let env = run_redirect_subprocess_with(
++        &project,
++        &server.uri(),
++        &["--patch-server-url", &server.uri()],
++    );
++    let pkg: serde_json::Value =
++        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
++    let routed = pkg["resolutions"]
++        .get(format!("{NAME}@catalog:"))
++        .is_some_and(|url| url == &serde_json::json!(hosted_url));
++    assert!(
++        routed || vlt_hosted_common::redirected(&env) == 0,
++        "reported as pinned with the catalog descriptor unrouted: {pkg}\n{env:#}"
++    );
++}
++
+ /// #962: the user ran `yarn patch` / `yarn patch-commit -s` over a hosted
+ /// pin, so a `patch:` lock entry and a `resolutions` descriptor wrap the
+ /// hosted tarball URL. Restoring the base entry to its `npm:` descriptor
+diff --git a/crates/socket-patch-core/src/formats/yarn/berry_gates.rs b/crates/socket-patch-core/src/formats/yarn/berry_gates.rs
+index 003f7f34..e1a87ea7 100644
+--- a/crates/socket-patch-core/src/formats/yarn/berry_gates.rs
++++ b/crates/socket-patch-core/src/formats/yarn/berry_gates.rs
+@@ -284,6 +284,34 @@ mod tests {
+         );
+     }
+ 
++    /// The refusal ends with a remedy: "remove custom compression settings
++    /// and re-run `yarn install`". That clears a yarn 4 key (`10` is what a
++    /// project migrated from yarn 3 has, with the `compressionLevel: mixed`
++    /// the migration writes). Yarn 2 and 3 write `8` by default and `8c0`
++    /// with `compressionLevel: 0`, so no setting of theirs reaches `10c0`
++    /// and the remedy changes nothing there.
++    #[test]
++    fn the_cache_key_remedy_is_one_the_locking_yarn_can_follow() {
++        const REMEDY: &str = "remove custom compression settings";
++        for key in ["10", "10c9"] {
++            let detail = BerryGate::CacheKey {
++                found: Some(key.into()),
++            }
++            .detail();
++            assert!(detail.contains(REMEDY), "{key}: {detail}");
++        }
++        for key in ["8", "8c0", "7"] {
++            let detail = BerryGate::CacheKey {
++                found: Some(key.into()),
++            }
++            .detail();
++            assert!(
++                !detail.contains(REMEDY),
++                "cacheKey {key} is yarn 2 or 3's: no compression setting clears it: {detail}"
++            );
++        }
++    }
++
+     /// #1100: yarn expands `${…}` before it reads the level, so a
+     /// reference that resolves to 0 is the supported default, and one that
+     /// resolves elsewhere (or cannot resolve) still refuses, naming the
+-- 
+2.43.0
+
