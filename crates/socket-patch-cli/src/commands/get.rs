@@ -2765,7 +2765,7 @@ async fn run_get_vendored(
             ),
             (None, None) => None,
         };
-        if let Some(VendorRefusal { code, detail }) = settled.as_ref() {
+        if let Some(VendorRefusal { code, detail, .. }) = settled.as_ref() {
             // An expected skip (a gem version this project doesn't lock)
             // is not an error: the same `skipped` event and `[skip]` line
             // as the search path and `scan`, exit 0, nothing written.

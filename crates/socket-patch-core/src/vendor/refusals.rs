@@ -94,11 +94,27 @@ pub fn refusal_is_benign(code: &str) -> bool {
         || super::jvm::sbt_gate::SKIP_CODES.contains(&code)
 }
 
-/// A purl the engine would refuse: its stable code and detail.
+/// A purl the engine would refuse: its stable code and detail. Built with
+/// [`VendorRefusal::new`] only (`non_exhaustive` keeps a caller in another
+/// crate from writing one out), so its detail is always redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VendorRefusal {
     pub code: &'static str,
     pub detail: String,
+}
+
+impl VendorRefusal {
+    /// Every URL quoted in `detail` is redacted, as in the refusal the
+    /// engine itself builds ([`super::common::refused`]): this one is the
+    /// same `Cannot vendor …` line and `--json` event, decided before the
+    /// engine runs, and it quotes the same lock text.
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: crate::utils::redact::redact_message(detail.into()),
+        }
+    }
 }
 
 /// The refusals of one run, keyed by the candidate purl as given.
@@ -360,10 +376,7 @@ pub fn repeated_gem_refusals<'a>(
 
 fn refuse(out: &mut VendorRefusals, purl: &str, code: &'static str, detail: &str) {
     out.entry(purl.to_string())
-        .or_insert_with(|| VendorRefusal {
-            code,
-            detail: detail.to_string(),
-        });
+        .or_insert_with(|| VendorRefusal::new(code, detail));
 }
 
 /// The npm flavor gate the router picks for this project. vlt wins the
@@ -528,6 +541,35 @@ mod tests {
                 (purl.to_string(), VendorRefusal { code, detail })
             })
             .collect()
+    }
+
+    /// A refusal decided before the engine runs is the refusal the
+    /// engine would build, word for word: both quote lock text, and
+    /// neither shows the credential of a URL in it.
+    #[test]
+    fn a_refusal_is_redacted_as_the_engines_own_is() {
+        const PURL: &str = "pkg:npm/left-pad@1.3.0";
+        const CODE: &str = "vendor_lock_entry_unsupported";
+        for (quoted, shown) in [
+            (
+                "declares left-pad as `git+https://ci-user:s3cr3t@git.corp.example/left-pad.git`",
+                "declares left-pad as `git+https://<redacted>@git.corp.example/left-pad.git`",
+            ),
+            (
+                "also installs left-pad from \
+                 git~git_phttps_c++ci-user_cs3cr3t@git.corp.example+left-pad.git~v1.3.0, a git",
+                "also installs left-pad from \
+                 git~git_phttps_c++<redacted>@git.corp.example+left-pad.git~v1.3.0, a git",
+            ),
+        ] {
+            let mut out = VendorRefusals::new();
+            refuse(&mut out, PURL, CODE, quoted);
+            assert_eq!(out[PURL].detail, shown);
+            match crate::vendor::common::refused(CODE, quoted) {
+                crate::vendor::VendorOutcome::Refused { detail, .. } => assert_eq!(detail, shown),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// One refusal for a gem whose patches are all refused alike, under

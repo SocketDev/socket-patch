@@ -359,9 +359,11 @@ async fn preview_vendor_with(
     let state = state.unwrap_or_default();
     let claimed = crate::commands::agent_download::claimed_purls(&pins);
     let pypi_refusals = pypi_refusals(cwd, selected, origins, &claimed, takeover_refusals).await;
+    // A takeover refusal arrives as its backend wrote it; the wet run
+    // builds the same text into a `VendorRefusal`, which redacts it.
     let refuse = |code: &str, detail: &str| PreviewVerdict::WouldRefuse {
         code: code.to_string(),
-        detail: detail.to_string(),
+        detail: socket_patch_core::utils::redact::redact_message(detail.to_string()),
     };
     let mut rows: Vec<PreviewRow> = selected
         .iter()
@@ -373,7 +375,7 @@ async fn preview_vendor_with(
                 // Refusal takes priority: a preserved ledger can name this
                 // UUID even after rollback has removed its live wiring.
                 _ if refusals.contains_key(&p.purl) => {
-                    let VendorRefusal { code, detail } = &refusals[&p.purl];
+                    let VendorRefusal { code, detail, .. } = &refusals[&p.purl];
                     refuse(code, detail)
                 }
                 _ if takeover_refusals.contains_key(&p.purl) => {

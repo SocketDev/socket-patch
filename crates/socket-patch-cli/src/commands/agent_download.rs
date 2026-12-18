@@ -1286,7 +1286,7 @@ pub(crate) async fn settle_view_judged_refusal(
         refusal.detail.clone(),
     )
     .await;
-    VendorRefusal { code, detail }
+    VendorRefusal::new(code, detail)
 }
 
 /// [`vendored_download_refusals`], with the refusals it left to the patch
@@ -1361,7 +1361,7 @@ pub(crate) async fn vendored_download_refusals_and_deferred(
     };
     let mut judged_by_view = ViewJudgedRefusals::new();
     for (purl, (code, detail)) in gem {
-        let refusal = VendorRefusal { code, detail };
+        let refusal = VendorRefusal::new(code, detail);
         let pin = installed_at_selection
             .contains(&purl)
             .then(|| pins.iter().find(|pin| PurlKey::same(&pin.purl, &purl)))
@@ -1573,7 +1573,7 @@ pub(crate) async fn fetch_selected_patches(
         // the package before it reads the patch, so its view is never
         // fetched (nor, downstream, its pristine source). Code-tagged so a
         // `--silent` operator can grep the stable code.
-        if let Some(VendorRefusal { code, detail }) = refusals.get(purl) {
+        if let Some(VendorRefusal { code, detail, .. }) = refusals.get(purl) {
             // An expected skip (a gem version this project doesn't lock)
             // is the package's whole account: no view, no record, and no
             // failure, as in the vendor loop.
