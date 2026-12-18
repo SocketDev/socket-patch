@@ -731,3 +731,75 @@ fn a_project_through_dotdot_reads_no_rc_below_it() {
         resolve_outer_yarn_mirror_for_process(&app),
     );
 }
+
+/// #2967: a project named through a symlink (`--cwd link`, or a link at a
+/// level between the project and the rc file). Yarn 1 run there reads the
+/// rc files above the directory the link leads to, because the OS reports
+/// a process's working directory with its links resolved. So a mirror set
+/// above the real project is the project's under either spelling, and an
+/// rc file beside the link is no parent's. In a git checkout and outside
+/// one, for `.yarnrc` and `.npmrc`.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_symlinked_project_reads_the_rc_files_above_its_target() {
+    use std::os::unix::fs::symlink;
+    for (checkout, rc, text) in [
+        (true, ".yarnrc", "yarn-offline-mirror \"./mirror\"\n"),
+        (false, ".yarnrc", "yarn-offline-mirror \"./mirror\"\n"),
+        (true, ".npmrc", "yarn-offline-mirror=./mirror\n"),
+        (false, ".npmrc", "yarn-offline-mirror=./mirror\n"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(d.path()).unwrap();
+        let home = tmp.join("home");
+        let repo = tmp.join("work").join("repo");
+        let app = repo.join("apps").join("web");
+        let links = tmp.join("links");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        if checkout {
+            std::fs::create_dir(repo.join(".git")).unwrap();
+        }
+        std::fs::write(repo.join(rc), text).unwrap();
+        // Beside the links, where yarn run in the project never looks.
+        std::fs::write(links.join(rc), text.replace("mirror", "other")).unwrap();
+        symlink(&app, links.join("web")).unwrap();
+        symlink(repo.join("apps"), links.join("apps")).unwrap();
+        let _env = crate::test_env::EnvGuard::many([
+            ("HOME", Some(home.as_os_str())),
+            ("USERPROFILE", Some(home.as_os_str())),
+        ]);
+        let real = resolve_outer_yarn_mirror_for_process(&app);
+        let found = match rc {
+            ".yarnrc" => &real.yarn.file,
+            _ => &real.npm.file,
+        };
+        assert_eq!(
+            found.as_ref().map(|setting| &setting.value),
+            path("./mirror").as_ref(),
+            "{rc}, checkout: {checkout}: the real path finds the mirror"
+        );
+        for linked in [links.join("web"), links.join("apps").join("web")] {
+            let outer = resolve_outer_yarn_mirror_for_process(&linked);
+            let found = match rc {
+                ".yarnrc" => &outer.yarn.file,
+                _ => &outer.npm.file,
+            };
+            let found = found.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{rc}, checkout: {checkout}: no mirror found from {}",
+                    linked.display()
+                )
+            });
+            assert_eq!(Some(found.value.clone()), path("./mirror"));
+            assert_eq!(
+                std::fs::canonicalize(&found.origin).unwrap(),
+                repo.join(rc),
+                "{rc}, checkout: {checkout}: from {}",
+                linked.display()
+            );
+        }
+    }
+}
