@@ -202,6 +202,42 @@ pub fn quiet_candidates(
         .collect()
 }
 
+/// The selected gem patches that are in place through the project whose
+/// manifest the Gemfile loads ([`RewriteResult::gem_loaded_wired_uuids`]),
+/// as skips of this run: that project's scan wired the gem and the lock
+/// here takes it from the patch source, so this run writes nothing for it
+/// and there is nothing left to do. Reported under
+/// [`super::render::REDIRECT_GEM_LOADED_PROJECT_OWNS`] and not as a patch no
+/// lockfile entry pins (#2908). Leaves out a patch this run confirmed or
+/// already skips for a reason of its own. Candidate order.
+pub fn loaded_wired_skips(
+    candidates: &[Candidate],
+    selected: &[(String, String)],
+    confirmed: &[(String, String)],
+    skipped: &[SkippedPatch],
+    rewrite: &RewriteResult,
+) -> Vec<SkippedPatch> {
+    let selected: HashSet<&str> = selected.iter().map(|(_, uuid)| uuid.as_str()).collect();
+    candidates
+        .iter()
+        .filter(|c| rewrite.gem_loaded_wired_uuids.contains(&c.dep.patch_uuid))
+        .filter(|c| selected.contains(c.dep.patch_uuid.as_str()))
+        .filter(|c| !confirmed.iter().any(|(_, uuid)| *uuid == c.dep.patch_uuid))
+        .filter(|c| !skipped.iter().any(|s| s.uuid == c.dep.patch_uuid))
+        .map(|c| SkippedPatch {
+            purl: c.purl.clone(),
+            uuid: c.dep.patch_uuid.clone(),
+            reason: super::render::REDIRECT_GEM_LOADED_PROJECT_OWNS.to_string(),
+            detail: Some(
+                "already on its hosted patch through the project whose manifest the Gemfile \
+                 loads: that project's hosted scan gave the gem its patch source and the \
+                 lock here takes the gem from it, so nothing is written for it here"
+                    .to_string(),
+            ),
+        })
+        .collect()
+}
+
 /// A selected patch that was not redirected, and why (the `skipped[]`
 /// entries of the `redirect` block).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8816,6 +8852,43 @@ mod tests {
             2,
             "the two builds are reported; the source is not"
         );
+
+        // #2908: the builds are in place through the project whose
+        // manifest the Gemfile loads. Each selected build is a skip under
+        // that project's code, and so not a patch nothing pins; the
+        // source, which the run did not select, is not reported.
+        let wired = RewriteResult {
+            gem_loaded_wired_uuids: [GEM_DARWIN, GEM_LINUX, GEM_SOURCE]
+                .map(str::to_string)
+                .into(),
+            ..RewriteResult::default()
+        };
+        let through_loaded = loaded_wired_skips(&candidates, &selected, &[], &[], &wired);
+        let reported: Vec<(&str, &str)> = through_loaded
+            .iter()
+            .map(|skip| (skip.uuid.as_str(), skip.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (GEM_DARWIN, "redirect_gem_loaded_project_owns_gem"),
+                (GEM_LINUX, "redirect_gem_loaded_project_owns_gem"),
+            ]
+        );
+        assert_eq!(through_loaded[0].purl, selected[0].0);
+        assert!(unconfirmed_candidates(&candidates, &[], &through_loaded, &quiet).is_empty());
+        // A build the run confirmed or already skips keeps that outcome,
+        // and a gem that is not wired through the loaded project is not
+        // reported this way.
+        let confirmed = [selected[0].clone()];
+        let after = loaded_wired_skips(&candidates, &selected, &confirmed, &[], &wired);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, GEM_LINUX);
+        assert!(
+            loaded_wired_skips(&candidates, &selected, &[], &through_loaded, &wired).is_empty()
+        );
+        let unwired = RewriteResult::default();
+        assert!(loaded_wired_skips(&candidates, &selected, &[], &[], &unwired).is_empty());
 
         // A withdrawn source: the builds stand alone, and the gem rewriter
         // leaves the gem where it is.

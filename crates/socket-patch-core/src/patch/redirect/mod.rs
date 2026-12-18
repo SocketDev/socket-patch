@@ -10267,7 +10267,8 @@ fn rewrite_gem(
                         && loaded_project::locking(files, gem.0, gem.1)
                             .is_some_and(|project| project.takes_from(gem, own))
                 };
-                if loaded_wired() {
+                let loaded_wired = loaded_wired();
+                if loaded_wired {
                     match &family {
                         Some(family) => result
                             .gem_loaded_wired_uuids
@@ -10277,7 +10278,21 @@ fn rewrite_gem(
                         }
                     }
                 }
-                result.warnings.push(warning);
+                // The warning names the way on: the loaded project's scan,
+                // then `bundle install` here. Both are done once the gem
+                // is wired through that project, so it is not said again
+                // (#2908). A manifest that still declares the gem itself
+                // holds the line an earlier scan added, and the warning
+                // about that line names a rollback that is still to do.
+                let declared_here = || {
+                    gemfile.as_deref().is_some_and(|text| {
+                        let declared = crate::formats::gem::declarations::declarations(text);
+                        declared.literal.iter().any(|decl| decl.name == dep.name)
+                    })
+                };
+                if !loaded_wired || declared_here() {
+                    result.warnings.push(warning);
+                }
             }
         }
     }
@@ -29150,12 +29165,14 @@ source = { registry = "https://pypi.org/simple" }
                 r.edits,
                 r.confirmed_gem_uuids
             );
-            assert_eq!(
-                warning_codes(&r),
-                vec!["redirect_gem_loaded_project_owns_gem"],
-                "{:?}",
-                r.warnings
-            );
+            // #2908: the warning names the way on, so it is given until
+            // the gem is wired through the loaded project and not after.
+            let expected: &[&str] = if r.gem_loaded_wired_uuids.is_empty() {
+                &["redirect_gem_loaded_project_owns_gem"]
+            } else {
+                &[]
+            };
+            assert_eq!(warning_codes(&r), expected, "{:?}", r.warnings);
             r.gem_loaded_wired_uuids
         };
         let run = |nested_lock: &str| run_beside(nested_lock, &wired_root);
@@ -29179,6 +29196,40 @@ source = { registry = "https://pypi.org/simple" }
         assert!(run_beside(&wired_root, upstream).is_empty());
         let other = following("https://patch.test/gem/root-tok/other-uuid/");
         assert!(run_beside(&wired_root, &other).is_empty());
+
+        // #2908: a nested Gemfile that still holds the line an earlier
+        // scan added declares the gem a second time. The gem is wired,
+        // and the warning stays: the rollback it names is still to do.
+        let root = LoadedProject::new(
+            "../../Gemfile",
+            "../../Gemfile.lock".into(),
+            &wired_root,
+            Some(root_gemfile),
+        );
+        let added_line = "eval_gemfile \"../../Gemfile\"\n\ngem \"tilt\", \"2.10.0\", source: \
+                          \"https://patch.test/gem/tok/uuid/\", require: false # added by \
+                          socket-patch (transitive dependency)\n";
+        let mut files = BTreeMap::from([
+            ("Gemfile".to_string(), added_line.to_string()),
+            ("Gemfile.lock".to_string(), wired_root.clone()),
+        ]);
+        loaded_project::record(&mut files, std::slice::from_ref(&root));
+        let r = rewrite_registry_redirect(&files, &[gem_override("tilt", "2.10.0")]);
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+        assert_eq!(r.gem_loaded_wired_uuids, uuid_set(&["uuid"]));
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_gem_loaded_project_owns_gem"],
+            "{:?}",
+            r.warnings
+        );
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("Run `socket-patch rollback pkg:gem/tilt@2.10.0` here"),
+            "{}",
+            r.warnings[0].detail
+        );
     }
 
     /// #2921 for a gem locked as platform builds: the lock names the
@@ -29226,12 +29277,14 @@ source = { registry = "https://pypi.org/simple" }
                 r.edits,
                 r.confirmed_gem_uuids
             );
-            assert_eq!(
-                warning_codes(&r),
-                vec!["redirect_gem_loaded_project_owns_gem"],
-                "{:?}",
-                r.warnings
-            );
+            // #2908: the warning names the way on, so it is given until
+            // the gem is wired through the loaded project and not after.
+            let expected: &[&str] = if r.gem_loaded_wired_uuids.is_empty() {
+                &["redirect_gem_loaded_project_owns_gem"]
+            } else {
+                &[]
+            };
+            assert_eq!(warning_codes(&r), expected, "{:?}", r.warnings);
             r.gem_loaded_wired_uuids
         };
         assert_eq!(

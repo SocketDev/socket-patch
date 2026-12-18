@@ -2669,6 +2669,23 @@ async fn run_redirect_selected_untracked(
     // Candidates the rewrite left out because discovery would not attribute
     // their pin (`engine::rewrite`).
     skipped.extend(done.unattributed.iter().cloned());
+    // Gems left to the project whose manifest the Gemfile loads, in place
+    // through it: on their hosted patch, with nothing for this run to
+    // write. They are reported as that, not as patches no lockfile entry
+    // pins (#2908).
+    let through_loaded: Vec<(String, String)> = {
+        let skips = engine::loaded_wired_skips(
+            &candidates,
+            selected,
+            &done.confirmed,
+            &skipped,
+            &done.rewrite,
+        );
+        let pairs = skips.iter().map(|s| (s.purl.clone(), s.uuid.clone()));
+        let pairs = pairs.collect();
+        skipped.extend(skips);
+        pairs
+    };
     grant_warnings.extend(mirror_pins_not_moved(
         &mirror_sources,
         &candidates,
@@ -3397,11 +3414,18 @@ async fn run_redirect_selected_untracked(
                         .collect();
                     hosted_package_count(&already, &rewrite.confirmed_gem_uuids)
                 });
+            // A gem in place through the project whose manifest the
+            // Gemfile loads is on its hosted patch too, and was before
+            // this run. Its platform builds count once, like a pinned
+            // gem's.
+            let through_loaded_count =
+                hosted_package_count(&through_loaded, &rewrite.gem_loaded_wired_uuids);
             println!(
                 "{}",
                 format_hosted_summary(
-                    hosted_package_count(&confirmed, &rewrite.confirmed_gem_uuids),
-                    already,
+                    hosted_package_count(&confirmed, &rewrite.confirmed_gem_uuids)
+                        + through_loaded_count,
+                    already + through_loaded_count,
                     human_files.len(),
                     common.dry_run
                 )
@@ -3410,8 +3434,11 @@ async fn run_redirect_selected_untracked(
             // patch fixes and how much it leaves unpatched. The same call
             // counts the directory into the invocation's closing totals.
             if let Some(gate) = rollout.as_mut() {
-                let pinned: std::collections::HashSet<&str> =
-                    confirmed.iter().map(|(_, uuid)| uuid.as_str()).collect();
+                let pinned: std::collections::HashSet<&str> = confirmed
+                    .iter()
+                    .chain(&through_loaded)
+                    .map(|(_, uuid)| uuid.as_str())
+                    .collect();
                 if let Some(report) = gate.report.as_deref_mut() {
                     report.project(&gate.plan, &pinned).await;
                 }
@@ -3453,6 +3480,10 @@ async fn run_redirect_selected_untracked(
             let skipped_pairs: Vec<(String, String)> = skipped
                 .iter()
                 .filter(|s| s.reason != super::rollout::ROLLOUT_DEFERRED)
+                // On their hosted patch: the summary line counts them.
+                .filter(|s| {
+                    s.reason != socket_patch_core::hosted::render::REDIRECT_GEM_LOADED_PROJECT_OWNS
+                })
                 .map(|s| (s.purl.clone(), s.reason.clone()))
                 .collect();
             let unconfirmed_purls: Vec<String> =
@@ -3460,7 +3491,7 @@ async fn run_redirect_selected_untracked(
             for line in format_unredirected(
                 &skipped_pairs,
                 &unconfirmed_purls,
-                confirmed.is_empty(),
+                confirmed.is_empty() && through_loaded.is_empty(),
                 // Only the lockfile rewriters' own warnings explain a
                 // missing lock entry; unrelated guidance (pnpm trust, VEX,
                 // stale installs, Bun default trust) is not what the hint
