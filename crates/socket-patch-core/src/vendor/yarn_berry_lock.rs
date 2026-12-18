@@ -63,6 +63,7 @@ use crate::utils::fs::{
 };
 use crate::utils::line_endings::LineEndings;
 use crate::utils::npm_range::npm_range_admits;
+use crate::utils::redact::redact_url;
 use crate::utils::uri::encode_uri_component;
 
 #[cfg(test)]
@@ -222,8 +223,7 @@ impl NpmLockBackend for YarnBerryBackend {
         let takeover_original = resolutions_gate(pkg_obj, name, version)?;
 
         // ── 6. The single replaceable lock entry ──────────────────────────
-        let scan = scan_berry_target(&blocks, name, version)
-            .map_err(|(code, detail)| Box::new(refused(code, detail)))?;
+        let scan = scan_berry_target(&blocks, name, version)?;
         // An `alias@npm:<name>@…` descriptor consumes the patched package
         // under a different ident; the bare-name resolutions entry vendoring
         // writes can never move it, so that copy keeps installing the
@@ -758,7 +758,8 @@ pub(crate) async fn preflight_packages(
             .ok_or("vendor_yarn_berry_manifest_unreadable")?;
         resolutions_gate(pkg_obj, name, version)
             .map_err(|o| super::npm_common::refusal_code(&o))?;
-        let scan = scan_berry_target(&project.blocks, name, version).map_err(|(code, _)| code)?;
+        let scan = scan_berry_target(&project.blocks, name, version)
+            .map_err(|o| super::npm_common::refusal_code(&o))?;
         target_gate(&scan, name, version)
             .map(drop)
             .map_err(|o| super::npm_common::refusal_code(&o))
@@ -1442,7 +1443,10 @@ pub async fn yarn_berry_vendor_target_preflight(
         Some(None) => return None,
         None => read_yarn_lock(project_root).await.ok()?,
     };
-    scan_berry_target(&scan_blocks(&lock_text), &name, &version).err()
+    match scan_berry_target(&scan_blocks(&lock_text), &name, &version).map_err(|o| *o) {
+        Err(VendorOutcome::Refused { code, detail }) => Some((code, detail)),
+        _ => None,
+    }
 }
 
 /// Commit the pair in contract order — package.json first, yarn.lock second
@@ -1491,6 +1495,24 @@ struct BerryTargetScan {
     alias_keys: Vec<String>,
 }
 
+/// A lock key as a refusal quotes it. Berry keys a git or tarball
+/// dependency by its URL, userinfo included, and the gate holds that key
+/// as a value: it is redacted as one here ([`redact_url`], which cuts each
+/// authority's userinfo up to its last `@`). [`refused`] redacts the URLs
+/// of the finished sentence, but must guess there where a URL ends, and a
+/// password can hold a character it stops at (`|`, a space).
+fn shown_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if !key.contains("://") {
+        return key.into();
+    }
+    // Yarn wraps a key in one quote pair; left on, the closing quote would
+    // read as the end of a secret query value and be cut with it.
+    match key.strip_prefix('"').and_then(|k| k.strip_suffix('"')) {
+        Some(inner) => format!("\"{}\"", redact_url(inner)).into(),
+        None => redact_url(key),
+    }
+}
+
 /// Find the one replaceable entry for `name@version` — refusing fail-closed
 /// on anything a bare-name resolutions entry would also move (other versions
 /// of the name, non-npm protocols, ambiguous duplicates) — and collect the
@@ -1500,7 +1522,11 @@ fn scan_berry_target(
     blocks: &[LockBlock],
     name: &str,
     version: &str,
-) -> Result<BerryTargetScan, (&'static str, String)> {
+) -> Result<BerryTargetScan, Box<VendorOutcome>> {
+    // A lock key holds the URL of a git or tarball dependency, userinfo
+    // included: every refusal that quotes one is built redacted, over the
+    // key already redacted as a value ([`shown_key`]).
+    let conflict = |detail: String| Err(Box::new(refused("vendor_override_conflict", detail)));
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut alias_keys: Vec<String> = Vec::new();
     for (idx, block) in blocks.iter().enumerate() {
@@ -1523,13 +1549,10 @@ fn scan_berry_target(
             continue;
         }
         if !parsed.iter().all(|(n, _)| *n == name) {
-            return Err((
-                "vendor_override_conflict",
-                format!(
-                    "lock entry `{}` mixes `{name}` with other descriptors; refusing the \
-                     ambiguous rewrite",
-                    block.key
-                ),
+            return conflict(format!(
+                "lock entry `{}` mixes `{name}` with other descriptors; refusing the \
+                 ambiguous rewrite",
+                shown_key(&block.key)
             ));
         }
         if parsed.iter().all(|(_, r)| r.starts_with("npm:")) {
@@ -1540,14 +1563,11 @@ fn scan_berry_target(
                 // SECURITY/CORRECTNESS: resolutions selectors are name-keyed;
                 // ours would force-move this OTHER version too on the next
                 // install — refuse rather than silently change versions.
-                return Err((
-                    "vendor_override_conflict",
-                    format!(
-                        "yarn.lock also resolves {name}@{v} (`{}`); the name-keyed \
-                         resolutions entry vendoring writes would move that version too — \
-                         refusing",
-                        block.key
-                    ),
+                return conflict(format!(
+                    "yarn.lock also resolves {name}@{v} (`{}`); the name-keyed \
+                     resolutions entry vendoring writes would move that version too — \
+                     refusing",
+                    shown_key(&block.key)
                 ));
             }
         } else if parsed
@@ -1556,24 +1576,18 @@ fn scan_berry_target(
         {
             found.push((idx, true));
         } else {
-            return Err((
-                "vendor_override_conflict",
-                format!(
-                    "lock entry `{}` resolves {name} through a protocol vendor cannot own \
-                     (workspace:/patch:/portal:/link:, or a file: outside .socket/vendor) — \
-                     refusing",
-                    block.key
-                ),
+            return conflict(format!(
+                "lock entry `{}` resolves {name} through a protocol vendor cannot own \
+                 (workspace:/patch:/portal:/link:, or a file: outside .socket/vendor) — \
+                 refusing",
+                shown_key(&block.key)
             ));
         }
     }
     if found.len() > 1 {
-        return Err((
-            "vendor_override_conflict",
-            format!(
-                "multiple yarn.lock entries resolve {name}@{version}; refusing the \
-                     ambiguous rewrite"
-            ),
+        return conflict(format!(
+            "multiple yarn.lock entries resolve {name}@{version}; refusing the \
+             ambiguous rewrite"
         ));
     }
     Ok(BerryTargetScan {
@@ -5101,6 +5115,108 @@ __metadata:
         assert_eq!(berry_field(&collide, "resolutions"), Some("nope"));
     }
 
+    /// Berry keys a dependency from a git remote by its URL, userinfo
+    /// included. The gate's refusal names that entry without it, whichever
+    /// caller reports it: the backend, or the takeover that asks before it
+    /// restores a hosted pin.
+    #[test]
+    fn a_refusal_names_a_git_entry_without_the_credential_of_its_url() {
+        let remote = "git+https://ci-user:s3cr3tT0kenValue123@git.corp.example/left-pad.git";
+        let lock = format!(
+            "\"left-pad@{remote}#v1.3.1\":\n  version: 1.3.1\n  \
+             resolution: \"left-pad@{remote}#commit=d6d58dcd7e43ea56d7b5d038b6c51ed361bbc147\"\n  \
+             checksum: 10c0/abc\n  languageName: node\n  linkType: hard\n"
+        );
+        let err = scan_berry_target(&scan_blocks(&lock), "left-pad", "1.3.0")
+            .err()
+            .expect("a git entry of the name is refused");
+        let VendorOutcome::Refused { code, detail } = *err else {
+            panic!("a refusal");
+        };
+        assert_eq!(code, "vendor_override_conflict");
+        assert!(!detail.contains("s3cr3tT0kenValue123"), "{detail}");
+        assert!(
+            detail.contains("git+https://<redacted>@git.corp.example/left-pad.git#v1.3.1"),
+            "{detail}"
+        );
+    }
+
+    /// Yarn 4 locks a URL as `package.json` writes it, and a password can
+    /// hold a character at which a URL quoted in prose is taken to end
+    /// (`|`, a space): the redactor of prose stops there, short of the `@`.
+    /// The gate holds the key as a value, so it shows it redacted as one.
+    /// A key that holds no URL is quoted byte for byte.
+    #[test]
+    fn a_refusal_hides_a_password_at_which_a_url_in_prose_ends() {
+        const SECRET: &str = "s3cr3tT0kenValue123";
+        let entry = |key: &str, version: &str| {
+            format!(
+                "\"{key}\":\n  version: {version}\n  resolution: \"{key}\"\n  \
+                 checksum: 10c0/abc\n  languageName: node\n  linkType: hard\n"
+            )
+        };
+        let detail_of = |lock: String| {
+            let err = scan_berry_target(&scan_blocks(&lock), "left-pad", "1.3.0")
+                .err()
+                .expect("an entry of the name that is not the registry's is refused");
+            let VendorOutcome::Refused { code, detail } = *err else {
+                panic!("a refusal");
+            };
+            assert_eq!(code, "vendor_override_conflict");
+            detail
+        };
+        // `, ` also splits the key into two descriptors, so that row is
+        // the gate's other refusal of a URL key ("mixes").
+        for odd in ["|", "]", "}", "<", ">", "`", " ", ", "] {
+            let key = format!(
+                "left-pad@git+https://ci-user:pa{odd}{SECRET}@git.corp.example/left-pad.git#v1.3.1"
+            );
+            let detail = detail_of(entry(&key, "1.3.1"));
+            assert!(!detail.contains(SECRET), "{odd:?}: {detail}");
+            assert!(
+                detail.contains(
+                    "`\"left-pad@git+https://<redacted>@git.corp.example/left-pad.git#v1.3.1\"`"
+                ),
+                "{odd:?}: {detail}"
+            );
+        }
+        // A tarball URL: the userinfo and the secret query value go, and
+        // the key's closing quote stays.
+        let key = format!(
+            "left-pad@https://ci-user:pa|{SECRET}@git.corp.example/left-pad-1.3.1.tgz?token={SECRET}"
+        );
+        let detail = detail_of(entry(&key, "1.3.1"));
+        assert!(!detail.contains(SECRET), "{detail}");
+        assert!(
+            detail.contains(
+                "`\"left-pad@https://<redacted>@git.corp.example/left-pad-1.3.1.tgz?token=<redacted>\"`"
+            ),
+            "{detail}"
+        );
+        // Two descriptors of one commit share an entry: both are cut.
+        let remote = format!("git+https://ci-user:pa|{SECRET}@git.corp.example/left-pad.git");
+        let key = format!("left-pad@{remote}#commit=abc, left-pad@{remote}#v1.3.1");
+        let detail = detail_of(entry(&key, "1.3.1"));
+        assert!(!detail.contains(SECRET), "{detail}");
+        let shown = "git+https://<redacted>@git.corp.example/left-pad.git";
+        assert!(
+            detail.contains(&format!(
+                "`\"left-pad@{shown}#commit=abc, left-pad@{shown}#v1.3.1\"`"
+            )),
+            "{detail}"
+        );
+        // An ssh login name is no secret, in a key as in prose.
+        let key = "left-pad@git+ssh://git@git.corp.example/left-pad.git#v1.3.1";
+        let detail = detail_of(entry(key, "1.3.1"));
+        assert!(detail.contains(&format!("`\"{key}\"`")), "{detail}");
+        // No URL in the key: another version of the name from the registry.
+        let detail = detail_of(entry("left-pad@npm:^1.2.0", "1.2.0"));
+        assert!(
+            detail.contains("also resolves left-pad@1.2.0 (`\"left-pad@npm:^1.2.0\"`)"),
+            "{detail}"
+        );
+    }
+
     /// The vendored backend splits berry keys with the ONE berry splitter
     /// (`split_berry_key_patterns`, which the redirect and the lock
     /// inventory's `berry_entries` use). The classic splitter reads berry's
@@ -5121,8 +5237,11 @@ __metadata:
         let err = scan_berry_target(&scan_blocks(&lock), "left-pad", "1.3.0")
             .err()
             .expect("mixed key refused");
-        assert_eq!(err.0, "vendor_override_conflict");
-        assert!(err.1.contains("mixes `left-pad`"), "{}", err.1);
+        let VendorOutcome::Refused { code, detail } = *err else {
+            panic!("a refusal");
+        };
+        assert_eq!(code, "vendor_override_conflict");
+        assert!(detail.contains("mixes `left-pad`"), "{detail}");
         let lock = block("\"a@npm:^1.0.0, b@npm:^1.0.0\"", "1.0.0");
         assert!(scan_berry_target(&scan_blocks(&lock), "b", "1.0.0").is_err());
         // Two ranges of one name in one quoted key: the single target.
