@@ -9482,6 +9482,10 @@ async fn gem_hosted_nested_project_leaves_a_loaded_projects_gems_to_it() {
         !nested_lock.contains(&vuln_url) && !nested_lock.contains(&tiny_url),
         "the nested lock is restored once the root Gemfile is: {stdout}\n{nested_lock}"
     );
+    // Bundler <= 2.0 persisted `BUNDLE_FROZEN: "true"` into the checkout's
+    // `.bundle/config` on the frozen installs above; a developer's
+    // unfrozen install runs from the committed config.
+    copy_dir_recursive(&fx.proj.join(".bundle"), &nested.join(".bundle"));
     let update = bundle_env(&nested, &["install"], &[]);
     assert!(update.status.success(), "{}", text(&update));
     assert_eq!(
