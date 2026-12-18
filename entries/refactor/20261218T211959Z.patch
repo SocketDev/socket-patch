@@ -1,0 +1,294 @@
+From 4b5b7e7c99e46409fb0f9ff0272afd8d795f7b29 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 21:15:06 +0000
+Subject: [PATCH 1/2] Refuse to vendor into a lock yarn 1 never reads
+
+A yarn 1 workspace member that holds a classic yarn.lock of its own
+(left behind when a package moved into the workspace) is installed
+from the workspace root: yarn never reads the member's lock. Hosted
+mode refuses such a member and VEX discovery reads the lock as
+absent, but a vendored scan run from the member wired the lock,
+reported the package patched, and every install kept the registry
+file, while vex and vendor --check then failed.
+
+The vendored refusal now asks the yarn 1 half of the rule hosted
+mode and discovery already share, so the member is refused with
+vendor_lockfile_missing, naming the workspace root, and nothing is
+written. A pnpm member's own lock is still refused by the pnpm
+backend itself.
+
+Assisted-by: Claude Code
+---
+ .../src/hosted/governing_root.rs              | 16 +++-
+ .../src/vendor/npm_flavor.rs                  | 80 ++++++++++++++++++-
+ docs/ecosystems.md                            |  6 +-
+ 3 files changed, 96 insertions(+), 6 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/hosted/governing_root.rs b/crates/socket-patch-core/src/hosted/governing_root.rs
+index 85465f54..760a221d 100644
+--- a/crates/socket-patch-core/src/hosted/governing_root.rs
++++ b/crates/socket-patch-core/src/hosted/governing_root.rs
+@@ -612,8 +612,9 @@ pub(crate) async fn member_stray_lock(root: &Path) -> Option<MemberStrayLock> {
+ }
+ 
+ /// Two more member locks the package manager never reads, which
+-/// [`member_stray_lock`] (shared with the vendored backends) does not
+-/// name. Hosted mode refuses them and VEX discovery reads them as absent:
++/// [`member_stray_lock`] does not name. Hosted mode refuses them and VEX
++/// discovery reads them as absent; vendored mode refuses each as well
++/// (see [`yarn_classic_member_unread_lock`]):
+ ///
+ /// - pnpm installs every project a `pnpm-workspace.yaml` lists from the
+ ///   workspace root's lock, so a listed member's own `pnpm-lock.yaml` (or
+@@ -657,12 +658,23 @@ pub(crate) async fn member_unread_lock(root: &Path) -> Option<MemberStrayLock> {
+             }
+         }
+     }
++    yarn_classic_member_unread_lock(root).await
++}
++
++/// The yarn 1 half of [`member_unread_lock`]: a classic `yarn.lock` in a
++/// directory the nearest `package.json` with `workspaces` above lists.
++/// The vendored backends refuse on it too
++/// ([`crate::vendor::npm_flavor::member_stray_lock_refusal`]); a pnpm
++/// member's own lock is refused there by the pnpm backend itself
++/// (`vendor_pnpm_settings_elsewhere`).
++pub(crate) async fn yarn_classic_member_unread_lock(root: &Path) -> Option<MemberStrayLock> {
+     let classic = read_regular_to_string(&root.join(YARN_LOCK))
+         .await
+         .is_ok_and(|text| !is_berry_lock(strip_bom(&text)));
+     if !classic {
+         return None;
+     }
++    let canonical = canonical_or_absolute(root);
+     let own = [YARN_LOCK];
+     let bound = upward_bound(crate::utils::repo_root::ReadScope::Workspace, &canonical);
+     for ancestor in canonical.ancestors().skip(1) {
+diff --git a/crates/socket-patch-core/src/vendor/npm_flavor.rs b/crates/socket-patch-core/src/vendor/npm_flavor.rs
+index 91b112f2..8301b489 100644
+--- a/crates/socket-patch-core/src/vendor/npm_flavor.rs
++++ b/crates/socket-patch-core/src/vendor/npm_flavor.rs
+@@ -470,8 +470,9 @@ async fn lock_elsewhere_detail(project_root: &Path) -> Option<String> {
+ }
+ 
+ /// A workspace member whose own lock its package manager never reads
+-/// (npm #1094, Bun #1101, vlt #1134: members install from the workspace
+-/// root's lock), so vendoring into it would wire nothing. Refused as a
++/// (npm #1094, Bun #1101, vlt #1134, and a yarn 1 member's classic
++/// `yarn.lock`: members install from the workspace root's lock), so
++/// vendoring into it would wire nothing. Refused as a
+ /// member without that lock is (`vendor_lockfile_missing`). Shared by
+ /// [`vendor_npm_any`] and the hosted→vendored takeover preflights
+ /// ([`super::npm_lock::npm_lock_vendor_preflight`],
+@@ -481,7 +482,11 @@ async fn lock_elsewhere_detail(project_root: &Path) -> Option<String> {
+ pub(crate) async fn member_stray_lock_refusal(
+     project_root: &Path,
+ ) -> Option<(&'static str, String)> {
+-    let stray = crate::hosted::governing_root::member_stray_lock(project_root).await?;
++    use crate::hosted::governing_root::{member_stray_lock, yarn_classic_member_unread_lock};
++    let stray = match member_stray_lock(project_root).await {
++        Some(stray) => stray,
++        None => yarn_classic_member_unread_lock(project_root).await?,
++    };
+     Some((
+         "vendor_lockfile_missing",
+         format!(
+@@ -2370,6 +2375,75 @@ mod tests {
+         );
+     }
+ 
++    /// A yarn 1 workspace member's own classic `yarn.lock` is a lock yarn
++    /// never reads: an install in the member or at the root resolves from
++    /// the workspace root, whether or not the root holds a lock yet. Hosted
++    /// mode refuses the member and discovery withholds it
++    /// (`governing_root::member_unread_lock`); vendoring into the lock
++    /// would wire nothing and report a patch no install delivers. The
++    /// member is refused as an npm, Bun or vlt member is, and nothing is
++    /// written.
++    #[tokio::test]
++    async fn yarn_classic_member_with_unread_lock_is_refused() {
++        const MEMBER_LOCK: &str = "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n\
++                                   # yarn lockfile v1\n\n\n\
++                                   left-pad@1.3.0:\n  version \"1.3.0\"\n  \
++                                   resolved \"https://registry.yarnpkg.com/left-pad/-/left-pad-1.3.0.tgz#5b8a3a7765dfe001261dde915589e782f8c94d1e\"\n  \
++                                   integrity sha512-XI5MPzVNApjAyhQzphX8BkQHDiNMB+KpaJnPDqFuUxgm8JlMoUg6VpU0/2H3bEkjfMdmVVHzZjeoHM8j3a4OCw==\n";
++        for root_lock in [Some(MEMBER_LOCK), None] {
++            let (tmp, record) = npm_project().await;
++            let ws = tempfile::tempdir().unwrap();
++            let member = ws.path().join("packages/a");
++            tokio::fs::create_dir_all(member.parent().unwrap())
++                .await
++                .unwrap();
++            tokio::fs::rename(tmp.path(), &member).await.unwrap();
++            tokio::fs::remove_file(member.join("package-lock.json"))
++                .await
++                .unwrap();
++            touch(
++                &member,
++                "package.json",
++                r#"{"name":"a","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#,
++            )
++            .await;
++            touch(&member, "yarn.lock", MEMBER_LOCK).await;
++            touch(
++                ws.path(),
++                "package.json",
++                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
++            )
++            .await;
++            if let Some(text) = root_lock {
++                touch(ws.path(), "yarn.lock", text).await;
++            }
++
++            let outcome = vendor_any(&member, &record).await;
++            let VendorOutcome::Refused { code, detail } = outcome else {
++                panic!(
++                    "root lock {}: expected Refused, got {outcome:?}",
++                    root_lock.is_some()
++                );
++            };
++            assert_eq!(code, "vendor_lockfile_missing");
++            assert!(
++                detail.contains("workspace") && detail.contains("ignores"),
++                "{detail}"
++            );
++            assert!(
++                detail.contains(&ws.path().display().to_string()),
++                "the refusal names the workspace root: {detail}"
++            );
++            assert!(!member.join(".socket/vendor").exists());
++            assert_eq!(
++                tokio::fs::read_to_string(member.join("yarn.lock"))
++                    .await
++                    .unwrap(),
++                MEMBER_LOCK
++            );
++        }
++    }
++
+     /// #1101 (Bun), #1134 / #1542 (vlt): a workspace member's own `bun.lock`,
+     /// `bun.lockb` or `vlt-lock.json` is a lock its manager never reads
+     /// (members install from the workspace root's lock), so vendoring into
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b96..bcb8d4f7 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -770,7 +770,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
+   change this: yarn fetches the whole workspace from any member, so a tarball copy would
+   be needed in every one of them. A vendored run in such a project warns
+   `yarn_classic_workspace_member_install_risk`; hosted mode, which pins an absolute URL,
+-  is not affected.
++  is not affected. A member that holds a classic `yarn.lock` of its own (left behind
++  when a package moved into the workspace) is not a project to run from: yarn 1 installs
++  it from the workspace root and never reads that lock, so a vendored run there is
++  refused with `vendor_lockfile_missing` and a hosted one with
++  `redirect_workspace_lockfile_elsewhere`, each naming the workspace root.
+ - **yarn classic git dependencies** — yarn 1 fetches a git pattern (`git+https:`,
+   `git+ssh:`, `git:`, `ssh:`, a `….git` url, or a bare `https://github.com/<owner>/<repo>`)
+   with git, using the lock entry's `resolved` as the remote, so a rewritten `resolved`
+-- 
+2.43.0
+
+
+From 81177c8184f49dbf1ba7afe9a19f85c103f44f5e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 21:30:37 +0000
+Subject: [PATCH 2/2] Show two lookups reading a symlink's own parents
+
+Two tests that fail on main. With --cwd naming the project through a
+symlink, the NuGet reader of inherited package sources and the yarn
+berry nodeLinker reader climb from the link and never read the files
+above the directory it names. NuGet merges those for every restore
+of the project, and yarn does for a run started in the directory. A
+hosted NuGet scan then maps every other package to nuget.org and
+leaves the repository's feeds without a pattern, and a vendored
+berry scan refuses an installed node-modules tree as Plug'n'Play.
+
+No fix here: the tests record the defect for the issue.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/pkg_managers.rs              | 25 ++++++++++++++++
+ .../src/vendor/nuget_config.rs                | 30 +++++++++++++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/pkg_managers.rs b/crates/socket-patch-core/src/crawlers/pkg_managers.rs
+index 3156e821..9cd3c556 100644
+--- a/crates/socket-patch-core/src/crawlers/pkg_managers.rs
++++ b/crates/socket-patch-core/src/crawlers/pkg_managers.rs
+@@ -1114,6 +1114,31 @@ mod tests {
+         );
+     }
+ 
++    /// A project that is a symlink reads the rc files above the directory
++    /// it names: yarn berry started inside the link resolves its working
++    /// directory first, so those are the files that set its linker.
++    #[cfg(unix)]
++    #[test]
++    fn yarn_node_linker_is_read_above_a_symlinked_project() {
++        let d = tempfile::tempdir().unwrap();
++        let tmp = std::fs::canonicalize(d.path()).unwrap();
++        let project = tmp.join("repo/app");
++        std::fs::create_dir_all(&project).unwrap();
++        std::fs::create_dir(tmp.join("repo/.git")).unwrap();
++        std::fs::write(tmp.join("repo/.yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
++        let link = tmp.join("link");
++        std::os::unix::fs::symlink(&project, &link).unwrap();
++        assert_eq!(
++            yarn_node_linker_in(&project, &bare_env(None)).as_deref(),
++            Some("node-modules")
++        );
++        assert_eq!(
++            yarn_node_linker_in(&link, &bare_env(None)).as_deref(),
++            Some("node-modules"),
++            "the project named through a symlink"
++        );
++    }
++
+     /// #859: `pnpmStoreFolder` resolves the way yarn resolves it: the
+     /// environment against the project, else the nearest rc file that sets
+     /// it against that file's folder, else the home rc file against the
+diff --git a/crates/socket-patch-core/src/vendor/nuget_config.rs b/crates/socket-patch-core/src/vendor/nuget_config.rs
+index 7fe72ff1..d82d831a 100644
+--- a/crates/socket-patch-core/src/vendor/nuget_config.rs
++++ b/crates/socket-patch-core/src/vendor/nuget_config.rs
+@@ -693,6 +693,36 @@ mod tests {
+         assert_eq!(named, absolute, "`--cwd app` from the repository root");
+     }
+ 
++    /// A project root that is a symlink inherits from the parents of the
++    /// directory it names. NuGet merges the configs above the project's
++    /// real directory in every checkout that has no such link, and in a
++    /// restore started inside the link, so a mapping written from the
++    /// link's own parents leaves the repository's feeds without a pattern.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn inherited_sources_are_read_above_a_symlinked_root() {
++        let tmp = tempfile::tempdir().unwrap();
++        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
++        let repo = tmp.join("repo");
++        let project = repo.join("app");
++        std::fs::create_dir_all(&project).unwrap();
++        std::fs::create_dir(repo.join(".git")).unwrap();
++        std::fs::write(
++            repo.join("nuget.config"),
++            "<configuration><packageSources><clear /><add key=\"corp\" value=\"https://corp/\" /></packageSources></configuration>",
++        )
++        .unwrap();
++        let link = tmp.join("link");
++        std::os::unix::fs::symlink(&project, &link).unwrap();
++        let real = super::inherited_sources(&project).await;
++        assert_eq!(real.keys, ["corp"]);
++        assert_eq!(
++            super::inherited_sources(&link).await,
++            real,
++            "the project named through a symlink"
++        );
++    }
++
+     /// A parent config above the repository root is never read: its
+     /// sources and mappings do not show, and it is named so writers refuse.
+     #[tokio::test]
+-- 
+2.43.0
+
