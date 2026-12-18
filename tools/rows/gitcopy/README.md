@@ -16,3 +16,19 @@ Rows for #2676's family on a project hosted mode patched (entry 12-18 05Z).
 The berry rows are a test now:
 `in_process_vendor::berry_takeover_refusal_shows_no_credential_of_a_lock_key`
 (in the `.patch` beside the entry).
+
+Added by the run that opened #2956 (entry 12-18 08Z):
+
+- `mk.sh` reads `BERRY_JS`, not `YARN_JS`: berry takes any `YARN_*`
+  variable for a setting and stops with a usage error.
+- A password is whatever the spec holds: `mk.sh berry <dir>
+  'git+http://ci-user:pa|<token>@127.0.0.1:18440/left-pad.git#v1.3.1'`.
+  Yarn 4.12.0 locks `|`, `]`, `}`, `>`, a backtick and a space as written,
+  and cannot install `/`, `?` or `#`.
+- A `patch:` source (`%3A//`): a project on `left-pad@1.3.0` with
+  `"resolutions": {"left-pad": "patch:left-pad@git+http%3A//ci-user%3A<token>@127.0.0.1%3A18440/left-pad.git%23v1.3.0#~/.yarn/patches/<file>"}`
+  and that file from a `yarn patch` / `yarn patch-commit -s` of the fork.
+  socket-patch skips the package unless `--allow-patch-conflicts` (#2957).
+- The fork alone at the patched version (`#v1.3.0`) is the hosted warning
+  row of #2957.
+
