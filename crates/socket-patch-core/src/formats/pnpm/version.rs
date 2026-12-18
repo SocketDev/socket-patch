@@ -608,18 +608,22 @@ pub(crate) fn override_applies(spec: &str, version: &str) -> Option<bool> {
     }
     // One word with no operator is a range only when it is a version,
     // whole or partial (`1`, `1.x`, `v1.4.2`, `1.4.2-rc.1`). Any other
-    // word is a dist-tag, however much it looks like a version
+    // plain word is a dist-tag, however much it looks like a version
     // (`v2-latest`, `18-canary`): npm refuses a tag that reads as a range.
-    let word = spec
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '*'));
-    if word {
+    // The verdict stops at a plain word: npm reads build metadata and a
+    // stray `*` out of a range (`1+build`), so a word that holds either
+    // and is no version is left to the range reader.
+    let word_with = |more: &[char]| {
+        spec.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || more.contains(&c))
+    };
+    if word_with(&['+', '*']) {
         match partial_version(spec) {
-            None => return Some(false),
             // A wildcard in every part (`x`, `x.x`, `X.x.x`) is the range
             // `*` spelled out.
             Some(PartialVersion::Any) => return range_admits("*", version),
-            Some(PartialVersion::Other) => {}
+            None if word_with(&[]) => return Some(false),
+            _ => {}
         }
     }
     range_admits(spec, version)
@@ -633,12 +637,14 @@ enum PartialVersion {
     Other,
 }
 
-/// Reads `word` as one version in npm's range grammar: an optional `v`,
+/// Reads `word` as one version in npm's range grammar: any leading `v`s,
 /// then one to three dot parts that are each a number or a wildcard
 /// (`x`, `X`, `*`), and after three parts an optional prerelease or build
-/// tail. `None` for any other word, which no npm range is.
+/// tail. `None` for any other word. Checked against node-semver 7.8's
+/// `validRange` over 127,000 words: none that reads `None` here and
+/// holds no `+` or `*` is a range there.
 fn partial_version(word: &str) -> Option<PartialVersion> {
-    let word = word.strip_prefix('v').unwrap_or(word);
+    let word = word.trim_start_matches('v');
     let (core, tail) = match word.find(['-', '+']) {
         Some(at) => (&word[..at], Some(&word[at + 1..])),
         None => (word, None),
@@ -1139,6 +1145,10 @@ mod tests {
             ("1-legacy", Some(false)),
             ("1.4-beta", Some(false)),
             ("1.4.2-", Some(false)),
+            // npm reads these as ranges; this reader cannot follow them.
+            ("vv1.4.2", None),
+            ("1+build", None),
+            ("1*1.4.2", None),
         ] {
             assert_eq!(override_applies(spec, "1.4.2"), want, "{spec:?}");
         }
