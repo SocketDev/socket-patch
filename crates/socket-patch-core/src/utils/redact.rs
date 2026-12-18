@@ -457,14 +457,39 @@ fn url_end(text: &str, mut sep: usize) -> usize {
     }
 }
 
-/// How a vlt lock key spells the `://` of a URL it holds, in each DepID
-/// grammar: `:` is `_c` and `/` is `+`, or `%3A` (in either hex case) and
-/// `§`.
-const DEP_ID_SCHEME_SEPS: [(&str, DepIdEra); 3] = [
-    ("_c++", DepIdEra::Tilde),
-    ("%3A§§", DepIdEra::Legacy),
-    ("%3a§§", DepIdEra::Legacy),
-];
+/// Where the next `://` that a vlt lock key spells starts in `text`, at
+/// or after `from`, with its length and its DepID grammar. `:` is `_c` and
+/// `/` is `+` in the tilde grammar. The legacy one writes `%3A` and `§`,
+/// and its decoder reads `%2F` as `§` and a hex digit in either case, so
+/// those spell it too.
+fn next_dep_id_scheme_sep(text: &str, from: usize) -> Option<(usize, usize, DepIdEra)> {
+    const TILDE: &str = "_c++";
+    let tilde = text[from..]
+        .find(TILDE)
+        .map(|i| (from + i, TILDE.len(), DepIdEra::Tilde));
+    let legacy = text[from..].match_indices("%3").find_map(|(i, _)| {
+        let rest = &text.as_bytes()[from + i..];
+        if !rest.get(2)?.eq_ignore_ascii_case(&b'A') {
+            return None;
+        }
+        let mut len = 3;
+        for _ in 0..2 {
+            let tail = &rest[len..];
+            len += if tail.starts_with("§".as_bytes()) {
+                '§'.len_utf8()
+            } else if tail.len() >= 3 && tail[..3].eq_ignore_ascii_case(b"%2F") {
+                3
+            } else {
+                return None;
+            };
+        }
+        Some((from + i, len, DepIdEra::Legacy))
+    });
+    [tilde, legacy]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, ..)| *at)
+}
 
 /// A character that a DepID segment of `era` never holds as it is, so a
 /// segment quoted in free text ends there: the grammar's field delimiter,
@@ -491,7 +516,7 @@ fn ends_dep_id_segment(c: char, era: DepIdEra) -> bool {
 }
 
 /// `text` with every URL that a vlt lock key spells in it
-/// ([`DEP_ID_SCHEME_SEPS`]) redacted as [`redact_url`] redacts the URL
+/// ([`next_dep_id_scheme_sep`]) redacted as [`redact_url`] redacts the URL
 /// itself. The rest of the key stays as the lock has it, so the message
 /// still names the entry: `git~git_phttp_c++<redacted>@host+repo.git~v1`.
 ///
@@ -501,16 +526,10 @@ fn ends_dep_id_segment(c: char, era: DepIdEra) -> bool {
 /// does not decode (a malformed `%` escape) keeps nothing after its
 /// separator.
 fn redact_dep_id_urls(text: &str) -> Cow<'_, str> {
-    let next_sep = |from: usize| {
-        DEP_ID_SCHEME_SEPS
-            .iter()
-            .filter_map(|(sep, era)| Some((from + text[from..].find(sep)?, sep.len(), *era)))
-            .min_by_key(|(at, ..)| *at)
-    };
     let mut out = String::new();
     // `text[..copied]` is in `out`; segments are looked for from `at`.
     let (mut copied, mut at) = (0, 0);
-    while let Some((sep, sep_len, era)) = next_sep(at) {
+    while let Some((sep, sep_len, era)) = next_dep_id_scheme_sep(text, at) {
         let ends = |c: char| ends_dep_id_segment(c, era);
         let start = text[at..sep]
             .char_indices()
@@ -1130,6 +1149,14 @@ mod tests {
             redact_urls_in("remote·http%3A§§u%3Ap@h%3A8080§x-1.3.0.tgz%3Ftoken%3DS3CRET%26v%3D2"),
             "remote·http%3A§§<redacted>@h%3A8080§x-1.3.0.tgz%3Ftoken%3D<redacted>%26v%3D2"
         );
+        // `%2F` for `§`, and a hex digit in lower case: the legacy
+        // decoder reads both.
+        assert_eq!(
+            redact_urls_in(
+                "git·git%2Bhttp%3a%2F§u%3Ap@h%2fx.git·v1 and remote·http%3A%2f%2Fu%3Ap@h"
+            ),
+            "git·git%2Bhttp%3A§§<redacted>@h§x.git·v1 and remote·http%3A§§<redacted>@h"
+        );
         // A registry named by its URL.
         assert_eq!(
             redact_urls_in("resolves left-pad@1.3.0 as ~https_c++u_cp@npm.corp+~left-pad@1.3.0,"),
@@ -1179,6 +1206,8 @@ mod tests {
             "file~.socket+vendor+npm+7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d+left-pad-1.3.0+node__modules+left-pad",
             // `__` is an escaped `_`, so this spells `a_c//b@c`.
             "a__c++b@c",
+            // One slash, and a colon with no slash, spell no `://`.
+            "x%3A§u%3Ap@h and 100%3Ap@h",
             "built with my_c++_toolchain in /srv/proj_c++/build",
         ] {
             assert!(matches!(redact_urls_in(text), Cow::Borrowed(_)), "{text}");
