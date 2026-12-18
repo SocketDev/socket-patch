@@ -5931,7 +5931,10 @@ install of the nested project takes the patched gem from the lock.
 nested lock names the same source URL as the `source:` option on the gem's
 line in the root `Gemfile`. A nested lock that names the patch source under
 an older access grant, after a root scan refreshed the URL, still needs
-`bundle install`, and the warning keeps saying so.
+`bundle install`, and the warning keeps saying so. The warning also stays
+when the nested `Gemfile` loads the root one under a condition
+(`eval_gemfile "../../Gemfile" if ...`): the root lines may then not be part
+of it.
 
 `bundle install` keeps a copy it had already installed, though, so the nested
 project's own gem home can still hold the unpatched gem after its lock is

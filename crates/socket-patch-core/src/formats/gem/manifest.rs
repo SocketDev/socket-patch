@@ -431,6 +431,23 @@ pub(crate) struct EvalGemfileCall {
     pub(crate) plain: bool,
 }
 
+impl EvalGemfileCall {
+    /// Whether Bundler is sure to make the call, in the manifest `text`
+    /// it was read from, with nothing around it that changes what the
+    /// loaded declarations mean: a statement of its own with a relative
+    /// path, under no modifier (`… if cond`) and inside no construct but
+    /// a `group` block (a conditional, a `source … do` block).
+    pub(crate) fn always_made(&self, text: &str) -> bool {
+        let path = self.path.as_str();
+        self.plain
+            && !path.starts_with(['/', '~'])
+            && !std::path::Path::new(path).is_absolute()
+            && super::ruby::block_stack(text, self.line_start)
+                .iter()
+                .all(|frame| frame.group)
+    }
+}
+
 /// The literal paths a Gemfile hands to `eval_gemfile`, as written
 /// (bundler reads a relative one against the evaluating file's directory).
 /// A computed path is left out. The flag records whether every include

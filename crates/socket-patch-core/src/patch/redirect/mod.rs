@@ -10318,7 +10318,14 @@ fn rewrite_gem(
                     let (Some(section), None) = (holders.next(), holders.next()) else {
                         return false;
                     };
-                    let remotes: Vec<&str> = section.remotes.iter().map(|r| &**r).collect();
+                    // The patch's own registry among the section's
+                    // remotes: a section of a Bundler before 2.2 lists
+                    // the upstream registry beside it.
+                    let mut remotes = section.remotes.iter().map(|remote| &**remote);
+                    let remotes: Vec<&str> = remotes
+                        .by_ref()
+                        .filter(|remote| is_own_gem_registry(dep, &ov.index_url, remote))
+                        .collect();
                     !declared_here
                         && loaded_project::locking(files, &dep.name, &dep.version)
                             .is_some_and(|project| project.declares_from(&dep.name, &remotes))
@@ -29178,13 +29185,14 @@ source = { registry = "https://pypi.org/simple" }
             )
         };
         let wired_root = following("https://patch.test/gem/root-tok/uuid/");
-        let run_under = |nested_lock: &str, root_lock: &str, root_gemfile: &str| {
+        let run_loaded = |nested_lock: &str, root_lock: &str, root_gemfile: &str, always| {
             let root = LoadedProject::new(
                 "../../Gemfile",
                 "../../Gemfile.lock".into(),
                 root_lock,
                 Some(root_gemfile),
-            );
+            )
+            .loaded_always(always);
             let mut files = BTreeMap::new();
             files.insert(
                 "Gemfile".to_string(),
@@ -29209,6 +29217,9 @@ source = { registry = "https://pypi.org/simple" }
             };
             assert_eq!(warning_codes(&r), expected, "{:?}", r.warnings);
             (r.gem_loaded_wired_uuids, r.gem_loaded_in_place_uuids)
+        };
+        let run_under = |nested_lock: &str, root_lock: &str, root_gemfile: &str| {
+            run_loaded(nested_lock, root_lock, root_gemfile, true)
         };
         let run_beside =
             |nested_lock: &str, root_lock: &str| run_under(nested_lock, root_lock, root_gemfile);
@@ -29258,6 +29269,23 @@ source = { registry = "https://pypi.org/simple" }
                                \"2.10.0\"\n";
         let (wired, in_place) = run_under(&wired_root, &wired_root, unwired_gemfile);
         assert_eq!(wired, uuid_set(&["uuid"]));
+        assert!(in_place.is_empty());
+
+        // A root Gemfile the nested one loads under a condition may not
+        // be part of it, and `vex` does not go by it either.
+        let (wired, in_place) = run_loaded(&wired_root, &wired_root, root_gemfile, false);
+        assert_eq!(wired, uuid_set(&["uuid"]));
+        assert!(in_place.is_empty());
+        // The one section of a lock a Bundler before 2.2 wrote names the
+        // upstream registry beside the patch's. A root line that names
+        // the upstream one gives the gem to it, not to the patch.
+        let merged = "GEM\n  remote: https://rubygems.org/\n  remote: \
+                      https://patch.test/gem/root-tok/uuid/\n  specs:\n    sinatra (4.1.1)\n      \
+                      tilt (~> 2.0)\n    tilt (2.10.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  \
+                      sinatra\n  tilt (= 2.10.0)!\n\nBUNDLED WITH\n   2.1.4\n";
+        let on_upstream = "source \"https://rubygems.org\"\n\ngem \"sinatra\"\ngem \"tilt\", \
+                           \"2.10.0\", source: \"https://rubygems.org\"\n";
+        let (_, in_place) = run_under(merged, merged, on_upstream);
         assert!(in_place.is_empty());
 
         // #2908: a nested Gemfile that still holds the line an earlier
@@ -29324,7 +29352,8 @@ source = { registry = "https://pypi.org/simple" }
                 "../../Gemfile.lock".into(),
                 &hosted,
                 Some(&root_gemfile),
-            );
+            )
+            .loaded_always(true);
             let mut files = BTreeMap::from([
                 (
                     "Gemfile".to_string(),

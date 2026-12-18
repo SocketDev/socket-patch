@@ -2804,14 +2804,20 @@ pub(crate) async fn gem_loaded_projects(
     gemfile: &str,
 ) -> Vec<crate::formats::gem::loaded_project::LoadedProject> {
     use crate::formats::gem::loaded_project::{self, LoadedProject};
-    use crate::formats::gem::manifest::eval_gemfile_paths;
+    use crate::formats::gem::manifest::eval_gemfile_calls;
     let mut seen: BTreeSet<String> = BTreeSet::from([own_manifest.to_string()]);
-    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string())]);
+    // Each manifest to read, with whether every call on the way to it is
+    // one Bundler is sure to make.
+    let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string(), true)]);
     let mut projects = Vec::new();
-    while let Some((dir, text)) = queue.pop_front() {
-        let (mut paths, _) = eval_gemfile_paths(&text);
-        paths.sort();
-        for path in paths {
+    while let Some((dir, text, always)) = queue.pop_front() {
+        // By path; of two calls with one path, the one sure to be made.
+        let mut paths: BTreeMap<String, bool> = BTreeMap::new();
+        for call in eval_gemfile_calls(&text).0 {
+            let sure = always && call.always_made(&text);
+            *paths.entry(call.path).or_default() |= sure;
+        }
+        for (path, always) in paths {
             let manifest = loaded_project::loaded_path(&dir, &path);
             if seen.len() > GEM_LOADED_FILES || !seen.insert(manifest.clone()) {
                 continue;
@@ -2823,7 +2829,8 @@ pub(crate) async fn gem_loaded_projects(
                 let declared = manifest_text.as_deref();
                 match read_pom_text(view, unreadable, &lock).await {
                     Ok(Some(lock_text)) => {
-                        projects.push(LoadedProject::new(&manifest, lock, &lock_text, declared));
+                        let project = LoadedProject::new(&manifest, lock, &lock_text, declared);
+                        projects.push(project.loaded_always(always));
                     }
                     Err(Undecodable) => {
                         projects.push(LoadedProject::undecodable(&manifest, lock, declared));
@@ -2832,7 +2839,7 @@ pub(crate) async fn gem_loaded_projects(
                 }
             }
             if let Some(text) = manifest_text {
-                queue.push_back((loaded_project::manifest_dir(&manifest), text));
+                queue.push_back((loaded_project::manifest_dir(&manifest), text, always));
             }
         }
     }
@@ -7396,6 +7403,7 @@ mod tests {
         );
         let root = locking(&out.files, "rack").unwrap();
         assert!(root.declares.contains("rack"), "{root:?}");
+        assert!(root.always_loaded, "a call of its own: {root:?}");
         assert_eq!(
             read(&out.files, "rake"),
             Some(("shared/gems.rb".into(), "shared/gems.locked".into()))
@@ -7412,6 +7420,47 @@ mod tests {
             None,
             "a lock outside the repository is not read"
         );
+
+        // #2908: a manifest loaded under a condition is a project like
+        // any other, but it is not sure to be part of the Gemfile: under a
+        // modifier, inside a conditional, or through a file loaded so. Of
+        // two calls with one path, one sure to be made is enough.
+        for (conditional, always) in [
+            (
+                "eval_gemfile \"../../Gemfile\" if ENV[\"MONOREPO\"]\n",
+                false,
+            ),
+            (
+                "if ENV[\"MONOREPO\"]\n  eval_gemfile \"../../Gemfile\"\nend\n",
+                false,
+            ),
+            (
+                "group :test do\n  eval_gemfile \"../../Gemfile\"\nend\n",
+                true,
+            ),
+            (
+                "eval_gemfile \"../../Gemfile\" if ENV[\"X\"]\neval_gemfile \"../../Gemfile\"\n",
+                true,
+            ),
+        ] {
+            let mut out = CandidateFiles::default();
+            out.files.insert("Gemfile".into(), conditional.into());
+            read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+            let root = locking(&out.files, "rack").expect(conditional);
+            assert_eq!(root.always_loaded, always, "{conditional}");
+        }
+        std::fs::write(
+            nested.join("Gemfile.common"),
+            "eval_gemfile \"../../Gemfile\"\n",
+        )
+        .unwrap();
+        let mut out = CandidateFiles::default();
+        let through = "eval_gemfile \"Gemfile.common\" unless ENV[\"ALONE\"]\n";
+        out.files.insert("Gemfile".into(), through.into());
+        read_gem_loaded_projects(&ProjectView::Disk(&nested), &BTreeSet::new(), &mut out).await;
+        let root = locking(&out.files, "rack").expect("loaded through Gemfile.common");
+        assert!(!root.always_loaded, "{root:?}");
+        std::fs::write(nested.join("Gemfile.common"), "gem \"puma\"\n").unwrap();
 
         // A loaded file's own loads are followed, against its directory,
         // and a lock that is not text names a project all the same.
