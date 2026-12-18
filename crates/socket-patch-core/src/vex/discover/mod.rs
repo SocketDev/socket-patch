@@ -1095,7 +1095,8 @@ impl Discovery {
     /// again before it writes.
     pub fn keep_earlier_gem_pins(&mut self, earlier: &[PatchedRef]) {
         for pin in earlier {
-            if pin.mode != WiringMode::Hosted || !pin.purl.starts_with("pkg:gem/") {
+            let gem = Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem);
+            if pin.mode != WiringMode::Hosted || !gem {
                 continue;
             }
             let same = |file: &Path, uuid: &str| file == pin.source_file && uuid == pin.uuid;

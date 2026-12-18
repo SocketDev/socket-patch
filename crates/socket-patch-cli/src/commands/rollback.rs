@@ -2026,8 +2026,10 @@ async fn earlier_gem_pins(
     }
     let discovery = crate::commands::discover_wiring(common, &root).await;
     let pins = discovery.refs.into_iter().chain(discovery.shadowed);
-    pins.filter(|pin| pin.mode == WiringMode::Hosted && pin.purl.starts_with("pkg:gem/"))
-        .collect()
+    pins.filter(|pin| {
+        pin.mode == WiringMode::Hosted && Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
+    })
+    .collect()
 }
 
 /// `dirs` with each Bundler project after the ones in `dirs` whose
