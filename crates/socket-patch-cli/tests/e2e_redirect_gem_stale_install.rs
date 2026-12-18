@@ -6602,6 +6602,67 @@ async fn refused_registry_leaves_the_copy_reported(cached_archive: bool) {
     );
 }
 
+/// The same for an archive left without its gem dir: with no upstream
+/// sha256 to check it against, `rollback` leaves it and names it, with the
+/// files to remove, and does not pass over it in silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_reports_an_unchecked_archive_left_without_its_gem_dir() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let (_, archive, spec) = leave_archive_without_gem_dir(&project_home(&proj));
+
+    let uri = server.uri();
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read(&archive).unwrap(), patched);
+    std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+
+    const REFUSED: &str = "http://gemstash.example.test:9292";
+    let args = [
+        "rollback",
+        PURL,
+        "--cwd",
+        proj.to_str().unwrap(),
+        "--api-url",
+        uri.as_str(),
+        "--org",
+        ORG,
+        "--api-token",
+        "fake",
+        "--patch-server-url",
+        uri.as_str(),
+        "--json",
+    ];
+    let (code, stdout, stderr) =
+        common::run_with_env(&proj, &args, &[("SOCKET_RUBYGEMS_URL", REFUSED)]);
+    let env: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}\n{stderr}"));
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert_eq!(std::fs::read(&archive).unwrap(), patched, "left as it is");
+    let unchecked = warnings_with_code(&env, "upstream_gem_stale_install");
+    assert_eq!(unchecked.len(), 1, "the archive is reported: {env}");
+    for needle in [
+        PURL,
+        "with no gem directory could not be checked against the upstream gem",
+        "`http://gemstash.example.test:9292` is not an https URL",
+        "run `bundle install`",
+        archive.to_str().unwrap(),
+        spec.to_str().unwrap(),
+    ] {
+        assert!(
+            unchecked[0].contains(needle),
+            "missing {needle:?}: {}",
+            unchecked[0]
+        );
+    }
+}
+
 /// The commands that unwind a hosted gem.
 const HOSTED_UNWINDS: [&[&str]; 2] = [&["rollback", "--yes"], &["remove", PURL, "--yes"]];
 

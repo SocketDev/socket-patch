@@ -835,8 +835,8 @@ fn leftover_gem_archive(purl: &str, gem_dir: &Path, leaf: &str, project_local: b
 ///   the gem from the leftover archive before it fetches, so every `bundle
 ///   install` fails on the checksum, or brings the unpatched gem back
 ///   where the lock has none. The refresh replaces that archive alone. A
-///   gem with an installed copy of any build in any of the homes is not
-///   judged this way: Bundler uses that copy.
+///   build that an installed copy of the gem hides is not judged this way
+///   (`gem_refresh::hides_leftover`): Bundler uses that copy.
 /// * A committed `vendor/cache/<leaf>.gem` whose sha256 is not a patched
 ///   artifact's is stale too (bundler installs from it first): folded into
 ///   a project-local warning's delete list, or warned alone.
@@ -1286,27 +1286,37 @@ async fn gem_stale_install_warnings(
     // and kept its archive (fn docs). Stale on positive evidence alone: a
     // readable regular file that is not a patched artifact's, where nothing
     // at all is at the gem dir (`gem_refresh::leftover_archive`). A
-    // platform build no lock entry names is never a refresh target. A gem
-    // with an installed copy of any build in any of the homes is left out:
-    // Bundler uses that copy and installs nothing from the archive.
-    let installed_gems: std::collections::BTreeSet<&str> = found_per_home
-        .iter()
-        .flat_map(|(found, _)| found.iter().zip(&stripped))
-        .filter(|(dirs, _)| !dirs.is_empty())
-        .map(|(_, base)| base.as_str())
-        .collect();
+    // platform build no lock entry names is never a refresh target. A
+    // build that an installed copy of the gem hides, in any of the homes,
+    // is left out (`gem_refresh::hides_leftover`): Bundler uses that copy
+    // and installs nothing from the archive.
+    let mut installed_gems: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (found, _) in &found_per_home {
+        for (dirs, base) in found.iter().zip(&stripped) {
+            let held = dirs
+                .iter()
+                .filter_map(|dir| Some(dir.file_name()?.to_str()?.to_string()));
+            installed_gems
+                .entry(base.as_str())
+                .or_default()
+                .extend(held);
+        }
+    }
     let mut leftover_seen = std::collections::BTreeSet::new();
     for home in &homes {
         for (index, (purl, _, _)) in candidates.iter().enumerate() {
-            if installed_gems.contains(stripped[index].as_str()) {
-                continue;
-            }
+            let installed = installed_gems.get(stripped[index].as_str());
             let builds: Vec<GemBuild> = match unlocked[index] {
                 true => GemBuild::ruby(purl).into_iter().collect(),
                 false => named[index].clone(),
             };
             for build in &builds {
-                if unnamed_leaves.contains(&build.leaf) {
+                if unnamed_leaves.contains(&build.leaf)
+                    || installed.is_some_and(|installed| {
+                        gem_refresh::hides_leftover(installed, purl, &build.leaf)
+                    })
+                {
                     continue;
                 }
                 let Some(want_shas) = patched_shas(purl, &build.leaf) else {
