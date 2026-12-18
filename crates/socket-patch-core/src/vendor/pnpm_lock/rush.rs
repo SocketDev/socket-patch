@@ -549,7 +549,10 @@ fn importer_deps(lines: &[String], name: &str) -> Vec<ImporterDep> {
             .collect();
         for (header, field) in &headers {
             let field_end = (header + 1..importer.end)
-                .find(|k| parse_key_line(&lines[*k], 4).is_some())
+                .find(|k| {
+                    !lines[*k].trim_start().starts_with('#')
+                        && parse_key_line(&lines[*k], 4).is_some()
+                })
                 .unwrap_or(importer.end);
             for entry in dep_entries(lines, header + 1, field_end, 6).filter(|e| e.dep == name) {
                 if let Some((spec_line, specifier, ver_line, version)) = entry.pair() {
@@ -792,7 +795,7 @@ fn lock_overrides(lines: &[String]) -> Vec<(usize, String, String)> {
     let Some((start, end)) = section_bounds(lines, "overrides") else {
         return Vec::new();
     };
-    (start + 1..end)
+    (start + 1..super::overrides_end(lines, start, end))
         .filter_map(|i| {
             let (key, _, rest) = parse_key_line(&lines[i], 2)?;
             Some((i, key.to_string(), rest.to_string()))
@@ -836,15 +839,8 @@ fn edit_overrides(
                 // pnpm's root key order: after `settings` / `catalogs`,
                 // ahead of the checksums, `patchedDependencies` and
                 // `importers`.
-                let at = lines
-                    .iter()
-                    .position(|line| {
-                        !line.is_empty()
-                            && !line.starts_with(' ')
-                            && !["lockfileVersion", "settings", "catalogs"]
-                                .contains(&line.split(':').next().unwrap_or(""))
-                    })
-                    .unwrap_or(lines.len());
+                let at =
+                    super::overrides_anchor(lines, &["lockfileVersion", "settings", "catalogs"]);
                 lines.splice(at..at, ["overrides:".to_string(), entry, String::new()]);
             }
         }
@@ -935,7 +931,8 @@ async fn plan(
                 detail.replace(PNPM_LOCK, lock_rel),
             )
         };
-        check_rewritable_refs_with(&doc.lines, name, version, None).map_err(unsupported)?;
+        check_rewritable_refs_with(&doc.lines, name, version, None, Some(&ctx.new_key()))
+            .map_err(unsupported)?;
         check_hosted_dependents(&doc.lines, name, version, None).map_err(unsupported)?;
         override_conflict(
             lock_rel,
@@ -1000,7 +997,13 @@ async fn plan(
                 original: (!ours).then(
                     || serde_json::json!({ "specifier": dep.specifier, "version": dep.version }),
                 ),
-                new: Some(serde_json::json!({ "specifier": importer_spec, "version": spec })),
+                new: Some(super::importer_update(
+                    &lines,
+                    dep.spec_line.min(dep.ver_line),
+                    ours,
+                    &importer_spec,
+                    &spec,
+                )),
             });
             lines[dep.spec_line] = format!("        specifier: {importer_spec}");
             lines[dep.ver_line] = format!("        version: {spec}");

@@ -6206,13 +6206,13 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
         .collect();
     // A record the lock resolves only under another spelling than its own
     // (`six==1.16` for `six@1.16.0`) is a calm skip while the package has
-    // no installed copy at all. Installed copies are matched by the
-    // record's text, so a copy of the pinned release whose metadata spells
-    // it as the pin does, or that carries a local version label
-    // (`2.1.0+cu118` under `torch==2.1`), is unmatched, not absent: "not
-    // installed on this host" would be false there and would hide that
-    // nothing patched it. Which installed version a pin selects is pip's
-    // rule; any copy of the package keeps the purl unmatched, as it was.
+    // no installed copy at all. A copy of the record's release is matched
+    // under every PEP 440 spelling of it, so a copy still unmatched here
+    // is another release, or carries a local version label (`2.1.0+cu118`
+    // under `torch==2.1`): unmatched, not absent. "Not installed on this
+    // host" would be false there and would hide that nothing patched it.
+    // Which installed version a pin selects is pip's rule; any copy of the
+    // package keeps the purl unmatched, as it was.
     let respelled: Vec<String> = resolved
         .iter()
         .filter(|p| !lock_purls.contains(&PurlKey::new(p)))

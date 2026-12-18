@@ -108,6 +108,7 @@ pub(crate) async fn sweep(common: &GlobalArgs, dry_run: bool) -> RegistryGc {
         offline: true,
         patch_server_origins: crate::commands::hosted_unwind::patch_server_origins(common),
         bun_lockb: false,
+        unwound_roots: Vec::new(),
     };
     let swept = sweep_pnpm_registry_route(&common.project_root(), &opts).await;
     let mut out = RegistryGc::default();

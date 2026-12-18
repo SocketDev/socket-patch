@@ -3371,6 +3371,7 @@ mod tests {
             client: &client,
             origins: &[],
             bun_lockb: false,
+            unwound_roots: &[],
         };
         let removed = restore_metadata(&mut meta, &hit, &ctx);
         assert_eq!(
@@ -3548,6 +3549,7 @@ mod declaration_tests {
             client: &client,
             origins: &[],
             bun_lockb: false,
+            unwound_roots: &[],
         };
         let warning = restore_requirements(&mut doc, &hit, Some(&meta), &[], &ctx)?;
         Ok((doc.to_string(), warning))

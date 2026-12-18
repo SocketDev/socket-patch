@@ -80,6 +80,24 @@ pub(crate) mod telemetry_outcomes;
 #[allow(dead_code)]
 #[path = "../../socket-patch-core/src/test_env.rs"]
 pub(crate) mod test_env;
+/// Holds every `BUNDLE_*` variable of the process unset, through the env
+/// guard: the manifest, lock, config, gem paths and mirrors Bundler
+/// resolves for a project all follow them.
+///
+/// Some unit tests set these for the whole process (`BUNDLE_GEMFILE`,
+/// `BUNDLE_IGNORE_CONFIG`). A test whose result depends on the Bundler
+/// files of its fixture takes this guard and is `#[serial_test::serial]`,
+/// so it never runs beside one of those and never sees the variables a
+/// developer exported (#2914).
+#[cfg(test)]
+pub(crate) fn bundler_env_unset() -> test_env::EnvGuard {
+    test_env::EnvGuard::many(
+        std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| key.to_string_lossy().starts_with("BUNDLE_"))
+            .map(|key| (key, None::<&str>)),
+    )
+}
 pub mod ui;
 pub mod update_notifier;
 
@@ -110,7 +128,8 @@ use socket_patch_core::utils::target::is_uuid_shaped;
         Socket service\n  \
         agent     Patches are recorded in .socket/ and written into installed packages;\n            \
         run `socket-patch apply` after every install\n\n\
-        Use 'socket-patch <command> -h' for common options, or '--help' for all options."
+        Use 'socket-patch <command> -h' for common options, or '--help' for all options.\n\n\
+        Socket Patch is part of Socket Zero: https://socket.dev/features/zero"
 )]
 pub struct Cli {
     #[command(subcommand)]

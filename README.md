@@ -1,5 +1,9 @@
 # Socket Patch
 
+**Socket Patch is part of [Socket Zero](https://socket.dev/features/zero)**, Socket's
+product for fixing vulnerabilities in your dependencies. It finds and applies
+Socket Zero patches from the command line.
+
 Apply security fixes to the dependency versions your project already uses,
 without waiting for an upstream release or upgrading the dependency.
 Socket Patch updates dependency files to use patched packages, which you install

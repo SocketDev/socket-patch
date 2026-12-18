@@ -132,6 +132,7 @@ async fn sweep_from(root: &Path, dry_run: bool, origins: Vec<String>) -> RouteSw
         offline: true,
         patch_server_origins: origins,
         bun_lockb: false,
+        unwound_roots: Vec::new(),
     };
     sweep_pnpm_registry_route(root, &opts).await
 }

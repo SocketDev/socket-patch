@@ -4536,7 +4536,9 @@ mod mirror_refusal_tests {
     /// its embedded VEX still rediscovers older hosted gem pins. The check
     /// runs over the plan's own pin sources, independently of candidates.
     #[tokio::test]
+    #[serial_test::serial]
     async fn mirror_check_refuses_rediscovered_pins_without_gem_candidates() {
+        let _env = crate::bundler_env_unset();
         use socket_patch_core::vex::discover::PatchedRef;
         let tmp = tempfile::tempdir().unwrap();
         let common = GlobalArgs {

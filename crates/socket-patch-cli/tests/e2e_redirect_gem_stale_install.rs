@@ -9513,3 +9513,210 @@ async fn hosted_unwind_refused_after_the_gem_refresh_says_what_it_replaced() {
         assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
     }
 }
+
+/// The monorepo of #2921: `services/api/Gemfile` loads the root Gemfile
+/// with `eval_gemfile` and keeps a lock and a gem home of its own. The
+/// root's hosted scan has wired the gem, and `bundle install` has brought
+/// the nested lock to the patch source (it keeps the upstream copy it had
+/// already installed). Returns the monorepo root, the nested project and
+/// the gem dir in the nested project's own gem home.
+async fn nested_project_on_the_roots_patch_source(
+    tmp: &Path,
+    api: &str,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let mono = tmp.join("mono");
+    let nested = mono.join("services").join("api");
+    std::fs::create_dir_all(&nested).unwrap();
+    // A checkout: a loaded manifest above the project is read only inside
+    // the repository.
+    std::fs::create_dir(mono.join(".git")).unwrap();
+    write_manifest_pair(&mono);
+    let (code, stdout, stderr) = hosted_scan_json(&mono, api);
+    assert_eq!(code, 0, "the root scan:\n{stdout}\n{stderr}");
+    assert!(
+        std::fs::read_to_string(mono.join("Gemfile"))
+            .unwrap()
+            .contains("/patch-registry/"),
+        "the root Gemfile names the patch source (test premise)"
+    );
+    std::fs::write(mono.join("Gemfile.lock"), converged_lock(api)).unwrap();
+    std::fs::write(nested.join("Gemfile"), "eval_gemfile \"../../Gemfile\"\n").unwrap();
+    std::fs::write(nested.join("Gemfile.lock"), converged_lock(api)).unwrap();
+    let gem_dir = install_real_gem(&project_home(&nested), UPSTREAM_LIB);
+    (mono, nested, gem_dir)
+}
+
+/// #2921: once the nested lock takes a gem from the patch source the root
+/// Gemfile gives it, the copy Bundler had already installed in the nested
+/// project's own gem home is the nested project's to replace. The nested
+/// scan used to leave the gem to the root project and never looked at the
+/// copy, so the app kept loading the unpatched gem and no run said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_replaces_the_stale_copy_of_a_gem_the_loaded_gemfile_wires() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (mono, nested, gem_dir) = nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+    let root_gemfile = std::fs::read(mono.join("Gemfile")).unwrap();
+    let nested_gemfile = std::fs::read(nested.join("Gemfile")).unwrap();
+
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty(),
+        "nothing is left stale: {env}"
+    );
+    let notes = warnings_with_code(&env, "redirect_gem_install_refreshed");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains(&gem_dir.display().to_string())),
+        "the nested copy is reported replaced: {env}"
+    );
+    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB);
+    let leaf = format!("{DEP}-{DEP_VERSION}");
+    assert_eq!(
+        std::fs::read(
+            project_home(&nested)
+                .join("cache")
+                .join(format!("{leaf}.gem"))
+        )
+        .unwrap(),
+        patched,
+        "the archive RubyGems reinstalls from is the patched one"
+    );
+    // The manifests and the lock are the loaded project's wiring: untouched.
+    assert_eq!(std::fs::read(mono.join("Gemfile")).unwrap(), root_gemfile);
+    assert_eq!(
+        std::fs::read(nested.join("Gemfile")).unwrap(),
+        nested_gemfile
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        converged_lock(&uri)
+    );
+
+    // A re-scan has nothing left to replace or to warn about.
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+}
+
+/// #2921, the other half of the guard: a copy the run may not replace
+/// (`--no-gem-install-refresh`) is flagged `redirect_gem_stale_install`
+/// with the files to remove, in `--json` and in the human run.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_flags_the_stale_copy_it_does_not_replace() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (_mono, nested, gem_dir) = nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+
+    let args = scan_args(&nested, &uri, &["--json", "--no-gem-install-refresh"]);
+    let (code, stdout, stderr) = common::run_with_env(&nested, &args, &[]);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    let stale = stale_warnings(&env);
+    assert_eq!(stale.len(), 1, "{env}");
+    assert!(
+        stale[0].contains(&gem_dir.display().to_string()),
+        "{stale:?}"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+
+    let args = scan_args(&nested, &uri, &["--no-gem-install-refresh"]);
+    let (code, _, stderr) = common::run_with_env(&nested, &args, &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("still unpatched"),
+        "the human run names the stale copy:\n{stderr}"
+    );
+}
+
+/// #2921, do no harm: before `bundle install` has brought the nested lock
+/// to the patch source, the lock still pins the upstream gem, and the
+/// upstream copy in the nested gem home is what it asks for. The nested
+/// scan leaves it alone and says nothing about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_leaves_the_copy_of_a_lock_still_on_upstream() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (mono, nested, gem_dir) = nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+    // The nested lock as it was before the root scan.
+    let scratch = tmp.path().join("pristine");
+    std::fs::create_dir_all(&scratch).unwrap();
+    write_manifest_pair(&scratch);
+    std::fs::copy(scratch.join("Gemfile.lock"), nested.join("Gemfile.lock")).unwrap();
+    let lock_before = std::fs::read(nested.join("Gemfile.lock")).unwrap();
+    let _ = mono;
+
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem").len(),
+        1,
+        "{env}"
+    );
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+    assert_eq!(
+        std::fs::read(nested.join("Gemfile.lock")).unwrap(),
+        lock_before
+    );
+}
+
+/// #2921, do no harm: the root project was rolled back (its pair is on
+/// the upstream gem again) and the nested lock has not followed yet. The
+/// next `bundle install` takes the nested lock off the patch source, so
+/// the nested scan does not bring the installed copy to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_project_scan_leaves_the_copy_once_the_loaded_project_is_off_the_patch() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&server, patched).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = server.uri();
+    let (mono, nested, gem_dir) = nested_project_on_the_roots_patch_source(tmp.path(), &uri).await;
+    write_manifest_pair(&mono);
+
+    let (code, stdout, stderr) = hosted_scan_json(&nested, &uri);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        warnings_with_code(&env, "redirect_gem_loaded_project_owns_gem").len(),
+        1,
+        "{env}"
+    );
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
+    );
+    assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+    assert_eq!(
+        std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
+        converged_lock(&uri)
+    );
+}

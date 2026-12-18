@@ -721,16 +721,84 @@ pub fn carry_forward_wiring(prev: &VendorEntry, entry: &mut VendorEntry) {
 fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
     let originals = std::cell::LazyCell::new(|| wiring_originals(&prev.wiring));
     let had_bun_text = prev.wiring.iter().any(|r| r.kind == "bun_lock_package");
-    for rec in current {
+    let comments = std::cell::LazyCell::new(|| pnpm_comment_originals(&prev.wiring));
+    let mut targets = HashMap::new();
+    for (i, rec) in current.iter_mut().enumerate() {
         if rec.action != WiringAction::Rewritten || rec.original.is_some() {
             continue;
         }
         if rec.kind == "bun_lock_package" && !had_bun_text {
             rec.original = migrated_bun_original(prev, rec);
         } else if let Some(surface) = rec.predecessor() {
-            rec.original = originals.get(&surface).copied().flatten().cloned();
+            if let Some(first) = originals.get(&surface) {
+                rec.original = (*first).cloned();
+            } else if let Some(&Some(old)) =
+                pnpm_comment_reference(rec, false).and_then(|key| comments.get(&key))
+            {
+                // A second possible parent makes the match ambiguous.
+                targets
+                    .entry(old)
+                    .and_modify(|index| *index = None)
+                    .or_insert(Some(i));
+            }
         }
     }
+    if !targets.is_empty() {
+        // Exact matches claim their original even when this run also
+        // wrote a new original for the same surface.
+        let claimed: HashSet<_> = current
+            .iter()
+            .filter_map(WiringRecord::predecessor)
+            .collect();
+        targets.retain(|&old, _| {
+            prev.wiring[old]
+                .surface()
+                .is_some_and(|s| !claimed.contains(&s))
+        });
+    }
+    for (old, target) in targets {
+        if let Some(i) = target {
+            current[i].original = prev.wiring[old].original.clone();
+        }
+    }
+}
+
+type PnpmReference<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+fn pnpm_comment_reference(rec: &WiringRecord, old: bool) -> Option<PnpmReference<'_>> {
+    match rec.kind.as_str() {
+        "pnpm_lock_importer_dep" | "pnpm_lock_snapshot_ref" | "pnpm_lock_pkg_dep_ref" => {
+            let (parent, dep) = rec.key.as_deref()?.rsplit_once('|')?;
+            // The old record used the comment itself. Its replacement
+            // names the real parent and records the preceding comment.
+            let comment = if old {
+                parent
+            } else {
+                rec.new.as_ref()?.get("commentKey")?.as_str()?
+            };
+            comment
+                .starts_with('#')
+                .then_some((&rec.file, &rec.kind, comment, dep))
+        }
+        _ => None,
+    }
+}
+
+/// An old pnpm reader treated `  # note: …` as the parent of the
+/// references below it. On replacement their keys name the real parent.
+/// Match only one old record to one new reference in the same lock and
+/// section. Different importers can have different specifiers.
+fn pnpm_comment_originals(wiring: &[WiringRecord]) -> HashMap<PnpmReference<'_>, Option<usize>> {
+    let mut comments = HashMap::new();
+    for (i, rec) in wiring.iter().enumerate() {
+        if let Some(key) = pnpm_comment_reference(rec, true) {
+            comments
+                .entry(key)
+                .and_modify(|old| *old = None)
+                .or_insert(Some(i));
+        }
+    }
+    comments
 }
 
 /// A widely used package may have thousands of referring lock entries.
@@ -2498,6 +2566,58 @@ mod tests {
         entry.uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".into();
         carry_forward_wiring(&prev, &mut entry);
         assert_eq!(entry.pnpm, prev.pnpm, "absent meta inherits the prior");
+    }
+
+    #[test]
+    fn pnpm_a_real_importer_named_with_a_hash_cannot_donate_its_range() {
+        let reference = |key: &str| WiringRecord {
+            file: "pnpm-lock.yaml".into(),
+            kind: "pnpm_lock_importer_dep".into(),
+            action: WiringAction::Rewritten,
+            key: Some(format!("{key}|left-pad")),
+            original: None,
+            new: None,
+        };
+        let mut prev = sample_entry();
+        let mut old = reference("#tools");
+        old.original = Some(serde_json::json!({"specifier": "^1", "version": "1.3.0"}));
+        prev.wiring = vec![old.clone()];
+        let mut current = [reference("apps/new"), reference("#tools")];
+        current[0].new = Some(serde_json::json!({"commentKey":"#tools"}));
+        fill_wiring_originals(&prev, &mut current);
+        assert_eq!(current[1].original, old.original);
+        assert!(current[0].original.is_none());
+        // A dropped importer or comment is not evidence for the new one either.
+        let mut added = [reference("apps/new")];
+        fill_wiring_originals(&prev, &mut added);
+        assert!(added[0].original.is_none());
+    }
+
+    #[test]
+    fn pnpm_comment_originals_require_a_unique_match_in_the_same_lock() {
+        let reference = |key: &str| WiringRecord {
+            file: "pnpm-lock.yaml".into(),
+            kind: "pnpm_lock_importer_dep".into(),
+            action: WiringAction::Rewritten,
+            key: Some(format!("{key}|left-pad")),
+            original: None,
+            new: Some(serde_json::json!({"commentKey":"# pinned"})),
+        };
+        let mut prev = sample_entry();
+        let mut old = reference("# pinned");
+        old.original = Some(serde_json::json!({"specifier": "^1", "version": "1.3.0"}));
+        prev.wiring = vec![old.clone()];
+        let mut current = [reference("a"), reference("b")];
+        fill_wiring_originals(&prev, &mut current);
+        assert!(current.iter().all(|r| r.original.is_none()));
+        current[1].file = "subproject/pnpm-lock.yaml".into();
+        fill_wiring_originals(&prev, &mut current);
+        assert_eq!(current[0].original, old.original);
+        assert!(current[1].original.is_none());
+        current[0].original = None;
+        prev.wiring.push(old);
+        fill_wiring_originals(&prev, &mut current);
+        assert!(current[0].original.is_none());
     }
 
     /// The original-fill matcher's non-(Some,Some) key arm (`(a, b) => a == b`):

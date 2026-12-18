@@ -2905,6 +2905,128 @@ fn gem_vendor_wrapped_gemfile_line_is_undone_by_every_undo_command() {
     }
 }
 
+/// #2903: a newer patch vendored over the managed block of a transitive gem
+/// that a formatter wrapped (what `rubocop -a` leaves of a block line over
+/// 120 characters), then each undo command: the block goes whole, the copy
+/// and its ledger record go, and both files are the pre-vendor ones byte
+/// for byte, as they are after a patch update over a block nothing wrapped.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_wrapped_managed_block_is_undone_after_a_patch_update() {
+    const TRANSITIVE: &str = "source \"https://rubygems.org\"\n\ngem \"rack-test\"\n";
+    let undos: [&[&str]; 3] = [&["vendor", "--revert"], &["rollback"], &["remove", "--yes"]];
+    let mut failures = Vec::new();
+    for wrapped in [false, true] {
+        for undo in undos {
+            let what = format!(
+                "{} block, a newer patch, then `{}`",
+                if wrapped { "wrapped" } else { "unwrapped" },
+                undo.join(" ")
+            );
+            let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("wrapped block update")
+            else {
+                return;
+            };
+            let cwd = proj.to_str().unwrap();
+            std::fs::write(proj.join("Gemfile"), TRANSITIVE).unwrap();
+            let relock = bundle(&proj, &["install"], false);
+            assert!(relock.status.success(), "{what}: installs before vendor");
+            let original_lock = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+            let version = purl.rsplit('@').next().unwrap();
+            let installed = std::fs::read_dir(proj.join("vendor/bundle/ruby"))
+                .unwrap()
+                .flatten()
+                .map(|api| {
+                    api.path()
+                        .join("gems")
+                        .join(format!("{DEP}-{version}"))
+                        .join("lib/rack.rb")
+                })
+                .find(|lib| lib.is_file())
+                .expect("installed lib/rack.rb");
+            let orig = std::fs::read(&installed).unwrap();
+            let vendor = ["vendor", "--json", "--offline", "--cwd", cwd];
+            let (code, stdout, stderr) = run_socket(&proj, &vendor);
+            assert_eq!(code, 0, "{what}: vendor failed.\n{stdout}\n{stderr}");
+
+            if wrapped {
+                // The formatter's edit, as in the test above.
+                let wired = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+                let line = wired.lines().find(|l| l.contains("path:")).unwrap();
+                let code_part = line
+                    .strip_suffix(", require: false")
+                    .expect("the block line");
+                let edited = wired.replace(
+                    line,
+                    &format!(
+                        "{},\n                      require: false",
+                        code_part.replace('"', "'")
+                    ),
+                );
+                std::fs::write(proj.join("Gemfile"), edited).unwrap();
+            }
+
+            // The newer patch of the same release.
+            let next: Vec<u8> = [orig.as_slice(), b"\n# SOCKET-PATCH-NEXT-MARKER\n"].concat();
+            stage_patches_with_vuln(
+                &proj,
+                &[(purl.clone(), UUID_NEXT.to_string())],
+                "lib/rack.rb",
+                &orig,
+                &next,
+            );
+            let (code, stdout, stderr) = run_socket(&proj, &vendor);
+            assert_eq!(
+                code, 0,
+                "{what}: the patch update failed.\n{stdout}\n{stderr}"
+            );
+            let next_dir = proj.join(".socket/vendor/gem").join(UUID_NEXT);
+            assert!(next_dir.is_dir(), "{what}: the newer copy is vendored");
+            assert!(
+                bundle(&proj, &["install"], true).status.success(),
+                "{what}: a frozen install takes the updated pair (test premise)"
+            );
+            let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--check", "--cwd", cwd]);
+            assert_eq!(
+                code, 0,
+                "{what}: vendor --check passes.\n{stdout}\n{stderr}"
+            );
+
+            // The undo.
+            let mut args: Vec<&str> = undo.to_vec();
+            if undo[0] != "vendor" {
+                args.push(&purl);
+            }
+            args.extend(["--json", "--cwd", cwd]);
+            let (code, stdout, _stderr) = run_socket(&proj, &args);
+            let env = parse_json_envelope(&stdout);
+            let codes: Vec<&str> = env["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["errorCode"].as_str())
+                .collect();
+            let gemfile_back = std::fs::read_to_string(proj.join("Gemfile")).unwrap() == TRANSITIVE;
+            let lock_back = std::fs::read(proj.join("Gemfile.lock")).unwrap() == original_lock;
+            if code != 0 || next_dir.exists() || !gemfile_back || !lock_back {
+                failures.push(format!(
+                    "{what}: exit {code}, status {}, {codes:?}; the copy {}; the Gemfile {}; the lock {}",
+                    env["status"],
+                    if next_dir.exists() { "is kept" } else { "is removed" },
+                    if gemfile_back { "is the pre-vendor one" } else { "still names the copy" },
+                    if lock_back { "is the pre-vendor one" } else { "still names the copy" },
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a vendored gem no undo command removes:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// #1821: vendoring over a CRLF Gemfile keeps every line CRLF (the rewired
 /// `gem` line used to end in a bare LF), a real frozen install accepts the
 /// result, and revert restores the Gemfile byte for byte.

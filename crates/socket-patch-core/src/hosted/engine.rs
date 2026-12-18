@@ -2765,18 +2765,6 @@ pub(crate) async fn gem_loaded_projects(
 ) -> Vec<crate::formats::gem::loaded_project::LoadedProject> {
     use crate::formats::gem::loaded_project::{self, LoadedProject};
     use crate::formats::gem::manifest::eval_gemfile_paths;
-    use crate::utils::relpath::normalize_lexically_keeping_escapes;
-    use std::path::Path;
-    // Root-relative, as the calls spell them once `.` and inner `..` are
-    // folded: `../../Gemfile` stays as written.
-    let spelled = |dir: &str, path: &str| {
-        let joined = normalize_lexically_keeping_escapes(&Path::new(dir).join(path));
-        joined.to_string_lossy().replace('\\', "/")
-    };
-    let parent = |rel: &str| {
-        rel.rsplit_once('/')
-            .map_or(String::new(), |(dir, _)| dir.into())
-    };
     let mut seen: BTreeSet<String> = BTreeSet::from([own_manifest.to_string()]);
     let mut queue = std::collections::VecDeque::from([(String::new(), gemfile.to_string())]);
     let mut projects = Vec::new();
@@ -2784,7 +2772,7 @@ pub(crate) async fn gem_loaded_projects(
         let (mut paths, _) = eval_gemfile_paths(&text);
         paths.sort();
         for path in paths {
-            let manifest = spelled(&dir, &path);
+            let manifest = loaded_project::loaded_path(&dir, &path);
             if seen.len() > GEM_LOADED_FILES || !seen.insert(manifest.clone()) {
                 continue;
             }
@@ -2804,7 +2792,7 @@ pub(crate) async fn gem_loaded_projects(
                 }
             }
             if let Some(text) = manifest_text {
-                queue.push_back((parent(&manifest), text));
+                queue.push_back((loaded_project::manifest_dir(&manifest), text));
             }
         }
     }

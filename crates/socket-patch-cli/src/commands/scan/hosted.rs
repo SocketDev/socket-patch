@@ -2847,13 +2847,29 @@ async fn run_redirect_selected_untracked(
                 .insert(sha);
         }
     }
+    // The guard judges the gems this run pinned, and the ones it left to
+    // the project whose manifest the Gemfile loads once the lock here
+    // takes them from their patch registry (#2921): that project's scan
+    // refreshes its own gem home only, and the copies Bundler holds for
+    // this project are this project's to bring in line or to flag.
+    let gem_guarded: Vec<(String, String)> = confirmed
+        .iter()
+        .cloned()
+        .chain(
+            candidates
+                .iter()
+                .filter(|c| rewrite.gem_loaded_wired_uuids.contains(&c.dep.patch_uuid))
+                .map(|c| (c.purl.clone(), c.dep.patch_uuid.clone()))
+                .filter(|pin| !confirmed.contains(pin)),
+        )
+        .collect();
     let gem_refreshed = refresh_stale_gems(
         common,
         api_client,
         // The refresh writes into installed trees, like `apply`: only under
         // the apply lock, which every wet run with a confirmed pin holds.
         lock.is_some(),
-        &confirmed,
+        &gem_guarded,
         &local_records,
         &gem_artifact_shas,
         &done.overrides,
@@ -3173,7 +3189,9 @@ async fn run_redirect_selected_untracked(
     // not hold the patch sources yet, with the command that updates it
     // (#2715).
     {
-        use socket_patch_core::crawlers::gem_other_locks::{details, Step, HOSTED_CODE};
+        use socket_patch_core::crawlers::gem_other_locks::{
+            details, PatchSource, Step, HOSTED_CODE,
+        };
         // The uuid the lock names for a gem: its one source's patch.
         let gem_uuids: std::collections::BTreeSet<&str> = confirmed
             .iter()
@@ -3181,8 +3199,11 @@ async fn run_redirect_selected_untracked(
             .map(|(_, uuid)| rewrite.gem_anchor_uuids.get(uuid).unwrap_or(uuid).as_str())
             .collect();
         let gem_uuids: Vec<&str> = gem_uuids.into_iter().collect();
+        // A lock still on a vendored copy of the patch (the project was
+        // vendored before) is behind too (#2923).
         let step = Step::Wired {
             written: !common.dry_run,
+            on: PatchSource::Registry,
         };
         for detail in details(&common.cwd, &gem_uuids, step).await {
             engine_warnings.push(socket_patch_core::patch::redirect::RewriteWarning {
@@ -5384,17 +5405,7 @@ mod tests {
     }
 
     fn ruby_only_prebuild(root: &std::path::Path, leaf: &str) -> crate::test_env::EnvGuard {
-        let env = crate::test_env::EnvGuard::many([
-            ("BUNDLE_IGNORE_CONFIG", None::<&str>),
-            ("BUNDLE_FORCE_RUBY_PLATFORM", None),
-            ("BUNDLE_APP_CONFIG", None),
-            ("BUNDLE_GEMFILE", None),
-            ("BUNDLE_LOCKFILE", None),
-            ("BUNDLE_PATH", None),
-            ("BUNDLE_CACHE_PATH", None),
-            ("BUNDLE_USER_CONFIG", None),
-            ("BUNDLE_CONFIG", None),
-        ]);
+        let env = crate::bundler_env_unset();
         let home = gem_home(root);
         std::fs::create_dir_all(root.join(".bundle")).unwrap();
         std::fs::write(
@@ -6079,7 +6090,9 @@ mod tests {
     /// there never warns and the purl stays in the same-run `--vex`
     /// `assume_applied` set.
     #[tokio::test]
+    #[serial_test::serial]
     async fn gem_stale_probe_reads_refused_out_of_tree_config_path() {
+        let _env = crate::bundler_env_unset();
         let proj = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(proj.path().join("Gemfile"), b"gem \"stale-unit\"\n").unwrap();
@@ -6452,7 +6465,9 @@ mod tests {
     /// dir) and joins a stale install's delete list (folded) — and the
     /// default `vendor/cache`, which bundler no longer reads, is ignored.
     #[tokio::test]
+    #[serial_test::serial]
     async fn gem_stale_probe_follows_the_configured_bundle_cache_path() {
+        let _env = crate::bundler_env_unset();
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".bundle")).unwrap();
         std::fs::write(

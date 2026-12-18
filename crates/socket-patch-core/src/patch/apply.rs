@@ -2540,6 +2540,36 @@ async fn apply_package_patch_at(
         files
     };
 
+    // A PyPI record never creates a copy's metadata directory: a file it
+    // adds under a `.dist-info` the copy does not have (its build named
+    // the directory otherwise) would leave a second, empty-of-metadata
+    // distribution beside the copy. Refused before anything is verified
+    // or written, dry run included, under every mismatch policy. Asked
+    // after the conda rule, whose refusal is the one a command skips on,
+    // and only of a record whose every path the loop below accepts.
+    if let Some((file_name, dir)) =
+        crate::patch::pypi_wheel::adds_metadata_directory(package_key, pkg_path, files).await
+    {
+        let message = format!(
+            "this copy has no {dir} directory (its build names its metadata directory \
+             otherwise), and a patch does not create one"
+        );
+        result.fail(
+            ApplyFailureCause::FileNotFound,
+            format!("Cannot apply patch: {file_name} - {message}"),
+        );
+        result.files_verified.push(VerifyResult {
+            file: file_name.to_string(),
+            status: VerifyStatus::NotFound,
+            message: Some(message),
+            current_hash: None,
+            expected_hash: None,
+            target_hash: None,
+            permissions_only: false,
+        });
+        return result;
+    }
+
     // First, verify all files
     for (file_name, file_info) in files_in_order(files) {
         // SECURITY: reject any manifest key that would escape the package dir

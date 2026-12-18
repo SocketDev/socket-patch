@@ -815,7 +815,9 @@ mod tests {
     /// a CHECKSUMS-less lock, #1224) has no lock ref yet, but it is hosted
     /// state all the same.
     #[tokio::test]
+    #[serial_test::serial]
     async fn a_gemfile_only_hosted_pin_beside_a_ledger_is_ambiguous() {
+        let _env = crate::bundler_env_unset();
         let tmp = tempfile::tempdir().unwrap();
         write_ledger(tmp.path()).await;
         std::fs::write(

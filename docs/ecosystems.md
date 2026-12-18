@@ -5846,8 +5846,9 @@ and socket-patch edits only Gemfile and its own lock: [...] Run
 
 - A hosted scan (`redirect_gem_other_lock_out_of_date`) and a vendored run
   (`vendor_gem_other_lock_out_of_date`) warn while the other lock doesn't name
-  the patch source the `Gemfile` now has. Once the lock is updated, the next
-  run is quiet.
+  the patch source the `Gemfile` now has. That includes a lock still on the
+  other mode's source of the same patch, after a switch between hosted and
+  vendored mode. Once the lock is updated, the next run is quiet.
 - `rollback`, `remove` and `vendor --revert` warn, under the same codes, when
   the other lock still names the source they took out of the `Gemfile`. A lock
   that was never updated needs nothing and isn't named.
@@ -5918,10 +5919,70 @@ of a loaded project that isn't readable text is taken to lock every gem.
 
 The warning stays after the nested lock is updated: the nested scan still
 writes nothing for the gem, and the lock already holds its patch source. The
-nested scan doesn't count such a gem as redirected, so it doesn't replace a
-copy that is already installed in the nested project's own gem home (see
-"Ruby gems: gems already installed"). A fresh install of the nested project
-takes the patched gem from the lock.
+nested scan doesn't count such a gem as redirected. A fresh install of the
+nested project takes the patched gem from the lock.
+
+`bundle install` keeps a copy it had already installed, though, so the nested
+project's own gem home can still hold the unpatched gem after its lock is
+updated. Once the nested lock and the loaded project's lock both take the gem
+from the same patch source, the nested scan checks those copies like the ones
+of a gem it redirected itself (see
+"Ruby gems: gems already installed"): a stale copy that is the nested
+project's own is replaced with the verified patched gem, and any other is
+flagged `redirect_gem_stale_install` with the files to remove. A scan from the
+root of the checkout runs in the nested project too, so running it again after
+the nested `bundle install` is enough. Before the nested lock is updated its
+copies are what that lock asks for, and they are left alone. They are left
+alone as well when the loaded project is no longer on that patch (it was
+rolled back, or moved to another patch) and the nested lock hasn't followed
+yet: the next `bundle install` there moves the lock again.
+
+### Rolling back in the nested project
+
+The unwind follows the same rule. `socket-patch rollback` and
+`socket-patch remove` in the nested project leave a gem alone while the root
+`Gemfile` still gives it its patch source: the nested lock follows that line,
+and a lock moved back on its own would contradict the `Gemfile` Bundler
+evaluates, so the nested frozen install would fail. The gem is refused, the
+nested pair stays byte-identical and the run exits 1:
+
+```text
+Error: Cannot restore pkg:gem/rack@3.2.9 to its upstream registry entry:
+Gemfile loads ../../Gemfile with `eval_gemfile`, which gives rack its patch
+source, and Gemfile.lock follows it. [...] Run `socket-patch rollback
+pkg:gem/rack@3.2.9` in the project of ../../Gemfile, then run `bundle install`
+here, and commit Gemfile.lock
+```
+
+A gem the nested `Gemfile` wires itself is restored in the nested pair as in
+any project, in the same run.
+
+A bare rollback from the root of the checkout covers both projects. It takes
+the source out of the root `Gemfile` first, names the nested lock
+(`redirect_gem_other_lock_out_of_date`) and then restores the nested lock too;
+run the `bundle install` it names to finish. Such a run always rolls back a
+project before the ones that load its manifest, wherever they sit in the
+checkout, and `--dry-run` previews the same outcome without writing anything.
+
+The rule reads the loaded files as the scan does: literal `eval_gemfile` paths,
+followed through the files they load, and a file above the nested project only
+inside a git checkout. A loaded file that isn't a project's manifest (a shared
+`Gemfile.common`) and names a patch source for the gem counts too; the message
+then asks for that line to be edited by hand.
+
+`socket-patch vex` in the nested project attests such a gem once the nested
+lock names its patch source and the patched gem is installed there. It reads
+the `Gemfile` the way Bundler does: the root `Gemfile` it loads with a literal
+`eval_gemfile` path is part of it, so the `source:` the root scan wrote there
+is the nested project's declaration too. This holds for a gem the nested
+`Gemfile` doesn't declare itself; one it declares is judged by its own lines,
+as in any project.
+
+`vex` follows an `eval_gemfile` call only when Bundler is sure to make it: a
+literal path, the call alone on its line, and not inside a conditional or a
+`source ... do` block (a `group` block is fine). A gem declared only in a file
+loaded any other way gets no statement, and neither does one declared in a
+root `Gemfile` that names its lock with `lockfile`.
 
 ### The nested project's own vendored run
 
@@ -5958,10 +6019,17 @@ earlier release, or a run made outside a git checkout) keeps it: the run
 doesn't update or remove it, and the skip names the command that does,
 `socket-patch rollback pkg:gem/<name>@<version>` in the nested project,
 followed by the vendored run in the root project and `bundle install`.
+
 The same command comes first when the nested `Gemfile` holds a line a hosted
 scan added for the gem: the gem stays in hosted mode until that line is taken
 out. A plain `socket-patch vendor` that would move the nested project's hosted
 gems to vendored mode is refused whole while such a gem is among them.
+
+`socket-patch vex` in the nested project doesn't attest the root project's
+vendored copy: the copy is outside the nested project, and `vex` in the root
+project is the one that checks it. The nested run says so
+(`patched_ref_invalid`, "the copy belongs to the project of ../../Gemfile")
+and attests the gems the nested project vendors itself.
 
 After `bundle install`, the nested `Gemfile.lock` names the root project's
 copy (`remote: ../../.socket/vendor/gem/<uuid>/<name>-<version>`). That copy

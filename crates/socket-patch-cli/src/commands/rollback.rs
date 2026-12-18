@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
-use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
+use crate::commands::hosted_unwind::{run_hosted_leg_after, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::manifest_subset;
 use crate::commands::superseded_record::superseded_by_hosted;
@@ -1683,6 +1683,9 @@ struct BelowNotes {
     unmatched: Unmatched,
     /// The directories the run left alone, as warnings of the run.
     left: Vec<(String, String)>,
+    /// The project directories a preview over several has already
+    /// previewed without a failure ([`roll_back_projects`]).
+    previewed: Vec<PathBuf>,
 }
 
 /// Where a run that found nothing at `--cwd` gets its advice from.
@@ -1829,7 +1832,7 @@ pub async fn run(args: RollbackArgs) -> i32 {
                 ),
                 targets: args.targets.clone(),
             },
-            left: Vec::new(),
+            ..BelowNotes::default()
         };
         return run_project(args, notes).await;
     }
@@ -1866,7 +1869,7 @@ pub async fn run(args: RollbackArgs) -> i32 {
     if !here {
         let notes = BelowNotes {
             unmatched: Unmatched::Ready(below.advice(&args.common, &command, Work::Any, &[])),
-            left: Vec::new(),
+            ..BelowNotes::default()
         };
         return run_project(args, notes).await;
     }
@@ -1897,6 +1900,12 @@ pub async fn run(args: RollbackArgs) -> i32 {
 /// (`here`), then the directories in `below`, and no other; each to the
 /// end whatever the one before it did. The exit code is the worst of the
 /// runs. Never a `--json` run: that one reports on `--cwd` alone.
+///
+/// A Bundler project whose `Gemfile` loads another's with `eval_gemfile`
+/// runs after that one ([`loaded_first`]): the hosted unwind leaves a gem
+/// alone while a loaded manifest still gives it its patch source (#2907).
+/// A preview writes nothing, so each directory's preview is told which
+/// ones before it were previewed without a failure.
 async fn roll_back_projects(
     args: RollbackArgs,
     below: crate::commands::projects_below::Below,
@@ -1932,21 +1941,30 @@ async fn roll_back_projects(
         )
         .collect();
     let total = plural(dirs.len(), "project directory", "project directories");
+    let dirs = loaded_first(dirs).await;
     let mut code = 0;
     let mut failed: Vec<&str> = Vec::new();
+    let mut previewed: Vec<PathBuf> = Vec::new();
     for (shown, mut common) in dirs {
         if loud {
             println!("{}", heading(shown));
         }
         common.yes = true;
+        let root = common.project_root();
         let child = RollbackArgs {
             targets: Vec::new(),
             common,
             preserve_state: args.preserve_state,
         };
-        let project_code = Box::pin(run_project(child, BelowNotes::default())).await;
+        let notes = BelowNotes {
+            previewed: previewed.clone(),
+            ..BelowNotes::default()
+        };
+        let project_code = Box::pin(run_project(child, notes)).await;
         if project_code != 0 {
             failed.push(shown);
+        } else if args.common.dry_run {
+            previewed.push(root);
         }
         code = code.max(project_code);
     }
@@ -1968,6 +1986,47 @@ async fn roll_back_projects(
         );
     }
     code
+}
+
+/// `dirs` with each Bundler project after the ones in `dirs` whose
+/// manifest it loads with `eval_gemfile`, and otherwise in the order
+/// given. Of two projects that load each other, the first in `dirs` runs
+/// after the other: neither order has every loaded manifest unwound.
+async fn loaded_first(dirs: Vec<(&str, GlobalArgs)>) -> Vec<(&str, GlobalArgs)> {
+    use socket_patch_core::patch::redirect::upstream::gem_loaded_project_roots;
+    let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let roots: Vec<PathBuf> = dirs
+        .iter()
+        .map(|(_, common)| real(&common.project_root()))
+        .collect();
+    let mut loads: Vec<Vec<usize>> = Vec::with_capacity(dirs.len());
+    for root in &roots {
+        let loaded = gem_loaded_project_roots(root).await;
+        let loaded: Vec<PathBuf> = loaded.iter().map(|dir| real(dir)).collect();
+        loads.push(
+            (0..roots.len())
+                .filter(|&at| roots[at] != *root && loaded.contains(&roots[at]))
+                .collect(),
+        );
+    }
+    // Depth first, each directory after what it loads; one already on the
+    // way (a cycle) is not waited for.
+    fn place(at: usize, loads: &[Vec<usize>], seen: &mut [bool], order: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[at], true) {
+            return;
+        }
+        for &loaded in &loads[at] {
+            place(loaded, loads, seen, order);
+        }
+        order.push(at);
+    }
+    let mut seen = vec![false; dirs.len()];
+    let mut order = Vec::with_capacity(dirs.len());
+    for at in 0..dirs.len() {
+        place(at, &loads, &mut seen, &mut order);
+    }
+    let mut dirs: Vec<Option<(&str, GlobalArgs)>> = dirs.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|at| dirs[at].take()).collect()
 }
 
 /// Roll back the project at `--cwd`. `below` is what the run says about
@@ -2536,6 +2595,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
     // need it; the agent leg still restores files (emergency restores are
     // never blocked by an unrelated corrupt ledger). Cleanup/GC also skip
     // fail-closed — ownership cannot be established.
+    let previewed = below.previewed;
     let mut run_warnings: Vec<(String, String)> = below.left;
     if vendor_corrupt {
         run_warnings.push((
@@ -2730,7 +2790,8 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                 .filter(|pin| hosted_scope.contains(&pin.purl))
                 .cloned()
                 .collect();
-            let hosted_leg = run_hosted_leg(&args.common, &in_scope, &api_client).await;
+            let hosted_leg =
+                run_hosted_leg_after(&args.common, &in_scope, &api_client, &previewed).await;
             // An unscoped rollback promises to unwind EVERY hosted patch:
             // contested wiring it cannot restore fails the leg (a scoped run
             // names its own targets and leaves unrelated wiring alone).
@@ -4892,6 +4953,62 @@ async fn rollback_maven_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2907: a run over several project directories unwinds a Bundler
+    /// project after the ones whose manifest it loads, since the hosted
+    /// unwind leaves a gem alone while a loaded manifest still gives it
+    /// its patch source. Every other directory keeps its place.
+    #[tokio::test]
+    async fn a_project_runs_after_the_projects_its_gemfile_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let project = |rel: &str, gemfile: &str| {
+            let dir = repo.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Gemfile"), gemfile).unwrap();
+            std::fs::write(dir.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+        };
+        project("services/api", "eval_gemfile \"../shared/Gemfile\"\n");
+        project("services/other", "gem \"rack\"\n");
+        project("services/shared", "eval_gemfile \"../zeta/Gemfile\"\n");
+        // Of two that load each other, the first given runs second.
+        project("services/yak", "eval_gemfile \"../zeta/Gemfile\"\n");
+        project("services/zeta", "eval_gemfile \"../yak/Gemfile\"\n");
+        let names = [
+            "services/api",
+            "services/other",
+            "services/shared",
+            "services/yak",
+            "services/zeta",
+        ];
+        let dirs: Vec<(&str, GlobalArgs)> = names
+            .iter()
+            .map(|name| {
+                let common = GlobalArgs {
+                    cwd: repo.join(name),
+                    ..GlobalArgs::default()
+                };
+                (*name, common)
+            })
+            .collect();
+        let order: Vec<&str> = loaded_first(dirs)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "services/zeta",
+                "services/yak",
+                "services/shared",
+                "services/api",
+                "services/other",
+            ]
+        );
+    }
 
     /// The report hint names the patches a run took off, each once, and
     /// stays quiet when there are none or too many to name on a line.

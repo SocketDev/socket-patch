@@ -536,6 +536,15 @@ pub struct RestoreOptions {
     /// vendor takeover — which re-records the rebuilt record as its own
     /// pre-vendor original — opts in; `rollback` keeps refusing.
     pub bun_lockb: bool,
+    /// The project directories whose own unwind of these pins the same
+    /// run makes too, and whose files do not show it: a dry run over
+    /// several project directories has previewed them without a failure
+    /// and written nothing, and a scan sweeps a withdrawn patch out of
+    /// every directory it covers, in an order of its own. A manifest one
+    /// of them owns still names the patch sources that unwind takes out:
+    /// the gem restore reads such a manifest as already unwound (see
+    /// `gem::restore`, a nested project that loads the root `Gemfile`).
+    pub unwound_roots: Vec<std::path::PathBuf>,
 }
 
 /// What happened to one pin.
@@ -823,6 +832,9 @@ pub(crate) struct FormatResult {
     /// Pins (by uuid) this format found wired and restored in the view.
     pub handled: BTreeSet<String>,
     pub warnings: Vec<(&'static str, String)>,
+    /// The refused pins (by uuid) whose reason names its own remedy
+    /// ([`Self::refuse_with_remedy`]): the driver appends none.
+    pub remedied: BTreeSet<String>,
 }
 
 impl FormatResult {
@@ -837,8 +849,21 @@ impl FormatResult {
             .or_insert_with(|| crate::utils::redact::redact_message(why.into()));
     }
 
+    /// [`Self::refuse`] for a pin the project's files are right to keep:
+    /// `why` ends with what to do instead, and the checkout remedy the
+    /// driver appends to a refusal would restore nothing.
+    pub(crate) fn refuse_with_remedy(&mut self, uuid: &str, why: impl Into<String>) {
+        if !self.refused.contains_key(uuid) {
+            self.remedied.insert(uuid.to_string());
+        }
+        self.refuse(uuid, why);
+    }
+
     fn merge(&mut self, other: FormatResult) {
         for (uuid, why) in other.refused {
+            if !self.refused.contains_key(&uuid) && other.remedied.contains(&uuid) {
+                self.remedied.insert(uuid.clone());
+            }
             self.refused.entry(uuid).or_insert(why);
         }
         self.handled.extend(other.handled);
@@ -885,6 +910,8 @@ pub(crate) struct Ctx<'a> {
     pub origins: &'a [String],
     /// [`RestoreOptions::bun_lockb`].
     pub bun_lockb: bool,
+    /// [`RestoreOptions::unwound_roots`].
+    pub unwound_roots: &'a [std::path::PathBuf],
 }
 
 impl Ctx<'_> {
@@ -994,6 +1021,16 @@ pub async fn gem_stale_cache_after_unwind(
 
 pub use gem::GemUpstream;
 
+/// The directories of the Bundler projects whose manifest the project at
+/// `root` loads with `eval_gemfile`, as the gem restore reads them (a
+/// loaded `Gemfile` or `gems.rb`, followed through the files it loads; a
+/// file above `root` only inside the repository). A run over several
+/// project directories unwinds those before `root`: the restore leaves a
+/// gem alone while a loaded manifest still names its patch source.
+pub async fn gem_loaded_project_roots(root: &Path) -> Vec<std::path::PathBuf> {
+    gem::loaded_project_roots(&mut View::new(root)).await
+}
+
 /// What the lock of the project at `root` says of the gems an unwind put
 /// back on their upstream entries ([`GemUpstream`]): the builds it names
 /// for each, and each build's upstream `.gem`. `staged` is a restore's
@@ -1056,12 +1093,15 @@ pub async fn restore_upstream_with(
         client: &client,
         origins: &opts.patch_server_origins,
         bun_lockb: opts.bun_lockb,
+        unwound_roots: &opts.unwound_roots,
     };
 
     // Pins refused so far (uuid → reason). Each pass restores the pins not
     // yet refused over a FRESH view; a pass that refuses a new pin is rerun
     // without it, so the final view restores exactly the surviving set.
     let mut refused: BTreeMap<String, String> = BTreeMap::new();
+    // The refused pins whose reason names its own remedy.
+    let mut remedied: BTreeSet<String> = BTreeSet::new();
     let (mut view, result) = loop {
         let active: Vec<&HostedPin> = pins
             .iter()
@@ -1073,6 +1113,9 @@ pub async fn restore_upstream_with(
         for (uuid, why) in &result.refused {
             if !refused.contains_key(uuid) {
                 refused.insert(uuid.clone(), why.clone());
+                if result.remedied.contains(uuid) {
+                    remedied.insert(uuid.clone());
+                }
                 grew = true;
             }
         }
@@ -1137,6 +1180,10 @@ pub async fn restore_upstream_with(
     let mut pins_out = Vec::with_capacity(pins.len());
     for pin in pins {
         let status = match refused.get(&pin.uuid) {
+            Some(why) if remedied.contains(&pin.uuid) => PinStatus::Refused(format!(
+                "cannot restore {} to its upstream registry entry: {why}",
+                pin.purl
+            )),
             Some(why) => PinStatus::Refused(format!(
                 "cannot restore {} to its upstream registry entry: {why}; {}",
                 pin.purl,

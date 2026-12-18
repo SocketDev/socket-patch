@@ -416,26 +416,95 @@ pub fn gemfile_lockfile(contents: &str) -> Option<GemfileLockfile> {
     found
 }
 
+/// One literal `eval_gemfile` call.
+pub(crate) struct EvalGemfileCall {
+    /// Byte offset in the manifest of the line the call is on, for a
+    /// reader that asks which block the call sits in.
+    pub(crate) line_start: usize,
+    /// The path, as written.
+    pub(crate) path: String,
+    /// The call is a statement of its own: it starts its line, which
+    /// does not continue the one before (`cond &&` / `cond ?` on either)
+    /// and is not inside a `(` or `[` an earlier line opened, and nothing
+    /// follows the path, no modifier (`… if cond`) and no further
+    /// argument.
+    pub(crate) plain: bool,
+}
+
 /// The literal paths a Gemfile hands to `eval_gemfile`, as written
 /// (bundler reads a relative one against the evaluating file's directory).
 /// A computed path is left out. The flag records whether every include
 /// could be read by following literal paths alone.
 pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
+    let (calls, complete) = eval_gemfile_calls(contents);
+    (calls.into_iter().map(|call| call.path).collect(), complete)
+}
+
+/// [`eval_gemfile_paths`], each path with where and how its call is made.
+pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool) {
     let mut out = Vec::new();
     let mut complete = !evaluates_ruby_source(contents);
-    for (_, _, code) in code_lines(contents) {
+    // The code line before runs on into this one.
+    let mut continued = false;
+    // The `(` and `[` earlier lines opened and have not closed.
+    let mut open: i64 = 0;
+    for (_, line, code) in code_lines(contents) {
+        // `line` is a slice of `contents` (past a BOM, when it has one).
+        let line_start = line.as_ptr() as usize - contents.as_ptr() as usize;
+        let lead = code.len() - code.trim_start().len();
         for at in ident_positions(code, "eval_gemfile") {
             let arg = code[at + "eval_gemfile".len()..].trim_start();
             let arg = arg.strip_prefix('(').map(str::trim_start).unwrap_or(arg);
             if let Some((value, after)) = plain_literal(arg) {
-                out.push(value.to_string());
-                complete &= matches!(after.trim(), "" | ")");
+                let ends = matches!(after.trim(), "" | ")");
+                out.push(EvalGemfileCall {
+                    line_start,
+                    path: value.to_string(),
+                    plain: ends && at == lead && !continued && open == 0,
+                });
+                complete &= ends;
             } else {
                 complete = false;
             }
         }
+        open = (open + bracket_balance(code)).max(0);
+        let code = code.trim();
+        if !code.is_empty() {
+            let word = |w: &str| {
+                code.strip_suffix(w)
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with(char::is_whitespace))
+            };
+            continued = ["&&", "||", "\\", "?", ":", "=", ",", "."]
+                .iter()
+                .any(|op| code.ends_with(op))
+                || ["and", "or", "not", "if", "unless", "then", "else"]
+                    .iter()
+                    .any(|w| word(w));
+        }
     }
     (out, complete)
+}
+
+/// How many more `(` and `[` a line of code opens than it closes, outside
+/// its quoted strings.
+fn bracket_balance(code: &str) -> i64 {
+    let mut balance = 0;
+    let mut quote: Option<char> = None;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[') => balance += 1,
+            (None, ')' | ']') => balance -= 1,
+            (None, _) => {}
+        }
+    }
+    balance
 }
 
 /// `instance_eval(File.read(...))` and `eval` can run declarations that
