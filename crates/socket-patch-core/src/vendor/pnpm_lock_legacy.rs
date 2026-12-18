@@ -4756,20 +4756,27 @@ packages:
             assert_drift_keep(&fx, &tampered, want, 1).await;
             rewire(&fx, &wired_pkg, &wired_lock).await;
         }
+    }
 
-        // A dep-ref record with no original is not left alone: the
-        // reference goes back with the entry, as one no record names does.
-        let mut tampered = entry.clone();
-        let rec = tampered
+    /// A dep-ref record that lost its original is the one tampered record
+    /// that is not left alone: with the entry's other records intact the
+    /// registry entry comes back, and the reference goes back with it, as
+    /// one no record names does. Nothing then needs the artifact.
+    #[tokio::test]
+    async fn a_dep_ref_record_with_no_original_goes_back_with_the_entry_v54() {
+        let (fx, mut entry) = vendored(T7_BEFORE_LOCK).await;
+        let rec = entry
             .wiring
             .iter_mut()
             .find(|r| r.kind == KIND_LOCK_PKG_DEP_REF)
             .unwrap();
         rec.original = None;
-        let outcome = revert_pnpm_legacy(&tampered, fx.root(), false).await;
+        let outcome = revert_pnpm_legacy(&entry, fx.root(), false).await;
         assert!(outcome.success, "{:?}", outcome.error);
         assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(!outcome.kept_artifact);
         assert_eq!(fx.read(PNPM_LOCK).await, T7_BEFORE_LOCK);
+        assert!(!fx.root().join(fx.rel_tgz()).exists());
     }
 
     /// SECURITY + allowlist guards: a path-traversal-shaped uuid refuses

@@ -2003,11 +2003,11 @@ pub async fn revert_rush_pnpm_opts(
             }
         }
         let version = target.as_ref().map(|(_, version)| version.as_str());
-        let swept = RefBlocks::of(&lines, refs.section);
-        for rec in held_back {
+        let swept = (!held_back.is_empty()).then(|| RefBlocks::of(&lines, refs.section));
+        for (rec, swept) in held_back.into_iter().zip(swept.iter().cycle()) {
             refs.swept(version).restore(
                 &mut lines,
-                &swept,
+                swept,
                 rec,
                 &entry.uuid,
                 &mut dirty,

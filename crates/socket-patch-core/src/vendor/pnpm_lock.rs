@@ -1721,18 +1721,28 @@ pub(super) async fn revert_pnpm_dialect(
             .await;
         }
         let version = registry.as_ref().map(|(_, version)| version.as_str());
-        let blocks = RefBlocks::of(lines, refs.section);
-        for rec in held_back {
+        // Read only when a record waited: most reverts hold none back.
+        let blocks = (!held_back.is_empty()).then(|| RefBlocks::of(lines, refs.section));
+        for (rec, blocks) in held_back.into_iter().zip(blocks.iter().cycle()) {
             if rec.kind == refs.kind {
                 refs.swept(version).restore(
                     lines,
-                    &blocks,
+                    blocks,
                     rec,
                     &entry.uuid,
                     &mut lock_dirty,
                     &mut outcome.warnings,
                 );
             } else if let Some(key) = rec.key.as_deref() {
+                // An importer the sweep could not restore refuses the
+                // revert below, as one with no record does: its record
+                // must not turn that refusal into a partial restore.
+                let refuses = !stranded.is_empty()
+                    && !outcome.drift_skipped()
+                    && !outcome.lock_entry_removed();
+                if refuses {
+                    continue;
+                }
                 revert_importer_dep(
                     lines,
                     rec,
@@ -4732,8 +4742,9 @@ pub(super) struct DepPair<'a> {
     pub(super) key: &'a str,
     pub(super) dep: &'a str,
     pub(super) entry_uuid: &'a str,
-    /// The registry version a record with no original is converged on:
-    /// set once the revert's sweep of unrecorded references has run.
+    /// The registry version, given when a record with no original is
+    /// replayed after the revert's sweep of unrecorded references: such a
+    /// record is done once its `version:` is back on it.
     pub(super) registry: Option<&'a str>,
     /// Warning prefix (`importer dep` / `root dep`).
     pub(super) label: &'a str,
@@ -4780,7 +4791,8 @@ impl DepPair<'_> {
                 field(original, "specifier") == Some(live_spec)
                     && field(original, "version") == Some(live_ver)
             }
-            // The sweep restored it, with the range its manifest declares.
+            // Back on the registry release, where the sweep puts it. A
+            // specifier still on the tarball is the still-wired guard's.
             None => self.registry == Some(live_ver),
         };
         if converged {
@@ -9214,10 +9226,12 @@ snapshots:
 
     /// The same for a workspace importer added since: the newer patch
     /// records its entry with no original, and the sweep restores it from
-    /// the range its package.json declares. With no range to read, the
-    /// entry stays on the tarball and the record is still drift.
+    /// the range its package.json declares. With no range to read the
+    /// revert refuses before any write, as it does for an importer with no
+    /// record: before, it restored the registry entry under an importer
+    /// still on the tarball, a lock pnpm rejects.
     #[tokio::test]
-    async fn revert_after_a_newer_patch_restores_an_importer_added_since() {
+    async fn revert_after_a_newer_patch_restores_an_importer_added_since_or_refuses_whole() {
         const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
         let lib = |spec: &str, version: &str| {
             format!(
@@ -9250,11 +9264,13 @@ snapshots:
             let (_, newer, _) = expect_done(fx.vendor(false).await);
             let mut merged = newer.unwrap();
             super::super::state::carry_forward_wiring(&prev, &mut merged);
+            let (lock, pkg) = (fx.read(PNPM_LOCK).await, fx.read(PACKAGE_JSON).await);
+            let ws = fx.read(PNPM_WORKSPACE).await;
 
             let outcome = revert_pnpm(&merged, fx.root(), false).await;
-            assert!(outcome.success, "{:?}", outcome.error);
             let newer_dir = fx.root().join(".socket/vendor/npm").join(NEWER_UUID);
             if declared {
+                assert!(outcome.success, "{:?}", outcome.error);
                 assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
                 assert_eq!(
                     fx.read(PNPM_LOCK).await,
@@ -9264,19 +9280,25 @@ snapshots:
                 assert!(!newer_dir.exists(), "the artifact outlived the revert");
                 continue;
             }
-            assert_warning(
-                &outcome.warnings,
-                "vendor_lock_entry_drifted",
-                "importer dep `packages/lib|left-pad` has no recorded pre-vendor original",
-            );
-            assert!(outcome.kept_artifact);
-            assert!(newer_dir.exists(), "the artifact the importer installs");
-            let spec = format!("file:.socket/vendor/npm/{NEWER_UUID}/left-pad-1.3.0.tgz");
-            let live = fx.read(PNPM_LOCK).await;
+            assert!(!outcome.success, "an unrestorable reference must refuse");
+            assert!(!outcome.kept_artifact);
+            let error = outcome.error.unwrap_or_default();
             assert!(
-                live.contains(&format!("  packages/lib:\n    dependencies:\n      left-pad:\n        specifier: file:../../.socket/vendor/npm/{NEWER_UUID}/left-pad-1.3.0.tgz\n        version: {spec}\n")),
-                "the importer is left on the tarball:\n{live}"
+                error.contains("packages/lib") && error.contains("nothing was reverted"),
+                "{error}"
             );
+            assert!(outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == "vendor_lock_still_wired_revert_blocked"));
+            assert_eq!(fx.read(PNPM_LOCK).await, lock, "lock untouched");
+            assert_eq!(fx.read(PACKAGE_JSON).await, pkg, "manifest untouched");
+            assert_eq!(
+                fx.read(PNPM_WORKSPACE).await,
+                ws,
+                "workspace file untouched"
+            );
+            assert!(newer_dir.exists(), "artifact kept");
         }
     }
 
@@ -11502,7 +11524,9 @@ snapshots:
 
     /// Records stripped of their recorded `original`: the fragment is ours
     /// but there is nothing to splice back — warn "left as-is" for the
-    /// importer dep, the packages block, and the snapshot ref.
+    /// importer dep, the packages block, and the snapshot ref. (With the
+    /// packages block left, the registry entry is not back, so no sweep
+    /// restores the two references either.)
     #[tokio::test]
     async fn stripped_originals_warn_left_as_is_for_importer_package_and_ref() {
         let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
