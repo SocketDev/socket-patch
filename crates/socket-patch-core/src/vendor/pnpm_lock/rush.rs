@@ -1954,7 +1954,6 @@ pub async fn revert_rush_pnpm_opts(
                     cached,
                     rec,
                     &entry.uuid,
-                    None,
                     &mut dirty,
                     &mut outcome.warnings,
                 );
@@ -2006,12 +2005,11 @@ pub async fn revert_rush_pnpm_opts(
         let version = target.as_ref().map(|(_, version)| version.as_str());
         let swept = RefBlocks::of(&lines, refs.section);
         for rec in held_back {
-            refs.restore(
+            refs.swept(version).restore(
                 &mut lines,
                 &swept,
                 rec,
                 &entry.uuid,
-                version,
                 &mut dirty,
                 &mut outcome.warnings,
             );

@@ -197,7 +197,7 @@ impl PnpmDialect {
 
     /// The dialect's dependency-ref records: a v9 snapshot's ref, a legacy
     /// packages block's dep ref.
-    fn dep_refs(self) -> DepRefs {
+    fn dep_refs(self) -> DepRefs<'static> {
         match self {
             Self::Modern => DepRefs {
                 kind: KIND_LOCK_SNAPSHOT_REF,
@@ -206,6 +206,7 @@ impl PnpmDialect {
                 noun: "snapshot-ref",
                 dep_maps_only: false,
                 parse: parse_vendor_path,
+                registry: None,
             },
             Self::Legacy => DepRefs {
                 kind: super::pnpm_lock_legacy::KIND_LOCK_PKG_DEP_REF,
@@ -214,6 +215,7 @@ impl PnpmDialect {
                 noun: "dep-ref",
                 dep_maps_only: true,
                 parse: super::path::parse_vendor_path_or_machine_absolute,
+                registry: None,
             },
         }
     }
@@ -1672,7 +1674,6 @@ pub(super) async fn revert_pnpm_dialect(
                             blocks,
                             rec,
                             &entry.uuid,
-                            None,
                             &mut lock_dirty,
                             &mut outcome.warnings,
                         );
@@ -1723,12 +1724,11 @@ pub(super) async fn revert_pnpm_dialect(
         let blocks = RefBlocks::of(lines, refs.section);
         for rec in held_back {
             if rec.kind == refs.kind {
-                refs.restore(
+                refs.swept(version).restore(
                     lines,
                     &blocks,
                     rec,
                     &entry.uuid,
-                    version,
                     &mut lock_dirty,
                     &mut outcome.warnings,
                 );
@@ -4930,7 +4930,8 @@ pub(super) fn revert_block(
 
 /// The dependency-ref records of a pnpm dialect ([`PnpmDialect::dep_refs`]):
 /// one per dependent that resolved the vendored package.
-struct DepRefs {
+#[derive(Clone, Copy)]
+struct DepRefs<'a> {
     /// The `WiringRecord.kind`.
     kind: &'static str,
     /// The section whose blocks hold the refs.
@@ -4941,6 +4942,8 @@ struct DepRefs {
     noun: &'static str,
     dep_maps_only: bool,
     parse: fn(&str) -> Option<super::path::VendorPathParts>,
+    /// As [`DepPair::registry`].
+    registry: Option<&'a str>,
 }
 
 /// A section's blocks by key, as `[header, end)` line ranges. Valid while
@@ -4966,7 +4969,16 @@ impl RefBlocks {
     }
 }
 
-impl DepRefs {
+impl DepRefs<'_> {
+    /// These records' restore once the revert's sweep has run: one with
+    /// no original is done when its reference is back on `version`.
+    fn swept(self, version: Option<&str>) -> DepRefs<'_> {
+        DepRefs {
+            registry: version,
+            ..self
+        }
+    }
+
     /// Restore one dependent's ref to this entry. The record is keyed by
     /// the dependent's block key AT VENDOR TIME, which a later vendor or
     /// revert of the dependent itself rekeys (`debug@4.3.4` ⇄
@@ -4979,7 +4991,6 @@ impl DepRefs {
         blocks: &RefBlocks,
         rec: &WiringRecord,
         entry_uuid: &str,
-        registry: Option<&str>,
         dirty: &mut bool,
         warnings: &mut Vec<VendorWarning>,
     ) {
@@ -5008,7 +5019,7 @@ impl DepRefs {
             key,
             dep,
             entry_uuid,
-            registry,
+            registry: self.registry,
             label: self.label,
             dep_maps_only: self.dep_maps_only,
             parse: self.parse,
