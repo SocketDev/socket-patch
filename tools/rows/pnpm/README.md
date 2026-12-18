@@ -19,6 +19,11 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
   `hapi.py`; vendored, a newer patch of the same releases (`PKGS2` limits
   which), then `vendor --revert`, `rollback` and `remove`, and what each
   leaves (#2926).
+- `undo.sh <label> <seq-dir> <port> <pkg>...` (`BINS`, default `sp-main
+  sp-fix`; `DEP`, `PARENT`): after `seq.sh`, each undo from its
+  `proj-at-newer` with every binary: `rollback`, `remove` of the
+  dependency, `remove` of the dependent first (#2960), the leftovers of a
+  first `vendor --revert`, a dry run; a frozen install after each.
 - `dif.sh <label> <vendored|hosted>`: the same steps with `sp-old` and
   `sp-main`, reporting any difference in exit code, files or envelope. It
   expects `hapi.py` on 8473 and a newer-patch one (`HAPI_SEED=1`) on 8474;
