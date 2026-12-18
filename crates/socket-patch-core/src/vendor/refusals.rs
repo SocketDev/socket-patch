@@ -94,11 +94,27 @@ pub fn refusal_is_benign(code: &str) -> bool {
         || super::jvm::sbt_gate::SKIP_CODES.contains(&code)
 }
 
-/// A purl the engine would refuse: its stable code and detail.
+/// A purl the engine would refuse: its stable code and detail. Built with
+/// [`VendorRefusal::new`] only (`non_exhaustive` keeps a caller in another
+/// crate from writing one out), so its detail is always redacted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VendorRefusal {
     pub code: &'static str,
     pub detail: String,
+}
+
+impl VendorRefusal {
+    /// Every URL quoted in `detail` is redacted, as in the refusal the
+    /// engine itself builds ([`super::common::refused`]): this one is the
+    /// same `Cannot vendor …` line and `--json` event, decided before the
+    /// engine runs, and it quotes the same lock text.
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: crate::utils::redact::redact_message(detail.into()),
+        }
+    }
 }
 
 /// The refusals of one run, keyed by the candidate purl as given.
@@ -360,10 +376,7 @@ pub fn repeated_gem_refusals<'a>(
 
 fn refuse(out: &mut VendorRefusals, purl: &str, code: &'static str, detail: &str) {
     out.entry(purl.to_string())
-        .or_insert_with(|| VendorRefusal {
-            code,
-            detail: detail.to_string(),
-        });
+        .or_insert_with(|| VendorRefusal::new(code, detail));
 }
 
 /// The npm flavor gate the router picks for this project. vlt wins the

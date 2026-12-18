@@ -373,7 +373,7 @@ async fn preview_vendor_with(
                 // Refusal takes priority: a preserved ledger can name this
                 // UUID even after rollback has removed its live wiring.
                 _ if refusals.contains_key(&p.purl) => {
-                    let VendorRefusal { code, detail } = &refusals[&p.purl];
+                    let VendorRefusal { code, detail, .. } = &refusals[&p.purl];
                     refuse(code, detail)
                 }
                 _ if takeover_refusals.contains_key(&p.purl) => {
