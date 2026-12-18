@@ -5838,6 +5838,11 @@ fn rewrite_yarn_berry_with_manifests(
     // Its `catalog:` / `catalogs:` tables: a dependency declared `catalog:`
     // needs a selector yarn matches before it expands the catalog.
     let yarnrc = files.get(".yarnrc.yml").map(String::as_str);
+    // The descriptors the lock's dependency maps declare, `catalog:` ones
+    // among them: a workspace entry keeps that spelling whichever rc file
+    // holds the catalog (#2968). No pin changes a workspace entry.
+    let lock_declared = crate::formats::yarn::berry_prune::declared_descriptors(&blocks);
+    let catalogs = crate::formats::yarn::berry_rc_deps::BerryCatalogs::parse(yarnrc);
     let mut manifest: Option<Value> = manifest_text
         .and_then(|t| serde_json::from_str::<Value>(t.strip_prefix('\u{feff}').unwrap_or(t)).ok())
         .filter(Value::is_object);
@@ -6156,9 +6161,55 @@ fn rewrite_yarn_berry_with_manifests(
         } else {
             None
         };
+        // The `catalog:` descriptors of the package whose catalog entry is
+        // in an rc file not read here (#2968). Yarn resolved each to an
+        // entry of the package. One an earlier pin routed says which: this
+        // entry's stays, another version's is that pin's. Any other is this
+        // entry's when the lock holds no other entry of the package, and
+        // unknown otherwise.
+        let routed_to = |descriptor: &str| {
+            manifest_obj
+                .get("resolutions")
+                .and_then(|table| table.get(descriptor))
+                .and_then(Value::as_str)
+                .filter(|v| berry_hosted_pin_is_ours(v, &fname, None, &dep.artifact_url))
+                .map(|v| berry_hosted_pin_is_ours(v, &fname, Some(&dep.version), &dep.artifact_url))
+        };
+        let mut unlisted_catalogs = catalogs.unlisted(&lock_declared, &fname);
+        unlisted_catalogs.retain(|d| routed_to(d) != Some(false));
+        if let Some(descriptor) = unlisted_catalogs.iter().find(|d| routed_to(d).is_none()) {
+            let pinned = |idx: usize| idx == target_idx || folded.iter().any(|(i, _)| *i == idx);
+            let another = blocks.iter().enumerate().any(|(idx, block)| {
+                !pinned(idx)
+                    && stanza_key(block).is_some_and(|key| {
+                        split_berry_key_patterns(key)
+                            .iter()
+                            .any(|p| split_pattern(p).is_some_and(|(n, _)| n == fname))
+                    })
+            });
+            if another {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_yarn_berry_catalog_unresolved".into(),
+                    detail: format!(
+                        "a workspace depends on `{descriptor}`, a catalog entry the project's \
+                         `.yarnrc.yml` does not hold (yarn also reads catalogs from the rc \
+                         files above the project and in the home folder), and yarn.lock \
+                         holds more than one entry of {fname}, so which of them the catalog \
+                         resolves to is unknown; the hosted redirect leaves {fname}@{} \
+                         untouched — add that catalog entry to the project's own \
+                         `.yarnrc.yml` and re-run",
+                        dep.version
+                    ),
+                });
+                continue;
+            }
+        }
         let pin = match berry_resolutions_pin(
             manifest_obj,
-            yarnrc,
+            &BerryCatalogRouting {
+                yarnrc,
+                unlisted: &unlisted_catalogs,
+            },
             &fname,
             &dep.version,
             &key_ranges,
@@ -6473,6 +6524,17 @@ impl BerryResolutionsPin {
     }
 }
 
+/// The catalogs behind a berry hosted pin's `catalog:` selectors.
+struct BerryCatalogRouting<'a> {
+    /// The project's own `.yarnrc.yml`.
+    yarnrc: Option<&'a str>,
+    /// The `name@catalog:` descriptors the lock declares whose catalog
+    /// entry is in another rc file (#2968), which yarn resolves to the
+    /// entry being pinned: it is the package's one lock entry, or an
+    /// earlier pin of it routed the descriptor.
+    unlisted: &'a [String],
+}
+
 /// Plan the `resolutions` entries that route `name@version`'s locked
 /// descriptors to the hosted tarball. `key_ranges` are the lock entry's npm
 /// ranges (`npm:^1.3.0`); for an entry an earlier run already keyed by its
@@ -6483,12 +6545,14 @@ impl BerryResolutionsPin {
 /// manifest spells it, before a `catalog:` descriptor is expanded to its
 /// catalog range (#632): a dependency declared `"left-pad": "catalog:"` is
 /// never matched by `left-pad@npm:^1.3.0`, though the lock keys its entry by
-/// that expanded range. So every `.yarnrc.yml` catalog (`yarnrc`) whose range
+/// that expanded range. So every `.yarnrc.yml` catalog (`catalogs.yarnrc`) whose range
 /// for `name` is one of the pinned npm ranges is also routed, as
 /// `name@catalog:` (the default `catalog:` table) or `name@catalog:<named>`
 /// (`catalogs.<named>`). The `npm:` selectors stay: transitive dependents
 /// still ask for the expanded range, and rollback rebuilds the lock key from
 /// them.
+///
+/// `catalogs.unlisted` ([`BerryCatalogRouting`]) are routed too.
 ///
 /// Refuses (fail closed, nothing written) when the manifest already carries
 /// a user-authored `resolutions` entry for the package — any selector whose
@@ -6497,7 +6561,7 @@ impl BerryResolutionsPin {
 /// user pinned.
 fn berry_resolutions_pin(
     manifest: &serde_json::Map<String, Value>,
-    yarnrc: Option<&str>,
+    catalogs: &BerryCatalogRouting<'_>,
     name: &str,
     version: &str,
     key_ranges: &[String],
@@ -6563,7 +6627,10 @@ fn berry_resolutions_pin(
         .filter(|(n, range)| *n == name && range.starts_with("npm:"))
         .map(|(_, range)| range)
         .collect();
-    for selector in berry_catalog_selectors(yarnrc, name, &ranges) {
+    for selector in berry_catalog_selectors(catalogs.yarnrc, name, &ranges)
+        .into_iter()
+        .chain(catalogs.unlisted.iter().cloned())
+    {
         if !selectors.contains(&selector) {
             selectors.push(selector);
         }
