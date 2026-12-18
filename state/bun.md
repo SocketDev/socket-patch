@@ -13,6 +13,8 @@ Last run: 2026-12-18 (run 71), main `585a105`, latest release v5.2.0, newest Bun
 
 ## Coverage matrix
 
+Also pass (12-06 … 12-09, 1.4.5, all modes): symlinked project dir incl. `bun ci`; SIGKILLed scans converge; independent project in `packages/.tools` (#1631).
+
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
 | Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass 1.4.5 102/102 (`585a105`, 2026-12-18); canary 20261213.1 (prints 1.5.0) (`c93ae85`, 2026-12-14); 1.1.39 (2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
@@ -38,11 +40,8 @@ Last run: 2026-12-18 (run 71), main `585a105`, latest release v5.2.0, newest Bun
 | Vendored dry run / `--max-new-patches` on a URL-tarball dep (text + lockb) | n/a | fail #2554 (was #2479) (1.4.5, 2026-12-03) | pass: warns `redirect_bun_non_registry_entry_skipped`, URL credential never printed (1.4.5, 2026-12-03) |
 | Prerelease / `+build` versions (`1.3.1-0`, `19.0.0-rc-…`, `1.0.0+build.5`), text + lockb; `1.3.1-0` via npm alias in a ws member, hoisted + isolated | pass 1.4.5 (`331865b`, 2026-12-10) | pass 1.4.5, revert byte-exact (2026-12-10) | pass 1.4.5, rollback byte-exact (2026-12-10) |
 | BOM / CRLF `bun.lock` (Bun accepts both) | n/a | pass 1.4.5, BOM kept, revert byte-exact (2026-12-09) | pass same, rollback byte-exact (2026-12-09) |
-| Independent project in `packages/.tools` under `packages/*` (#1631) | pass text + lockb: scan, frozen, `vex`, root ws untouched and installs frozen (1.4.5, 2026-12-06) | pass same | pass same |
 | CRLF / BOM / CRLF+BOM `package.json` + `bunfig.toml` (single + ws hoisted/isolated, text + lockb) | pass 1.4.5: scan, frozen clone install patched, `vex`, manifests untouched, rollback (2026-12-07); BOM + `overrides` → `vex` attests (#2636, `19f77cf`, 2026-12-11) | pass same, `vendor --revert` byte-exact text + lockb (2026-12-07) | pass same, text rollback byte-exact (2026-12-07) |
-| Symlinked project dir (scan / install / `vex` via the link) | pass 1.4.5 text + lockb (2026-12-07) | pass, relative tarball path; `bun ci` via the link (2026-12-09) | pass; `bun ci` via the link text + lockb (2026-12-09) |
 | `--json` scan / re-run / rollback | n/a | n/a | pass 1.4.5 text + lockb; re-run `applied` with `pinChanged:false` (documented), lockb rollback `hosted_restore_refused` (#2540) (2026-12-07) |
-| SIGKILLed scan (hosted text + lockb 20 points; vendored lockb ws 15 points) | n/a | pass 1.4.5 lockb ws: lock pre or post, frozen install, re-run converges (2026-12-09) | pass 1.4.5: lock pre or post, frozen install, re-run converges (2026-12-07) |
 | Stale patch (#2515; text + lockb, single + ws, npm alias) | pass 1.4.5 hoisted + isolated: warning, `scan --prune` drops record + blob (`47afb28`, 2026-12-15); 1.1.39 lockb ws, alias, legacy `.socket/blob/` (2026-12-08) | pass 1.4.5 lockb: warning, `scan --prune` reverts, clone patched (2026-12-08) | pass 1.4.5 text: names the agent record stale; mode-less `scan --prune` runs agent GC (2026-12-08) |
 | Stale record vs a lock below `--cwd` (#2632): sibling Bun projects, nested ws, stray member lock; nested lock-only (no `node_modules`) incl. npm alias, third version pruned | pass 1.4.5 text + lockb (`47afb28`, 2026-12-15); 1.1.39 lockb + v0 text (`19f77cf`, 2026-12-11) | n/a | n/a |
 | Vendored record with no `.socket/blobs` (#2595), text + lockb | n/a | pass 1.4.5: frozen clone patched, `apply --offline` exit 0, `vex`, `--revert` byte-exact (`19f77cf`, 2026-12-11) | n/a |
