@@ -38,9 +38,18 @@
 //! both can hold a character that ends a quoted URL anywhere else: `'`
 //! and `)` are legal in a userinfo, and the messages wrap a URL in
 //! exactly those.
+//!
+//! A vlt lock key (a DepID) holds the URL of a git or tarball dependency,
+//! or of a registry, in vlt's own encoding, which has no `://`:
+//! `git~git_phttp_c++user_ctoken@host+repo.git~v1`, or in the older
+//! grammar `git·git%2Bhttp%3A§§user%3Atoken@host§repo.git·v1`. The
+//! messages quote lock keys, so [`redact_urls_in`] reads a key segment in
+//! either encoding as the URL it spells ([`redact_dep_id_urls`]).
 
 use std::borrow::Cow;
 use std::ops::Range;
+
+use crate::vendor::vlt_lock_text::{decode_segment, encode_segment, DepIdEra};
 
 /// What a redacted credential is spelled as.
 pub const REDACTED: &str = "<redacted>";
@@ -448,11 +457,115 @@ fn url_end(text: &str, mut sep: usize) -> usize {
     }
 }
 
-/// `text` with every `scheme://…` URL in it passed through [`redact_url`].
-/// Trailing sentence punctuation (`.`, `,`, `;`, `:`) is not taken as part
-/// of a URL, and each element of a comma-joined URL list is its own URL
-/// ([`url_end`]).
+/// How a vlt lock key spells the `://` of a URL it holds, in each DepID
+/// grammar: `:` is `_c` and `/` is `+`, or `%3A` (in either hex case) and
+/// `§`.
+const DEP_ID_SCHEME_SEPS: [(&str, DepIdEra); 3] = [
+    ("_c++", DepIdEra::Tilde),
+    ("%3A§§", DepIdEra::Legacy),
+    ("%3a§§", DepIdEra::Legacy),
+];
+
+/// A character that a DepID segment of `era` never holds as it is, so a
+/// segment quoted in free text ends there: the grammar's field delimiter,
+/// and what its encoder escapes. Whitespace ends a segment in either
+/// grammar.
+fn ends_dep_id_segment(c: char, era: DepIdEra) -> bool {
+    match era {
+        DepIdEra::Tilde => {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '~' | '/' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\\'
+                )
+        }
+        DepIdEra::Legacy => {
+            !(c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')' | '@' | '§' | '%'
+                ))
+        }
+    }
+}
+
+/// `text` with every URL that a vlt lock key spells in it
+/// ([`DEP_ID_SCHEME_SEPS`]) redacted as [`redact_url`] redacts the URL
+/// itself. The rest of the key stays as the lock has it, so the message
+/// still names the entry: `git~git_phttp_c++<redacted>@host+repo.git~v1`.
+///
+/// The segment around a separator is decoded, redacted and encoded again;
+/// one with nothing to redact is left byte for byte. Trailing sentence
+/// punctuation is not part of it, as for a URL. A legacy segment that
+/// does not decode (a malformed `%` escape) keeps nothing after its
+/// separator.
+fn redact_dep_id_urls(text: &str) -> Cow<'_, str> {
+    let next_sep = |from: usize| {
+        DEP_ID_SCHEME_SEPS
+            .iter()
+            .filter_map(|(sep, era)| Some((from + text[from..].find(sep)?, sep.len(), *era)))
+            .min_by_key(|(at, ..)| *at)
+    };
+    let mut out = String::new();
+    // `text[..copied]` is in `out`; segments are looked for from `at`.
+    let (mut copied, mut at) = (0, 0);
+    while let Some((sep, sep_len, era)) = next_sep(at) {
+        let ends = |c: char| ends_dep_id_segment(c, era);
+        let start = text[at..sep]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| ends(*c))
+            .map_or(at, |(i, c)| at + i + c.len_utf8());
+        let end = sep + text[sep..].find(ends).unwrap_or(text.len() - sep);
+        let end = (start
+            + text[start..end]
+                .trim_end_matches(['.', ',', ';', ':'])
+                .len())
+        .max(sep + sep_len);
+        let shown = match decode_segment(&text[start..end], era) {
+            Some(url) if url.contains("://") => match redact_url(&url) {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(redacted) => Some(
+                    encode_segment(&redacted, era)
+                        .replace(&encode_segment(REDACTED, era), REDACTED),
+                ),
+            },
+            Some(_) => None,
+            None => Some(format!("{}{REDACTED}", &text[start..sep + sep_len])),
+        };
+        if let Some(shown) = shown {
+            out.push_str(&text[copied..start]);
+            out.push_str(&shown);
+            copied = end;
+        }
+        at = end;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// `text` with every URL in it passed through [`redact_url`]: each
+/// `scheme://…`, and each URL a vlt lock key spells
+/// ([`redact_dep_id_urls`]). Trailing sentence punctuation (`.`, `,`,
+/// `;`, `:`) is not taken as part of a URL, and each element of a
+/// comma-joined URL list is its own URL ([`url_end`]).
+///
+/// The `://` URLs are read first. A lock key's URL holds no `://`, `<` or
+/// `>`, so the second reading never splits a URL the first one read
+/// whole, nor what it wrote in a credential's place.
 pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
+    match redact_scheme_urls(text) {
+        Cow::Borrowed(_) => redact_dep_id_urls(text),
+        Cow::Owned(redacted) => Cow::Owned(redact_dep_id_urls(&redacted).into_owned()),
+    }
+}
+
+/// [`redact_urls_in`] for the URLs spelled with `://`.
+fn redact_scheme_urls(text: &str) -> Cow<'_, str> {
     if !text.contains("://") {
         return Cow::Borrowed(text);
     }
@@ -499,7 +612,6 @@ pub fn redact_message(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vendor::vlt_lock_text::{decode_segment, encode_segment, DepIdEra};
 
     const UUID: &str = "7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
     const TOKEN: &str = "0f1e2d3c-4b5a-4968-8776-655443322110";
