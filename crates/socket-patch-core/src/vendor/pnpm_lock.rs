@@ -1647,10 +1647,23 @@ pub(super) async fn revert_pnpm_dialect(
     // every record (a package most of the lock depends on has that many).
     let refs = dialect.dep_refs();
     let mut ref_blocks: Option<RefBlocks> = None;
+    // A reference recorded with no original was already on an older
+    // tarball of this package when the patch was updated: pnpm wrote it
+    // for a dependent or importer added since vendoring, or the
+    // dependent's own block was rekeyed since. The sweep below puts every
+    // such reference back, so these records wait for it: only one still
+    // on the tarball afterwards was left alone.
+    let mut held_back: Vec<&WiringRecord> = Vec::new();
     for rec in entry.wiring.iter().rev() {
         match rec.file.as_str() {
             PNPM_LOCK => {
                 if let Some(lines) = lock_lines.as_mut() {
+                    let swept = rec.kind == refs.kind
+                        || (dialect == PnpmDialect::Modern && rec.kind == KIND_LOCK_IMPORTER_DEP);
+                    if swept && rec.original.is_none() && rec.key.is_some() {
+                        held_back.push(rec);
+                        continue;
+                    }
                     if rec.kind == refs.kind {
                         let blocks =
                             ref_blocks.get_or_insert_with(|| RefBlocks::of(lines, refs.section));
@@ -1659,6 +1672,7 @@ pub(super) async fn revert_pnpm_dialect(
                             blocks,
                             rec,
                             &entry.uuid,
+                            None,
                             &mut lock_dirty,
                             &mut outcome.warnings,
                         );
@@ -1689,21 +1703,47 @@ pub(super) async fn revert_pnpm_dialect(
         }
     }
 
-    // References added since vendoring, which no record names.
+    // References added since vendoring, which no record names, and then
+    // the ones whose record holds no original.
     let mut stranded: Vec<String> = Vec::new();
-    if let (Some(lines), Some((name, version))) = (
-        lock_lines.as_mut(),
-        super::npm_common::parse_npm_purl(&entry.base_purl),
-    ) {
-        lock_dirty |= restore_unrecorded_refs(
-            dialect,
-            lines,
-            (&name, &version),
-            &entry.uuid,
-            project_root,
-            &mut stranded,
-        )
-        .await;
+    if let Some(lines) = lock_lines.as_mut() {
+        let registry = super::npm_common::parse_npm_purl(&entry.base_purl);
+        if let Some((name, version)) = &registry {
+            lock_dirty |= restore_unrecorded_refs(
+                dialect,
+                lines,
+                (name, version),
+                &entry.uuid,
+                project_root,
+                &mut stranded,
+            )
+            .await;
+        }
+        let version = registry.as_ref().map(|(_, version)| version.as_str());
+        let blocks = RefBlocks::of(lines, refs.section);
+        for rec in held_back {
+            if rec.kind == refs.kind {
+                refs.restore(
+                    lines,
+                    &blocks,
+                    rec,
+                    &entry.uuid,
+                    version,
+                    &mut lock_dirty,
+                    &mut outcome.warnings,
+                );
+            } else if let Some(key) = rec.key.as_deref() {
+                revert_importer_dep(
+                    lines,
+                    rec,
+                    key,
+                    &entry.uuid,
+                    version,
+                    &mut lock_dirty,
+                    &mut outcome.warnings,
+                );
+            }
+        }
     }
     // A restore that left no record alone has put the registry entry back,
     // so a reference into the artifact that survives it names an entry the
@@ -4460,7 +4500,9 @@ fn revert_lock_record(
     };
     match rec.kind.as_str() {
         KIND_LOCK_OVERRIDES => revert_overrides_line(lines, rec, key, entry_uuid, dirty, warnings),
-        KIND_LOCK_IMPORTER_DEP => revert_importer_dep(lines, rec, key, entry_uuid, dirty, warnings),
+        KIND_LOCK_IMPORTER_DEP => {
+            revert_importer_dep(lines, rec, key, entry_uuid, None, dirty, warnings)
+        }
         KIND_LOCK_PACKAGE => revert_block(
             lines,
             rec,
@@ -4623,6 +4665,7 @@ fn revert_importer_dep(
     rec: &WiringRecord,
     key: &str,
     entry_uuid: &str,
+    registry: Option<&str>,
     dirty: &mut bool,
     warnings: &mut Vec<VendorWarning>,
 ) {
@@ -4643,6 +4686,7 @@ fn revert_importer_dep(
         key,
         dep,
         entry_uuid,
+        registry,
         label: "importer dep",
         parse: parse_vendor_path,
     };
@@ -4688,6 +4732,9 @@ pub(super) struct DepPair<'a> {
     pub(super) key: &'a str,
     pub(super) dep: &'a str,
     pub(super) entry_uuid: &'a str,
+    /// The registry version a record with no original is converged on:
+    /// set once the revert's sweep of unrecorded references has run.
+    pub(super) registry: Option<&'a str>,
     /// Warning prefix (`importer dep` / `root dep`).
     pub(super) label: &'a str,
     /// The ownership parse: [`parse_vendor_path`], or for pnpm <= 8 locks
@@ -4728,10 +4775,15 @@ impl DepPair<'_> {
             v.and_then(|v| v.get(f)).and_then(Value::as_str)
         }
         let original = rec.original.as_ref();
-        if original.is_some()
-            && field(original, "specifier") == Some(live_spec)
-            && field(original, "version") == Some(live_ver)
-        {
+        let converged = match original {
+            Some(_) => {
+                field(original, "specifier") == Some(live_spec)
+                    && field(original, "version") == Some(live_ver)
+            }
+            // The sweep restored it, with the range its manifest declares.
+            None => self.registry == Some(live_ver),
+        };
+        if converged {
             return;
         }
         let ours = field(rec.new.as_ref(), "version") == Some(live_ver)
@@ -4927,6 +4979,7 @@ impl DepRefs {
         blocks: &RefBlocks,
         rec: &WiringRecord,
         entry_uuid: &str,
+        registry: Option<&str>,
         dirty: &mut bool,
         warnings: &mut Vec<VendorWarning>,
     ) {
@@ -4955,6 +5008,7 @@ impl DepRefs {
             key,
             dep,
             entry_uuid,
+            registry,
             label: self.label,
             dep_maps_only: self.dep_maps_only,
             parse: self.parse,
@@ -5028,6 +5082,8 @@ struct DepRef<'a> {
     key: &'a str,
     dep: &'a str,
     entry_uuid: &'a str,
+    /// As [`DepPair::registry`].
+    registry: Option<&'a str>,
     /// Warning prefix (`snapshot ref` / `dep ref`).
     label: &'a str,
     /// Only look inside `dependencies:` / `optionalDependencies:` maps (the
@@ -5067,8 +5123,10 @@ impl DepRef<'_> {
         let rec = self.rec;
         // ALREADY CONVERGED: the live ref already equals the recorded
         // pre-vendor original — an earlier partial revert (or the user, by
-        // hand) already restored it. Not drift.
-        if rec.original.as_ref().and_then(Value::as_str) == Some(rest) {
+        // hand) already restored it. Not drift. With no original recorded
+        // it is the registry version, where the sweep put it.
+        let original = rec.original.as_ref().and_then(Value::as_str);
+        if original.or(self.registry) == Some(rest) {
             return true;
         }
         let written = rec
@@ -5084,7 +5142,7 @@ impl DepRef<'_> {
             ));
             return true;
         }
-        let Some(original) = rec.original.as_ref().and_then(Value::as_str) else {
+        let Some(original) = original else {
             warnings.push(drifted(format!(
                 "{} `{}` has no recorded pre-vendor original; left as-is",
                 self.label, self.key
@@ -13309,6 +13367,7 @@ snapshots:
             &rec,
             ".|left-pad",
             UUID,
+            None,
             &mut dirty,
             &mut warnings,
         );
@@ -13342,6 +13401,7 @@ snapshots:
             &rec,
             ".|left-pad",
             UUID,
+            None,
             &mut dirty,
             &mut warnings,
         );

@@ -1166,6 +1166,7 @@ fn revert_root_dep_pair(
         key,
         dep,
         entry_uuid,
+        registry: None,
         label: "root dep",
         parse: parse_vendor_path_or_machine_absolute,
     };
@@ -4705,7 +4706,7 @@ packages:
         let wired_lock = fx.read(PNPM_LOCK).await;
 
         type Mutate = fn(&mut WiringRecord);
-        let cases: [(&str, Mutate, &str); 10] = [
+        let cases: [(&str, Mutate, &str); 9] = [
             (KIND_LOCK_ROOT_DEP, |r| r.key = None, "has no key"),
             (
                 KIND_LOCK_ROOT_DEP,
@@ -4743,11 +4744,6 @@ packages:
                 |r| r.key = Some("no-pipe".to_string()),
                 "malformed dep-ref key `no-pipe`",
             ),
-            (
-                KIND_LOCK_PKG_DEP_REF,
-                |r| r.original = None,
-                "no recorded pre-vendor original",
-            ),
         ];
         for (kind, mutate, want) in cases {
             let mut tampered = entry.clone();
@@ -4760,6 +4756,20 @@ packages:
             assert_drift_keep(&fx, &tampered, want, 1).await;
             rewire(&fx, &wired_pkg, &wired_lock).await;
         }
+
+        // A dep-ref record with no original is not left alone: the
+        // reference goes back with the entry, as one no record names does.
+        let mut tampered = entry.clone();
+        let rec = tampered
+            .wiring
+            .iter_mut()
+            .find(|r| r.kind == KIND_LOCK_PKG_DEP_REF)
+            .unwrap();
+        rec.original = None;
+        let outcome = revert_pnpm_legacy(&tampered, fx.root(), false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert_eq!(fx.read(PNPM_LOCK).await, T7_BEFORE_LOCK);
     }
 
     /// SECURITY + allowlist guards: a path-traversal-shaped uuid refuses

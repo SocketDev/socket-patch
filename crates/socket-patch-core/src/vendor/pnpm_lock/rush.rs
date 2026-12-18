@@ -1939,14 +1939,22 @@ pub async fn revert_rush_pnpm_opts(
         };
         let mut dirty = false;
         let mut blocks: Option<RefBlocks> = None;
+        // Recorded with no original: these wait for the sweep below, as in
+        // the pnpm revert.
+        let mut held_back: Vec<&WiringRecord> = Vec::new();
         for rec in records.iter().rev() {
             if rec.kind == refs.kind {
+                if rec.original.is_none() && rec.key.is_some() {
+                    held_back.push(*rec);
+                    continue;
+                }
                 let cached = blocks.get_or_insert_with(|| RefBlocks::of(&lines, refs.section));
                 refs.restore(
                     &mut lines,
                     cached,
                     rec,
                     &entry.uuid,
+                    None,
                     &mut dirty,
                     &mut outcome.warnings,
                 );
@@ -1994,6 +2002,19 @@ pub async fn revert_rush_pnpm_opts(
                 };
                 dirty |= restore_dep_map_refs(&mut lines, "snapshots", name, version, false, &ours);
             }
+        }
+        let version = target.as_ref().map(|(_, version)| version.as_str());
+        let swept = RefBlocks::of(&lines, refs.section);
+        for rec in held_back {
+            refs.restore(
+                &mut lines,
+                &swept,
+                rec,
+                &entry.uuid,
+                version,
+                &mut dirty,
+                &mut outcome.warnings,
+            );
         }
         // A reference into the artifact that survives the restore names an
         // entry the lock no longer holds, which pnpm rejects. The
