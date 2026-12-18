@@ -6179,7 +6179,18 @@ fn rewrite_yarn_berry_with_manifests(
         };
         let mut unlisted_catalogs = catalogs.unlisted(&lock_declared, &fname);
         unlisted_catalogs.retain(|d| routed_to(d) != Some(false));
-        if let Some(descriptor) = unlisted_catalogs.iter().find(|d| routed_to(d).is_none()) {
+        // A selector the user wrote is theirs: the pin refuses it by name
+        // below (`redirect_yarn_berry_resolutions_conflict`).
+        let users = |descriptor: &str| {
+            routed_to(descriptor).is_none()
+                && manifest_obj
+                    .get("resolutions")
+                    .is_some_and(|table| table.get(descriptor).is_some())
+        };
+        if let Some(descriptor) = unlisted_catalogs
+            .iter()
+            .find(|d| routed_to(d).is_none() && !users(d))
+        {
             let pinned = |idx: usize| idx == target_idx || folded.iter().any(|(i, _)| *i == idx);
             let another = blocks.iter().enumerate().any(|(idx, block)| {
                 !pinned(idx)
@@ -19621,6 +19632,47 @@ source = { registry = "https://pypi.org/simple" }
             json!({"left-pad@npm:^1.3.0": url, "left-pad@catalog:legacy": url}),
             "{manifest}"
         );
+    }
+
+    /// #2968: a `resolutions` entry the user wrote for the catalog
+    /// descriptor is the conflict to report, also beside a second entry of
+    /// the package: the catalog refusal's remedy would not clear it.
+    #[test]
+    fn yarn_berry_user_catalog_resolution_is_named_beside_another_entry() {
+        let checksum = format!("10c0/{}", "7".repeat(128));
+        let url = berry_hosted_url("left-pad", "left-pad", "1.3.0");
+        let ovr = berry_override("left-pad", "1.3.0", &url, &checksum);
+        let lock = berry_catalog_workspaces_lock(&format!(
+            "\n\"left-pad@npm:^1.0.0\":\n  version: 1.1.0\n  \
+             resolution: \"left-pad@npm:1.1.0\"\n  checksum: 10c0/{}\n  languageName: node\n  \
+             linkType: hard\n",
+            "5".repeat(128)
+        ));
+        let manifest = serde_json::to_string_pretty(&json!({
+            "name": "app",
+            "version": "1.0.0",
+            "dependencies": {"left-pad": "catalog:"},
+            "resolutions": {
+                "left-pad@catalog:": "npm:1.1.0",
+                "left-pad@catalog:legacy": "npm:1.1.0",
+            },
+        }))
+        .unwrap()
+            + "\n";
+        let mut r = RewriteResult::default();
+        rewrite_yarn_berry(
+            &berry_files(lock, manifest),
+            std::slice::from_ref(&ovr),
+            &mut r,
+        );
+        let codes: Vec<_> = r.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["redirect_yarn_berry_resolutions_conflict"],
+            "{:?}",
+            r.warnings
+        );
+        assert!(r.files.is_empty(), "{:?}", r.files);
     }
 
     /// #2968: a catalog selector an earlier pin routed says which entry
