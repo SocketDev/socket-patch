@@ -1,0 +1,132 @@
+diff --git a/crates/socket-patch-core/src/vendor/bun_lock.rs b/crates/socket-patch-core/src/vendor/bun_lock.rs
+index 74d29acd..d420f1da 100644
+--- a/crates/socket-patch-core/src/vendor/bun_lock.rs
++++ b/crates/socket-patch-core/src/vendor/bun_lock.rs
+@@ -5519,6 +5519,65 @@ mod tests {
+         );
+     }
+ 
++    /// What `bun add left-pad@1.2.0` leaves of a vendored transitive
++    /// `left-pad@1.3.0`: Bun gives the hoisted key to the release it was
++    /// asked for and keeps the vendored tuple under a nested key. A newer
++    /// patch then rewires that key. The ledger entry it replaces holds the
++    /// registry tuple of the package, so the undo of the newer patch must
++    /// still put it back.
++    #[tokio::test]
++    async fn a_newer_patch_keeps_the_original_of_an_entry_bun_moved_to_another_key() {
++        let fx = fixture_with(BN3_BEFORE_LOCK, "node_modules/left-pad").await;
++        let (_, entry_a, _) = expect_done(fx.vendor(false).await);
++        let entry_a = entry_a.unwrap();
++        let line = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).unwrap().to_string();
++        let registry = line(&entry_a.wiring[0].original);
++        let vendored = line(&entry_a.wiring[0].new);
++        let nested = |tuple: &str| tuple.replacen("\"left-pad\"", "\"consumer/left-pad\"", 1);
++        let hoisted = r#"    "left-pad": ["left-pad@1.2.0", "", {}, "sha512-uJI9ncQa2FMTNlCqu1bL1JZ3HCmN0dUMMGMfzDDyl9PCZM0pUFOYTGzwwbpIkVAPyoeHQZdvvJqsx7DzYtTt8Q=="],"#;
++        let wired = fx.read_lock().await;
++        let after_add = wired.replacen(&vendored, &format!("{hoisted}\n\n{}", nested(&vendored)), 1);
++        assert_ne!(after_add, wired);
++        // The same `bun add` on the project with no patch.
++        let unpatched_add = after_add.replacen(&nested(&vendored), &nested(&registry), 1);
++        tokio::fs::write(fx.root().join(BUN_LOCK), &after_add)
++            .await
++            .unwrap();
++
++        let mut record_b = fx.record.clone();
++        record_b.uuid = UUID_B.to_string();
++        let blobs = fx.root().join(".socket/blobs");
++        let sources = PatchSources::blobs_only(&blobs);
++        let (result_b, entry_b, _) = expect_done(
++            crate::vendor::test_support::vendor_bun(
++                "pkg:npm/left-pad@1.3.0",
++                &fx.installed,
++                fx.root(),
++                &record_b,
++                &sources,
++                "2026-06-09T00:00:00Z",
++                false,
++                false,
++                None,
++            )
++            .await,
++        );
++        assert!(result_b.success, "{:?}", result_b.error);
++        let mut entry_b = entry_b.unwrap();
++        // As the vendor loop does for the entry a newer patch replaces.
++        crate::vendor::state::carry_forward_wiring(&entry_a, &mut entry_b);
++        println!("ledger after the newer patch: {:#?}", entry_b.wiring);
++
++        let outcome = revert_bun(&entry_b, fx.root(), false).await;
++        println!("revert: {:#?}", outcome.warnings);
++        assert_eq!(
++            fx.read_lock().await,
++            unpatched_add,
++            "the undo puts the registry tuple back under the key Bun moved it to"
++        );
++        assert!(outcome.success && !outcome.kept_artifact, "{outcome:?}");
++    }
++
+     // ── unix error injection: lock-write / restore-write / removal ────────
+ 
+     /// Chmod `path` to `mode`, restoring 0o755 on drop so TempDir cleanup
+diff --git a/crates/socket-patch-core/src/vendor/yarn_classic_lock.rs b/crates/socket-patch-core/src/vendor/yarn_classic_lock.rs
+index 862c8cbb..c2e352c2 100644
+--- a/crates/socket-patch-core/src/vendor/yarn_classic_lock.rs
++++ b/crates/socket-patch-core/src/vendor/yarn_classic_lock.rs
+@@ -3486,6 +3486,57 @@ left-pad@^1.3.0:
+         );
+     }
+ 
++    /// What `yarn add consumer` leaves of a vendored `left-pad@1.3.0` when
++    /// `consumer` asks for `left-pad` by another range: Yarn 1 adds the
++    /// pattern to the block's header. A newer patch then rewrites the block
++    /// under that header. The ledger entry it replaces holds the registry
++    /// block, so the undo of the newer patch must still put it back.
++    #[tokio::test]
++    async fn a_newer_patch_keeps_the_original_of_a_block_yarn_gave_another_pattern() {
++        let fx = fixture_with_lock(Y2_BEFORE).await;
++        let (_, entry_a, _) = expect_done(fx.vendor(false).await);
++        let entry_a = entry_a.unwrap();
++        let (old_header, new_header) = ("left-pad@^1.3.0:", "left-pad@1.3.0, left-pad@^1.3.0:");
++        let after_add = fx.lock_text().await.replacen(old_header, new_header, 1);
++        assert!(after_add.contains(new_header) && after_add.contains(UUID));
++        // The same `yarn add` on the project with no patch.
++        let unpatched_add = Y2_BEFORE.replacen(old_header, new_header, 1);
++        tokio::fs::write(fx.lock_path(), &after_add).await.unwrap();
++
++        let mut record_b = fx.record.clone();
++        record_b.uuid = UUID_B.to_string();
++        let blobs = fx.root().join(".socket/blobs");
++        let sources = PatchSources::blobs_only(&blobs);
++        let (result, entry_b, _) = expect_done(
++            crate::vendor::test_support::vendor_yarn_classic(
++                "pkg:npm/left-pad@1.3.0",
++                &fx.installed(),
++                fx.root(),
++                &record_b,
++                &sources,
++                "2026-06-10T00:00:00Z",
++                false,
++                false,
++                None,
++            )
++            .await,
++        );
++        assert!(result.success, "{:?}", result.error);
++        let mut entry_b = entry_b.unwrap();
++        // As the vendor loop does for the entry a newer patch replaces.
++        crate::vendor::state::carry_forward_wiring(&entry_a, &mut entry_b);
++        println!("ledger after the newer patch: {:#?}", entry_b.wiring);
++
++        let outcome = revert_yarn_classic(&entry_b, fx.root(), false).await;
++        println!("revert: {:#?}", outcome.warnings);
++        assert_eq!(
++            fx.lock_text().await,
++            unpatched_add,
++            "the undo puts the registry block back under the header Yarn gave it"
++        );
++        assert!(outcome.success && !outcome.kept_artifact, "{outcome:?}");
++    }
++
+     /// The two pre-wiring failure bubbles: an unsafe purl refuses via the
+     /// shared coordinates guard before any disk access, and a stage failure
+     /// (installed copy missing) fails the run — both before any write inside

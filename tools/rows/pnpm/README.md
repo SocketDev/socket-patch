@@ -34,6 +34,11 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
   (#2961). `SETTLE=1` runs the plain `pnpm install` that moves the new
   dependency onto the tarball; without `NONEWER=1` a newer patch follows
   (#2962). pnpm 9 needs `ADD='-w has-flag@4.0.0'`.
+- `addhosted.sh <label> <pnpm> <port>` (`PKG`, `ADD`, `BINS`, `SETTLE`): the
+  hosted twin of `addsince.sh`: a hosted pin of a transitive dependency,
+  `pnpm add` of the same release, `vex`, a re-scan, `rollback` and `remove`
+  against the same add on the unpatched project. pnpm 10 drops the pin on
+  the add, so nothing is left to undo but `trustLockfile: true` (#2764).
 - `dif.sh <label> <vendored|hosted>`: the same steps with `sp-old` and
   `sp-main`, reporting any difference in exit code, files or envelope. It
   expects `hapi.py` on 8473 and a newer-patch one (`HAPI_SEED=1`) on 8474;
