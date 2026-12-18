@@ -30,7 +30,8 @@ echo "== second scan"; cp $lock $w/l1; cp pnpm-workspace.yaml $w/w1; cp package.
 $SP scan --mode $mode --yes --json $API > $w/scan2.json 2> $w/scan2.err; echo "  exit $?"; summ $w/scan2.json
 echo "  changed: lock $(cmp -s $lock $w/l1 && echo no || echo YES) ws $(cmp -s pnpm-workspace.yaml $w/w1 && echo no || echo YES) pkg $(cmp -s package.json $w/p1 && echo no || echo YES)"
 if [ $mode = vendored ]; then $SP vendor --check --json $API > $w/check.json 2>&1; echo "  vendor --check exit $?"; fi
-$SP vex --offline > $w/vex.json 2> $w/vex.err; echo "  vex exit $? statements: $(python3 -c "import json;d=json.load(open('$w/vex.json'));print(sorted((s.get('status'),p.get('@id','')[:40]) for s in d.get('statements',[]) for p in s.get('products',[{}])[:1]))" 2>&1 | cut -c1-300)"
+# A hosted pin has no local record: vex asks the patch service, and reads the copy a frozen install made.
+if [ $mode = hosted ]; then (cd $w/fresh1 && $SP vex $API > $w/vex.json 2> $w/vex.err); else $SP vex --offline > $w/vex.json 2> $w/vex.err; fi; echo "  vex exit $? statements: $(python3 -c "import json;d=json.load(open('$w/vex.json'));print(sorted((s.get('status'),p.get('@id','')[:40]) for s in d.get('statements',[]) for p in s.get('products',[{}])[:1]))" 2>&1 | cut -c1-300)"
 echo "== undo"
 if [ $mode = vendored ]; then $SP vendor --revert --yes --json $API > $w/undo.json 2> $w/undo.err; else $SP rollback --yes --json $API > $w/undo.json 2> $w/undo.err; fi; echo "  exit $?"; summ $w/undo.json
 for f in package.json pnpm-workspace.yaml $lock; do cmp -s $f $d/orig/$f && echo "  $f: byte for byte" || { echo "  $f: DIFFERS"; diff $d/orig/$f $f | head -12; }; done

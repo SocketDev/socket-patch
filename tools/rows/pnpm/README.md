@@ -14,6 +14,10 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
 - `row.sh <label> <pnpm> <vendored|hosted>` (`PORT`, a running `hapi.py`):
   the scan, a frozen install in a fresh copy with an empty store, a relock,
   a second scan, `vendor --check`, the undo compared byte for byte.
+  Hosted `vex` runs in the fresh copy with the API flags (a pin has no
+  local record). A workspace body with `blockExoticSubdeps`, `trustPolicy`,
+  `minimumReleaseAge`, `strictDepBuilds` and `verifyDepsBeforeRun` passes
+  both modes on pnpm 10.28 (entry 12-18 23Z).
 - `bump.sh <label> <pnpm>` (`MOVE=<pkg@version>`, `WD`): vendored, then
   `pnpm add $MOVE`; the frozen install, `vendor --check`, the re-scan, the
   undo against the same change made to the unpatched project (#2924).
