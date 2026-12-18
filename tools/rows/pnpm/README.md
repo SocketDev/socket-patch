@@ -5,7 +5,9 @@ with `../hapi.py` as the patch service. Set `ROWS_HOME` to a work directory
 that holds `sp-main` (the built binary; `sp-old` too for `dif.sh`). Install
 a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
 
-- `mk.sh <label> <pnpm> <workspace-yaml-body>`: a project (`chalk@4.1.2`,
+- `mk.sh <label> <pnpm> <workspace-yaml-body>` (`-` for no workspace file:
+  pnpm 7 and 8 then lock a single package, which is all the 5.4 and 6.0
+  backend takes): a project (`chalk@4.1.2`,
   `ms@^2.1.3`) under `$ROWS_HOME/tar/<label>`, with its lock and a copy of
   the pre-scan files. `'lockfile:\n  integrityTarget: tar\n'` gives a
   tar-integrity lock; add `  format: v13` for a 13.0 lock on pnpm 12.
@@ -23,7 +25,15 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
   sp-fix`; `DEP`, `PARENT`): after `seq.sh`, each undo from its
   `proj-at-newer` with every binary: `rollback`, `remove` of the
   dependency, `remove` of the dependent first (#2960), the leftovers of a
-  first `vendor --revert`, a dry run; a frozen install after each.
+  first `vendor --revert`, a dry run; a frozen install after each. `PN` is
+  the pnpm of those installs; `INPLACE=1` runs in the seq directory's own
+  `proj` (a 5.4 or 6.0 lock holds the override as an absolute path).
+- `addsince.sh <label> <pnpm> <port>` (`PKG`, `ADD`, `BINS`, `NONEWER`, `SETTLE`,
+  `INPLACE`): a vendored transitive dependency, then `pnpm add` of the same
+  release, then each undo against the same add on the unpatched project
+  (#2961). `SETTLE=1` runs the plain `pnpm install` that moves the new
+  dependency onto the tarball; without `NONEWER=1` a newer patch follows
+  (#2962). pnpm 9 needs `ADD='-w has-flag@4.0.0'`.
 - `dif.sh <label> <vendored|hosted>`: the same steps with `sp-old` and
   `sp-main`, reporting any difference in exit code, files or envelope. It
   expects `hapi.py` on 8473 and a newer-patch one (`HAPI_SEED=1`) on 8474;

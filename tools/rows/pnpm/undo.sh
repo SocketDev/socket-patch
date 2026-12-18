@@ -1,6 +1,8 @@
 #!/bin/bash
 # usage: undo.sh <label> <seq-dir> <port> <pkg>...   after seq.sh: each undo from the newer-patch state, with every binary in $BINS
 # <seq-dir> is the seq.sh directory whose proj-at-newer is the start (e.g. seq-8473-main). Starts its own hapi.py (HAPI_SEED=1).
+# PN is the pnpm of the frozen installs (default: the one on PATH). INPLACE=1 runs every row in the seq-dir's own proj
+# and installs there: a 5.4 or 6.0 lock holds the override as an absolute path, so only that directory installs it frozen.
 S=${ROWS_HOME:?a work dir holding the binaries named in BINS}; HERE=$(cd "$(dirname "$0")" && pwd)
 label=$1; seq=$2; PORT=$3; shift 3; PKGS="$@"; BINS=${BINS:-sp-main sp-fix}; DEP=${DEP:-pkg:npm/has-flag@4.0.0}; PARENT=${PARENT:-pkg:npm/supports-color@7.2.0}
 d=$S/tar/$label; NEWER=$d/$seq/proj-at-newer; W=$d/undo-$PORT; rm -rf $W; mkdir -p $W
@@ -18,8 +20,8 @@ for ev in e.get('events',[]):
 "; }
 left() { echo "    files: $(for f in $(cd $d/orig && find . -type f | sort); do cmp -s $d/orig/$f $f || echo -n "$f DIFFERS; "; done) .socket: $(find .socket -type f 2>/dev/null | sed 's#^.socket/##' | grep -v '\.git' | tr '\n' ' ')"; }
 run() { local bin=$1 name=$2; shift 2; $S/$bin "$@" --json $API > $W/$name.json 2>$W/$name.err; echo "   [$bin] $* -> exit $?"; summ $W/$name.json; left; }
-frozen() { rm -rf $W/fz $W/fz-store; mkdir $W/fz; (tar cf - --exclude=node_modules . | (cd $W/fz && tar xf -)); (cd $W/fz && pnpm install --frozen-lockfile --store-dir $W/fz-store --config.virtualStoreType=project > $W/fz-$1.log 2>&1; echo "    frozen install: exit $?"; grep -m2 ERR_PNPM $W/fz-$1.log | cut -c1-240); }
-start() { rm -rf $W/p; cp -r $NEWER $W/p; cd $W/p; }
+frozen() { local at=$W/fz; rm -rf $W/fz $W/fz-store; if [ -n "$INPLACE" ]; then at=$PWD; rm -rf node_modules; else mkdir $W/fz; (tar cf - --exclude=node_modules . | (cd $W/fz && tar xf -)); fi; (cd $at && ${PN:-pnpm} install --frozen-lockfile --store-dir $W/fz-store --config.virtualStoreType=project > $W/fz-$1.log 2>&1; echo "    frozen install${INPLACE:+ in place}: exit $?"; grep -m2 ERR_PNPM $W/fz-$1.log | cut -c1-240; for f2 in $(find node_modules -path "*node_modules/*/index.js" 2>/dev/null | xargs grep -l 'socket-patched' 2>/dev/null | head -8); do echo "      $(echo $f2 | sed 's#.*node_modules/##'): $(head -1 $f2 | cut -c1-30)"; done); rm -rf node_modules; }
+start() { local p=$W/p; [ -n "$INPLACE" ] && p=$d/$seq/proj; cd /; rm -rf $p; cp -r $NEWER $p; cd $p; }
 for bin in $BINS; do
   echo "== $bin: rollback from the newer state"; start; run $bin rb-$bin rollback --yes; run $bin rbc-$bin vendor --check
   echo "== $bin: remove the dependency, check, a frozen install"; start; run $bin rm1-$bin remove $DEP --yes; run $bin rm1c-$bin vendor --check; frozen dep-$bin

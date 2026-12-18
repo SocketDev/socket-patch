@@ -1,0 +1,319 @@
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..6c9e63d9 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -9044,6 +9044,51 @@ snapshots:
+         }
+     }
+ 
++    /// pnpm resolved the registry release again beside the vendored entry
++    /// (`pnpm add` of the vendored package on pnpm 8 to 10 leaves exactly
++    /// this). The restore must leave ONE block under the registry key: two
++    /// are a lock pnpm cannot parse ("duplicated mapping key").
++    #[tokio::test]
++    async fn revert_with_the_registry_entry_back_leaves_one_entry() {
++        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
++        let (_, entry, _) = expect_done(fx.vendor(false).await);
++        let wired = fx.read(PNPM_LOCK).await;
++        let registry = "  left-pad@1.3.0:\n    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}\n    deprecated: use String.prototype.padStart()\n\n";
++        let (packages, snapshots) = wired.split_once("\nsnapshots:\n").unwrap();
++        let (head, packages) = packages.split_once("\npackages:\n").unwrap();
++        let packages =
++            packages.replacen("  left-pad@file:", &format!("{registry}  left-pad@file:"), 1);
++        let snapshots = snapshots.replacen(
++            "  left-pad@file:",
++            "  left-pad@1.3.0: {}\n\n  left-pad@file:",
++            1,
++        );
++        let both = format!("{head}\npackages:\n{packages}\nsnapshots:\n{snapshots}");
++        assert_ne!(wired, both);
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &both)
++            .await
++            .unwrap();
++
++        let outcome = revert_pnpm(&entry.unwrap(), fx.root(), false).await;
++        let lock = fx.read(PNPM_LOCK).await;
++        eprintln!(
++            "revert: success {} error {:?} warnings {:?}\n{lock}",
++            outcome.success, outcome.error, outcome.warnings
++        );
++        let (rest, snapshots) = lock.split_once("\nsnapshots:\n").unwrap();
++        let (_, packages) = rest.split_once("\npackages:\n").unwrap();
++        assert_eq!(
++            packages.matches("\n  left-pad@1.3.0:").count(),
++            1,
++            "packages: holds the registry key twice"
++        );
++        assert_eq!(
++            snapshots.matches("\n  left-pad@1.3.0:").count(),
++            1,
++            "snapshots: holds the registry key twice"
++        );
++    }
++
+     /// A package added after vendoring that depends on the vendored one
+     /// gets its reference written as the `file:` spec, with no ledger
+     /// record. The revert restores it with the recorded ones: left in
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+index a01a090c..04faa451 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+@@ -2572,6 +2572,124 @@ mod tests {
+         );
+     }
+ 
++    /// PROBE (L912, the control): the same project with no newer patch.
++    #[tokio::test]
++    async fn probe_l912_control_a_project_added_since() {
++        let repo = Repo::new("pnpm10");
++        let (_, prev, _) = expect_done(repo.vendor(MINIMIST_008).await);
++        let prev = prev.unwrap();
++        let spec = format!(
++            "file:../../../.socket/vendor/npm/{}/minimist-0.0.8.tgz",
++            MINIMIST_008.2
++        );
++        let version = format!(
++            "file:../../.socket/vendor/npm/{}/minimist-0.0.8.tgz",
++            MINIMIST_008.2
++        );
++        let manifest = repo.read("tools/deep/cli/package.json");
++        let with_dep = manifest.replace(
++            "\"left-pad\": \"1.3.0\"",
++            &format!("\"left-pad\": \"1.3.0\",\n    \"minimist\": \"{spec}\""),
++        );
++        repo.write("tools/deep/cli/package.json", &with_dep);
++        let lock = repo.read(RUSH_COMMON_LOCK_REL);
++        let cli = "  ../../tools/deep/cli:\n    dependencies:\n      left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n";
++        let with_importer = lock.replace(
++            cli,
++            &format!("{cli}      minimist:\n        specifier: {spec}\n        version: {version}\n"),
++        );
++        assert_ne!(lock, with_importer);
++        repo.write(RUSH_COMMON_LOCK_REL, &with_importer);
++        let before = tree_snapshot(repo.root());
++        let outcome = revert_npm_any(&prev, repo.root(), false).await;
++        eprintln!(
++            "=== control revert: success {} kept_artifact {} error {:?}",
++            outcome.success, outcome.kept_artifact, outcome.error
++        );
++        for w in &outcome.warnings {
++            eprintln!("  warn {} {}", w.code, w.detail);
++        }
++        eprintln!("=== control: tree unchanged: {}", tree_snapshot(repo.root()) == before);
++        eprintln!("=== control lock after\n{}", repo.read(RUSH_COMMON_LOCK_REL));
++    }
++
++    /// PROBE (L912): a project that took the dependency after vendoring, by
++    /// the `file:` spec its siblings hold (the consistent-versions policy
++    /// asks for one spec everywhere), then a newer patch, then the undo.
++    #[tokio::test]
++    async fn probe_l912_a_project_added_since_then_a_newer_patch() {
++        let repo = Repo::new("pnpm10");
++        let (_, prev, _) = expect_done(repo.vendor(MINIMIST_008).await);
++        let prev = prev.unwrap();
++        // What `rush update` writes for the project's new dependency.
++        let spec = format!(
++            "file:../../../.socket/vendor/npm/{}/minimist-0.0.8.tgz",
++            MINIMIST_008.2
++        );
++        let version = format!(
++            "file:../../.socket/vendor/npm/{}/minimist-0.0.8.tgz",
++            MINIMIST_008.2
++        );
++        let manifest = repo.read("tools/deep/cli/package.json");
++        let with_dep = manifest.replace(
++            "\"left-pad\": \"1.3.0\"",
++            &format!("\"left-pad\": \"1.3.0\",\n    \"minimist\": \"{spec}\""),
++        );
++        assert_ne!(manifest, with_dep);
++        repo.write("tools/deep/cli/package.json", &with_dep);
++        let lock = repo.read(RUSH_COMMON_LOCK_REL);
++        let cli = "  ../../tools/deep/cli:\n    dependencies:\n      left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n";
++        let with_importer = lock.replace(
++            cli,
++            &format!("{cli}      minimist:\n        specifier: {spec}\n        version: {version}\n"),
++        );
++        assert_ne!(lock, with_importer);
++        repo.write(RUSH_COMMON_LOCK_REL, &with_importer);
++        eprintln!("=== lock before the newer patch\n{with_importer}");
++
++        let newer = ("minimist", "0.0.8", "0a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d");
++        let outcome = repo.vendor(newer).await;
++        let (result, entry, warnings) = expect_done(outcome);
++        eprintln!("=== newer vendor: success {} error {:?}", result.success, result.error);
++        for w in &warnings {
++            eprintln!("  warn {} {}", w.code, w.detail);
++        }
++        let mut merged = entry.unwrap();
++        crate::vendor::state::carry_forward_wiring(&prev, &mut merged);
++        for r in &merged.wiring {
++            eprintln!(
++                "  rec {} {} {:?} original {:?}",
++                r.file,
++                r.kind,
++                r.key,
++                r.original.as_ref().map(|o| o.to_string().chars().take(90).collect::<String>())
++            );
++        }
++        eprintln!("=== lock at the newer patch\n{}", repo.read(RUSH_COMMON_LOCK_REL));
++        eprintln!("=== cli manifest at the newer patch\n{}", repo.read("tools/deep/cli/package.json"));
++
++        let outcome = revert_npm_any(&merged, repo.root(), false).await;
++        eprintln!(
++            "=== revert: success {} kept_artifact {} error {:?}",
++            outcome.success, outcome.kept_artifact, outcome.error
++        );
++        for w in &outcome.warnings {
++            eprintln!("  warn {} {}", w.code, w.detail);
++        }
++        eprintln!("=== lock after the revert\n{}", repo.read(RUSH_COMMON_LOCK_REL));
++        eprintln!("=== cli manifest after\n{}", repo.read("tools/deep/cli/package.json"));
++        eprintln!("=== util manifest after\n{}", repo.read("libs/util/package.json"));
++        eprintln!("=== config overrides after: {}", repo.read("common/config/rush/pnpm-config.json").contains(".socket/vendor"));
++        eprintln!(
++            "=== artifact dir exists: {}",
++            repo.root().join(".socket/vendor/npm").join(newer.2).exists()
++        );
++        assert!(outcome.success, "{:?}", outcome.error);
++        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
++        let lock = repo.read(RUSH_COMMON_LOCK_REL);
++        assert!(!lock.contains(".socket/vendor"), "{lock}");
++    }
++
+     /// A build decision that names the registry package stops matching the
+     /// vendored id: it is not carried over, so it is named.
+     #[tokio::test]
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock_legacy.rs b/crates/socket-patch-core/src/vendor/pnpm_lock_legacy.rs
+index 8804217d..da483308 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock_legacy.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock_legacy.rs
+@@ -3027,6 +3027,129 @@ packages:
+         );
+     }
+ 
++    /// pnpm resolved the registry release again beside the vendored entry
++    /// (`pnpm add` of the vendored package on pnpm 8 leaves exactly this).
++    /// The restore must leave ONE block under the registry key.
++    #[tokio::test]
++    async fn revert_with_the_registry_entry_back_leaves_one_entry_v6() {
++        let fx = fixture_with(T_BEFORE_PKG, T8_BEFORE_LOCK).await;
++        let (_, entry, _) = expect_done(fx.vendor(false).await);
++        let wired = fx.read(PNPM_LOCK).await;
++        let registry = "  /left-pad@1.3.0:\n    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}\n    deprecated: use String.prototype.padStart()\n    dev: false\n\n";
++        let both = wired.replacen("  file:.socket/vendor/", &format!("{registry}  file:.socket/vendor/"), 1);
++        assert_ne!(wired, both);
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &both)
++            .await
++            .unwrap();
++
++        let outcome = revert_pnpm_legacy(&entry.unwrap(), fx.root(), false).await;
++        let lock = fx.read(PNPM_LOCK).await;
++        eprintln!(
++            "revert: success {} error {:?} warnings {:?}\n{lock}",
++            outcome.success, outcome.error, outcome.warnings
++        );
++        assert_eq!(
++            lock.matches("\n  /left-pad@1.3.0:").count(),
++            1,
++            "packages: holds the registry key twice"
++        );
++    }
++
++    /// PROBE (L913): the package becomes a direct dependency after
++    /// vendoring (pnpm writes its root lines through the override), then a
++    /// newer patch, then the undo.
++    #[tokio::test]
++    async fn probe_l913_a_root_dep_added_since_then_a_newer_patch() {
++        const NEWER_UUID: &str = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
++        let mut fx = fixture_with(X7_BEFORE_PKG, X7_BEFORE_LOCK).await;
++        let (_, prev, _) = expect_done(fx.vendor(false).await);
++        let prev = prev.unwrap();
++        let rel = fx.rel_tgz();
++        let root = fx.canon_root_str();
++        let wired = fx.read(PNPM_LOCK).await;
++        let lock = wired
++            .replace(
++                "specifiers:\n  consumer: file:./consumer\n",
++                &format!(
++                    "specifiers:\n  consumer: file:./consumer\n  left-pad: file:{root}/{rel}\n"
++                ),
++            )
++            .replace(
++                "\ndependencies:\n  consumer: file:consumer\n",
++                &format!("\ndependencies:\n  consumer: file:consumer\n  left-pad: file:{rel}\n"),
++            );
++        assert_ne!(wired, lock);
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &lock)
++            .await
++            .unwrap();
++        let pkg = fx.read(PACKAGE_JSON).await;
++        let with_dep = pkg.replace(
++            "\"consumer\": \"file:./consumer\"",
++            "\"consumer\": \"file:./consumer\",\n    \"left-pad\": \"1.3.0\"",
++        );
++        assert_ne!(pkg, with_dep);
++        tokio::fs::write(fx.root().join(PACKAGE_JSON), &with_dep)
++            .await
++            .unwrap();
++        eprintln!("=== lock before the newer patch\n{lock}");
++
++        fx.record.uuid = NEWER_UUID.to_string();
++        let (result, newer, warnings) = expect_done(fx.vendor(false).await);
++        eprintln!(
++            "=== newer vendor: success {} error {:?}",
++            result.success, result.error
++        );
++        for w in &warnings {
++            eprintln!("  warn {} {}", w.code, w.detail);
++        }
++        let mut merged = newer.unwrap();
++        super::super::state::carry_forward_wiring(&prev, &mut merged);
++        for r in &merged.wiring {
++            eprintln!(
++                "  rec {} {} {:?} original {:?}",
++                r.file,
++                r.kind,
++                r.key,
++                r.original
++                    .as_ref()
++                    .map(|o| o.to_string().chars().take(90).collect::<String>())
++            );
++        }
++        eprintln!("=== lock at the newer patch\n{}", fx.read(PNPM_LOCK).await);
++
++        let outcome = revert_pnpm_legacy(&merged, fx.root(), false).await;
++        eprintln!(
++            "=== revert: success {} kept_artifact {} error {:?}",
++            outcome.success, outcome.kept_artifact, outcome.error
++        );
++        for w in &outcome.warnings {
++            eprintln!("  warn {} {}", w.code, w.detail);
++        }
++        eprintln!("=== lock after the revert\n{}", fx.read(PNPM_LOCK).await);
++        eprintln!("=== package.json after\n{}", fx.read(PACKAGE_JSON).await);
++        eprintln!(
++            "=== artifact dir exists: {}",
++            fx.root()
++                .join(".socket/vendor/npm")
++                .join(NEWER_UUID)
++                .exists()
++        );
++        assert!(outcome.success, "{:?}", outcome.error);
++        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
++        assert_eq!(
++            fx.read(PNPM_LOCK).await,
++            X7_BEFORE_LOCK
++                .replace(
++                    "specifiers:\n  consumer: file:./consumer\n",
++                    "specifiers:\n  consumer: file:./consumer\n  left-pad: 1.3.0\n"
++                )
++                .replace(
++                    "\ndependencies:\n  consumer: file:consumer\n",
++                    "\ndependencies:\n  consumer: file:consumer\n  left-pad: 1.3.0\n"
++                )
++        );
++    }
++
+     /// A same-name override that is NOT an ownable pin refuses fail-closed.
+     #[tokio::test]
+     async fn conflicting_override_refuses() {
