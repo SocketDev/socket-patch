@@ -5804,6 +5804,12 @@ re-scan leaves the block as it is (and brings a lock that never followed it in l
 (`upstream_gem_declaration_pinned`): if the requirement was a range such as `~> 2.2`, put it
 back by hand and run `bundle lock`.
 
+If you change the requirement inside the block instead (`gem "<name>", "~> 2.2"`, or no
+requirement), run `bundle lock` so the lock follows. A re-scan then keeps the block and the
+`DEPENDENCIES` entry Bundler wrote for it, and refreshes only the block's URL. `rollback` and
+`remove` undo only the block as 5.0 / 5.1 wrote it, with the exact version: for an edited block
+they refuse (`hosted_restore_refused`) and change nothing.
+
 **Keep the Gemfile and the lock together.** Bundler takes a gem from the source its Gemfile
 declaration names; a lock that names another source is out of date to it. If the Gemfile loses
 the `source:` option while the lock keeps the patch's `GEM` section (a `git checkout` of one

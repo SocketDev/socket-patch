@@ -8621,7 +8621,43 @@ enum GemWiring {
     Option,
     /// The `source "<index>" do … end` block socket-patch 5.0 / 5.1 put in
     /// the declaration's place. Recognized and kept as it is, never written.
-    Block,
+    Block {
+        /// Whether the block's `gem` line declares the locked version and
+        /// nothing else, as those releases wrote it. A block that carries
+        /// another requirement (the user put the range back, or moved a
+        /// `source:` option into a block, #2982) has the `DEPENDENCIES`
+        /// entry bundler wrote for that requirement, which is kept.
+        exact: bool,
+    },
+}
+
+/// Whether `decl` declares exactly `version` and no other requirement:
+/// one positional argument, a plain string literal reading `<version>` or
+/// `= <version>`. Bundler locks such a line as `name (= <version>)`.
+fn gem_declares_exact_version(
+    text: &str,
+    decl: &crate::formats::gem::declarations::Declaration,
+    version: &str,
+) -> bool {
+    use crate::formats::gem::declarations::ArgKind;
+    let mut positionals = decl.positionals();
+    let (Some(arg), None) = (positionals.next(), positionals.next()) else {
+        return false;
+    };
+    if arg.kind != ArgKind::Version || decl.dynamic(text).is_some() {
+        return false;
+    }
+    let literal = &text[arg.start..arg.end];
+    let inner = ['"', '\'']
+        .into_iter()
+        .find_map(|q| literal.strip_prefix(q)?.strip_suffix(q));
+    inner.is_some_and(|requirement| {
+        let requirement = requirement.trim();
+        requirement
+            .strip_prefix('=')
+            .map_or(requirement, str::trim_start)
+            == version
+    })
 }
 
 /// The trimmed text of the lock's `DEPENDENCIES` entry on line `line_no`.
@@ -8903,13 +8939,20 @@ fn plan_gem_redirect(
             .get(1)
             .expect("block_re always captures group 1 (index URL)");
         let (range, old) = (url.range(), url.as_str().to_string());
+        // Read before the URL is refreshed: the declaration's offsets are
+        // those of the manifest as it stands. A `gem` line the reader does
+        // not see as this block's is not taken for an exact pin.
+        let whole = m.get(0).expect("group 0 is the whole match").range();
+        let exact = mine.first().is_some_and(|decl| {
+            whole.contains(&decl.start) && gem_declares_exact_version(&gf, decl, &dep.version)
+        });
         if old != index_url {
             gf.replace_range(range, index_url);
             gemfile_changed = true;
             staged.edits.push(refreshed(&old));
         }
         prior_url = Some(old);
-        GemWiring::Block
+        GemWiring::Block { exact }
     } else if let Some(decl) = mine.first().copied() {
         let own = decl
             .source()
@@ -9243,30 +9286,38 @@ fn plan_gem_redirect(
         // bundler folds into the requirement (#985). The pair is kept as
         // it is; a lock that never followed the block (bundler < 2.6, where
         // those releases left it alone) is converged now where it can be.
-        GemWiring::Block => {
-            let requirement = crate::formats::gem::gemspec::locked_exact_requirement(
-                &gf,
-                &lk,
-                name,
-                &dep.version,
-                &mut |dir| crate::formats::gem::gemspec::candidate_listing(files, dir),
-            )
-            .unwrap_or_else(|why| {
-                staged.warnings.push(RewriteWarning {
-                    code: "redirect_gem_gemspec_dependency_unreadable".into(),
-                    detail: format!(
-                        "{lock_name} pins {name} (= {version})!, but bundler 2.7+ merges \
+        //
+        // A block whose `gem` line carries any other requirement is not
+        // that pin: bundler locks the requirement the line declares, so the
+        // entry is kept and only gains the `!`, as for the option (#2982).
+        GemWiring::Block { exact } => {
+            let requirement = exact.then(|| {
+                crate::formats::gem::gemspec::locked_exact_requirement(
+                    &gf,
+                    &lk,
+                    name,
+                    &dep.version,
+                    &mut |dir| crate::formats::gem::gemspec::candidate_listing(files, dir),
+                )
+                .unwrap_or_else(|why| {
+                    staged.warnings.push(RewriteWarning {
+                        code: "redirect_gem_gemspec_dependency_unreadable".into(),
+                        detail: format!(
+                            "{lock_name} pins {name} (= {version})!, but bundler 2.7+ merges \
                          a gemspec development dependency on {name} into that \
                          requirement and {why}; if the gemspec declares one, \
                          frozen/deployment installs reject the pair — run `bundle \
                          install` (unfrozen) once to record bundler's requirement in \
                          {lock_name}",
-                        version = dep.version,
-                    ),
-                });
-                format!("= {}", dep.version)
+                            version = dep.version,
+                        ),
+                    });
+                    format!("= {}", dep.version)
+                })
             });
-            let pin = DependencyPin::Exact(&requirement);
+            let pin = requirement
+                .as_deref()
+                .map_or(DependencyPin::Keep, DependencyPin::Exact);
             let converged = matches!(layout, Some(LockLayout::PerSource))
                 && converge_gem_lock_source(
                     &mut lk,
