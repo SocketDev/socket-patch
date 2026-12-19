@@ -211,6 +211,12 @@ pub async fn vendor_refusals(
                 refuse(&mut out, purl, code, &detail);
             }
         }
+        if let Some((code, detail)) = npm_flavor::yarn_classic_member_preflight(project_root).await
+        {
+            for (purl, _) in &npm {
+                refuse(&mut out, purl, code, &detail);
+            }
+        }
     }
     let empty = HashMap::new();
     let entries = ledger.unwrap_or(&empty);
@@ -713,6 +719,40 @@ mod tests {
 
     fn entry(json: serde_json::Value) -> VendorEntry {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// #2974: a yarn 1 workspace member that keeps a classic `yarn.lock`
+    /// yarn never reads is refused before any download, preview or hosted
+    /// takeover, with the engine's own code and detail, for every npm
+    /// candidate and no other.
+    #[tokio::test]
+    async fn npm_candidates_in_a_yarn_classic_member_with_its_own_lock_are_refused() {
+        const CLASSIC: &str = "# yarn lockfile v1\n\n\nleft-pad@^1.3.0:\n  version \"1.3.0\"\n";
+        let tmp = tempfile::tempdir().unwrap();
+        let member = tmp.path().join("packages/a");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(member.join("package.json"), r#"{"name":"a"}"#).unwrap();
+        std::fs::write(member.join("yarn.lock"), CLASSIC).unwrap();
+        let npm = "pkg:npm/left-pad@1.3.0";
+        let pairs = [(npm, UUID), ("pkg:pypi/x@1.0.0", UUID)];
+        let empty = HashMap::new();
+        let got = run(&member, &pairs, Ok(&empty)).await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [npm]);
+        assert_eq!(got[npm].code, "vendor_lockfile_missing");
+        assert!(
+            got[npm].detail.contains("yarn 1 installs it")
+                && got[npm].detail.ends_with("(the workspace root)"),
+            "{}",
+            got[npm].detail
+        );
+        // The root itself is vendored from.
+        let got = run(tmp.path(), &pairs, Ok(&empty)).await;
+        assert!(!got.contains_key(npm), "{got:?}");
     }
 
     /// A Composer project in a Bazel workspace: every Composer candidate

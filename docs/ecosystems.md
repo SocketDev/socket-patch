@@ -771,6 +771,24 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   be needed in every one of them. A vendored run in such a project warns
   `yarn_classic_workspace_member_install_risk`; hosted mode, which pins an absolute URL,
   is not affected.
+- **yarn classic workspace members with their own lock** — yarn 1 installs a
+  `package.json` workspace member from the workspace root and never reads a classic
+  `yarn.lock` inside the member (one is typically left behind when a package that was
+  locked alone moves into the monorepo), whether or not the root holds a lock yet. A
+  hosted or vendored run from such a member is refused
+  (`redirect_workspace_lockfile_elsewhere`, `vendor_lockfile_missing`) and names the
+  workspace root to run from; nothing is written. `vex` reads the member's lock as
+  absent, and a scan of the root counts the member's `node_modules` as the root's own
+  install. A project that an earlier release vendored from the member is undone there
+  with `vendor --revert`, `rollback` or `remove`. Vendored mode refuses only where no
+  yarn install reads the lock. It still vendors a lock that yarn started in the
+  directory itself may install from: a directory with a `workspaces` field of its
+  own, one below a root whose `yarn.lock` is a berry lock, and one the root lists
+  through anything but a plain pattern of names and `*` (yarn 1's lookup from inside a
+  directory honors a `!` pattern and does not match a pattern spelled with a leading
+  `./` or a trailing `/`; yarn 1.22.22). Inside a git checkout a `package.json` above
+  the repository root is never read, so a classic lock below one is refused as it is in
+  hosted mode, unless the directory has `workspaces` of its own.
 - **yarn classic git dependencies** — yarn 1 fetches a git pattern (`git+https:`,
   `git+ssh:`, `git:`, `ssh:`, a `….git` url, or a bare `https://github.com/<owner>/<repo>`)
   with git, using the lock entry's `resolved` as the remote, so a rewritten `resolved`
