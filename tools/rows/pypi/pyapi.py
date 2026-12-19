@@ -11,31 +11,40 @@ usage: pyapi.py <port> <log> <wheel-file> <name> <record-version> <member>
 The batch endpoint answers that spelling only, unless PYAPI_ANY=1: then it
 answers any PEP 440 spelling of the release with the record's purl.
 The patched wheel is the registry's with a marker line appended to
-<member> and its RECORD line rewritten."""
+<member> and its RECORD line rewritten. PYAPI_REQUIRES=<requirement> adds a
+Requires-Dist header to the wheel's METADATA (a second patched file of the
+record); PYAPI_MARKER=<text> is the text appended to <member>."""
 import base64, hashlib, io, json, os, sys, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile, wheel, name, version, member = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 ORIGIN = f"http://127.0.0.1:{port}"
 TOKEN = "22222222-2222-4222-8222-222222222222"
 UUID = "a0000000-1111-4111-8111-000000000000"
-MARKER = b"\n# socket-patched\n"
+MARKER = os.environ["PYAPI_MARKER"].encode() if os.environ.get("PYAPI_MARKER") else b"\n# socket-patched\n"
+REQUIRES = os.environ.get("PYAPI_REQUIRES")
 ANY = os.environ.get("PYAPI_ANY") == "1"
 def git_sha256(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 def b64(b): return base64.urlsafe_b64encode(hashlib.sha256(b).digest()).rstrip(b"=").decode()
 src = zipfile.ZipFile(wheel)
-buf = io.BytesIO(); before = after = None
+buf = io.BytesIO(); before = after = None; meta_name = meta_before = meta_after = meta_new = None
 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as dst:
     new = None
     for info in src.infolist():
         data = src.read(info.filename)
         if info.filename == member:
             before = git_sha256(data); data = data + MARKER; after = git_sha256(data); new = data
+        if REQUIRES and info.filename.endswith(".dist-info/METADATA"):
+            meta_name = info.filename; meta_before = git_sha256(data)
+            head, sep, body = data.decode().partition("\n\n")
+            data = (head + "\nRequires-Dist: " + REQUIRES + sep + body).encode(); meta_after = git_sha256(data); meta_new = data
         if info.filename.endswith(".dist-info/RECORD"):
             assert new is not None, "member must precede RECORD"
             lines = []
             for line in data.decode().splitlines():
                 if line.startswith(member + ","):
                     line = f"{member},sha256={b64(new)},{len(new)}"
+                if meta_name and line.startswith(meta_name + ","):
+                    line = f"{meta_name},sha256={b64(meta_new)},{len(meta_new)}"
                 lines.append(line)
             data = ("\n".join(lines) + "\n").encode()
         dst.writestr(info, data)
@@ -59,7 +68,7 @@ def asked_matches(purl):
     if not ANY or not base.startswith(f"pkg:pypi/{name}@"): return False
     return norm(base.rsplit("@", 1)[1]) == norm(version)
 VIEW = {"uuid": UUID, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
-        "files": {member: {"beforeHash": before, "afterHash": after}},
+        "files": dict([(member, {"beforeHash": before, "afterHash": after})] + ([(meta_name, {"beforeHash": meta_before, "afterHash": meta_after})] if meta_name else [])),
         "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": ["CVE-2024-10000"], "summary": "s", "severity": "high", "description": "d"}},
         "description": "x", "license": "MIT", "tier": "free"}
 class H(BaseHTTPRequestHandler):

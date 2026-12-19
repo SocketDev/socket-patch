@@ -16,14 +16,18 @@ node_modules and .git. HAPI_BERRY=<path to yarn.js> adds the Yarn Berry
 cache checksum of each patched tarball (asked of that yarn), which vendored
 and hosted mode need on a berry lock, and the upstream record
 (`/upstream/npm/<uuid>.json`) a hosted berry undo asks for. Berry refuses
-plain http: give the project `unsafeHttpWhitelist: ["127.0.0.1"]`."""
+plain http: give the project `unsafeHttpWhitelist: ["127.0.0.1"]`.
+HAPI_DEPS=<json object> is merged into the dependencies of the patched
+package.json (null drops one), which then is a patched file of the record;
+HAPI_MARKER=<line> is the line prepended to the named file."""
 import base64, gzip, hashlib, io, json, subprocess, sys, tarfile, tempfile, os, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile = int(sys.argv[1]), sys.argv[2]
 ORIGIN = f"http://127.0.0.1:{port}"
 TOKEN = "22222222-2222-4222-8222-222222222222"
 SEED = int(os.environ.get("HAPI_SEED", "0"))
-MARKER = b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED
+MARKER = os.environ["HAPI_MARKER"].encode() + b"\n" if os.environ.get("HAPI_MARKER") else (b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED)
+DEPS = json.loads(os.environ.get("HAPI_DEPS", "{}"))
 def git_sha256(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 P = {}; UP = {}
 for i, arg in enumerate(sys.argv[3:]):
@@ -35,11 +39,20 @@ for i, arg in enumerate(sys.argv[3:]):
     out = subprocess.run(["npm", "pack", spec, "--silent", "--pack-destination", d], capture_output=True, text=True)
     tgz = os.path.join(d, os.listdir(d)[0])
     src = tarfile.open(tgz, "r:gz")
-    buf = io.BytesIO(); manifest = None; before = after = None
+    buf = io.BytesIO(); manifest = None; before = after = None; pj_before = pj_after = None
     with tarfile.open(fileobj=buf, mode="w:gz") as dst:
         for m in src.getmembers():
             data = src.extractfile(m).read() if m.isfile() else None
-            if m.name == "package/package.json": manifest = json.loads(data)
+            if m.name == "package/package.json":
+                manifest = json.loads(data)
+                if DEPS:
+                    deps = dict(manifest.get("dependencies") or {})
+                    for k, v in DEPS.items():
+                        if v is None: deps.pop(k, None)
+                        else: deps[k] = v
+                    if deps: manifest["dependencies"] = deps
+                    else: manifest.pop("dependencies", None)
+                    pj_before = git_sha256(data); data = (json.dumps(manifest, indent=2) + "\n").encode(); pj_after = git_sha256(data); m.size = len(data)
             if m.name == "package/" + member:
                 before = git_sha256(data); data = MARKER + data; after = git_sha256(data); m.size = len(data)
             dst.addfile(m, io.BytesIO(data) if data is not None else None)
@@ -74,7 +87,7 @@ for i, arg in enumerate(sys.argv[3:]):
         up_sri = "sha512-" + base64.b64encode(hashlib.sha512(open(tgz, "rb").read()).digest()).decode()
         UP[uuid] = {"name": name, "version": version, "integrity": up_sri, "yarnBerry10c0": up_berry}
     P[uuid] = dict(name=name, version=version, purl=f"pkg:npm/{name}@{version}", uuid=uuid, tgz=patched, sri=sri, berry=berry,
-                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after)
+                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after, pj=(pj_before, pj_after))
     print(uuid, spec, sri[:24], flush=True)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -95,7 +108,7 @@ class H(BaseHTTPRequestHandler):
                                                    "versions": {p["version"]: doc}}).encode())
             if path.endswith("/patches/view/" + p["uuid"]):
                 return self._send(200, json.dumps({"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
-                    "files": {"package/" + p["member"]: {"beforeHash": p["before"], "afterHash": p["after"]}},
+                    "files": dict([("package/" + p["member"], {"beforeHash": p["before"], "afterHash": p["after"]})] + ([("package/package.json", {"beforeHash": p["pj"][0], "afterHash": p["pj"][1]})] if p["pj"][0] else [])),
                     "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": [], "summary": "s", "severity": "high", "description": "d"}},
                     "description": "x", "license": "MIT", "tier": "free"}).encode())
         if "/patches/by-package/" in path:
