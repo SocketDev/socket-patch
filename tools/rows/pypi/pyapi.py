@@ -14,7 +14,9 @@ The patched wheel is the registry's with a marker line appended to
 <member> and its RECORD line rewritten. PYAPI_REQUIRES=<requirement> adds a
 Requires-Dist header to the wheel's METADATA (a second patched file of the
 record); PYAPI_MARKER=<text> is the text appended to <member>;
-PYAPI_UUID=<uuid> is the patch's uuid (another one: a newer patch)."""
+PYAPI_UUID=<uuid> is the patch's uuid (another one: a newer patch);
+PYAPI_NOSHA=1 grants the artifact with no sha256 (a hosted scan then warns
+`<name> has no sha256 integrity` and pins nothing)."""
 import base64, hashlib, io, json, os, sys, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile, wheel, name, version, member = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
@@ -106,7 +108,7 @@ class H(BaseHTTPRequestHandler):
         if path.endswith("/package"):
             url = ORIGIN + PATH
             res = {UUID: {"status": "granted", "url": url, "purl": PURL,
-                          "artifacts": [{"kind": "tarball", "url": url, "integrity": {"sha256": SHA256, "sha512": SRI}}],
+                          "artifacts": [{"kind": "tarball", "url": url, "integrity": ({"sha512": SRI} if os.environ.get("PYAPI_NOSHA") else {"sha256": SHA256, "sha512": SRI})}],
                           "registryOverride": None}}
             return self._send(200, json.dumps({"results": res}).encode())
         self._send(404, b'{"error":"not found"}')

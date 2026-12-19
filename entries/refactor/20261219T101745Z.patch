@@ -1,0 +1,526 @@
+From 704358527b134f45138d362a39e1216b3db740b4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 10:17:35 +0000
+Subject: [PATCH 1/2] Test pins beside a tarball copy of their release
+
+A lock can install a pinned release twice: from the registry, which
+hosted mode pins, and from a URL or file: tarball of the same
+version, which no rewrite reaches. Two defects follow.
+
+On Bun the hosted writer skips that copy itself, warns, and pins
+the registry entry. Discovery then drops the pin, so list,
+rollback, remove and vendor refuse it with hosted_wiring_contested
+and a rescan changes nothing (#2986).
+
+With a second lock pinned to the same patch that does not hold the
+copy, the copy contests that lock's pin, which is dropped while the
+first lock's stays managed. rollback then restores one lock,
+reports the pin restored and leaves the other on the patch server
+(#2987).
+
+Four tests, red on main:
+
+- issue_2986_a_hosted_pin_beside_a_tarball_of_its_version_stays_managed:
+  the pin is withheld from attestation and still managed, in
+  bun.lock and bun.lockb.
+- issue_1600_non_registry_copy_shadows_the_ref: its hosted rows for
+  a tarball of the wired version expected the pin dropped "so the
+  hosted engine still vetoes" it. The engine does not veto such a
+  pin. The rows for a copy with no recorded version keep that
+  expectation.
+- issue_2987_a_second_lock_of_the_same_pin_stays_managed_with_it:
+  bun.lock and package-lock.json are both the pin's files.
+- bun_redirect_pin_beside_a_tarball_copy_stays_manageable: real
+  Bun. After the copy is added beside a hosted pin, list shows the
+  pin and rollback restores the registry entry and leaves the
+  copy's entry alone.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_redirect_bun_build.rs           | 111 +++++++++++++
+ .../socket-patch-core/src/vex/discover/bun.rs | 153 ++++++++++++++++--
+ 2 files changed, 249 insertions(+), 15 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_bun_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_bun_build.rs
+index 4926412a..9d4175c3 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_bun_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_bun_build.rs
+@@ -1569,6 +1569,117 @@ async fn bun_redirect_rollback_restores_lock_and_original_install() {
+     );
+ }
+ 
++/// #2986: a second copy of the pinned release that bun installs from a
++/// `file:` tarball (here under another name, added after the pin) is one
++/// no rewrite reaches. The pin beside it is still the hosted writer's own:
++/// `list` must show it and `rollback` must put the registry entry back,
++/// leaving the copy's entry as bun wrote it. Both used to stop with
++/// `hosted_wiring_contested`.
++#[tokio::test(flavor = "multi_thread")]
++#[serial_test::serial]
++async fn bun_redirect_pin_beside_a_tarball_copy_stays_manageable() {
++    let Some(fx) = bun_hosted_project(
++        "tarball-copy",
++        false,
++        HostedDriver::ScanVex,
++        LockShape::Native,
++        Target::LeftPad,
++    )
++    .await
++    else {
++        return;
++    };
++    let proj = &fx.proj;
++    let copy = "left-pad-copy";
++    // The registry package's own bytes under the registry's file name, so
++    // the lock records the pinned version for the copy.
++    let tgz_name = format!("{DEP}-{DEP_VERSION}.tgz");
++    std::fs::write(
++        proj.join(&tgz_name),
++        make_tgz_from_installed(&fx.target.installed_dir(proj), &fx.orig),
++    )
++    .unwrap();
++    let copy_spec = format!("file:./{tgz_name}");
++    let pkg_path = proj.join("package.json");
++    let mut pkg: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(&pkg_path).unwrap()).unwrap();
++    pkg["dependencies"][copy] = serde_json::json!(copy_spec);
++    std::fs::write(&pkg_path, serde_json::to_vec_pretty(&pkg).unwrap()).unwrap();
++    let cache = fx.tmp.path().join("tarball-copy-grown-bun-cache");
++    let out = bun_env(
++        proj,
++        &fixture_install_args(fx.bun_version),
++        &cache,
++        &fx.user_env,
++    );
++    assert!(
++        out.status.success(),
++        "`bun install` after adding the tarball copy must succeed.\nstdout:\n{}\nstderr:\n{}",
++        String::from_utf8_lossy(&out.stdout),
++        String::from_utf8_lossy(&out.stderr)
++    );
++    let grown = std::fs::read_to_string(proj.join("bun.lock")).unwrap();
++    let copy_line = packages_line(&grown, copy);
++    assert!(
++        copy_line.contains(&tgz_name) && !copy_line.contains(UUID),
++        "bun must lock the copy from its own tarball:\n{grown}"
++    );
++    assert!(
++        packages_line(&grown, DEP).contains(UUID),
++        "the re-save must keep the hosted pin:\n{grown}"
++    );
++
++    let env = unwind_env(&fx).await;
++    let cwd = proj.to_str().unwrap();
++    let (code, stdout, stderr) = run_socket_env(proj, &["list", "--json", "--cwd", cwd], &env);
++    assert_eq!(
++        code, 0,
++        "list must show the pin.\nstdout:\n{stdout}\nstderr:\n{stderr}"
++    );
++    let listed: serde_json::Value = serde_json::from_str(&stdout)
++        .unwrap_or_else(|e| panic!("list --json output is not JSON: {e}\nstdout:\n{stdout}"));
++    let pins: Vec<(&str, &str)> = listed["events"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|e| {
++            (
++                e["purl"].as_str().unwrap_or(""),
++                e["uuid"].as_str().unwrap_or(""),
++            )
++        })
++        .collect();
++    assert_eq!(
++        pins,
++        [(format!("pkg:npm/{DEP}@{DEP_VERSION}").as_str(), UUID)],
++        "list envelope: {listed}"
++    );
++
++    let (code, stdout, stderr) =
++        run_socket_env(proj, &["rollback", "--yes", "--json", "--cwd", cwd], &env);
++    assert_eq!(
++        code, 0,
++        "rollback failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
++    );
++    let rolled: serde_json::Value = serde_json::from_str(&stdout)
++        .unwrap_or_else(|e| panic!("rollback --json output is not JSON: {e}\nstdout:\n{stdout}"));
++    assert_eq!(rolled["status"], "success", "rollback envelope: {rolled}");
++    let restored = std::fs::read_to_string(proj.join("bun.lock")).unwrap();
++    assert!(
++        packages_line(&restored, DEP).contains(&format!("\"{DEP}@{DEP_VERSION}\", \"\"")),
++        "the registry 4-tuple must be back after rollback:\n{restored}"
++    );
++    assert!(
++        !restored.contains(UUID),
++        "no hosted pin may be left:\n{restored}"
++    );
++    assert_eq!(
++        packages_line(&restored, copy),
++        copy_line,
++        "rollback must leave the copy's own entry alone"
++    );
++}
++
+ /// #1276: the scoped target's registry is set only in the user's
+ /// `$XDG_CONFIG_HOME/.npmrc`, as a private scope usually is. `rollback`
+ /// must read that registry (not the default one, which does not know the
+diff --git a/crates/socket-patch-core/src/vex/discover/bun.rs b/crates/socket-patch-core/src/vex/discover/bun.rs
+index f3cb88bf..2f9496d2 100644
+--- a/crates/socket-patch-core/src/vex/discover/bun.rs
++++ b/crates/socket-patch-core/src/vex/discover/bun.rs
+@@ -1307,22 +1307,20 @@ mod tests {
+         }
+     }
+ 
+-    /// `out` attests nothing for `purl` wired to `UUID_A` in `mode`. A
+-    /// vendored ref is withheld as shadowed (never attested, still unwound
+-    /// by rollback / remove / the takeover), and the diagnostic naming the
+-    /// copy is the one [`Discovery::vendored_shadow`] hands `vendor
+-    /// --check`. A hosted ref stays dropped, so the hosted engine still
+-    /// vetoes the pin as unattributed.
+-    fn assert_shadowed(out: &Discovery, purl: &str, mode: WiringMode, what: &str) {
++    /// `out` attests nothing for `purl` wired to `UUID_A` in `mode`, and
++    /// the ref is withheld as shadowed: never attested, still unwound by
++    /// rollback / remove / the takeover. For a vendored ref the diagnostic
++    /// naming the copy is the one [`Discovery::vendored_shadow`] hands
++    /// `vendor --check`.
++    fn assert_managed(out: &Discovery, purl: &str, mode: WiringMode, what: &str) {
+         assert_refs(out, &[]);
+-        if mode == WiringMode::Hosted {
+-            assert!(out.shadowed.is_empty(), "{what}: {:#?}", out.shadowed);
+-            return;
+-        }
+         assert_eq!(out.shadowed.len(), 1, "{what}: {:#?}", out.shadowed);
+         assert_eq!(out.shadowed[0].purl, purl, "{what}");
+         assert_eq!(out.shadowed[0].uuid, UUID_A, "{what}");
+         assert_eq!(out.shadowed[0].mode, mode, "{what}");
++        if mode == WiringMode::Hosted {
++            return;
++        }
+         let (_, diag) = out
+             .vendored_shadow(purl, UUID_A)
+             .unwrap_or_else(|| panic!("{what}: no vendored shadow: {out:#?}"));
+@@ -1330,13 +1328,133 @@ mod tests {
+         assert!(diag.detail.contains("UNPATCHED"), "{what}: {diag:#?}");
+     }
+ 
++    /// [`assert_managed`] for a copy whose version the lock does not
++    /// record: a vendored ref is shadowed, and a hosted ref stays dropped,
++    /// so the hosted engine vetoes the pin as unattributed and none is
++    /// written.
++    fn assert_shadowed(out: &Discovery, purl: &str, mode: WiringMode, what: &str) {
++        if mode == WiringMode::Hosted {
++            assert_refs(out, &[]);
++            assert!(out.shadowed.is_empty(), "{what}: {:#?}", out.shadowed);
++            return;
++        }
++        assert_managed(out, purl, mode, what);
++    }
++
++    /// REGRESSION (#2986): the hosted writer skips a URL or `file:` tarball
++    /// of the pinned version itself (`redirect_bun_non_registry_entry_skipped`)
++    /// and still pins the registry copy. That pin is never attested, and it
++    /// must stay one `list`, `rollback`, `remove` and the vendored takeover
++    /// manage, as a vendored one does (#1600) and as a pin beside a bundled
++    /// copy does (#828, #1243). Dropped, it was contested wiring the scan
++    /// itself had just written.
++    #[tokio::test]
++    async fn issue_2986_a_hosted_pin_beside_a_tarball_of_its_version_stays_managed() {
++        let hosted = hosted_url("npm", "left-pad", "1.3.0", UUID_A, "left-pad-1.3.0.tgz");
++        for user in [
++            "left-pad@https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
++            "left-pad@./left-pad-1.3.0.tgz",
++            "left-pad@../../left-pad-1.3.0.tgz",
++        ] {
++            let p = Project::new();
++            p.write(
++                "bun.lock",
++                text_lock(
++                    2,
++                    &[
++                        tuple("left-pad", &format!("left-pad@{hosted}"), Some(SRI)),
++                        tuple("a/left-pad", user, Some(SRI)),
++                    ],
++                ),
++            );
++            let out = run(&p).await;
++            assert_managed(&out, LEFT_PAD, WiringMode::Hosted, user);
++            assert_eq!(user_tarball_contests(&out), 1, "{user}");
++        }
++        let wired = hosted_url("npm", "is-number", "6.0.0", UUID_A, "is-number-6.0.0.tgz");
++        for shape in ["url", "file"] {
++            let bytes = std::fs::read(
++                fixture_path("bun-lockb-user-tarball")
++                    .join(shape)
++                    .join("bun.lockb"),
++            )
++            .unwrap();
++            let mut lock = crate::vendor::bun_lockb::BunLockb::parse(&bytes).unwrap();
++            let id = lock
++                .packages()
++                .unwrap()
++                .into_iter()
++                .find(|p| p.name == "is-number" && p.version.as_deref() == Some("6.0.0"))
++                .expect("nested registry record")
++                .id;
++            lock.set_package(id, &wired, SRI).unwrap();
++            let p = Project::new();
++            p.write("bun.lockb", lock.bytes());
++            let out = run(&p).await;
++            assert_managed(&out, "pkg:npm/is-number@6.0.0", WiringMode::Hosted, shape);
++        }
++    }
++
++    /// REGRESSION (#2987): a second lock pinned to the same patch, which
++    /// does not hold the tarball copy itself (written before the copy was
++    /// declared), is contested by that copy. Its pin must be withheld with
++    /// the bun.lock one, not dropped: dropped, `list` named bun.lock alone
++    /// and `rollback` restored it, reported the pin restored and left
++    /// package-lock.json on the patch server.
++    #[tokio::test]
++    async fn issue_2987_a_second_lock_of_the_same_pin_stays_managed_with_it() {
++        let hosted = hosted_url("npm", "left-pad", "1.3.0", UUID_A, "left-pad-1.3.0.tgz");
++        let p = Project::new();
++        p.write(
++            "bun.lock",
++            text_lock(
++                2,
++                &[
++                    tuple("left-pad", &format!("left-pad@{hosted}"), Some(SRI)),
++                    tuple("left-pad-copy", "left-pad@./left-pad-1.3.0.tgz", Some(SRI)),
++                ],
++            ),
++        );
++        p.write(
++            "package-lock.json",
++            format!(
++                r#"{{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"app","version":"1.0.0","dependencies":{{"left-pad":"1.3.0"}}}},"node_modules/left-pad":{{"version":"1.3.0","resolved":"{hosted}","integrity":"{SRI}"}}}}}}"#
++            ),
++        );
++        let out = p.discover().await;
++        assert_refs(&out, &[]);
++        let mut managed: Vec<(&str, &str, &str)> = out
++            .shadowed
++            .iter()
++            .map(|r| {
++                (
++                    r.source_file.to_str().unwrap(),
++                    r.purl.as_str(),
++                    r.uuid.as_str(),
++                )
++            })
++            .collect();
++        managed.sort_unstable();
++        assert_eq!(
++            managed,
++            [
++                ("bun.lock", LEFT_PAD, UUID_A),
++                ("package-lock.json", LEFT_PAD, UUID_A),
++            ],
++            "{:#?}",
++            out.diagnostics
++        );
++        assert!(out.contested.is_empty(), "{:#?}", out.contested);
++    }
++
+     /// REGRESSION (#1600): a user URL / `file:` tarball, git or folder copy
+     /// of the wired package beside a vendored registry entry is one no
+     /// rewire reaches. Its contest must keep the vendored ref as shadowed,
+     /// like a bundled copy (and npm's #1511), so `vendor --check` names
+     /// that copy instead of claiming nothing wires the artifact and
+-    /// prescribing a re-vendor that cannot help. Hosted refs keep being
+-    /// dropped.
++    /// prescribing a re-vendor that cannot help. A hosted ref is kept
++    /// beside a tarball of its version (#2986) and dropped beside a copy
++    /// whose version the lock does not record.
+     #[tokio::test]
+     async fn issue_1600_non_registry_copy_shadows_the_ref() {
+         let modes = |name: &str, version: &str, file: &str| {
+@@ -1375,7 +1493,12 @@ mod tests {
+                     ),
+                 );
+                 let out = run(&p).await;
+-                assert_shadowed(&out, LEFT_PAD, mode, &format!("{mode:?} {user}"));
++                let what = format!("{mode:?} {user}");
++                if user.ends_with("left-pad-1.3.0.tgz") {
++                    assert_managed(&out, LEFT_PAD, mode, &what);
++                } else {
++                    assert_shadowed(&out, LEFT_PAD, mode, &what);
++                }
+             }
+         }
+         // Real Bun locks: git / folder / URL copies of minimist, text and
+@@ -1445,7 +1568,7 @@ mod tests {
+                 let p = Project::new();
+                 p.write("bun.lockb", lock.bytes());
+                 let out = run(&p).await;
+-                assert_shadowed(&out, "pkg:npm/is-number@6.0.0", mode, shape);
++                assert_managed(&out, "pkg:npm/is-number@6.0.0", mode, shape);
+             }
+         }
+     }
+-- 
+2.43.0
+
+
+From 781053d06e5cf2d7bf98a8493197d310abcf09b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 10:17:35 +0000
+Subject: [PATCH 2/2] Keep a pin beside a tarball copy whole and managed
+
+After a hosted scan of a Bun project that also installs the pinned
+release from a URL or file: tarball, list, rollback, remove and
+vendor exited 1 with hosted_wiring_contested for the pin the scan
+had just written, and the remedy they printed (scan again) changed
+nothing. Discovery now keeps such a pin as a managed reference that
+is never attested, as it did for a vendored one (#1600), for a pin
+beside a bundled copy (#828, #1243) and for pnpm and Yarn pins.
+
+With two npm-family locks pinned to one patch, where only one lock
+holds the copy, rollback and remove restored that lock, reported
+success and left the other lock on the patch server; list then
+exited 1 for good. A reference contested by a lock that holds a
+withheld reference of the same package, patch and mode is now
+withheld with it instead of dropped, so list names both locks and
+an undo restores both.
+
+The scan still warns that the copy stays unpatched, and vex still
+attests nothing for the package. A copy whose version the lock does
+not record (a directory, git) is unchanged: the scan refuses to pin
+beside it. A hosted bun.lockb pin is listed and taken over by
+vendor; rollback and remove refuse it as they refuse every binary
+lock.
+
+The contract's attribution gate, its contested-locks rule and the
+warning's row say so.
+
+Fixes #2986
+Fixes #2987
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  6 ++--
+ .../socket-patch-core/src/vex/discover/bun.rs | 19 +++++++----
+ .../socket-patch-core/src/vex/discover/mod.rs | 32 ++++++++++++++++++-
+ 3 files changed, 46 insertions(+), 11 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..bd84c93e 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -574,7 +574,7 @@ Pinned by `tests/scan/scan_proxy_fallback_e2e.rs`, `tests/cli/api_client_errors_
+ 
+ **Agent-mode records a pin supersedes (additive).** A project that agent mode patched holds one record per patched package in `.socket/manifest.json`, and the `socket-patch apply` its install hook runs works from that file. When the lockfiles pin a hosted patch for the package and the record names another patch (the record's patch was replaced after agent mode applied it), that `apply` has no use for it on any install: it finds the pinned patch's bytes in the installed copy and skips the record with a warning on every run (see `patch_superseded`, which also says what `apply` does when the record's patch files are neither in the project nor served any more; `rollback`, `remove` and `vex` call such a record superseded too: `rollback_record_superseded`, `vex_record_superseded`). So a wet hosted run (`scan` and `get --mode hosted`) removes it: every manifest record of a package release this run confirmed hosted (pinned by this run, or found pinned already) that names a patch other than the one the release is pinned to. Releases are compared as package releases. A record of the release as a whole goes with any pin of the release: an unqualified record, and the record of the ruby-platform gem (`?platform=ruby`, the spelling a pure-Ruby gem's patch is published under), whose patch is the one the lockfile names. So does a PyPI record, whichever artifact of the release it names (`?artifact_id=…`, as every PyPI record does): a PyPI pin names the release, not one of its artifacts, and the lock entry it rewrites installs the pinned Socket artifact in place of the release's own files. A record of one build of a release in another ecosystem (a platform gem `?platform=x86_64-linux`, a Maven `?classifier=…` jar) goes only when that same build is pinned, because each build has a patch of its own and installs beside the others, so a pin of another build, or of the release as a whole, does not show that this record's patch was replaced; for a gem locked as platform builds, the patch of each build and the patch the lock names all count as the pinned patch. **Kept:** a record of the pinned patch itself (the stale-install probes read it as proof that a copy was patched in place, `vex` / `list` / `vendor` read it before they ask the patch API, and `rollback` restores a copy patched in place from it; `apply` finds its patch in the installed copy and reports `already_patched`), every record of a package the run did not confirm hosted (not selected, deferred by the rollout, skipped, refused, or restored upstream by the withdrawn-pin sweep), every record of a package whose pin leaves a copy outside hosted mode (a bundled copy, an `npm:` alias entry or a vlt node under another registry that the rewriter skipped: that copy still installs unpatched, so the run does not take the package over, and an `apply` in the project goes on failing on a record a pin of that kind superseded), and every record of a package whose pin the lockfile walk does not attest in the lockfiles as the run leaves them: a pin it withholds or marks as one a build may bypass (the ones `vex` does not attest: a shrinkwrap with no `package-lock.json` beside it, a `deno.lock` beside the npm lock), and a pin on a host that is neither Socket's patch server nor the `--patch-server-url` / `--patch-mirror-url` origin, which `list`, `rollback` and `vex` do not read either. The walk runs only when the manifest holds a record to remove and no discovery the run already made describes the lockfiles. The manifest is the scanned project's own: `--cwd`'s `.socket/manifest.json`, and for a PATH argument or a directory a bare scan covers, that directory's `.socket/manifest.json` (each is scanned as if it were `--cwd`); a manifest in a directory above is not read, and one named with `--manifest-path` / `SOCKET_MANIFEST_PATH` anywhere else is left as it is (it may be one file several scanned projects share). The records are read as JSON, not through the manifest schema, so a field this version does not know does not stop the removal. The removal happens after the lockfile writes have landed, under the run's apply lock, and before the in-run `--vex` reads the manifest. **A removal and nothing else:** the records go out of the file as JSON, not through a rewrite of the manifest, so every record that stays and every top-level field keeps the value and the position the file had, including what a manifest rewrite normalizes (the case of a hash, a `null` mode, an empty `setup`, a field this version does not know); the Socket GitHub app accepts a manifest change from a hosted run only in that form. The file is written as two-space JSON with the byte-order mark and the final newline it had, so one a person formatted otherwise is reformatted, and a number or a string escape may be spelled differently. An emptied manifest is left with `"patches": {}` (never deleted; every other top-level field stays), which no longer counts as agent state, so a later bare `scan` runs in hosted mode. Nothing else under `.socket/` changes: `.socket/blobs/` and `.socket/blob/` keep their files (`socket-patch repair` removes the ones under `.socket/blobs/` that no record uses any more), and no install hook is edited; an `apply` over a manifest with no patches does nothing and exits 0. An installed copy that an earlier `apply` patched in place is left as it is until the reinstall the run's next steps ask for. It is reported as the run warning `hosted_manifest_record_dropped` (JSON `warnings[]`; a `Warning:` line on stderr in human mode, muted by `--silent`), whose detail gives the count, the manifest path as the project sees it, the purls and `Commit .socket/manifest.json with the lockfiles`, plus, for an emptied manifest, that `socket-patch apply` has nothing left to do in the project; the human next steps name the manifest first among the files to commit, and a run that changed nothing else prints the one step `Commit .socket/manifest.json: this run removed 1 record from it.` (the count of records) `redirect.rewrittenFiles` and the `rewrote M files` count stay the lockfile / config files, so the warning is the `--json` signal. `--dry-run` writes nothing and reports the same code in the conditional (`would be removed`), in words that hold for a pin already in place (`because the hosted pin for it names another patch`). A manifest that cannot be read or rewritten, or that is itself a symbolic link (the atomic rewrite would replace the link with a regular file), keeps its records and is the warning `hosted_manifest_cleanup_failed`; the pins, the status and the exit code are unchanged. Pinned by `tests/scan/hosted_manifest_records.rs`.
+ 
+-**Attribution gate (v5.0).** A hosted run never leaves wiring that lockfile discovery calls contested: before the rewrite writes any lockfile, the same discovery `vex`, `list`, `rollback`, `remove` and `vendor` read runs over the project as the rewrite would leave it. A candidate whose pin discovery reads but cannot attribute to one package version (a requirements `-r` include resolving the same version from the registry beside a rewired `Pipfile.lock`, #567; a Maven pin in a `<profile>`, #260) is left out of the rewrite and reported as a `skipped` event with `errorCode` `redirect_unattributable` (nothing written for it; exit code unchanged). Unchanged: a pin in a file discovery does not read (a pre-2.6 bundler `Gemfile`, locked by the next `bundle install`) keeps the rewriter's verdict, and so does a deliberate partial redirect the run already reports (a bundled or `bun patch`-ed copy left on the registry, a yarn `npm:` alias entry left on the registry with `redirect_yarn_classic_alias_skipped` / `redirect_yarn_berry_alias_skipped` while the package's direct entry is pinned, a dep withheld from the vlt rewrite while a sibling lock takes it), and so does a vendored→hosted takeover: its vendored wiring is reverted in the run's staged overlay before the rewrite plans, and it is redirected when the rewriters pin it (otherwise it is retracted and stays vendored), in a `--dry-run` preview the same. A pin whose own pnpm or yarn lock also installs an unpatched copy of the same `name@version` (a pnpm `file:` directory or tarball dependency; a yarn `file:` / URL / berry `portal:` / `link:` dependency declared under another name) is written too, with a `redirect_copy_unpatched` warning naming that entry, and is not attested. A lockless NuGet pin (an exclusive Socket source mapping without `packages.lock.json`) is still written, with a `redirect_pin_lockless` warning: no lockfile records its version, so `vex` cannot attest it and `rollback` / `remove` / `vendor` refuse it until the lockfile exists (whether such pins should be written at all is an open decision). A Cargo registry pin is never written without a `Cargo.lock` (`redirect_cargo_no_lockfile`, #2577); one already in the files (written while a lock existed, or by an earlier release) stays as it is, is neither confirmed nor moved to a newer patch, and is out of reach of those commands until the lock exists. The rollout's recorded view uses the same discovery: a uuid a file merely mentions (a stale `package.json` field, an inactive `pdm.lock`, a comment) is not a pin and does not count as already patched.
++**Attribution gate (v5.0).** A hosted run never leaves wiring that lockfile discovery calls contested: before the rewrite writes any lockfile, the same discovery `vex`, `list`, `rollback`, `remove` and `vendor` read runs over the project as the rewrite would leave it. A candidate whose pin discovery reads but cannot attribute to one package version (a requirements `-r` include resolving the same version from the registry beside a rewired `Pipfile.lock`, #567; a Maven pin in a `<profile>`, #260) is left out of the rewrite and reported as a `skipped` event with `errorCode` `redirect_unattributable` (nothing written for it; exit code unchanged). Unchanged: a pin in a file discovery does not read (a pre-2.6 bundler `Gemfile`, locked by the next `bundle install`) keeps the rewriter's verdict, and so does a deliberate partial redirect the run already reports (a bundled or `bun patch`-ed copy left on the registry, a yarn `npm:` alias entry left on the registry with `redirect_yarn_classic_alias_skipped` / `redirect_yarn_berry_alias_skipped` while the package's direct entry is pinned, a dep withheld from the vlt rewrite while a sibling lock takes it), and so does a vendored→hosted takeover: its vendored wiring is reverted in the run's staged overlay before the rewrite plans, and it is redirected when the rewriters pin it (otherwise it is retracted and stays vendored), in a `--dry-run` preview the same. A pin whose own pnpm or yarn lock also installs an unpatched copy of the same `name@version` (a pnpm `file:` directory or tarball dependency; a yarn `file:` / URL / berry `portal:` / `link:` dependency declared under another name) is written too, with a `redirect_copy_unpatched` warning naming that entry, and is not attested. So is a Bun pin beside a URL or `file:` tarball of its version, which the rewriter names itself (`redirect_bun_non_registry_entry_skipped`): the pin is written, is not attested, and stays a pin `list` shows and the undos reach. `rollback` and `remove` restore a `bun.lock` entry and refuse a `bun.lockb` one as they refuse any binary lock, and `vendor` takes either over (#2986). A lockless NuGet pin (an exclusive Socket source mapping without `packages.lock.json`) is still written, with a `redirect_pin_lockless` warning: no lockfile records its version, so `vex` cannot attest it and `rollback` / `remove` / `vendor` refuse it until the lockfile exists (whether such pins should be written at all is an open decision). A Cargo registry pin is never written without a `Cargo.lock` (`redirect_cargo_no_lockfile`, #2577); one already in the files (written while a lock existed, or by an earlier release) stays as it is, is neither confirmed nor moved to a newer patch, and is out of reach of those commands until the lock exists. The rollout's recorded view uses the same discovery: a uuid a file merely mentions (a stale `package.json` field, an inactive `pdm.lock`, a comment) is not a pin and does not count as already patched.
+ 
+ **Grant gate (additive).** A reference grant is the patch API's answer, and its fields are written into files the project commits. Each granted reference is therefore checked once, before anything is planned for it (no takeover, no artifact fetch, no rewriter sees one that fails): the patch uuid is a canonical lowercase uuid; the artifact URL and a registry override's index URL are `https` URLs of plain URL characters (no whitespace or control character, no quote, backslash, `$`, `{`, `}`, `<`, `>`, `&`, `#`, `;`, `|` or `^`; cargo's `sparse+` prefix is kept); `sha1` is 40 hex digits, `sha256` 64, `sha512` exactly one `sha512-<base64>` token, the Go hashes `h1:` hashes, the yarn berry checksum `<cache key>/<sha512 hex>`, the cargo and gem checksums 64 hex digits; the package's name and version, and every identifier of a registry override, are in their ecosystem's coordinate grammar (letters, digits and that ecosystem's punctuation; Maven coordinates as the JVM backends accept them). A Maven grant's sha256 digests may also be spelled `sha256-…` / `sha256:…`: the pom, Gradle and sbt planners read those, and a digest that is still not 64 hex digits writes no checksum pin (`redirect_maven_trusted_checksums_invalid_hash`). An absent or empty optional field is not checked. A grant that fails is refused for that package only: a `skipped` event whose `errorCode` is `redirect_grant_malformed` and whose `reason` names the field (never its value), the same code and detail in `warnings[]`, nothing written for it, the rest of the run and the exit code unchanged. A plain-`http` artifact or index URL is refused the same way with `redirect_grant_insecure_url` (every later install would send the grant token in clear text), unless its origin is the `--patch-server-url` / `SOCKET_PATCH_SERVER_URL` origin (scheme, host and port), it is under the `--patch-mirror-url` / `SOCKET_PATCH_MIRROR_URL` base, or its host is a loopback address (`localhost`, `127.0.0.0/8`, `::1`). The in-memory engine applies the same gate; it has no configured origin.
+ 
+@@ -922,7 +922,7 @@ Recognition rules that hold for every ecosystem:
+ 
+ * **Patch hosts.** A hosted reference counts only on `https://patch.socket.dev` or the `--patch-server-url` / `SOCKET_PATCH_SERVER_URL` origin or under the `--patch-mirror-url` / `SOCKET_PATCH_MIRROR_URL` base, with no userinfo. The URL must be one every client reads alike: a backslash, whitespace or a control character anywhere in it (after the lock format's own `\/` unescape and the trim of surrounding whitespace) makes it no reference, because URL parsers disagree about the host of a URL such as `https://patch.socket.dev\@evil.example/…`. Its path must be one the patch server serves a patch under: `patch/<ecosystem>/…`, `patch-registry/<ecosystem>/…` (`<ecosystem>` one of `npm`, `pypi`, `cargo`, `golang`, `gem`, `composer`, `maven`, `nuget`) or `gopatch/…`, first in the path on Socket's own server and under any path prefix on a `--patch-server-url` deployment, with no percent-encoded `/` or `\` (`%2f`, `%5c`) anywhere in it. The uuid is the LAST canonical-uuid segment below that level, because grant tokens may themselves be uuid-shaped. A URL on a patch host that fails these rules is not a hosted pin (`vex` does not attest it; `list`, `rollback`, `remove` and `scan` do not manage it, and a hosted `scan` does not write one), but a uuid in its path still counts as *mentioned* for the liveness gates below, so no ledger record is revived from it. The Go module prefix is fixed. `socket-patch-<uuid>` registry / repository / source names count only through a pin. For a URL on any other host, see **Patch hosts** above.
+ * **Pins, not definitions.** A registry, index or source *definition* alone (cargo `[registries]`, nuget `<add>`, pom `<repository>`, uv index tables, `.npmrc`) never makes a reference, because it survives a reverted pin. Sections the package manager ignores are not read: npm's v2 `dependencies` mirror, a `.cargo/config.toml` shadowed by `.cargo/config`. A Socket pin inside a maven `<profile>` is diagnosed, never a reference.
+-* **Contested locks.** When one lock wires a package to a patch and another lock resolves the same `name@version` from a non-Socket source, the build's bytes depend on which package manager runs. The reference is then dropped with a `patched_ref_unattributable` diagnostic naming both files. This applies across npm / pnpm / yarn / bun and across uv / pylock / poetry / pdm / Pipfile.lock / requirements. A PEP 723 script lock is a lock like the others: `uv run` installs its script's dependencies from it, so a script lock that resolves the release from the index contests a project lock's reference and the reverse (both writers rewire script locks, so a re-run clears it). A Python lock also contests itself: another entry of the **same** `uv.lock`, script lock, `pylock*.toml`, `poetry.lock`, `pdm.lock` or `Pipfile.lock` that resolves the wired release from a non-Socket source (a uv marker fork, a Poetry multiple-constraint dependency, a PEP 751 marker split, a PDM extras variant, the other `Pipfile.lock` category) is installed wherever its markers, extras or category select it, so the reference is withheld until `scan` / `vendor` rewires every entry. Requirements and `pyproject.toml` / `hatch.toml` declarations are not lock entries, and a Socket reference there is withheld (`patched_ref_unattributable`, naming the other requirement) while another requirement of the same package can install the same release where the reference does not apply: beside a reference that carries an environment marker, any requirement of the set that is not an exact pin of another release; beside a reference in an extra, a dependency group or a Hatch environment, any requirement of the package in `[project].dependencies` (which `pip install .` reads), or an exact pin of the release in any table not installed together with the reference. A reference and a compatible requirement that pip resolves together (one requirement set, or `[project].dependencies` with the project's extras) resolve to the reference, so an unmarked reference is not contested there. The root `requirements.txt` and its in-root `-r` includes count as one lock here: pip reads them as one requirement set, where a direct reference wins over a compatible `==` pin of the same version in another file of the set (#1086). A PyPI version matches under PEP 440 equality, so a requirements line pinned in any spelling that can only install the wired release (`==1.2.3.0`, `==v1.2.3`, `===1.2.3`) contests it like `==1.2.3` does; a range or wildcard (`~=1.2.3`, `==1.2.*`) does not (#1602). A **bundled** npm copy (`inBundle: true`, or v1 `bundled: true`, beneath a dependency that bundles it; the root project's own bundles install from the lock, #1618) of the same `name@version` contests the reference too, in the same lock, in the other npm lock of a shrinkwrap/package-lock pair, or in any other lock. npm unpacks it from the parent package's tarball, so no rewire reaches it and it stays unpatched. Bun and vlt unpack bundled copies the same way (#469, #471). pnpm unpacks bundled copies too, but its lock cannot tie one to a reference (see **Unattested references** below). For Bun, that is a `bun.lock` entry whose meta is `{ "bundled": true }`, or a `bun.lockb` record that a dependency edge with the `bundled` behavior bit reaches, including one Bun shares with a regular install. Such an entry is never a reference, and it contests the reference the same way. For vlt, the lock records no node for a bundled copy, so the copy is found in the installed store: a real package directory inside a store package's own `node_modules`. yarn classic's `yarn.lock` records nothing about bundled copies either (#758), so for a lock with a Socket wiring they are found in the installed `node_modules`: each package a parent's `bundleDependencies` / `bundledDependencies` names inside the parent's own `node_modules`, the dependencies of those beside them, and everything nested under them. Such a copy contests the reference in `yarn.lock` (the diagnostic names the parent's lock entry and the copy's directory); a lock-only `vex` with no `node_modules` can't see it. Hosted and vendored scans skip these copies with `redirect_bun_bundled_instance_skipped` / `redirect_vlt_bundled_instance_skipped` / `vendor_bundled_instance_skipped`, and a yarn classic hosted scan names one with `redirect_copy_unpatched`. When a bundled copy is the only instance, vendoring refuses with `vendor_lock_entry_not_rewritable`. A reference withheld only because such an unreachable copy installs beside it (a bundled npm / Bun / vlt copy, an npm copy beneath a `hasShrinkwrap` package (#753) or one npm installs from a git / url / `file:` spec, or a yarn classic git or `file:` directory block of the same `name@version`) is still the rewriter's own wiring of exactly one package version: it is never attested, but `rollback`, `remove`, `list` and the hosted → vendored takeover treat it as an ordinary hosted pin and restore its upstream registry entry (#828), rather than refusing it with `hosted_wiring_contested`. Another entry of the **same** npm, Bun or yarn lock that resolves the wired `name@version` from a non-Socket source (for example a workspace member added after the rewire, then `npm install` / `bun install` / `yarn install`; for yarn berry, a registry locator such as `left-pad@npm:1.3.0` beside the hosted `…::__archiveUrl=` one) contests the reference too (#588). The package manager installs both entries, and that copy stays unpatched. Re-running `scan` / `vendor` rewires every copy.
++* **Contested locks.** When one lock wires a package to a patch and another lock resolves the same `name@version` from a non-Socket source, the build's bytes depend on which package manager runs. The reference is then dropped with a `patched_ref_unattributable` diagnostic naming both files. One case keeps the pin whole instead: when the other lock wires the same patch itself and is withheld only for a copy no rewrite reaches (see **Attribution gate**), the reference is withheld with it, not dropped, so `list` names both locks and an undo restores both or neither (#2987). This applies across npm / pnpm / yarn / bun and across uv / pylock / poetry / pdm / Pipfile.lock / requirements. A PEP 723 script lock is a lock like the others: `uv run` installs its script's dependencies from it, so a script lock that resolves the release from the index contests a project lock's reference and the reverse (both writers rewire script locks, so a re-run clears it). A Python lock also contests itself: another entry of the **same** `uv.lock`, script lock, `pylock*.toml`, `poetry.lock`, `pdm.lock` or `Pipfile.lock` that resolves the wired release from a non-Socket source (a uv marker fork, a Poetry multiple-constraint dependency, a PEP 751 marker split, a PDM extras variant, the other `Pipfile.lock` category) is installed wherever its markers, extras or category select it, so the reference is withheld until `scan` / `vendor` rewires every entry. Requirements and `pyproject.toml` / `hatch.toml` declarations are not lock entries, and a Socket reference there is withheld (`patched_ref_unattributable`, naming the other requirement) while another requirement of the same package can install the same release where the reference does not apply: beside a reference that carries an environment marker, any requirement of the set that is not an exact pin of another release; beside a reference in an extra, a dependency group or a Hatch environment, any requirement of the package in `[project].dependencies` (which `pip install .` reads), or an exact pin of the release in any table not installed together with the reference. A reference and a compatible requirement that pip resolves together (one requirement set, or `[project].dependencies` with the project's extras) resolve to the reference, so an unmarked reference is not contested there. The root `requirements.txt` and its in-root `-r` includes count as one lock here: pip reads them as one requirement set, where a direct reference wins over a compatible `==` pin of the same version in another file of the set (#1086). A PyPI version matches under PEP 440 equality, so a requirements line pinned in any spelling that can only install the wired release (`==1.2.3.0`, `==v1.2.3`, `===1.2.3`) contests it like `==1.2.3` does; a range or wildcard (`~=1.2.3`, `==1.2.*`) does not (#1602). A **bundled** npm copy (`inBundle: true`, or v1 `bundled: true`, beneath a dependency that bundles it; the root project's own bundles install from the lock, #1618) of the same `name@version` contests the reference too, in the same lock, in the other npm lock of a shrinkwrap/package-lock pair, or in any other lock. npm unpacks it from the parent package's tarball, so no rewire reaches it and it stays unpatched. Bun and vlt unpack bundled copies the same way (#469, #471). pnpm unpacks bundled copies too, but its lock cannot tie one to a reference (see **Unattested references** below). For Bun, that is a `bun.lock` entry whose meta is `{ "bundled": true }`, or a `bun.lockb` record that a dependency edge with the `bundled` behavior bit reaches, including one Bun shares with a regular install. Such an entry is never a reference, and it contests the reference the same way. For vlt, the lock records no node for a bundled copy, so the copy is found in the installed store: a real package directory inside a store package's own `node_modules`. yarn classic's `yarn.lock` records nothing about bundled copies either (#758), so for a lock with a Socket wiring they are found in the installed `node_modules`: each package a parent's `bundleDependencies` / `bundledDependencies` names inside the parent's own `node_modules`, the dependencies of those beside them, and everything nested under them. Such a copy contests the reference in `yarn.lock` (the diagnostic names the parent's lock entry and the copy's directory); a lock-only `vex` with no `node_modules` can't see it. Hosted and vendored scans skip these copies with `redirect_bun_bundled_instance_skipped` / `redirect_vlt_bundled_instance_skipped` / `vendor_bundled_instance_skipped`, and a yarn classic hosted scan names one with `redirect_copy_unpatched`. When a bundled copy is the only instance, vendoring refuses with `vendor_lock_entry_not_rewritable`. A reference withheld only because such an unreachable copy installs beside it (a bundled npm / Bun / vlt copy, an npm copy beneath a `hasShrinkwrap` package (#753) or one npm installs from a git / url / `file:` spec, or a yarn classic git or `file:` directory block of the same `name@version`) is still the rewriter's own wiring of exactly one package version: it is never attested, but `rollback`, `remove`, `list` and the hosted → vendored takeover treat it as an ordinary hosted pin and restore its upstream registry entry (#828), rather than refusing it with `hosted_wiring_contested`. Another entry of the **same** npm, Bun or yarn lock that resolves the wired `name@version` from a non-Socket source (for example a workspace member added after the rewire, then `npm install` / `bun install` / `yarn install`; for yarn berry, a registry locator such as `left-pad@npm:1.3.0` beside the hosted `…::__archiveUrl=` one) contests the reference too (#588). The package manager installs both entries, and that copy stays unpatched. Re-running `scan` / `vendor` rewires every copy.
+ * **Unattested references.** Some evidence shows a build may run a copy no wiring reaches, but cannot be tied to the reference's exact `name@version` or cannot say the build runs it. The reference then stays a reference: `list`, `rollback` and `remove` find it, and the ledgers' liveness gates (`vendor --check`, `scan`) keep treating the wiring as live, because re-running `scan` / `vendor` could never clear the evidence. Only `vex` omits it, as a run warning and as the `failed[].reason`. Thirteen cases besides Gradle's (`vex_gradle_lock_above_base`) and NuGet's (`vex_nuget_lock_other_version`, see the table above); one of them, a vendored pin in a lock the package manager is told not to read (`vex_lock_not_read`), has its own bullet below; another, **hosted sbt pins a build bypasses** (`vex_sbt_pin_bypassed`), is under **Hosted sbt** above: **pnpm bundled copies** (`vex_pnpm_bundled_copy`): a `packages:` entry's `bundledDependencies:` names the copies pnpm unpacks from that package's own tarball, but pnpm never locks them, so the bundled version is not in the lock. A pnpm reference whose package name a `bundledDependencies` list in the same lock names is omitted whatever its version (a missed attestation when the bundled copy is another version, never a false one), and `bundledDependencies: true` (or a value that cannot be read) omits every reference of that lock. It reaches no other lock. **deno.lock** (`vex_deno_lock_copy`): `deno install` installs a `package.json` project's npm dependencies from `deno.lock` and never reads `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock`, so an npm-family reference whose `name@version` the `deno.lock` npm section also locks is omitted (#406). Whether Deno or another package manager populates `node_modules` (`nodeModulesDir: "manual"` allows either) is not in the files, so this holds whatever `nodeModulesDir` says. **Maven reactors** (`vex_maven_reactor_root`): a hosted patch in a reactor (a root `pom.xml` that declares `<modules>` / `<subprojects>`, or whose subprojects Maven 4 discovers) is omitted while a module that resolves the patched version, or may, is reached by no pin and no declaration of the patch, or a declaration may still build the unpatched version: a module's own literal `<version>` overrides a pin above it (#261). The note names the module. A reactor one of whose poms cannot be read is omitted the same way, whatever its root pins. See [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions). **Maven classifier copies** (`vex_maven_classifier_unpatched`): a `<classifier>` dependency of a hosted-pinned GA (or one whose `<type>` implies a classifier or carries code, such as `test-jar`) is its own coordinate; the classifier-less pin does not retarget it and the grant serves only the main jar, so Maven fetches it from the next repository. When a classifier copy other than `sources` / `javadoc` (`tests`, a native or JDK-specific build), live or inside `<profiles>`, resolves any version other than the suffixed pin — its own literal `<version>`, a `<dependencyManagement>` entry with the same classifier (a profile's overriding the live one), or no version in the root pom — the pin is omitted. A pre-v5 single-pom vendored repository holds only the main jar, so any such copy omits its reference. `sources` / `javadoc` copies never run on a classpath and do not withhold the statement; hosted scan only warns about them (`redirect_maven_classifier_unsupported`) and skips the dep, writing nothing, when an executable copy may resolve anything but the suffixed pin (so it never writes a pin this rule withholds). **Maven profile declarations** (`vex_maven_profile_unpatched`): a `<profiles>` declaration of a pinned GA's main jar in the root `pom.xml` at any version other than the pin (the base release, another release, a `${property}` the pom does not resolve) overrides the pin whenever that profile is active, so the reference is omitted. A profile `<dependencies>` entry always counts; a profile `<dependencyManagement>` entry counts only when management governs the pin (no direct `<version>` outside `<profiles>`), since a direct literal version beats management. A declaration without a `<version>` takes the live pin, and a `pom` (or `java-source` / `javadoc`) typed one carries no code; neither withholds the statement. Activation is not evaluated: every profile counts, as in vendored mode, which rewrites profile declarations too; hosted scan leaves them as written and writes no pin they bypass (`redirect_maven_profile_dependency_unpatched`). A pin spelled through a property counts the same way: a `${property}` `<version>` is interpolated through every property it names, the project's own `${project.version}` included (itself often spelled through `${revision}`), at most 16 levels deep (a cycle or an undefined name never resolves to a pin), and when any profile's `<properties>` — or any combination of profiles' together, each nested reference read with that combination active, as the vendored planner weighs them too — redefine one of those properties so that it resolves anything other than the pin (or nothing), the reference is omitted too; a `.mvn/maven.config` user property wins over every profile's. A profile declaration reads its own profile's `<properties>` first. When more than 8 profiles may change such a version, or a profile's `<properties>` cannot be parsed, the reference is omitted (fail closed); the rest of the pom is still read. One pom's `${property}` texts are also given a fixed amount of interpolation in all (about four million property lookups, which a pom reaches only with thousands of different texts that each take hundreds of lookups under many profile combinations); a `${property}` read after that counts as unresolved, the same fail-closed way. The statement names the profiles that move the pin and the version they move it to. Coordinates count the same way: when a profile's `<properties>` (or several profiles' together, or the profile holding the declaration) redefine a property a `${property}` `<groupId>` / `<artifactId>` names, so that the declaration carrying the pin names another package (the pin then no longer applies to the patched GA) or another declaration names the patched GA (its main jar, or an executable classifier copy) at a version other than the pin, or as a classifier copy with no version of its own, the reference is omitted; a profile value the pom cannot resolve may name any package, a user property wins over every profile's, and the same 8-profile and unreadable-profile limits fail closed. Each such reading is weighed like a declaration of its own: a retargeted classifier copy (a `test-jar` is the `tests` copy; an explicit `<classifier>` names the copy whatever the type) by the classifier rule (`vex_maven_classifier_unpatched`, so a pre-v5 vendored repository, which serves only the main jar, is bypassed even at the vendored version), any other non-`jar` type not at all, and a reading that moves the coordinates and the version onto the pin together does not withhold the statement. Hosted scan refuses such a dep (`redirect_maven_profile_coordinates_unpatched`), and vendored mode leaves the declaration as written and does not pin its root (`coordinates_overridden`), except a retargeted classifier copy, which it reports as `classifier_declared` with the root still pinned. The same holds for a pre-v5 single-pom vendored repository, which serves only the original version. **Maven parent poms** (`vex_maven_parent_declares`): a pin that only the root pom's `<dependencyManagement>` carries, for a package the root pom does not declare in its own `<dependencies>` (what hosted scan adds for a dependency with no literal `<version>`), governs the declaration the build inherits. Maven merges a parent pom's `<dependencies>` into the child, and management fills in only a dependency that declares no version (Maven 3.9.16: with the parent declaring the package at a literal version the build resolves the upstream jar and never asks for the patched version). The parent chain is followed through the checkout (`<relativePath>`, default `../pom.xml`, when the pom there is the parent the reference names). When a parent pom, one above it, or a profile of either declares the package with a version, the reference is omitted, naming that pom; declare the package in the root pom with no `<version>` (its own declaration replaces the inherited one and the pin governs it) or drop the version from the parent's declaration. The nearest parent declaring it with no version, or a chain read to a pom with no `<parent>` that never declares it, leaves the pin attested. A parent that cannot be read (`<relativePath/>` or no pom at the relative path, so Maven resolves it from a repository; a pom outside the git checkout; one that does not parse) may declare it either way, so the reference then attests only from the installed copy of the patched version (`<base>-socket.<hex8>` in the local repository, hash-verified) and is `package_not_found` until a build has resolved it. A pin on the root pom's own declaration, or one governing a declaration the root pom makes with no version, is not weighed against any parent. **Maven user properties** (`vex_maven_config_override`): Maven resolves a `${property}` `<version>` from `.mvn/maven.config`'s `-D` user properties before the pom's `<properties>` (`${project.*}` / `${pom.*}` always come from the model). A pin the pom spells through a property that `.mvn/maven.config` redefines resolves that other version, so the reference is omitted. A Socket version that only a `-D` user property supplies is not `pom.xml` wiring (hosted scan never writes one, and `rollback` / `remove` never edit `.mvn/maven.config`): it is no reference at all, only a diagnostic. **pnpm branch locks** (`vex_pnpm_git_branch_lockfile`): with `gitBranchLockfile` on, pnpm installs a git branch from its own `pnpm-lock.<branch>.yaml` (the **pnpm per-branch locks** state above), which no wiring reaches. `vex` does not decide whether the setting is on: the presence of any branch lock (at the root, or in a workspace member that installs from its own lock under `sharedWorkspaceLockfile: false`, read from the project's files and never from the environment) omits every reference of the root pnpm lock (`pnpm-lock.yaml`, or `shrinkwrap.yaml` without it) and of each member's own lock, hosted and vendored alike, whatever `gitBranchLockfile` or pnpm's `lockfile` setting says (#556; deterministic and fail-closed). This is checked only when a root or member pnpm lock wires a patch. Hosted mode refuses every pnpm pin when the setting is on and vendored mode refuses the project, so this also covers wiring written before the branch lock appeared. The run warning names the branch lock in the marked lock's own directory. Rush locks are not affected. **Self-patched npm and Bun packages** (`vex_npm_patched_dependency`): a reference in `package-lock.json` / `npm-shrinkwrap.json` / `bun.lock` / `bun.lockb` to a package the project patches itself is omitted, by the hosted rewriters' own per-dependency rule (`redirect_npm_patched_dependency_skipped`, #711; `redirect_bun_patched_dependency_skipped`, #367): a root `package.json` `patchedDependencies` key for its `name@version`, its bare name, or `name@<url or path>` of any tarball (npm and Bun alike); for npm also a non-null `patched` record on any present npm lock's entry for that `name@version`; for `bun.lock` also the keys it mirrors (the run warning then names `bun.lock` as the key's source). npm applies the user's diff on top of whatever tarball the lock names and Bun applies it only to the resolution it is keyed on, so both modes leave such a package unwired; this covers pins an earlier release wrote, and an npm one fails `npm ci` with `EPATCHFAILED` until `socket-patch rollback <uuid>` restores the registry entry (the remedy says so). A key naming the pinned tarball itself (a patch made on top of the pin) is no conflict for the hosted rewriters, which keep the pin, but the reference is omitted all the same: the user's diff runs over the Socket bytes, never the Socket patch alone; a reference with neither a hosted url nor a vendored tarball is matched by its `name@version` and counts every tarball key. Only a reference that survives the lock contests carries this reason. **Packages patched with pnpm, Yarn or patch-package** (`vex_npm_patched_dependency` too): a reference of any npm-family lock (pnpm, Rush, yarn classic and berry, vlt, npm, Bun; hosted or vendored) to a `name@version` the project patches itself is omitted, read from the project, its declared workspace members and (on disk) the ancestor workspace settings up to the git repository root, by the consent gate's own walk: pnpm's `patchedDependencies` (`package.json`'s `pnpm.patchedDependencies`, `pnpm-workspace.yaml`'s `patchedDependencies`, and the `patchedDependencies` map or a `(patch_hash=…)` key suffix of the package's own in the reference's own pnpm lock or the root one; a patched peer's hash inside a dependent's key does not count), a yarn berry `patch:` descriptor outside Yarn's builtin compatibility patches (`package.json`'s dependency maps and `resolutions`, or a `patch:` locator `yarn.lock` resolves, including one wrapping the hosted tarball), or a patch-package file (`patches/<name>+<version>.patch`, or under a `--patch-dir` a `package.json` script names; it counts for every version of `<name>`, since patch-package applies it to whichever version is installed). A key's version may be exact, a range or absent (every version), and metadata that cannot be read (an unparseable `package.json`, a `--patch-dir` the script computes) omits every npm reference. This is the `user_patch_conflict` consent gate's evidence (see [Existing project patches](#existing-project-patches)) minus native npm / Bun and the other ecosystems, and the evidence the in-memory hosted engine withholds a package by. The package manager (or the postinstall) applies the user's diff on top of whatever tarball the lock names, so the install never runs the Socket patch alone: the reference is omitted even when an `--allow-patch-conflicts` run wired it, for as long as the patch is declared. Yarn classic and vlt have no patch mechanism of their own (vlt's `vlt.json` `modifiers` rewrite specs, not contents), so patch-package is what is read for them. npm's and Bun's own top-level `patchedDependencies` are judged by the rule above, not here. **Go workspaces** (`go_workspace_override`): a hosted or vendored Go `replace` that the workspace go resolves (an ancestor's `go.work`, one `GOWORK` names, members outside the project included) overrides, ignores or rejects, by the same check hosted and vendored modes run before writing one (`redirect_golang_workspace_conflict`, `vendor_go_workspace_conflict`), is omitted under the reason `vex`'s own go.mod gate reports. So is a replace in the root `go.work` while go builds another one. **Unpinned Cargo declarations** (`vex_cargo_unpinned_declaration`): cargo resolves each source on its own, so when one declaration of a crate pins it to `socket-patch-<uuid>` but another — the root `Cargo.toml`'s or a workspace member's, read as hosted scan reads them — is not pinned, with a version requirement that may select the locked patched version, that declaration builds a separate, unpatched copy, possibly of the very version the pin covers. Not pinned means crates.io or another registry that no Socket `[patch.<source>]` registry entry redirects, a `registry-index`, a path or git — the last three even beside `registry = "socket-patch-<uuid>"`, which they override (hosted scan's own pinned check). The `Cargo.lock` reference is omitted, naming the unpinned declaration's manifest. Hosted scan pins every declaration, so this is a partial revert or a hand edit; the warning says whether re-running `scan` pins it again (a crates.io declaration whose requirement matches no other locked version of the crate) or cannot (`redirect_cargo_toml_dep_unrewritable`: roll the patch back or change the declaration). A declaration whose requirement excludes the patched version (cargo resolves it to another version), and a `[workspace.dependencies]` entry no manifest inherits, do not withhold the statement. When the lock already holds a same-version copy from another source, the reference is withheld as an unpatched lock copy instead. A declaration pinned to ANOTHER Socket patch, which the lock does not resolve the crate from, adds that patch's `Cargo.toml` reference, so the package is gated as `wiring_conflict`. **Vendored Cargo copies a `[patch]` does not reach** (`vex_cargo_patch_bypassed`): a `[patch.<source>]` entry replaces the crate only in declarations from `<source>`, and `vendor` writes `[patch.crates-io]`. So a vendored reference is omitted when a live declaration of the crate (the root `Cargo.toml`'s or a workspace member's) names another registry, a `registry-index` or a git repository, with a version requirement that may select the patched version, unless a `[patch]` table for its source points at the same copy (`[patch.<registry>]` for a registry dependency, `[patch."<index URL>"]` for a `registry-index` one, `[patch."<repository URL>"]` for a git one; URLs compare as cargo canonicalizes them: the host's case, a lock's `registry+` prefix, one trailing `/` and a `.git` suffix ignored, a GitHub URL case-insensitive, a `sparse+` index another source than the git one, and the crates.io git index is crates.io); cargo builds that declaration's own, unpatched copy. Workspace members are read for this whenever the root manifest or the project cargo config wires a Socket copy through `[patch]`, whatever the lock says. It is also omitted when `Cargo.lock` locks the crate at exactly the patched version from any source (a registry, crates.io included, or git) beside the vendored copy; the warning names that lock entry. A path declaration (the user's own fork) does not withhold the statement. Only `[patch]` entries cargo honors count: a manifest entry the project config or a crates.io URL table replaces covers nothing. The warning ends with the remedy for its evidence: for a declaration, re-running `vendor` does not help (declare the crate from crates.io there, point a `[patch]` table for its source at the copy, or roll the patch back); for a stale lock entry a `[patch]` table at the copy redirects (crates.io under `[patch.crates-io]`, another registry or a git repository under its own table; a registry's table by its index URL, or by its name when the project's cargo config defines that registry), re-lock (`cargo update -p "<source>#<crate>@<version>"`, or re-run `vendor` for crates.io); for another lock entry, `cargo tree -i "<source>#<crate>@<version>"` names the dependency that declares it. The commands name the entry by its source, because the bare `<crate>@<version>` also fits the copy the lock holds at `<version>+socket.<uuid>` and cargo refuses it as ambiguous. A source with a character a shell would read inside the quotes is not printed: the command then takes the bare crate name, which cargo answers with the specs it accepts.
+ * **Shrinkwrap without a twin (#899).** npm >= 12 never reads `npm-shrinkwrap.json`: on a project whose only npm lock is the shrinkwrap it resolves the tree from the registry and writes a fresh `package-lock.json`, so a Socket reference there reaches npm <= 11 only. The reference is still discovered, so `list`, `rollback` and `remove` manage it, but `vex` omits the patch (`vex_npm_shrinkwrap_only`, as a run warning and as the `failed[].reason`). A `package-lock.json` beside it (wired the same way) makes it attestable again. Hosted and vendored runs still rewire the shrinkwrap and warn `redirect_npm_shrinkwrap_only` / `vendor_npm_shrinkwrap_only`.
+ * **Locks the package manager is told not to read.** A reference in a lock the project's own configuration turns off proves nothing about what installs. Read from the project's own rc file only (no user or global config, no environment): npm's `package-lock` or its alias `shrinkwrap` set to `false` / `null` in `.npmrc` (`npm install` then ignores `package-lock.json` and `npm-shrinkwrap.json` and resolves from the registry; only `npm ci` still installs from the lock; a `${VAR}` value counts as off); yarn 1's `--install.no-lockfile`, `--*.no-lockfile` or `--no-lockfile` in `.yarnrc` with any value but `false` (yarn neither reads nor writes `yarn.lock`, `--frozen-lockfile` included); a yarn berry `lockfileFilename` in `.yarnrc.yml` naming another file (yarn 2 and 3 read that file, yarn 4 rejects the setting and installs nothing); and pnpm's `lockfile` setting (**pnpm with its lockfile off** above). A hosted reference of such a lock keeps no lockfile basis: `vex` attests it only from an installed tree whose every copy verifies, and discovery warns `patched_ref_unattributable` naming the setting. A vendored reference stays a reference but is omitted (`vex_lock_not_read`, as a run warning and as the `failed[].reason`), because its basis is the committed artifact and nothing installs it through a lock nothing reads; the pnpm exception is an override that routes the package to the artifact.
+@@ -3377,7 +3377,7 @@ command's integration tests check its output.
+ | `redirect_bun_patched_dependency_dropped` | rollback/remove `warnings[]` (+ human stderr) | a wet hosted unwind took out of `bun.lock` / `bun.lockb` the hosted URL a project's own `bun patch` is keyed by (`name@<url>`, the key Bun 1.4 writes for a `bun patch` made after the rewire, #1019): from then on `bun install` stops applying that patch, without failing. Only keys the lock resolved to before the unwind and no longer does warn, so a stale key, or one whose resolution the unwind restores, stays silent. The rollback still goes ahead; the detail names the key and says to re-create the patch (`bun patch <name>`, `bun patch --commit`) or remove the entry. Vendored reverts warn the same way as `vendor_bun_patched_dependency_dropped`. Exit 0. |
+ | `redirect_bun_default_trust_lost` / `vendor_bun_default_trust_lost` | `warnings[]` / vendor `warnings[]` (warning) | scan/get `--mode hosted` and vendored mode (bun, `bun.lock` and `bun.lockb`): the rewired package is on Bun's built-in default trusted list (better-sqlite3, esbuild, sharp, …) and the project declares no `trustedDependencies` in its root `package.json` (the copy Bun mirrors in `bun.lock` counts only when `package.json` cannot be read: Bun takes the list from the manifest). Bun 1.3.5 and later apply that list only to packages resolved from the npm registry, so on a hosted URL or a local tarball the package's install scripts are skipped with exit 0 (#371). Emitted only for a package an EARLIER run already pinned or vendored (releases up to 5.1 rewired such a package and warned; a registry copy is no longer taken off the registry, see the next row): the pin stays, and the detail tells the user to add the package to `trustedDependencies` (which replaces Bun's default list, so other default-trusted dependencies whose scripts matter must be listed too). Repeated on every run while the pin stays and no list is declared. Exit 0. |
+ | `redirect_bun_default_trust_skipped` / `vendor_bun_default_trust_refused` | `warnings[]` (warning) / `failed` | scan/get `--mode hosted` and vendored mode (bun, `bun.lock` and `bun.lockb`): the granted package is on Bun's default trusted list, the root `package.json` declares no `trustedDependencies`, and the lock resolves every copy of it from the registry (none is pinned or vendored yet). Rewiring it would make Bun 1.3.5+ skip its install scripts on every install with exit 0 — measured on Bun 1.4.4 with `sqlite3@5.1.4`: `bun install` prints `Blocked 1 postinstall`, the native binding is missing and `require('sqlite3')` throws — so the package is left on the registry, UNPATCHED, and a working install is not traded for a patch. Bun reads `trustedDependencies` from `package.json` alone (a copy written only into `bun.lock` leaves the script blocked on a frozen install and is deleted by a plain one; measured on 1.3.14 and 1.4.4), so no lockfile edit can keep the script running. Hosted: per-dep warning, other packages are still rewired, the in-run VEX never assumes the uuid applied, and no other lock confirms it; exit 0. Vendored: refused before any write or download in the pre-download preflight and in the engine whenever the run would write a NEW local tuple and no copy is vendored yet (a hosted → vendored takeover of such a package is refused the same way and its hosted wiring is put back). Not affected: a project whose `package.json` declares `trustedDependencies` (any list; the `bun.lock` mirror counts only when `package.json` cannot be read), a package off the default list, a pin an earlier run wrote (previous row) together with any further copy of the same package the lock gains later (Bun trusts by name, so the first pin already took the default trust; both modes then wire the new copy too), and agent mode. The detail names the remedy: add the package to `trustedDependencies` in `package.json` (listing any other default-trusted dependency whose scripts matter), run `bun install`, and run socket-patch again; or use `--mode agent`. |
+-| `redirect_bun_non_registry_entry_skipped` / `vendor_non_registry_entry_skipped` | `warnings[]` / vendor warnings (warning) | scan/get `--mode hosted` and vendored mode (bun, `bun.lock` and `bun.lockb`): the lock also installs the granted `name@version` from a user URL or `file:` tarball (its `<name>-<ver>.tgz` leaf names that version). Bun installs it from that spec, so the copy stays unpatched beside any rewired registry copy; it is left untouched, the in-run VEX does not assume the patch, and `vex` attests nothing for that `name@version` (#497). In a run with `--patch-mirror-url`, the hosted code is not given for an entry that pins the granted patch itself on a patch server of the run (an earlier hosted pin): `redirect_mirror_pin_not_moved` is given for it instead. With no registry copy left, vendoring refuses with `vendor_lock_entry_not_rewritable`. A same-name URL / `file:` tarball whose leaf names no version, or a git, folder or `link:` copy, has no version in the lock: these codes do not fire for it, but `vex` attests no ref of that package from that lock (`patched_ref_unattributable`), since the copy may be the wired version. |
++| `redirect_bun_non_registry_entry_skipped` / `vendor_non_registry_entry_skipped` | `warnings[]` / vendor warnings (warning) | scan/get `--mode hosted` and vendored mode (bun, `bun.lock` and `bun.lockb`): the lock also installs the granted `name@version` from a user URL or `file:` tarball (its `<name>-<ver>.tgz` leaf names that version). Bun installs it from that spec, so the copy stays unpatched beside any rewired registry copy; it is left untouched, the in-run VEX does not assume the patch, and `vex` attests nothing for that `name@version` (#497). The rewired registry copy's pin is the run's own output in both modes: `list` shows it and a change of mode takes it over, and `rollback`, `remove` and `vendor --revert` unwind it as they unwind any pin of that lock (a hosted `bun.lockb` pin is refused, like every binary lock) (#1600, #2986). In a run with `--patch-mirror-url`, the hosted code is not given for an entry that pins the granted patch itself on a patch server of the run (an earlier hosted pin): `redirect_mirror_pin_not_moved` is given for it instead. With no registry copy left, vendoring refuses with `vendor_lock_entry_not_rewritable`. A same-name URL / `file:` tarball whose leaf names no version, or a git, folder or `link:` copy, has no version in the lock: these codes do not fire for it, but `vex` attests no ref of that package from that lock (`patched_ref_unattributable`), since the copy may be the wired version. |
+ | `redirect_npm_patched_dependency_skipped` | `warnings[]` (warning) | scan/get `--mode hosted` (`package-lock.json` / `npm-shrinkwrap.json`): the project patches the granted `name@version` itself with npm ≥ 12.1's native `npm patch` (a root `package.json` `patchedDependencies` key for `name@version` or the bare name, or a `packages` entry carrying npm's `patched` record, which npm writes in a lockfileVersion 4 lock). npm applies the user's diff on top of whatever tarball the lock names and fails the install `EPATCHFAILED` when it no longer applies, so a hosted pin would break every later `npm ci` / `npm install` (or install bytes VEX can never attest); the dep is left on its registry entry in every present npm lock instead (#711). Per-dep; the detail names the key or lock entry and the remedy (fold the Socket fix into the user's patch, or drop the `patchedDependencies` entry and re-run); when an earlier hosted run already pinned the entry, the detail says so and names `socket-patch rollback <uuid>` to restore the registry entry instead of claiming it is unchanged; the in-run VEX never assumes the uuid applied, and no sibling lock confirms it. Vendored mode refuses the lockfileVersion 4 lock `vendor_lockfile_version_unsupported`, its detail naming `npm patch` / `patchedDependencies` and `npm install --lockfile-version 3` (npm keeps a v4 lock at v4 on a plain `npm install`); a v4 lock with no native patch left (no `patchedDependencies` key, no non-null `patched` record) gets a detail naming only that downgrade (#1576). Exit 0. |
+ | `nested_project_skipped` | `warnings[]` (warning) | scan `--mode hosted` / `--mode vendored` (npm family): the crawl found a patched package only in the `node_modules` of a nested, independent npm project below the scan root (a directory with its own npm-family lock that is not a workspace member whose package manager ignores that lock), the root's lockfiles do not list it, and the root's own install holds no copy. A hosted or vendored run rewires only the root's lockfiles, so the package is left out of the run (no `packages[]` row, no event, no VEX statement) instead of failing `vendor_lock_entry_not_found` or skipping `redirect_unconfirmed`. One warning per nested project; the detail names the purls, the project directory and the PATH to pass (`socket-patch scan --mode <mode> <dir>`). Exit and status unchanged (#1534). |
+ | `patched_projects_below` | `warnings[]` (warning) | `vex`, `apply`, `repair`, `remove` and `rollback <target>`, on the envelope of a run that found no patch at `--cwd` (`manifest_not_found`, vex's `no_patches`, apply's `noManifest`) or, for `rollback <target>`, none the target matches (`patch_not_found`, or `vendor_state_unreadable` when the vendor ledger could not be searched for an identifier): project directories below `--cwd` hold patches. The detail names them and the command for each (`... --cwd <dir>`); see "What a bare scan patched at and below `--cwd`" under Scan modes for which directories each command names. Exit code, status and `error` are unchanged. |
+diff --git a/crates/socket-patch-core/src/vex/discover/bun.rs b/crates/socket-patch-core/src/vex/discover/bun.rs
+index 2f9496d2..3fe8022f 100644
+--- a/crates/socket-patch-core/src/vex/discover/bun.rs
++++ b/crates/socket-patch-core/src/vex/discover/bun.rs
+@@ -666,7 +666,11 @@ impl Unwired {
+                         r.purl,
+                     ),
+                 );
+-                shadow_vendored(out, r);
++                // Both writers skip a tarball of the wired version
++                // themselves and still wire the registry copy, so the
++                // wiring is their output in either mode and stays one the
++                // management commands unwind (#2986).
++                out.shadow(r);
+                 continue;
+             }
+             out.diag(
+@@ -685,12 +689,13 @@ impl Unwired {
+     }
+ }
+ 
+-/// Keep a VENDORED ref an own-source copy contests as shadowed: no rewire
+-/// reaches that copy, so `vendor --check` names it instead of claiming
+-/// nothing wires the artifact (#1600), and rollback / remove / the
+-/// takeover still unwind it. A hosted ref stays dropped: the hosted
+-/// engine vetoes a pin only while its uuid is unattributed, and the bun
+-/// rewriter does not skip an unversioned own-source copy itself.
++/// Keep a VENDORED ref an unversioned own-source copy contests as
++/// shadowed: no rewire reaches that copy, so `vendor --check` names it
++/// instead of claiming nothing wires the artifact (#1600), and rollback /
++/// remove / the takeover still unwind it. A hosted ref stays dropped: the
++/// hosted engine vetoes a pin only while its uuid is unattributed, and the
++/// bun rewriter does not skip an unversioned own-source copy itself, so a
++/// scan writes no pin beside such a copy.
+ fn shadow_vendored(out: &mut Discovery, r: PatchedRef) {
+     if r.mode == WiringMode::Vendored {
+         out.shadow(r);
+diff --git a/crates/socket-patch-core/src/vex/discover/mod.rs b/crates/socket-patch-core/src/vex/discover/mod.rs
+index cec5b34c..47dcd7b4 100644
+--- a/crates/socket-patch-core/src/vex/discover/mod.rs
++++ b/crates/socket-patch-core/src/vex/discover/mod.rs
+@@ -1632,6 +1632,37 @@ impl Discovery {
+             }
+         }
+         for (r, other) in contested {
++            let file = r.source_file.to_string_lossy().into_owned();
++            // The other tree wires this very patch itself and is withheld
++            // only because it also installs a copy no rewire reaches
++            // ([`Discovery::shadowed`]). Both trees are then the writers'
++            // output for one pin: this ref is withheld the same way and
++            // stays managed with it. Dropped, a rollback would restore the
++            // other tree's lock alone and leave this one hosted.
++            let other_tree = self.tree_of(&other.file);
++            let same_pin_shadowed = self.shadowed.iter().any(|s| {
++                s.purl == r.purl
++                    && s.uuid == r.uuid
++                    && s.mode == r.mode
++                    && s.part == TreePart::File
++                    && self.tree_of(&s.source_file) == other_tree
++            });
++            if same_pin_shadowed {
++                self.diag(
++                    DIAG_REF_UNATTRIBUTABLE,
++                    &file,
++                    format!(
++                        "{file}: {} is wired to Socket patch {}, and {} wires it to the same \
++                         patch but also installs a copy of that version no Socket wiring \
++                         reaches; that copy stays UNPATCHED and nothing is attested",
++                        r.purl,
++                        r.uuid,
++                        other.file.display()
++                    ),
++                );
++                self.shadow(r);
++                continue;
++            }
+             self.contested.push(ContestedRef {
+                 purl: r.purl.clone(),
+                 uuid: r.uuid.clone(),
+@@ -1639,7 +1670,6 @@ impl Discovery {
+                 file: r.source_file.clone(),
+                 other: other.file.clone(),
+             });
+-            let file = r.source_file.to_string_lossy().into_owned();
+             let resolves = if other.any_version() {
+                 "resolves the package, at a version it doesn't name, from elsewhere"
+             } else {
+-- 
+2.43.0
+
