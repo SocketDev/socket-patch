@@ -8633,7 +8633,8 @@ enum GemWiring {
 
 /// Whether `decl` declares exactly `version` and no other requirement:
 /// one positional argument, a plain string literal reading `<version>` or
-/// `= <version>`. Bundler locks such a line as `name (= <version>)`.
+/// `= <version>`, and no `*args` splat. Bundler locks such a line as
+/// `name (= <version>)`, whatever options follow.
 fn gem_declares_exact_version(
     text: &str,
     decl: &crate::formats::gem::declarations::Declaration,
@@ -8644,7 +8645,13 @@ fn gem_declares_exact_version(
     let (Some(arg), None) = (positionals.next(), positionals.next()) else {
         return false;
     };
-    if arg.kind != ArgKind::Version || decl.dynamic(text).is_some() {
+    // `*args` may hold further requirements. A `**opts` splat or a hash
+    // holds options only, which the lock's entry does not record.
+    let splat = decl.args.iter().any(|arg| {
+        let written = &text[arg.start..arg.end];
+        arg.kind == ArgKind::Dynamic && written.starts_with('*') && !written.starts_with("**")
+    });
+    if arg.kind != ArgKind::Version || splat {
         return false;
     }
     let literal = &text[arg.start..arg.end];
@@ -27100,6 +27107,39 @@ source = { registry = "https://pypi.org/simple" }
              GEM\n  remote: https://rubygems.org/\n  specs:\n\nPLATFORMS\n  ruby\n\n\
              DEPENDENCIES\n  rack (~> 2.2.3)!\n\nBUNDLED WITH\n   2.5.23\n"
         );
+    }
+
+    /// What decides whether a block is the exact pin of 5.0 / 5.1 is the
+    /// requirement alone: the options those releases carried over from the
+    /// declaration (a `**opts` splat, a hash) do not reach the lock's
+    /// entry, so such a block on a lock that never followed it is still
+    /// converged to `name (= version)!`. A `*args` splat may hold further
+    /// requirements, so the entry bundler wrote is kept.
+    #[test]
+    fn gemfile_block_exactness_reads_the_requirement_not_the_options() {
+        let rows = [
+            (", \"2.2.3\", **OPTS", "rack (= 2.2.3)!"),
+            (", \"2.2.3\", { require: false }", "rack (= 2.2.3)!"),
+            (
+                ", \"2.2.3\", require: false, group: :web",
+                "rack (= 2.2.3)!",
+            ),
+            (", \"2.2.3\", *MORE", "rack (~> 2.2.3)!"),
+        ];
+        for (tail, entry) in rows {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\
+                 source \"https://patch.test/gem/tok/uuid/\" do\n  \
+                 gem \"rack\"{tail}\nend\n"
+            );
+            let lock = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (~> 2.2.3)"]);
+            let (out, locked, _) = gem_redirect(&gemfile, &lock, gem_override("rack", "2.2.3"));
+            assert_eq!(out, gemfile, "{tail}");
+            assert!(
+                locked.contains(&format!("\nDEPENDENCIES\n  {entry}\n")),
+                "`gem \"rack\"{tail}`: {locked}"
+            );
+        }
     }
 
     /// The CLI derives `token` from the reference URLs (`scan/hosted.rs`,
