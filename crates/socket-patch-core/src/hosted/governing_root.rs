@@ -687,9 +687,9 @@ pub(crate) async fn yarn_classic_member_lock_never_read(root: &Path) -> Option<M
 /// the member's own lock. The root lists its members with node-glob, but
 /// the lookup from inside a directory hands the relative path and the
 /// patterns as written to micromatch 2, which reads them differently: a
-/// `!` pattern excludes the directory, and a leading `./` or a trailing
-/// `/` matches nothing (yarn 1.22.22). Only what is plain in both is
-/// answered `true`: no `!` pattern in the list, and a pattern of `/`-
+/// `!` pattern excludes the directory, and a leading `./`, a trailing
+/// `/` or a `.` segment matches nothing (yarn 1.22.22). Only what is
+/// plain in both is answered `true`: no `!` pattern in the list, and a pattern of `/`-
 /// separated names and `*` that matches, where `*` takes no name starting
 /// with `.`. Every other spelling is left unknown, and the caller does
 /// not refuse on it.
@@ -701,7 +701,8 @@ fn yarn_classic_lookup_finds_root(patterns: &[String], rel: &[String]) -> bool {
     let plain = |pattern: &&String| {
         !pattern.starts_with(['.', '/'])
             && !pattern.ends_with('/')
-            && !["//", "**", ".."].iter().any(|run| pattern.contains(run))
+            && !["//", "**"].iter().any(|run| pattern.contains(run))
+            && !pattern.split('/').any(|name| name == "." || name == "..")
             && pattern
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "*/._-@".contains(c))
@@ -2004,6 +2005,9 @@ mod tests {
             (&["packages//*"], "packages/a"),
             (&["packages\\*"], "packages/a"),
             (&[" packages/*"], "packages/a"),
+            (&["packages/./a"], "packages/a"),
+            (&["packages/./*"], "packages/a"),
+            (&["packages/a/."], "packages/a"),
             // Left unknown: any `!` pattern, and every richer glob.
             (&["packages/*", "!packages/b"], "packages/a"),
             (&["packages/**"], "packages/x/a"),
