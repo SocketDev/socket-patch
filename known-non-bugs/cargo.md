@@ -54,3 +54,5 @@ Moved from state/cargo.md on 2026-12-10 (runs 1–17), then one line per newly r
 - 2026-12-16: hosted `remove <purl>` without `SOCKET_PATCH_SERVER_URL` pointing at the test's mock origin reports `manifest_not_found`; by design, hosted pins are recognized only on the patch-server origin (CLI_CONTRACT "Scope").
 - 2026-12-16: agent mode in a project with no `Cargo.lock` still crawls the whole registry cache; documented ("Agent mode is unchanged", #2577).
 - 2026-12-18: an undo judging or writing the hosted patch registry's own cache copy (behind a crates.io mirror the vendored unwind refuses with "the record cannot identify the registry") is #2898's class; the mirror regression is a comment there, not a separate issue.
+- Hosted `vex` in a virtual workspace (no root `[package]`) exits 2 asking for `--product`: documented, the message names the remedy (2026-12-19).
+- `.cargo/config` symlinked to `config.toml`: hosted refuses with `redirect_symlinked_file_unsupported` (documented leaf-only guard); its remedy works (2026-12-19).
