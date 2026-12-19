@@ -26969,6 +26969,88 @@ source = { registry = "https://pypi.org/simple" }
         );
     }
 
+    /// #2982: a Socket `source … do` block whose `gem` line is not the exact
+    /// pin 5.0 / 5.1 wrote (the user put the range back, or moved the
+    /// `source:` option into a block). Bundler locks the requirement the
+    /// line declares, so a re-scan leaves that entry alone: writing
+    /// `name (= version)!` over it fails the next frozen install ("The
+    /// dependencies in your gemfile changed").
+    #[test]
+    fn gemfile_block_with_another_requirement_keeps_the_lock_entry_bundler_wrote() {
+        fn ov(token: &str) -> DepOverride {
+            let mut o = gem_override("rack", "2.2.3");
+            o.token = token.into();
+            if let Some(r) = o.registry_override.as_mut() {
+                r.index_url = format!("https://patch.test/gem/{token}/uuid/");
+            }
+            o
+        }
+        // (the block's `gem` line after the name, the entry bundler locks)
+        let rows = [
+            (", \"2.2.3\"", "rack (= 2.2.3)!"),
+            (", \"= 2.2.3\"", "rack (= 2.2.3)!"),
+            (", '2.2.3'", "rack (= 2.2.3)!"),
+            (", \"~> 2.2.3\"", "rack (~> 2.2.3)!"),
+            ("", "rack!"),
+            (", \">= 2.2\", \"< 3\"", "rack (>= 2.2, < 3)!"),
+            (", \"~> 2.2.3\", require: false", "rack (~> 2.2.3)!"),
+            (", [\">= 2.2\", \"< 3\"]", "rack (>= 2.2, < 3)!"),
+            (", RACK_VERSION", "rack (~> 2.2.3)!"),
+        ];
+        for (tail, entry) in rows {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\
+                 source \"https://patch.test/gem/tok-one/uuid/\" do\n  \
+                 gem \"rack\"{tail}\nend\n"
+            );
+            let lock = format!(
+                "GEM\n  remote: https://patch.test/gem/tok-one/uuid/\n  specs:\n    \
+                 rack (2.2.3)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {entry}\n\n\
+                 BUNDLED WITH\n   2.5.23\n"
+            );
+            let (_, _, same) = gem_redirect(&gemfile, &lock, ov("tok-one"));
+            assert!(
+                same.files.is_empty() && same.edits.is_empty(),
+                "`gem \"rack\"{tail}`: a re-scan of a pair bundler accepts writes nothing: {:?}",
+                same.edits
+            );
+            // A rotated grant refreshes the URL in both files and nothing
+            // else: the entry stays what bundler wrote for the line.
+            let (out, locked, rotated) = gem_redirect(&gemfile, &lock, ov("tok-two"));
+            assert_eq!(out, gemfile.replace("tok-one", "tok-two"), "{tail}");
+            assert_eq!(locked, lock.replace("tok-one", "tok-two"), "{tail}");
+            assert!(
+                !rotated
+                    .edits
+                    .iter()
+                    .any(|e| e.kind == "redirect_gemfile_lock_dependency_pin"),
+                "`gem \"rack\"{tail}`: {:?}",
+                rotated.edits
+            );
+        }
+    }
+
+    /// #2982: a range block over a lock that never followed it (the entry
+    /// has no `!`, the version is in the upstream section) is converged
+    /// like a `source:` option: the entry keeps its requirement and gains
+    /// the `!`, which is what bundler writes for the block.
+    #[test]
+    fn gemfile_block_with_a_range_converges_the_lock_keeping_the_requirement() {
+        let gemfile = "source \"https://rubygems.org\"\n\
+                       source \"https://patch.test/gem/tok/uuid/\" do\n  \
+                       gem \"rack\", \"~> 2.2.3\"\nend\n";
+        let lock = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (~> 2.2.3)"]);
+        let (out, locked, _) = gem_redirect(gemfile, &lock, gem_override("rack", "2.2.3"));
+        assert_eq!(out, gemfile);
+        assert_eq!(
+            locked,
+            "GEM\n  remote: https://patch.test/gem/tok/uuid/\n  specs:\n    rack (2.2.3)\n\n\
+             GEM\n  remote: https://rubygems.org/\n  specs:\n\nPLATFORMS\n  ruby\n\n\
+             DEPENDENCIES\n  rack (~> 2.2.3)!\n\nBUNDLED WITH\n   2.5.23\n"
+        );
+    }
+
     /// The CLI derives `token` from the reference URLs (`scan/hosted.rs`,
     /// `hosted_memory/redirect.rs`), but the rotated-grant idempotency guard
     /// must not depend on any caller populating it: a re-scan under a rotated

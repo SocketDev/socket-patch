@@ -4375,6 +4375,111 @@ async fn gem_hosted_source_block_pin_of_5_1_is_kept_healed_and_unwound_with_a_wa
     }
 }
 
+/// #2982: a Socket `source … do` block whose `gem` line carries another
+/// requirement than the exact version 5.0 / 5.1 wrote: the user put the
+/// range back inside the block, or prefers the block form and moved the
+/// `source:` option into one. Bundler locks the requirement the line
+/// declares (`vuln-gem (~> 1.0)!`, `vuln-gem!`, …), and a re-scan used to
+/// write `vuln-gem (= 1.0.0)!` over it: exit 0, `success`, and the next
+/// frozen install failed ("The dependencies in your gemfile changed").
+///
+/// Against the real bundler, for each requirement: the pair `bundle lock`
+/// writes for the block installs frozen (premise), two re-scans leave both
+/// files byte for byte, and a fresh checkout still installs the patched gem
+/// frozen.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_source_block_with_another_requirement_keeps_its_lock_entry() {
+    let Some(fx) = redirect_scanned_project(
+        "block with a range",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    let api = fx._server.uri();
+    let gemfile_path = fx.proj.join(fx.gemfile_name);
+    let lock_path = fx.proj.join(fx.lock_name);
+    let pristine = String::from_utf8(fx.pristine_gemfile.clone()).unwrap();
+    let exact_block = with_source_block(&pristine, &fx.index_url);
+    let exact_line = format!("gem \"{DEP}\", \"{DEP_VERSION}\"");
+    // (the block's `gem` line after the name, the entry bundler locks)
+    let rows = [
+        ("range", ", \"~> 1.0\"", format!("  {DEP} (~> 1.0)!\n")),
+        ("bare", "", format!("  {DEP}!\n")),
+        (
+            "two",
+            ", \">= 1.0\", \"< 2\"",
+            format!("  {DEP} (>= 1.0, < 2)!\n"),
+        ),
+    ];
+    for (row, tail, entry) in rows {
+        let block_gemfile = exact_block.replace(&exact_line, &format!("gem \"{DEP}\"{tail}"));
+        assert_ne!(block_gemfile, exact_block, "{row}: test premise");
+        // `bundle lock` for the block over the pre-scan lock, in a side dir.
+        let dir = fx.tmp.path().join(format!("range-relock-{row}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(fx.gemfile_name), &block_gemfile).unwrap();
+        std::fs::write(dir.join(fx.lock_name), &fx.pristine_lock).unwrap();
+        copy_dir_recursive(&fx.proj.join(".bundle"), &dir.join(".bundle"));
+        let out = bundle(&dir, &["lock"]);
+        assert!(
+            out.status.success(),
+            "{row}: bundle lock:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let block_lock = std::fs::read_to_string(dir.join(fx.lock_name)).unwrap();
+        assert!(
+            block_lock.contains(&entry),
+            "{row}: bundler {} locks the requirement the block's line declares, with `!` \
+             (test premise):\n{block_lock}",
+            fx.bundler.version
+        );
+        std::fs::write(&gemfile_path, &block_gemfile).unwrap();
+        std::fs::write(&lock_path, &block_lock).unwrap();
+        let before = stage_fresh_checkout(&fx, &format!("range-before-{row}"));
+        let install = bundle_env(&before, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(
+            install.status.success(),
+            "{row}: the pair installs frozen before the re-scan (test premise):\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+
+        for pass in ["first re-scan", "second re-scan"] {
+            let (code, stdout, stderr) = run_hosted_scan(&fx.proj, &api);
+            assert_eq!(code, 0, "{row}: {pass}:\n{stdout}\nstderr:\n{stderr}");
+            assert_eq!(
+                std::fs::read_to_string(&gemfile_path).unwrap(),
+                block_gemfile,
+                "{row}: {pass}: the block is kept as it is"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&lock_path).unwrap(),
+                block_lock,
+                "{row}: {pass}: the lock bundler {} wrote for the block is left alone:\n{stdout}",
+                fx.bundler.version
+            );
+        }
+
+        let fresh = stage_fresh_checkout(&fx, &format!("range-after-{row}"));
+        let install = bundle_env(&fresh, &["install"], &[("BUNDLE_FROZEN", "true")]);
+        assert!(
+            install.status.success(),
+            "{row}: frozen install after the re-scan:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&install.stdout),
+            String::from_utf8_lossy(&install.stderr)
+        );
+        assert_lock_untouched_by_install(&fx, &fresh);
+        assert_patched_install(&fx, &fresh);
+    }
+}
+
 /// One refused takeover of the group-block fixture: the
 /// `gemfile_declaration_not_editable` refusal (exit 1 wet; a `would_refuse`
 /// preview row dry), no revert (nor a preview of one), and the hosted
