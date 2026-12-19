@@ -613,7 +613,9 @@ pub(crate) async fn member_stray_lock(root: &Path) -> Option<MemberStrayLock> {
 
 /// Two more member locks the package manager never reads, which
 /// [`member_stray_lock`] (shared with the vendored backends) does not
-/// name. Hosted mode refuses them and VEX discovery reads them as absent:
+/// name. Hosted mode refuses them and VEX discovery reads them as absent;
+/// vendored mode refuses the yarn 1 one through
+/// [`yarn_classic_member_unread_lock`]:
 ///
 /// - pnpm installs every project a `pnpm-workspace.yaml` lists from the
 ///   workspace root's lock, so a listed member's own `pnpm-lock.yaml` (or
@@ -657,6 +659,16 @@ pub(crate) async fn member_unread_lock(root: &Path) -> Option<MemberStrayLock> {
             }
         }
     }
+    yarn_classic_member_unread_lock(root).await
+}
+
+/// The yarn 1 half of [`member_unread_lock`]: the project directory is a
+/// `package.json` workspace member holding a classic `yarn.lock` of its
+/// own, which yarn 1 never reads. The vendored refusal asks this half
+/// alone (#2974): a pnpm member's own lock is the pnpm backend's to
+/// refuse.
+pub(crate) async fn yarn_classic_member_unread_lock(root: &Path) -> Option<MemberStrayLock> {
+    let canonical = canonical_or_absolute(root);
     let classic = read_regular_to_string(&root.join(YARN_LOCK))
         .await
         .is_ok_and(|text| !is_berry_lock(strip_bom(&text)));

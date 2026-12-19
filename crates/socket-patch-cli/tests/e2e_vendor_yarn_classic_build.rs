@@ -1034,6 +1034,86 @@ fn yarn_classic_vendor_refuses_a_gitignored_vendor_dir() {
     }
 }
 
+/// #2974: a package that was locked alone and then moved into a yarn 1
+/// monorepo keeps a classic `yarn.lock` yarn never reads again (a member
+/// installs from the workspace root). `vendor` run from that member
+/// refuses (`vendor_lockfile_missing`, exit 1) and names the workspace
+/// root, where it used to rewrite the dead lock and report the package
+/// vendored; `--dry-run` predicts the refusal. Nothing is written.
+#[test]
+fn yarn_classic_vendor_refuses_a_workspace_member_with_its_own_lock() {
+    if !require_yarn_classic("e2e_vendor_yarn_classic_build", |c| {
+        cache_env::isolate(c);
+    }) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let member = repo.join("app");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        format!(r#"{{"name":"app","version":"0.0.0","dependencies":{{"{DEP}":"{DEP_VERSION}"}}}}"#),
+    )
+    .unwrap();
+    // Locked and installed alone, before the monorepo lists it.
+    let cache = tmp.path().join("yarn-cache");
+    let install = corepack(
+        &member,
+        &yarn_classic(),
+        &["install", "--no-progress"],
+        &[("YARN_CACHE_FOLDER", cache.to_str().unwrap())],
+    );
+    if !install.status.success() {
+        skip!(
+            "fixture `yarn install` failed (registry unreachable?):\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        return;
+    }
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"root","version":"0.0.0","private":true,"workspaces":["app"]}"#,
+    )
+    .unwrap();
+    let orig = std::fs::read(member.join("node_modules").join(DEP).join("index.js")).unwrap();
+    let patched: Vec<u8> = [MARKER.as_bytes(), orig.as_slice()].concat();
+    stage_patch(
+        &member,
+        &format!("pkg:npm/{DEP}@{DEP_VERSION}"),
+        "package/index.js",
+        &orig,
+        &patched,
+    );
+    let lock_before = std::fs::read(member.join("yarn.lock")).unwrap();
+
+    for extra in [&["--dry-run"][..], &[]] {
+        let mut args = vec!["vendor", "--json", "--offline"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--cwd", member.to_str().unwrap()]);
+        let (code, stdout, stderr) = run_socket(&member, &args);
+        assert_eq!(
+            code, 1,
+            "{extra:?}: vendor must fail.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("vendor_lockfile_missing")
+                && stdout.contains("yarn 1 installs it from the workspace root")
+                && stdout.contains("(the workspace root)"),
+            "{extra:?}: the refusal names the workspace root:\n{stdout}"
+        );
+        assert_eq!(
+            std::fs::read(member.join("yarn.lock")).unwrap(),
+            lock_before,
+            "{extra:?}: the member's yarn.lock stays untouched"
+        );
+        assert!(
+            !member.join(".socket/vendor").exists(),
+            "{extra:?}: no artifact or ledger is written"
+        );
+    }
+}
+
 /// #627: with `yarn.lock` a symbolic link to a lock shared with another
 /// checkout, `vendor` refuses as hosted mode does
 /// (`redirect_symlinked_file_unsupported`, exit 1) instead of renaming its

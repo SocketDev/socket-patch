@@ -771,6 +771,15 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   be needed in every one of them. A vendored run in such a project warns
   `yarn_classic_workspace_member_install_risk`; hosted mode, which pins an absolute URL,
   is not affected.
+- **yarn classic workspace members with their own lock** — yarn 1 installs a
+  `package.json` workspace member from the workspace root and never reads a classic
+  `yarn.lock` inside the member (one is typically left behind when a package that was
+  locked alone moves into the monorepo), whether or not the root holds a lock yet. A
+  hosted or vendored run from such a member is refused
+  (`redirect_workspace_lockfile_elsewhere`, `vendor_lockfile_missing`) and names the
+  workspace root to run from; nothing is written. `vex` reads the member's lock as
+  absent. A project that an earlier release vendored from the member is undone there
+  with `vendor --revert`, `rollback` or `remove`.
 - **yarn classic git dependencies** — yarn 1 fetches a git pattern (`git+https:`,
   `git+ssh:`, `git:`, `ssh:`, a `….git` url, or a bare `https://github.com/<owner>/<repo>`)
   with git, using the lock entry's `resolved` as the remote, so a rewritten `resolved`
