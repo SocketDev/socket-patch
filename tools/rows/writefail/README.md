@@ -36,6 +36,14 @@ bind. The rollback suite does the same on macOS with `chflags uchg`.
   failed events, `vendor --check`, the tool's frozen install in a fresh
   copy, and the command again with the flag cleared. `ROWS=update` runs
   one step.
+- `migimm.py <cli> <work-root> <port> <stage.py> <tool>...`: a change of
+  mode on a project locked by the real tool (npm, pnpm, yarn1, bun against
+  one `../hapi.py`; `<stage.py>` is `../stage.py`, for the agent record):
+  `vendor` over hosted pins (the eject), `scan --mode vendored` over
+  hosted pins, `scan --mode hosted` over a vendored project, a vendored
+  and a hosted scan over an agent record, and `get` in both modes, each
+  once per file it changes with that file immutable. Verdicts and the
+  follow-up of a row are `vendimm.py`'s. `ROWS=vhost` runs one step.
 
 12-19 11Z, `main` 585a105, seven tools: the scan and the update commit all
 their files or none (`vendor_commit_failed`). An update that cannot delete
@@ -43,6 +51,13 @@ the replaced patch's artifact reports it removed (#2988). Every undo fails
 or warns with the path and the error, and the same undo run again
 finishes; on pnpm and uv an undo that fails on its second file leaves a
 lock the manifest disagrees with until then.
+
+12-19 13Z, `main` 585a105, four tools: 64 of 80 rows fail with the tree as
+it was. A scan over an agent record that cannot rewrite the manifest warns
+(`vendor_manifest_migration_failed`, `hosted_manifest_cleanup_failed`) and
+finishes on the next run. A hosted takeover that cannot delete the
+vendored artifact says it reverted it and warns of nothing (#2990); run
+again it leaves the directory, and `vendor --revert` sweeps it.
 
 An exit-0 row is not a finding by itself: a vlt scan that cannot remove a
 stale installed copy says so in `redirect_vlt_reinstall_required`, and a
