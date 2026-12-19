@@ -117,3 +117,4 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - A vendored package whose patch is later withdrawn stays vendored (`already_vendored`, `vendor --check` ok, vex `not_affected`): the withdrawn sweep is scoped to hosted pins in CLI_CONTRACT (run 58).
 - A SIGKILL during the hosted→vendored takeover just before the state.json rename leaves `.socket/vendor/.socket-stage-state.json-<uuid>`, which nothing sweeps and `git add -A` stages: covered by #2337 (run 58).
 - `e2e_yarn_legacy_cachekey_refusal_build` yarn 2.4.3 legs fail in the sandbox because corepack can't fetch 2.4.3 (not on the npm registry, repo.yarnpkg.com blocked): sandbox artifact (run 58).
+- A catalog `npm:` alias (`mk: npm:mkdirp@0.5.6`) merged with a member alias range: hosted skips with `redirect_yarn_berry_alias_skipped` and writes nothing (documented alias limitation, run 60).
