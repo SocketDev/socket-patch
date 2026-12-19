@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-18, main `585a105` (v5.2.0 + 153 commits), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-19, main `585a105` (v5.2.0 + 153 commits), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
-Per-run notes: `entries/npm/`. Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
+Per-run notes: `entries/npm/`. Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
 
 ## Coverage matrix
 
@@ -39,6 +39,8 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | `--cwd` spellings (abs / relative / `.` / `..`) from an npm 12 workspace member (24b6083) | n/a | n/a | same result for every spelling (2026-12-17; member-dir known non-bug) |
 | Mode switching hosted → vendored → agent → hosted → vendored → rollback (12.2.3); vendored → agent → vendored (10.9.9); workspaces (8.19.4 / 12.2.3) | **fail #2304** (open; re-checked 2026-12-18) | pass; hosted → vendored ledger (e736c27) 2026-12-16 | pass (2026-11-28) |
 | v3 pins then npm 6.14.18 `npm install` (rewrites a v1 lock) | n/a | pass (2026-12-13; `vex` fails closed `vendor_unwired`, rollback cleans) | pins dropped, known non-bug (`.npmrc` left, rollback exit 1) |
+| Version move onto another patched version (`npm install minimist@1.2.8` over vendored 1.2.5; `npm dedupe` of a nested 1.2.8), 12.2.3 / 10.9.9 | n/a | **fail #2984** (open; old entry never retired, every remedy loops; v5.2.0 same). Move to an unpatched version: pass (2026-12-19) | n/a |
+| `npm prune` / `install --prefer-dedupe` (lock unchanged, both copies patched); `npm ci --offline` / `--prefer-offline`, warm and cold cache, 12.2.3 | n/a | pass (2026-12-19; cold `--offline` ENOTCACHED is npm's) | pass (2026-12-19; same) |
 | Patch service failures, 12.2.3: tarball 500 (vendored), `forbidden` grant / view 500 (hosted) | n/a | pass (2026-12-13; exit 1, "1 failed") | pass (2026-12-13; skip named; view 500 pins, `vex` warns and withholds) |
 | v3 lock rewritten as v2 after pinning (npm 7.24.2 `npm install`; 12.2.3 `--lockfile-version=2`), then `rollback` | n/a | **fail #2358** (open; re-checked 2026-12-12 on `c93ae85`: rollback leaves the patched mirror integrity). v2 from the start: pass (2026-11-29) | pass 12.2.3 (2026-11-29) |
 | `file:./libs/a` dir dep with a nested dep (12.2.3 v3; 8.19.4 v2; npm 6 consumer); `install-links=true` 12.2.3 | pass (2026-11-30; install-links 2026-12-18) | pass (same) | pass (same; a pre-existing `.npmrc` keeps `allow-remote=all`, documented) |
@@ -52,20 +54,16 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | Patch mirror on npm 7.24.2 / 8.19.4 v2 locks (packages + legacy `dependencies` pinned under the mirror) | n/a | pass 8.19.4 (2026-12-07) | pass (2026-12-06) |
 | `dev` / `optional` / `peer` / `devOptional` lock flags kept after rewrite; `npm ci --omit=dev|optional|peer`, 12.2.3 | stale skip on omitted peer / devOptional copy pass (2026-12-10) | pass (dev/optional 12-06; peer `react` under `react-dom`, devOptional, rollback 2026-12-10) | dev/optional pass (2026-12-06); peer pass 12.2.3 (2026-12-13; `--omit=peer` attests from the pin, documented); devOptional pass 12.2.3 (2026-12-14, `--omit=dev`/`optional`/both, rollback) |
 | Stale-patch skip, single project: dev copy omitted by `npm ci --omit=dev`/`--only=prod` (v1 / v2 / v3 lock), aliased dev copy, shrinkwrap only, lockfile-only checkout | v2 (8.19.4) / v3 (10.9.9) / alias / shrinkwrap / lockfile-only pass (2026-12-09); **v1 lock fail #2609** (open; v1 never read, stale + prune drops live record; npm 6 and npm 10 `ci` on a v1 lock; v5.2.0 exit 1) | n/a | n/a |
-| Prerelease `react@19.0.0-rc-…` (#2539) beside `left-pad` | pass 12.2.3 (2026-12-09) | pass 8.19.4 / 10.9.9 / 12.2.3 (2026-12-09) | pass 12.2.3 as a `peer: true` copy under `react-dom` (2026-12-13) |
-| Agent record A + hosted pin B (7d05316), 12.2.3 | n/a | n/a | pass (2026-12-16) |
-| Manifest-mode standalone `vendor` (9fae8f4), no blobs, offline, 12.2.3 | n/a | pass (2026-12-11) | n/a |
 | BOM root `package.json`, all modes + `vex` + rollback; BOM in bundled copy + bundling parent (19f77cf), 12.2.3 | pass (2026-12-11) | pass; scan totals #2669 (2026-12-11) | pass; scan totals #2669 (2026-12-11) |
 | Stale rule (9a95f3b): non-workspace sub-project with only `npm-shrinkwrap.json`; dual lock with a leftover package-lock (12.2.3) | pass (2026-12-11; kept, `package_not_installed`; shrinkwrap wins) | n/a | n/a |
 | Project patch: npm 12.2.3 `npm patch` (v4 lock) / `patch-package` file (10.9.9) over a Socket patch | skip `user_patch_conflict` exit 0, consent attests; `vex` remedy loops **#2731** (open, 2026-12-12); scan parity main vs v5.2.0 (2026-12-15) | refused `user_patch_conflict` exit 1, lock untouched; consent wires, `vex_npm_patched_dependency` (2026-12-12) | pass 12.2.3 `npm patch` (2026-12-13; skipped with note, other dep pinned, `vex`, rollback) |
-| Paid record kept (b8f8cdf) under a scan without paid access, 12.2.3 | pass | pass (wording #2600 item 6) | pass, wording #2600 item 6 (2026-12-14) |
 | `remove` one of two patches; vendored clone under `* text eol=crlf`, 12.2.3 | pass (2026-12-14) | pass (2026-12-14) | pass (2026-12-14) |
 
 ## Backlog
 
-1. Re-check open issues when fixed (next re-triage oldest-first: #2358, #2379; #2275 / #2304 re-checked 2026-12-18, #2502 / #2609 2026-12-17).
-2. `npm dedupe` / `npm prune` / `npm install --prefer-dedupe` over vendored and hosted pins with a duplicated nested copy (12.2.3).
-3. Hosted and vendored pins with `npm ci --prefer-offline` / `--offline` on a warm and a cold cache (messages when the patched tarball isn't cached).
+1. Re-check open issues when fixed (next re-triage oldest-first: #2502, #2609; #2358 / #2379 re-checked 2026-12-19, #2275 / #2304 2026-12-18).
+2. Vendored version move (#2984 family): `npm install <pkg>@<older patched>` (downgrade), and the same move on a v2 lock (8.19.4) and inside a workspace member.
+3. Hosted: version move onto another pinned version, then `rollback` of the old patch (does the undo restore the right entry?).
 4. Platform-only optional dep inside a workspace member, and `--cpu` / `--libc` filters (12.2.3).
 5. Stale-patch skip (#2515): `apply --offline` remedy (#2590 is generic); root `.socket` over two non-workspace sub-projects (10.9.9).
 6. `npm audit signatures` over pins (blocked: sandbox can't reach sigstore TUF).

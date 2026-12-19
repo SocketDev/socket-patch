@@ -174,3 +174,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - Hosted / vendored rescan without paid access (token without paid, or the proxy) over a kept paid patch (b8f8cdf, #2600): the pin / ledger stay and `vex` attests, but hosted prints "not entitled" + "1 vulnerability left to patch" and vendored "No patches selected". Known and deferred, #2600 "Not covered" item 6 (2026-12-14).
 - Mock artifact: hosted `npm ci` EINTEGRITY when the mock's tarball gzip header carries the current time (each request differs); build the tarball with `mtime=0` (2026-12-14).
 - `npm audit signatures` can't run in the sandbox (sigstore TUF host blocked): blocked, not a product result (2026-12-14).
+- `vendor --check` "re-run `socket-patch vendor`" for a drifted npm copy after `npm dedupe`: bare `vendor` prints "No manifest to vendor from", but the bare `scan --mode vendored` the flow already uses rewires it (2026-12-19).
