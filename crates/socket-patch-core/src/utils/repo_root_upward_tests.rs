@@ -126,6 +126,42 @@ async fn member_stray_lock_above_the_repository() {
     }
 }
 
+/// #2974: a classic `yarn.lock` in a checkout below a `package.json`
+/// above the repository. That manifest is never read, so it may list the
+/// directory as a yarn 1 member whose lock yarn ignores: vendored mode
+/// fails closed as hosted mode does, naming the unread file. A directory
+/// with `workspaces` of its own is a workspace root whatever lies above.
+/// Without a checkout the manifest is read, and it lists nothing.
+#[tokio::test]
+async fn yarn_classic_member_lock_above_the_repository() {
+    use crate::hosted::governing_root::yarn_classic_member_lock_never_read;
+    for git in [true, false] {
+        let l = layout(git);
+        write(&l.repo.join("package.json"), r#"{"name":"repo"}"#);
+        write(&l.repo.join("yarn.lock"), "# yarn lockfile v1\n");
+        write(&l.outer.join("package.json"), r#"{"name":"outer"}"#);
+        let unread = yarn_classic_member_lock_never_read(&l.repo).await;
+        assert_eq!(unread.is_some(), git, "git: {git}");
+        if let Some(unread) = unread {
+            assert_eq!(unread.root, l.outer);
+            assert!(
+                unread.detail.contains("outside the repository"),
+                "{}",
+                unread.detail
+            );
+        }
+        write(
+            &l.repo.join("package.json"),
+            r#"{"name":"repo","workspaces":["app"]}"#,
+        );
+        assert_eq!(
+            yarn_classic_member_lock_never_read(&l.repo).await,
+            None,
+            "git: {git}"
+        );
+    }
+}
+
 /// The nearest `pnpm-workspace.yaml` above the repository fails closed
 /// as governing, even one that would not list the member when read.
 #[test]

@@ -670,47 +670,46 @@ pub(crate) async fn yarn_classic_member_unread_lock(root: &Path) -> Option<Membe
 }
 
 /// [`yarn_classic_member_unread_lock`] for the vendored refusal (#2974),
-/// which must not turn away a lock some install still reads: `None` as
-/// well when yarn 1 started in the directory itself would take it for a
-/// project of its own and install from that lock
-/// ([`yarn_classic_lookup_finds_root`], and a `workspaces` field of the
-/// directory's own, which makes it a workspace root). A pnpm member's own
-/// lock is the pnpm backend's to refuse.
+/// which must not turn away a lock some yarn install still reads. `None`
+/// as well when yarn started in the directory itself may take it for a
+/// project of its own and install from that lock: the directory has a
+/// `workspaces` field of its own (it is a workspace root), the root's
+/// `yarn.lock` is a berry one (berry reads a nested lock as a separate
+/// project), or yarn 1's lookup from inside the directory is not known to
+/// reach the root ([`yarn_classic_lookup_finds_root`]). A pnpm member's
+/// own lock is the pnpm backend's to refuse.
 pub(crate) async fn yarn_classic_member_lock_never_read(root: &Path) -> Option<MemberStrayLock> {
     yarn_classic_member_lock(root, true).await
 }
 
 /// Whether yarn 1 started in a member directory (`rel` below the root that
-/// lists it with `patterns`) finds that root, and so ignores the member's
-/// own lock. The root lists its members with node-glob, but the lookup
-/// from inside a directory hands the relative path and the patterns as
-/// written to micromatch 2: a pattern spelled with a leading `./`, a
-/// trailing or doubled `/`, a `\\` or surrounding blanks matches nothing
-/// there, `*` does not match a name that starts with `.`, and a `!`
-/// pattern that matches excludes the directory wherever it stands (yarn
-/// 1.22.22). A directory this lookup misses is installed from its own
-/// lock when yarn runs in it.
+/// lists it with `patterns`) is known to find that root, and so to ignore
+/// the member's own lock. The root lists its members with node-glob, but
+/// the lookup from inside a directory hands the relative path and the
+/// patterns as written to micromatch 2, which reads them differently: a
+/// `!` pattern excludes the directory, and a leading `./` or a trailing
+/// `/` matches nothing (yarn 1.22.22). Only what is plain in both is
+/// answered `true`: no `!` pattern in the list, and a pattern of `/`-
+/// separated names and `*` that matches, where `*` takes no name starting
+/// with `.`. Every other spelling is left unknown, and the caller does
+/// not refuse on it.
 fn yarn_classic_lookup_finds_root(patterns: &[String], rel: &[String]) -> bool {
     let lookup = WorkspacesDialect {
         dot: false,
         ..WorkspacesDialect::YARN_CLASSIC
     };
-    let as_written = |pattern: &&String| {
-        !(pattern.starts_with(['!', '.', '/'])
-            || pattern.ends_with('/')
-            || pattern.contains("//")
-            || pattern.contains('\\')
-            || pattern.trim() != pattern.as_str())
+    let plain = |pattern: &&String| {
+        !pattern.starts_with(['.', '/'])
+            && !pattern.ends_with('/')
+            && !["//", "**", ".."].iter().any(|run| pattern.contains(run))
+            && pattern
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "*/._-@".contains(c))
     };
-    let excluded = patterns.iter().any(|pattern| {
-        pattern.strip_prefix('!').is_some_and(|rest| {
-            workspaces_include_as(&[rest.to_string()], rel, WorkspacesDialect::YARN_CLASSIC)
-        })
-    });
-    !excluded
+    !patterns.iter().any(|pattern| pattern.starts_with('!'))
         && patterns
             .iter()
-            .filter(as_written)
+            .filter(plain)
             .any(|pattern| workspaces_include_as(std::slice::from_ref(pattern), rel, lookup))
 }
 
@@ -754,8 +753,13 @@ async fn yarn_classic_member_lock(root: &Path, in_place: bool) -> Option<MemberS
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         // The nearest manifest with `workspaces` decides, listed or not.
-        let listed = workspaces_include_as(&patterns, &rel, WorkspacesDialect::YARN_CLASSIC)
-            && (!in_place || yarn_classic_lookup_finds_root(&patterns, &rel));
+        let mut listed = workspaces_include_as(&patterns, &rel, WorkspacesDialect::YARN_CLASSIC);
+        if listed && in_place {
+            let berry_root = read_regular_to_string(&ancestor.join(YARN_LOCK))
+                .await
+                .is_ok_and(|text| is_berry_lock(strip_bom(&text)));
+            listed = !berry_root && yarn_classic_lookup_finds_root(&patterns, &rel);
+        }
         return listed.then(|| MemberStrayLock {
             detail: format!(
                 "{} is a member of the yarn workspace rooted at {}: yarn 1 installs it \
@@ -938,7 +942,8 @@ fn vlt_home() -> Option<PathBuf> {
 /// directory between `scan_root` (exclusive) and the copy's first
 /// `node_modules` that holds an npm-family lock of its own and is not a
 /// workspace member whose package manager ignores that lock
-/// ([`member_stray_lock`], [`yarn_classic_member_unread_lock`]); failing that, the project a lockless install
+/// ([`member_stray_lock`], or a yarn 1 member lock no install reads,
+/// [`yarn_classic_member_lock_never_read`]); failing that, the project a lockless install
 /// of that `node_modules` belongs to ([`lockless_npm_project`], #1554).
 /// `None` when the copy belongs to `scan_root`'s own install (its
 /// `node_modules`, or a workspace member without a lock of its own). `copy` is matched against `scan_root` as given and
@@ -964,7 +969,9 @@ pub async fn nested_npm_project(scan_root: &Path, copy: &Path) -> Option<PathBuf
         dir.extend(&parts[..k]);
         if has_own_npm_family_lock(&dir)
             && member_stray_lock(&dir).await.is_none()
-            && yarn_classic_member_unread_lock(&dir).await.is_none()
+            && crate::vendor::npm_flavor::yarn_classic_member_preflight(&dir)
+                .await
+                .is_none()
         {
             return Some(dir);
         }
@@ -1961,12 +1968,13 @@ mod tests {
         );
     }
 
-    /// #2974: what yarn 1.22.22 started in `packages/<dir>` takes for its
-    /// workspace root, each row checked by running it (`true`: the root,
-    /// so the directory's own lock is never read; `false`: the directory
-    /// is a project of its own there).
+    /// #2974: whether yarn 1 started in the directory is known to find the
+    /// root. Every `true` row was checked by running yarn 1.22.22 in the
+    /// directory (it installs from the root's lock); the `false` rows are
+    /// the ones it takes for a project of its own, and the spellings left
+    /// unknown.
     #[test]
-    fn yarn_classic_lookup_reads_the_patterns_as_written() {
+    fn yarn_classic_lookup_answers_only_for_plain_patterns() {
         let finds = |patterns: &[&str], rel: &str| {
             let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
             let rel: Vec<String> = rel.split('/').map(str::to_string).collect();
@@ -1975,20 +1983,15 @@ mod tests {
         for (patterns, rel) in [
             (&["packages/*"][..], "packages/a"),
             (&["packages/a"], "packages/a"),
-            (&["packages/@(a|b)"], "packages/a"),
-            (&["packages/{a,b}"], "packages/a"),
-            (&["packages/[a-c]"], "packages/a"),
-            (&["packages/?"], "packages/a"),
-            (&["packages/**"], "packages/x/a"),
+            (&["apps/*", "packages/a"], "packages/a"),
             (&["packages/*/*"], "packages/x/a"),
             (&["packages/a*"], "packages/ab"),
             (&["packages/.*"], "packages/.tools"),
-            (&["!packages/b", "packages/*"], "packages/a"),
-            (&["packages/*", "!packages/b"], "packages/a"),
         ] {
             assert!(finds(patterns, rel), "{patterns:?} {rel}");
         }
         for (patterns, rel) in [
+            // A project of its own for yarn started in the directory.
             (&["apps/*"][..], "packages/a"),
             (&["packages/*"], "packages/a/sub"),
             (&["packages/*"], "packages/.tools"),
@@ -2001,6 +2004,15 @@ mod tests {
             (&["packages//*"], "packages/a"),
             (&["packages\\*"], "packages/a"),
             (&[" packages/*"], "packages/a"),
+            // Left unknown: any `!` pattern, and every richer glob.
+            (&["packages/*", "!packages/b"], "packages/a"),
+            (&["packages/**"], "packages/x/a"),
+            (&["packages/*/**"], "packages/a"),
+            (&["packages/@(a|b)"], "packages/a"),
+            (&["packages/{a,b}"], "packages/a"),
+            (&["packages/[a-c]"], "packages/a"),
+            (&["packages/?"], "packages/a"),
+            (&["../repo/packages/*"], "packages/a"),
         ] {
             assert!(!finds(patterns, rel), "{patterns:?} {rel}");
         }
@@ -2029,11 +2041,33 @@ mod tests {
             nested_npm_project(root, &root.join("packages/a/node_modules/left-pad")).await,
             None
         );
-        // A directory the workspace does not list is a project of its own.
+        // A directory the workspace does not list is a project of its own,
+        // and so is one whose lock an install still reads: beside a pnpm
+        // lock, or with `workspaces` of its own.
         assert_eq!(
             nested_npm_project(root, &root.join("tools/x/node_modules/left-pad")).await,
             Some(root.join("tools/x"))
         );
+        write(root, "packages/b/package.json", r#"{"name":"b"}"#);
+        write(root, "packages/b/yarn.lock", CLASSIC);
+        write(
+            root,
+            "packages/b/pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n",
+        );
+        write(
+            root,
+            "packages/c/package.json",
+            r#"{"name":"c","workspaces":[]}"#,
+        );
+        write(root, "packages/c/yarn.lock", CLASSIC);
+        for dir in ["packages/b", "packages/c"] {
+            assert_eq!(
+                nested_npm_project(root, &root.join(dir).join("node_modules/left-pad")).await,
+                Some(root.join(dir)),
+                "{dir}"
+            );
+        }
     }
 
     /// #590: a pnpm workspace member has no lock; the root's lock governs it.
