@@ -1,0 +1,100 @@
+diff --git a/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs b/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
+index 320e29c..a7d0ba9 100644
+--- a/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
++++ b/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
+@@ -4269,4 +4269,95 @@ mod tests {
+             assert!(!lock.contains(IDX), "checkout {checkout}: {lock}");
+         }
+     }
++
++    /// The other gem of #2907's layout: one the root Gemfile never declared.
++    /// The root project's scan added a line for it to the root Gemfile, the
++    /// nested Gemfile loads that file, and `bundle install` gave the nested
++    /// lock the gem's `DEPENDENCIES` entry with its source pin. Once the
++    /// root project's rollback took the line out, the nested project's
++    /// rollback gives the nested lock back as it was before the scan: the
++    /// entry belongs to the line and goes with it. Kept as
++    /// `rails (= 7.0.0)` it names a dependency no Gemfile declares, and
++    /// Bundler refuses a frozen install ("You have deleted from the
++    /// Gemfile: rails (= 7.0.0)").
++    #[tokio::test]
++    async fn a_transitive_gem_a_loaded_manifest_wired_gets_its_lock_back() {
++        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
++        const LOADS_ROOT: &str = "eval_gemfile \"../../Gemfile\"\n";
++        let manifest = "source \"https://rubygems.org\"\n\ngem \"puma\", \"6.0.0\"\n";
++        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n      \
++                    rails (>= 7)\n    rails (7.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  \
++                    puma (= 6.0.0)\n\nBUNDLED WITH\n   2.5.23\n";
++        let files = BTreeMap::from([
++            ("Gemfile".to_string(), manifest.to_string()),
++            ("Gemfile.lock".to_string(), lock.to_string()),
++        ]);
++        let r = crate::patch::redirect::rewrite_registry_redirect(
++            &files,
++            &[crate::patch::redirect::DepOverride {
++                ecosystem: "gem".into(),
++                name: "rails".into(),
++                namespace: None,
++                version: "7.0.0".into(),
++                token: "tok".into(),
++                patch_uuid: UUID.into(),
++                artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
++                npm_registry_url: None,
++                registry_override: Some(crate::patch::redirect::RegistryOverride {
++                    kind: "rubygems-compact-index".into(),
++                    index_url: IDX.into(),
++                    identifiers: crate::patch::redirect::RegistryOverrideIdentifiers {
++                        name: "rails".into(),
++                        version: "7.0.0".into(),
++                        gem_checksum_sha256: Some("f".repeat(64)),
++                        ..Default::default()
++                    },
++                }),
++                integrity: Default::default(),
++            }],
++        );
++        // What the root scan wrote: a line for the gem, and the lock entry
++        // Bundler keeps for a declared gem with a source of its own.
++        let hosted_lock = &r.files["Gemfile.lock"];
++        assert!(
++            r.files["Gemfile"].contains("added by socket-patch"),
++            "the root Gemfile gained a line (test premise): {}",
++            r.files["Gemfile"]
++        );
++        assert!(hosted_lock.contains("  rails (= 7.0.0)!"), "{hosted_lock}");
++
++        // The checkout after the root project's rollback: the root pair is
++        // the pre-scan one, and the nested lock still follows the line.
++        let tmp = tempfile::tempdir().unwrap();
++        let repo = tmp.path().join("repo");
++        let nested = repo.join("services/api");
++        std::fs::create_dir_all(&nested).unwrap();
++        std::fs::create_dir_all(repo.join(".git")).unwrap();
++        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
++        std::fs::write(repo.join("Gemfile"), manifest).unwrap();
++        std::fs::write(repo.join("Gemfile.lock"), lock).unwrap();
++        std::fs::write(nested.join("Gemfile"), LOADS_ROOT).unwrap();
++        std::fs::write(nested.join("Gemfile.lock"), hosted_lock).unwrap();
++
++        let pins = [HostedPin {
++            purl: "pkg:gem/rails@7.0.0".into(),
++            uuid: UUID.into(),
++            files: vec!["Gemfile.lock".into()],
++        }];
++        let opts = RestoreOptions {
++            offline: true,
++            ..RestoreOptions::default()
++        };
++        let outcome = restore_upstream_with(&nested, &pins, &opts, async |_| {}).await;
++        assert_eq!(outcome.pins[0].status, PinStatus::Restored, "{outcome:?}");
++        assert_eq!(
++            std::fs::read_to_string(nested.join("Gemfile")).unwrap(),
++            LOADS_ROOT
++        );
++        assert_eq!(
++            std::fs::read_to_string(nested.join("Gemfile.lock")).unwrap(),
++            lock,
++            "the nested lock is the pre-scan one again: no Gemfile declares rails"
++        );
++    }
+ }
