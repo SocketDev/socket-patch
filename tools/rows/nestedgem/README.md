@@ -42,6 +42,18 @@ Every command needs `$SVC`, `list` and `vex` too: without
 - `spell.sh <pre-scan mono>`: seven spellings of the load, each with what
   `Bundler::Dsl#eval_gemfile` reads and what the nested hosted dry run
   plans.
+- Other layouts, each with `BASE` set as for `mk.sh` (entry 12-19 17Z;
+  #2995):
+  - `mkchain.sh <dir>`: `services/api/Gemfile` loads
+    `services/Gemfile.shared`, which loads the root `Gemfile`;
+  - `mkmatrix.sh <dir> chain|direct`: one project with a second manifest,
+    `gemfiles/rails_next.gemfile`, and its lock; no scan leg runs for it,
+    so the root's warning is the only word about that lock;
+  - `mkgemsrb.sh <dir>`: the monorepo on `gems.rb` and `gems.locked`
+    (`row.sh` with `POST=1` diffs the `Gemfile` names: diff by hand);
+  - `mkshared.sh <dir>`: both projects install into one gem home,
+    `<dir>.home`, outside the project (`--gem-refresh-shared`).
+  A conditional load is `mk.sh <dir> 'eval_gemfile "../../Gemfile" if …'`.
 
 12-19 15Z: `list`, `vex`, `repair` and `vendor --check` agree in both
 projects. The undo leaves a transitive gem's `DEPENDENCIES` entry in the
@@ -49,3 +61,9 @@ nested lock (#2992) and, by the named `bundle install`, the patched copy
 in the nested gem home (#2993). A computed path is not followed (#2991).
 The vendored undo is clean. A newer patch needs one host that serves two
 patches: a second instance is another port, and so another patch host.
+
+12-19 17Z: a load through a shared file is followed by the scan, the undo
+and `vex`, and not by the reader of other locks (#2995). `gems.rb` and a
+shared gem home behave as the plain layout. A conditional load keeps the
+nested warning and gets no VEX statement, as `docs/ecosystems.md` says.
+`vex` needs `--product` in these projects (no remote, no gemspec).
