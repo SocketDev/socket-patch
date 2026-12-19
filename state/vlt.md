@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled vlt bug-hunt routine (label pm:vlt).
 
-Last run: 2026-12-17, main `a71ed5c` (42 commits since `0f72d1d`: 7 vlt refactors #2844 / #2846 / #2853 / #2855 / #2857 / #2858, and #2891 fixing #2889), release v5.2.0, newest vlt **1.10.1** (2026-12-17).
+Last run: 2026-12-19, main `585a105` (5 commits since `a71ed5c`, incl. #2947 vlt lock-key credential redaction), release v5.2.0, newest vlt **1.10.1** (no new release since 2026-12-17). GitHub REST budget was exhausted this run: no issue comments posted.
 
 Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node mock of the npm registry plus the patch API: the `mock.mjs` in #1494 (left-pad + right-pad 1.3.0, patchable), started on :18555 (registry) and :18556 (`SOCKET_PATCH_SERVER_URL`, `SOCKET_API_URL`), `SOCKET_NPM_REGISTRY` = :18555, `vlt.json` `config.registries.npm` = :18555. Add a non-patchable `wrapper@1.0.0` → `left-pad@1.3.0` for transitive shapes and a patchable scoped `@sc/pad@1.3.0` (tarball `/@sc/pad/-/pad-1.3.0.tgz`). Pre-1.0.10 vlt needs scalar `config.registry`; 0.0.0-x has no `--allow-scripts`. Clear the vlt XDG cache when you switch mock variants (it is keyed by URL). Isolate vlt's XDG dirs per project, outside the project. Run `vlt install` / `vlt ci` with `--allow-scripts :scripts` (the sandbox blocks vlt's security-data fetch). Oracle: `require('left-pad')` prints `patched` / `pristine`. Kill mocks with `pkill -f '^node .*mock[.]mjs'`. `vex --json` needs `-O <file>`. Capstone cache pre-fill (sandbox): left-pad 1.3.0 / 1.2.0, @isaacs/string-locale-compare 1.1.0, debug 4.3.4, ms 2.1.3 / 2.1.2, semver 7.6.0, use-sync-external-store 1.2.0, fsevents 2.3.3, lru-cache 6.0.0, yallist 4.0.0, react 17.0.2 / 18.2.0 / 18.3.1, loose-envify 1.4.0, js-tokens 4.0.0, object-assign 4.1.1. Release binaries download from the GitHub release assets (`socket-patch-x86_64-unknown-linux-gnu.tar.gz`). Linux only (probe branches off by instruction). Real-vlt capstones: `cargo test --release -p socket-patch-cli --test <suite> --no-run`, then `<bin> vlt_pinned_matrix --ignored` with `SOCKET_PATCH_VLT_E2E_JS` / `_VERSION` / `_REQUIRED=1` / `_SOCKET_BIN`, checked with `scripts/check-vlt-legs.py`. The harness cannot reach npmjs from Rust in the sandbox, so pre-fill `/tmp/socket-patch-test-caches/vlt-e2e-registry/v1/<name+scope>@<ver>.{json,tgz}` with curl (the packument `versions[ver]` and the tarball).
 
@@ -10,7 +10,7 @@ Cells tested before 2026-11-11 count as untested for the release. Mock variants:
 
 | Workflow (Linux) | Hosted | Vendored | Agent |
 | --- | --- | --- | --- |
-| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.10.1 / 1.10.0 on `a71ed5c` (2026-12-17); rollback note false: #2323 | pass 1.10.1 / 1.10.0 (2026-12-17); rollback note false: #2323 | pass 1.10.1 / 1.10.0 (2026-12-17) |
+| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.10.1 / 1.10.0 on `a71ed5c` (2026-12-17), 1.7.0 / 1.2.0 on `585a105` (2026-12-19); rollback note false: #2323 | pass 1.10.1 / 1.10.0 (2026-12-17), 1.7.0 / 1.2.0 (2026-12-19); rollback note false: #2323 | pass 1.10.1 / 1.10.0 (2026-12-17) |
 | Workspace (root + 2 members, two patched left-pad versions, member alias `npm:left-pad`, `workspace:*`), full common path | pass 1.10.1 on `a71ed5c` (2026-12-17) | pass 1.10.1 (2026-12-17) | pass 1.10.1 (2026-12-17) |
 | Transitive target (`wrapper` → left-pad), alone and beside a direct dep | pass 1.10.0 (2026-12-13), 1.9.0 (2026-11-27) | refused `vendor_vlt_transitive_unsupported`, untouched (documented; 2026-11-27) | pass 1.9.0 (2026-11-27) |
 | Rollback note accuracy (`reinstall_required`) | fail #2323 (still on `a71ed5c` / 1.10.1; `remove` is accurate, 2026-12-17) | fail #2323, also `vendor --revert` ("may still hold the vendored bytes", commented 2026-12-17) | n/a |
@@ -44,14 +44,16 @@ Cells tested before 2026-11-11 count as untested for the release. Mock variants:
 | `VLT_STORE_LINKER` hardlink / auto / copy / unpack, shared cache | pass 1.10.0 hardlink (12-13) | pass 1.10.0 hardlink (12-13) | pass 1.10.1: CoW breaks the hardlink, cache + other projects pristine (2026-12-17) |
 | `get` (uuid / purl / name), `remove <purl>` | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) |
 | Odd npm names (`x.y_z`, `pad~x`, legacy `pad!x`) | pass; `pad!x` refused as not a plain name (deliberate) (2026-12-13) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) |
-| Same name@version also from `file:` dir / tarball / git in a member | warned + vex withholds (correct), but `vex` / `scan --vex` say `not_applied` / `stale_install` with a reinstall remedy: #2946 (1.10.1, 2026-12-17); agent remedy works for the tarball shape | refused `vendor_lock_entry_unsupported` (documented) | tarball copy patched; `file:` dir refused (#634, intended) |
+| Same name@version also from `file:` dir / tarball / git in a member | warned + vex withholds (correct), but `vex` / `scan --vex` say `not_applied` / `stale_install` with a reinstall remedy: #2946 (still on `585a105` / 1.10.1, 2026-12-19); agent remedy works for the tarball shape | refused `vendor_lock_entry_unsupported` (documented) | tarball copy patched; `file:` dir refused (#634, intended) |
+| Credential in a vlt lock key (#2947): member dep from `http://user:pw@…tgz?token=…`, lock v1 (1.10.1) and v0 (rc.5) | pass on `585a105`: scan plain / `--verbose` / `--json`, vex, `scan --vex`, rollback all redact (2026-12-19) | pass: `vendor_lock_entry_unsupported` refusal redacted (2026-12-19) | untested (mock has no blob route) |
 | macOS / Windows | untested (probes off) | untested | untested |
 
 ## Backlog
 
 1. #2946 / #2323 / #2374 / #2535 / #2701 once fixed: re-verify. For #2323, also `vendor --revert` and a mixed hosted + vendored project. For #2535, also a second vendored run killed, and the `--json` envelopes. For #2701, also `remove` from the member.
 2. Hosted workspace + rotated grant from a member's agent record (#2701 shape) once #2701 is fixed.
-3. Capstones on vlt 1.2.0 / 1.4.0 / 1.7.0 (deploy boundary) and with `STORE_LINKER=copy` / `unpack`; a new vlt release when one ships.
+3. Capstones on vlt 1.2.0 / 1.4.0 / 1.7.0 (common path hosted + vendored passed on 1.2.0 / 1.7.0 with a hand mock, 2026-12-19) and with `STORE_LINKER=copy` / `unpack`; a new vlt release when one ships.
+3a. Post the 2026-12-19 re-triage notes (#2323, #2946 still reproduce on `585a105`) if they are still current; #2947 redaction for a git dep with credentials (needs a git HTTP server) and in agent mode.
 4. `repair` from a member with an alias dependency (needs a mock that serves diff archives).
 5. #2632 sibling-lock rule with lock v0 (rc.5), and a member's own lock vs the root lock.
 6. #862 once `patch/rollback.rs` changes (rebuild the `ADD=1` / `EMPTYDIR=1` mock).
