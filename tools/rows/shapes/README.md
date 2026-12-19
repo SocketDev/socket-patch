@@ -19,6 +19,12 @@ gem and the patched wheel, so a rewritten line can be installed too.
   requirements parser reads before and after (`req/oracle.py`: specifier,
   URL, extras, markers, hash count, constraint flag). Then give the
   rewritten line to pip itself: `pip install --dry-run --no-deps -r`.
+- `constraint/rows.sh <work-dir> <cli> [mode...]`: a pin beside a
+  constraints file, with and without hashes there, in ten layouts; real
+  pip installs each file before the scan and after it (`../pypi/pyapi.py`,
+  a patched idna 3.6). 12-19 01Z: hosted passes all ten; vendored writes
+  an unhashed path line where only the constraints file holds hashes, and
+  pip 26.1 and later then fail in hash-checking mode. That is #2357.
 - `platform/`: the gem platform port against RubyGems. Append `rows.rs`
   to `formats/gem/platform.rs`, run it over every pair of `names.txt`,
   and diff with `ruby plat.rb <pairs>` (again after
