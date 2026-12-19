@@ -27,6 +27,22 @@ bind. The rollback suite does the same on macOS with `chflags uchg`.
   the manifest has, `apply --check` and a standalone `vex`.
 - `rm_repro.sh <cli>`: the transcript of #2942 (`remove` and `rollback`
   with the manifest immutable, with and without `--json`, and the way out).
+- `vendimm.py <cli> <work-root> <port> <port-newer> <tool>...`: vendored
+  mode on a project locked by the real tool (npm, pnpm, yarn1, bun against
+  two `../hapi.py`; uv, po, rq against two `../pypi/pyapi.py`,
+  `PORTS_PY=<port>,<port-newer>`): the scan, a newer patch, `vendor
+  --revert`, `rollback` and `remove`, each once per file it changes with
+  that file immutable. For every row that is not `CLEAN` or `SAME`: the
+  failed events, `vendor --check`, the tool's frozen install in a fresh
+  copy, and the command again with the flag cleared. `ROWS=update` runs
+  one step.
+
+12-19 11Z, `main` 585a105, seven tools: the scan and the update commit all
+their files or none (`vendor_commit_failed`). An update that cannot delete
+the replaced patch's artifact reports it removed (#2988). Every undo fails
+or warns with the path and the error, and the same undo run again
+finishes; on pnpm and uv an undo that fails on its second file leaves a
+lock the manifest disagrees with until then.
 
 An exit-0 row is not a finding by itself: a vlt scan that cannot remove a
 stale installed copy says so in `redirect_vlt_reinstall_required`, and a

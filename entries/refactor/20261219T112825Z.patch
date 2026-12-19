@@ -1,0 +1,192 @@
+From d84efc65bca1eee28b631de3a14b919dff15679c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 11:23:16 +0000
+Subject: [PATCH 1/2] Test the report of a stale vendored artifact kept
+
+A re-vendor under a newer patch uuid deletes the replaced patch's
+artifact dir, .socket/vendor/<eco>/<old uuid>/. When the delete
+fails, the run drops the error and still records a `removed` event
+with vendor_stale_artifact_removed, counts it in summary.removed
+and exits 0, while the dir stays on disk (#2988).
+
+The test makes the old uuid dir a symbolic link, which the shared
+removal refuses to delete through, so it needs no root and no
+filesystem flag. It expects no removal event, no removal counted
+and one vendor_stale_artifact_kept warning. Red on main: the
+removal is reported.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/src/commands/vendor.rs   | 69 +++++++++++++++++++
+ 1 file changed, 69 insertions(+)
+
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index e5eff873..af55b554 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -10664,6 +10664,75 @@ mod persist_tests {
+             env.events
+         );
+     }
++
++    /// The stale-uuid sweep reports what it did. When the replaced uuid's
++    /// dir cannot be removed, no `Removed` event may say it was: the run
++    /// warns that the dir is kept (`vendor_stale_artifact_kept`), as it
++    /// does for a JVM tree. A symlinked dir is the failure any machine can
++    /// inject: the shared removal never deletes through a link.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn stale_uuid_sweep_does_not_report_a_dir_it_could_not_remove() {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path();
++        let elsewhere = tempfile::tempdir().unwrap();
++        tokio::fs::write(elsewhere.path().join("pkg.tgz"), b"tgz")
++            .await
++            .unwrap();
++        tokio::fs::create_dir_all(root.join(".socket/vendor/npm"))
++            .await
++            .unwrap();
++        let stale = root.join(format!(".socket/vendor/npm/{UUID_A}"));
++        std::os::unix::fs::symlink(elsewhere.path(), &stale).unwrap();
++        let common = GlobalArgs {
++            cwd: root.to_path_buf(),
++            json: true,
++            silent: true,
++            ..GlobalArgs::default()
++        };
++        let record = empty_record();
++        let mut state = VendorState::default();
++        state
++            .entries
++            .insert(PURL_ONE.to_string(), npm_entry(PURL_ONE, UUID_A));
++
++        let mut env = Envelope::new(Command::Vendor);
++        let has_errors = persist_vendor_entry(
++            &common,
++            &mut env,
++            &mut state,
++            PURL_ONE,
++            npm_entry(PURL_ONE, UUID_B),
++            false,
++            &record,
++        )
++        .await;
++        assert!(!has_errors, "save must succeed: {:?}", env.events);
++        assert!(
++            tokio::fs::symlink_metadata(&stale).await.is_ok()
++                && elsewhere.path().join("pkg.tgz").exists(),
++            "the sweep never deletes through a link"
++        );
++        assert!(
++            !env.events
++                .iter()
++                .any(|e| e.error_code.as_deref() == Some("vendor_stale_artifact_removed")),
++            "no removal may be reported for a dir that is still there: {:?}",
++            env.events
++        );
++        assert_eq!(env.summary.removed, 0, "nothing was removed");
++        let kept: Vec<&PatchEvent> = env
++            .events
++            .iter()
++            .filter(|e| e.error_code.as_deref() == Some("vendor_stale_artifact_kept"))
++            .collect();
++        assert_eq!(
++            kept.len(),
++            1,
++            "one warning for the kept dir: {:?}",
++            env.events
++        );
++    }
+ }
+ 
+ /// Exact-string tests for the human output of `vendor` / `vendor --revert`.
+-- 
+2.43.0
+
+
+From 8b610cb03145f2288c84ef175e0f945b860ea93b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 11:23:16 +0000
+Subject: [PATCH 2/2] Report a stale vendored artifact left on disk
+
+When a vendored package moved to a newer patch and the replaced
+patch's artifact dir could not be deleted, scan, vendor and get
+reported it removed and exited 0. The dir stayed under
+.socket/vendor/, unreferenced, and a project that committed
+.socket/vendor/ as the run says committed it. vendor --check, a
+rescan and repair leave it; only the prune or an undo sweep it.
+
+The sweep now reports what happened. On a failed delete it records
+no removal and warns vendor_stale_artifact_kept with the path, the
+error and the remedy, as the same function already does for a
+replaced JVM tree and for the workspace artifacts of a binary
+bun.lockb. The exit code is unchanged: a cleanup that fails warns
+and never fails the run.
+
+CLI_CONTRACT.md gains the vendor_stale_artifact_kept row, which it
+did not list, and the re-vendor paragraph says what a failed delete
+reports.
+
+Fixes #2988
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  4 +++-
+ .../socket-patch-cli/src/commands/vendor.rs   | 19 ++++++++++++++++++-
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..c905de68 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -2441,7 +2441,8 @@ worse, lets a warm cache silently serve unpatched bytes):
+   `.socket/vendor/` pointer as pre-vendor state); the engine merges the TRUE pre-vendor originals
+   from the replaced ledger entry by wiring identity, so `--revert` after any number of re-vendors
+   still restores the registry fragments byte-for-byte. The old uuid's now-orphaned artifact dir is
+-  removed (`vendor_stale_artifact_removed`) unless another entry still references it. A gem
++  removed (`vendor_stale_artifact_removed`) unless another entry still references it; when it
++  cannot be deleted the run says so (`vendor_stale_artifact_kept`) and reports no removal. A gem
+   vendored as platform gems through the patch of a platform that has left `Gemfile.lock` is
+   re-vendored the same way through the patch of a platform the lock still names: the entry under
+   the old patch's purl leaves the ledger, its originals move to the entry under the new one, and
+@@ -3162,6 +3163,7 @@ command's integration tests check its output.
+ | `yarn_berry_node_gyp_unresolved` | rollback/remove `warnings[]`; vendor advisory event (takeover) | upstream restore (#737): yarn's npm resolver gives the restored registry entry an implicit `node-gyp: "npm:latest"` dependency (the version document runs `node-gyp` in a script without declaring it), which the hosted pin dropped because yarn never gives a tarball-locator entry one, and the lock no longer has a `node-gyp@npm:latest` entry (the pin dropped the subtree only node-gyp reached). The entry is restored without it; a plain `yarn install --immutable` accepts that, a hardened or `--refresh-lockfile` install reports the lock modified. Remedy: run `yarn install` once. Not raised while another entry keeps `node-gyp@npm:latest` in the lock: the dependency is then restored too. |
+ | `legacy_redirect_ledger_kept` | rollback `warnings[]` (+ remove stderr) | v5.0: a pre-v5 `.socket/vendor/redirect-state.json` could not be deleted once no hosted pin was left; the file is inert (never read for planning). Never flips the exit. |
+ | `vendor_stale_artifact_removed` | `removed`  | vendor / scan `--mode vendored`: re-vendor under a newer patch uuid removed the previous uuid's orphaned artifact dir. Also a gem vendored as platform gems whose directory moved to another platform's patch (the one it was vendored through left the lock): the event is under the new patch's purl. |
++| `vendor_stale_artifact_kept` | `skipped` (advisory; human: `Warning: …`) | vendor / scan `--mode vendored`: a re-vendor under a newer patch uuid could not delete what the replaced patch left on disk (the previous uuid's artifact dir, the files of a replaced JVM tree, the workspace artifacts of a binary `bun.lockb`); the detail names the path and the error. The run records no `vendor_stale_artifact_removed` event for it and does not count it in `summary.removed`. The new patch is wired and the exit code is unchanged. Nothing references a kept uuid dir any more: `scan --mode vendored --prune` and every undo remove it once it can be deleted. |
+ | `vendor_revert_dependency_moved_on` | `skipped` (advisory; human: `Warning: …`) | `vendor --revert` / rollback / remove / `scan --prune` (pnpm, yarn classic, yarn berry): a lock entry vendoring wired was re-resolved since (the dependency was upgraded or re-locked) and no wired file references the vendored artifact any more, so the revert removed the artifact and the ledger entry with nothing to restore. The re-resolved fragments are named by their own `vendor_lock_entry_drifted` warnings and are left as they are. |
+ | `vendor_unsupported_ecosystem` | `skipped`   | vendor: no vendor backend for this purl's ecosystem (jsr). |
+ | `already_vendored`        | `skipped`        | vendor: artifact + wiring already in sync for this patch uuid. |
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index af55b554..cab233cc 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -3878,7 +3878,24 @@ async fn sweep_stale_artifact(
+         // Prunes the emptied `<eco>/` level too (a uuid change
+         // within one ecosystem never empties it, but a re-vendor
+         // that moved ecosystems would otherwise leave a husk).
+-        let _ = remove_tree_and_prune(&common.cwd.join(rel), &common.cwd.join(SOCKET_DIR)).await;
++        if let Err(e) =
++            remove_tree_and_prune(&common.cwd.join(&rel), &common.cwd.join(SOCKET_DIR)).await
++        {
++            // Still on disk: say so instead of reporting a removal. The
++            // dir is an orphan now, which the prune and every undo sweep.
++            let detail = format!(
++                "could not delete {rel}, the vendored artifact of the patch this run replaced: \
++                 {e}; nothing references it any more, so delete it, or run `socket-patch scan \
++                 --mode vendored --prune` once it can be deleted"
++            );
++            record_warning(
++                env,
++                &candidate,
++                &VendorWarning::new("vendor_stale_artifact_kept", detail),
++                common,
++            );
++            return;
++        }
+     }
+     env.record(
+         PatchEvent::new(PatchAction::Removed, candidate).with_reason(
+-- 
+2.43.0
+
