@@ -1,0 +1,72 @@
+diff --git a/crates/socket-patch-core/src/patch/redirect/golang_local.rs b/crates/socket-patch-core/src/patch/redirect/golang_local.rs
+index 967cbd72..0a965991 100644
+--- a/crates/socket-patch-core/src/patch/redirect/golang_local.rs
++++ b/crates/socket-patch-core/src/patch/redirect/golang_local.rs
+@@ -1380,6 +1380,67 @@ mod tests {
+         assert_eq!(e.version.as_deref(), Some(VERSION));
+     }
+ 
++    /// socket-patch never writes a link under `.socket/`, so a linked level
++    /// of the copy's path is another tree's (#664, #887): apply refuses
++    /// before it copies, and the tree behind the link keeps every byte.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_linked_level_of_the_copy_path_is_refused_and_its_target_kept() {
++        let (dir, blobs, pristine, files, _after) = fixture().await;
++        let root = dir.path();
++        // Another project's go-patches, with its own copy of the module.
++        let other = root.join("other-app/.socket/go-patches");
++        let theirs = other.join("github.com/foo/bar@v1.4.2");
++        std::fs::create_dir_all(&theirs).unwrap();
++        std::fs::write(theirs.join("bar.go"), b"package bar // theirs\n").unwrap();
++        std::fs::write(theirs.join("NOTES.md"), b"theirs\n").unwrap();
++        std::os::unix::fs::symlink(&other, root.join(".socket/go-patches")).unwrap();
++        let sources = PatchSources::blobs_only(&blobs);
++
++        let result = apply_go_redirect(
++            PURL,
++            MODULE,
++            VERSION,
++            &pristine,
++            root,
++            GO_PATCHES_DIR,
++            &files,
++            &sources,
++            false,
++            MismatchPolicy::Warn,
++        )
++        .await;
++
++        assert_eq!(
++            std::fs::read(theirs.join("bar.go")).unwrap(),
++            b"package bar // theirs\n",
++            "the file behind the link was overwritten"
++        );
++        assert!(
++            theirs.join("NOTES.md").exists(),
++            "the file behind the link was deleted"
++        );
++        assert!(
++            !result.success,
++            "a copy written through a linked level was reported as applied"
++        );
++        assert!(
++            result
++                .error
++                .as_deref()
++                .is_some_and(|e| e.contains("is a symlink")),
++            "{:?}",
++            result.error
++        );
++        assert!(
++            read_replace_entries(root)
++                .await
++                .iter()
++                .all(|e| e.module != MODULE),
++            "no replace is written for a copy that was refused"
++        );
++    }
++
+     /// #346: Go extracts module-cache files read-only (on Windows, the
+     /// read-only attribute). The copy must still be patchable — Windows'
+     /// rename refuses to replace a read-only destination — and the cache
