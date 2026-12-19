@@ -101,3 +101,4 @@ One line per ruled-out false positive or documented limitation. Search with `git
 - 2026-12-15: `scan` with no `--mode` on a fresh Poetry project writes a hosted pin: hosted is the documented default (`--mode` help); agent cells need `--mode agent`.
 - 2026-12-17: agent supersede A → B warns `content_mismatch_overwritten`. That's the contract for content a stored blob proves Socket wrote (CLI_CONTRACT.md in-place apply paragraph).
 - 2026-12-17: agent `rollback --offline` straight after `scan --mode agent` fails "Before blob not found": the scan stores only after blobs. Documented `--offline` refusal; without `--offline` it restores.
+- Hosted scan refuses a platform-specific wheel (markupsafe cp312 manylinux) before writing, and vendored wires it with a `vendor_platform_locked` warning. Both documented in CLI_CONTRACT.md (2026-12-19).
