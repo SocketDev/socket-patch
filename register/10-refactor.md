@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-19 · 282 charter runs · `main` at 585a105._
+_Updated 2026-12-19 · 283 charter runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,13 +22,13 @@ _Updated 2026-12-19 · 282 charter runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 417 leads, L01 to L993 | — | in the entries | rejected (414) or already fixed (L05, L11, L12) |
+| 421 leads, L01 to L997 | — | in the entries | rejected (418) or already fixed (L05, L11, L12) |
 | 57 leads, L04 to L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261 to #2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 51 leads, L535 to L989 | — | in the issues | filed #2898 to #2995 (#2968: `agent/` PR #2973; #2974: #2977; #2982: #2983; #2923: in #2925; L799: fixed (#2913); L535: fixed (#2916); L800: #2900, L852: #2930, Decide; L894: in PR #2956; L845: in PR #2958) |
 | L903, L908 to L911 | — | in the entries | L903: in PR #2956; L908 to L911: in PR #2958 |
 | L796, L813, L815 to L817, L820 to L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 108 leads, L119 to L971, L797 | — | in the entries | filed as comments, #905, #2292 to #2985; L889: #2324; L951: #2357; L967: #2759; L829: decision; L797: #2787; L855 to L857, L859, L863: #2929; L868: #2933 |
-| 81 leads, L08 to L976 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895. L130, L131: #2419 |
+| 82 leads, L08 to L998 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895. L130, L131: #2419 |
 | other leads, L06 to L790 | — | in the issues | filed #2259 to #2881 (#2881: fixed); L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548, #2757, #2607, #2904, #2903.
@@ -36,11 +36,11 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| a vendored write or a change of mode that fails; the VEX knobs by variable; a nested Bundler project (`eval_gemfile`: plain, chained, conditional, `gems.rb`, one gem home) | 11-25 to 12-19 | 332b3e8 to 585a105 | PRs, issues; rest clean |
+| a vendored write or a change of mode that fails; the VEX knobs by variable; a nested Bundler project (`eval_gemfile`, five layouts); the Node addon | 11-25 to 12-19 | 332b3e8 to 585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB: a review subagent must not build), no `CARGO_TARGET_DIR`.
-- Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`; `env -i` drops the proxy, `unshare -n` the network; `CI=1` turns pnpm's global store off (13: `--config.virtualStoreType=project`). A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>` builds a hosted project for 20 tools, no blobs. Rows: `tools/rows/` (`git ls-files tools`; a README per directory): npm packages: `hapi.py` (berry: `HAPI_BERRY`), `seqx.sh`, `addx.sh`; vlt: `vltadd.sh`; an agent record: `stage.py`; a nested Bundler project: `nestedgem/`.
+- Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`; `env -i` drops the proxy, `unshare -n` the network; `CI=1` turns pnpm's global store off (13: `--config.virtualStoreType=project`). A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>` builds a hosted project for 20 tools, no blobs. Rows: `tools/rows/` (`git ls-files tools`; a README per directory): npm packages: `hapi.py` (berry: `HAPI_BERRY`), `seqx.sh`, `addx.sh`; vlt: `vltadd.sh`; an agent record: `stage.py`; a nested Bundler project: `nestedgem/`; the Node addon: `addon/`.
 - Vendored: no local build, use a suite's server (it packs the installed copy) or `papi.py` (entries 12-11 01Z, 07Z, 17Z; Maven: 23Z); `vendor_ecosystem_fixtures` has 10 projects; an ignored test holding `Server::project(<dir>)` open serves shell rows; any project: `tests/scratch_drive.rs` (12-12 19Z); Cargo mirror: 12-16 15Z.
 - A test that can't fail: grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites, then `--ignored`.
 - Notify the owner of harm issues. A fix built at the PR cap: `git format-patch` into `entries/refactor/<ts>.patch`; later, its red tests on the new `main`, then `git am --3way`. `main`'s binary: build at the red-test commit.
