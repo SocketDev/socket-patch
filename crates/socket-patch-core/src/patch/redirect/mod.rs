@@ -8632,7 +8632,7 @@ enum GemWiring {
 }
 
 /// Whether `decl` declares exactly `version` and no other requirement:
-/// one positional argument, a plain string literal reading `<version>` or
+/// one requirement, a plain string literal reading `<version>` or
 /// `= <version>`, and no `*args` splat. Bundler locks such a line as
 /// `name (= <version>)`, whatever options follow.
 fn gem_declares_exact_version(
@@ -8642,9 +8642,27 @@ fn gem_declares_exact_version(
 ) -> bool {
     use crate::formats::gem::declarations::ArgKind;
     let mut positionals = decl.positionals();
-    let (Some(arg), None) = (positionals.next(), positionals.next()) else {
+    let Some(arg) = positionals.next() else {
         return false;
     };
+    // One more positional is the call's options when it is the last
+    // argument and not a literal (`gem "rack", "2.2.3", OPTS`): bundler
+    // takes a trailing Hash as the options, and the block 5.0 / 5.1 wrote
+    // carried the declaration's own options after the version it put in.
+    let rest: Vec<_> = positionals.collect();
+    let options_only = match rest.as_slice() {
+        [] => true,
+        [last] => {
+            last.kind == ArgKind::Opaque
+                && decl
+                    .opaque_last(text)
+                    .is_some_and(|written| written == &text[last.start..last.end])
+        }
+        _ => false,
+    };
+    if !options_only {
+        return false;
+    }
     // `*args` may hold further requirements. A `**opts` splat or a hash
     // holds options only, which the lock's entry does not record.
     let splat = decl.args.iter().any(|arg| {
@@ -27119,6 +27137,9 @@ source = { registry = "https://pypi.org/simple" }
     fn gemfile_block_exactness_reads_the_requirement_not_the_options() {
         let rows = [
             (", \"2.2.3\", **OPTS", "rack (= 2.2.3)!"),
+            (", \"2.2.3\", OPTS", "rack (= 2.2.3)!"),
+            (", \"2.2.3\", OTHER, require: false", "rack (~> 2.2.3)!"),
+            (", \"2.2.3\", \"< 3\"", "rack (~> 2.2.3)!"),
             (", \"2.2.3\", { require: false }", "rack (= 2.2.3)!"),
             (
                 ", \"2.2.3\", require: false, group: :web",
