@@ -47,3 +47,11 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
   `sp-main`, reporting any difference in exit code, files or envelope. It
   expects `hapi.py` on 8473 and a newer-patch one (`HAPI_SEED=1`) on 8474;
   two ports are two patch origins, so use `seq.sh` for a hosted undo.
+
+`moddir.sh <work-dir> <cli>`: 24 spellings of pnpm's modules directory
+(`modules-dir` in `.npmrc`, `modulesDir` in `pnpm-workspace.yaml`: quoted,
+`${VAR}`, a comment, a repeat, a section, kebab and snake case, a flow
+root, a multi-line and a block scalar) through a real `pnpm install`, then
+an offline agent `apply` of a hand-written left-pad record. 12-19 23Z, pnpm
+10.28: pnpm installs under 22, and `apply` patches the installed copy in
+each (the crawler reads pnpm's own install record).
