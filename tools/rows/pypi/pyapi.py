@@ -13,13 +13,14 @@ answers any PEP 440 spelling of the release with the record's purl.
 The patched wheel is the registry's with a marker line appended to
 <member> and its RECORD line rewritten. PYAPI_REQUIRES=<requirement> adds a
 Requires-Dist header to the wheel's METADATA (a second patched file of the
-record); PYAPI_MARKER=<text> is the text appended to <member>."""
+record); PYAPI_MARKER=<text> is the text appended to <member>;
+PYAPI_UUID=<uuid> is the patch's uuid (another one: a newer patch)."""
 import base64, hashlib, io, json, os, sys, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile, wheel, name, version, member = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 ORIGIN = f"http://127.0.0.1:{port}"
 TOKEN = "22222222-2222-4222-8222-222222222222"
-UUID = "a0000000-1111-4111-8111-000000000000"
+UUID = os.environ.get("PYAPI_UUID") or "a0000000-1111-4111-8111-000000000000"
 MARKER = os.environ["PYAPI_MARKER"].encode() if os.environ.get("PYAPI_MARKER") else b"\n# socket-patched\n"
 REQUIRES = os.environ.get("PYAPI_REQUIRES")
 ANY = os.environ.get("PYAPI_ANY") == "1"

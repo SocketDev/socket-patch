@@ -11,6 +11,8 @@ and uv write `2015.4.28` into their locks (#2972; Pipenv: #2971).
   and its `RECORD` line rewritten. It serves no blob, so agent mode fails
   the download. `PYAPI_ANY=1` answers any PEP 440 spelling of the release
   with the record's purl (a lock-only checkout asks for the lock's).
+  `PYAPI_UUID=<uuid>` serves the patch under another uuid: restarted with
+  it and another `PYAPI_MARKER`, the stand-in holds a newer patch.
 - `rows.sh <work-dir> <cli>`: builds five projects with the real tools
   (Poetry, PDM, uv, a `pylock.toml` from `uv export`, a `requirements.txt`
   pinning `certifi==2015.4.28`), installs each, and runs `scan --mode
