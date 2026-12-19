@@ -8621,7 +8621,68 @@ enum GemWiring {
     Option,
     /// The `source "<index>" do … end` block socket-patch 5.0 / 5.1 put in
     /// the declaration's place. Recognized and kept as it is, never written.
-    Block,
+    Block {
+        /// Whether the block's `gem` line declares the locked version and
+        /// nothing else, as those releases wrote it. A block that carries
+        /// another requirement (the user put the range back, or moved a
+        /// `source:` option into a block, #2982) has the `DEPENDENCIES`
+        /// entry bundler wrote for that requirement, which is kept.
+        exact: bool,
+    },
+}
+
+/// Whether `decl` declares exactly `version` and no other requirement:
+/// one requirement, a plain string literal reading `<version>` or
+/// `= <version>`, and no `*args` splat. Bundler locks such a line as
+/// `name (= <version>)`, whatever options follow.
+fn gem_declares_exact_version(
+    text: &str,
+    decl: &crate::formats::gem::declarations::Declaration,
+    version: &str,
+) -> bool {
+    use crate::formats::gem::declarations::ArgKind;
+    let mut positionals = decl.positionals();
+    let Some(arg) = positionals.next() else {
+        return false;
+    };
+    // One more positional is the call's options when it is the last
+    // argument and not a literal (`gem "rack", "2.2.3", OPTS`): bundler
+    // takes a trailing Hash as the options, and the block 5.0 / 5.1 wrote
+    // carried the declaration's own options after the version it put in.
+    let rest: Vec<_> = positionals.collect();
+    let options_only = match rest.as_slice() {
+        [] => true,
+        [last] => {
+            last.kind == ArgKind::Opaque
+                && decl
+                    .opaque_last(text)
+                    .is_some_and(|written| written == &text[last.start..last.end])
+        }
+        _ => false,
+    };
+    if !options_only {
+        return false;
+    }
+    // `*args` may hold further requirements. A `**opts` splat or a hash
+    // holds options only, which the lock's entry does not record.
+    let splat = decl.args.iter().any(|arg| {
+        let written = &text[arg.start..arg.end];
+        arg.kind == ArgKind::Dynamic && written.starts_with('*') && !written.starts_with("**")
+    });
+    if arg.kind != ArgKind::Version || splat {
+        return false;
+    }
+    let literal = &text[arg.start..arg.end];
+    let inner = ['"', '\'']
+        .into_iter()
+        .find_map(|q| literal.strip_prefix(q)?.strip_suffix(q));
+    inner.is_some_and(|requirement| {
+        let requirement = requirement.trim();
+        requirement
+            .strip_prefix('=')
+            .map_or(requirement, str::trim_start)
+            == version
+    })
 }
 
 /// The trimmed text of the lock's `DEPENDENCIES` entry on line `line_no`.
@@ -8903,13 +8964,20 @@ fn plan_gem_redirect(
             .get(1)
             .expect("block_re always captures group 1 (index URL)");
         let (range, old) = (url.range(), url.as_str().to_string());
+        // Read before the URL is refreshed: the declaration's offsets are
+        // those of the manifest as it stands. A `gem` line the reader does
+        // not see as this block's is not taken for an exact pin.
+        let whole = m.get(0).expect("group 0 is the whole match").range();
+        let exact = mine.first().is_some_and(|decl| {
+            whole.contains(&decl.start) && gem_declares_exact_version(&gf, decl, &dep.version)
+        });
         if old != index_url {
             gf.replace_range(range, index_url);
             gemfile_changed = true;
             staged.edits.push(refreshed(&old));
         }
         prior_url = Some(old);
-        GemWiring::Block
+        GemWiring::Block { exact }
     } else if let Some(decl) = mine.first().copied() {
         let own = decl
             .source()
@@ -9243,30 +9311,38 @@ fn plan_gem_redirect(
         // bundler folds into the requirement (#985). The pair is kept as
         // it is; a lock that never followed the block (bundler < 2.6, where
         // those releases left it alone) is converged now where it can be.
-        GemWiring::Block => {
-            let requirement = crate::formats::gem::gemspec::locked_exact_requirement(
-                &gf,
-                &lk,
-                name,
-                &dep.version,
-                &mut |dir| crate::formats::gem::gemspec::candidate_listing(files, dir),
-            )
-            .unwrap_or_else(|why| {
-                staged.warnings.push(RewriteWarning {
-                    code: "redirect_gem_gemspec_dependency_unreadable".into(),
-                    detail: format!(
-                        "{lock_name} pins {name} (= {version})!, but bundler 2.7+ merges \
+        //
+        // A block whose `gem` line carries any other requirement is not
+        // that pin: bundler locks the requirement the line declares, so the
+        // entry is kept and only gains the `!`, as for the option (#2982).
+        GemWiring::Block { exact } => {
+            let requirement = exact.then(|| {
+                crate::formats::gem::gemspec::locked_exact_requirement(
+                    &gf,
+                    &lk,
+                    name,
+                    &dep.version,
+                    &mut |dir| crate::formats::gem::gemspec::candidate_listing(files, dir),
+                )
+                .unwrap_or_else(|why| {
+                    staged.warnings.push(RewriteWarning {
+                        code: "redirect_gem_gemspec_dependency_unreadable".into(),
+                        detail: format!(
+                            "{lock_name} pins {name} (= {version})!, but bundler 2.7+ merges \
                          a gemspec development dependency on {name} into that \
                          requirement and {why}; if the gemspec declares one, \
                          frozen/deployment installs reject the pair — run `bundle \
                          install` (unfrozen) once to record bundler's requirement in \
                          {lock_name}",
-                        version = dep.version,
-                    ),
-                });
-                format!("= {}", dep.version)
+                            version = dep.version,
+                        ),
+                    });
+                    format!("= {}", dep.version)
+                })
             });
-            let pin = DependencyPin::Exact(&requirement);
+            let pin = requirement
+                .as_deref()
+                .map_or(DependencyPin::Keep, DependencyPin::Exact);
             let converged = matches!(layout, Some(LockLayout::PerSource))
                 && converge_gem_lock_source(
                     &mut lk,
@@ -26967,6 +27043,124 @@ source = { registry = "https://pypi.org/simple" }
             "{:?}",
             r.warnings
         );
+    }
+
+    /// #2982: a Socket `source … do` block whose `gem` line is not the exact
+    /// pin 5.0 / 5.1 wrote (the user put the range back, or moved the
+    /// `source:` option into a block). Bundler locks the requirement the
+    /// line declares, so a re-scan leaves that entry alone: writing
+    /// `name (= version)!` over it fails the next frozen install ("The
+    /// dependencies in your gemfile changed").
+    #[test]
+    fn gemfile_block_with_another_requirement_keeps_the_lock_entry_bundler_wrote() {
+        fn ov(token: &str) -> DepOverride {
+            let mut o = gem_override("rack", "2.2.3");
+            o.token = token.into();
+            if let Some(r) = o.registry_override.as_mut() {
+                r.index_url = format!("https://patch.test/gem/{token}/uuid/");
+            }
+            o
+        }
+        // (the block's `gem` line after the name, the entry bundler locks)
+        let rows = [
+            (", \"2.2.3\"", "rack (= 2.2.3)!"),
+            (", \"= 2.2.3\"", "rack (= 2.2.3)!"),
+            (", '2.2.3'", "rack (= 2.2.3)!"),
+            (", \"~> 2.2.3\"", "rack (~> 2.2.3)!"),
+            ("", "rack!"),
+            (", \">= 2.2\", \"< 3\"", "rack (>= 2.2, < 3)!"),
+            (", \"~> 2.2.3\", require: false", "rack (~> 2.2.3)!"),
+            (", [\">= 2.2\", \"< 3\"]", "rack (>= 2.2, < 3)!"),
+            (", RACK_VERSION", "rack (~> 2.2.3)!"),
+        ];
+        for (tail, entry) in rows {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\
+                 source \"https://patch.test/gem/tok-one/uuid/\" do\n  \
+                 gem \"rack\"{tail}\nend\n"
+            );
+            let lock = format!(
+                "GEM\n  remote: https://patch.test/gem/tok-one/uuid/\n  specs:\n    \
+                 rack (2.2.3)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {entry}\n\n\
+                 BUNDLED WITH\n   2.5.23\n"
+            );
+            let (_, _, same) = gem_redirect(&gemfile, &lock, ov("tok-one"));
+            assert!(
+                same.files.is_empty() && same.edits.is_empty(),
+                "`gem \"rack\"{tail}`: a re-scan of a pair bundler accepts writes nothing: {:?}",
+                same.edits
+            );
+            // A rotated grant refreshes the URL in both files and nothing
+            // else: the entry stays what bundler wrote for the line.
+            let (out, locked, rotated) = gem_redirect(&gemfile, &lock, ov("tok-two"));
+            assert_eq!(out, gemfile.replace("tok-one", "tok-two"), "{tail}");
+            assert_eq!(locked, lock.replace("tok-one", "tok-two"), "{tail}");
+            assert!(
+                !rotated
+                    .edits
+                    .iter()
+                    .any(|e| e.kind == "redirect_gemfile_lock_dependency_pin"),
+                "`gem \"rack\"{tail}`: {:?}",
+                rotated.edits
+            );
+        }
+    }
+
+    /// #2982: a range block over a lock that never followed it (the entry
+    /// has no `!`, the version is in the upstream section) is converged
+    /// like a `source:` option: the entry keeps its requirement and gains
+    /// the `!`, which is what bundler writes for the block.
+    #[test]
+    fn gemfile_block_with_a_range_converges_the_lock_keeping_the_requirement() {
+        let gemfile = "source \"https://rubygems.org\"\n\
+                       source \"https://patch.test/gem/tok/uuid/\" do\n  \
+                       gem \"rack\", \"~> 2.2.3\"\nend\n";
+        let lock = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (~> 2.2.3)"]);
+        let (out, locked, _) = gem_redirect(gemfile, &lock, gem_override("rack", "2.2.3"));
+        assert_eq!(out, gemfile);
+        assert_eq!(
+            locked,
+            "GEM\n  remote: https://patch.test/gem/tok/uuid/\n  specs:\n    rack (2.2.3)\n\n\
+             GEM\n  remote: https://rubygems.org/\n  specs:\n\nPLATFORMS\n  ruby\n\n\
+             DEPENDENCIES\n  rack (~> 2.2.3)!\n\nBUNDLED WITH\n   2.5.23\n"
+        );
+    }
+
+    /// What decides whether a block is the exact pin of 5.0 / 5.1 is the
+    /// requirement alone: the options those releases carried over from the
+    /// declaration (a `**opts` splat, a hash) do not reach the lock's
+    /// entry, so such a block on a lock that never followed it is still
+    /// converged to `name (= version)!`. A `*args` splat may hold further
+    /// requirements, so the entry bundler wrote is kept.
+    #[test]
+    fn gemfile_block_exactness_reads_the_requirement_not_the_options() {
+        let rows = [
+            (", \"2.2.3\", **OPTS", "rack (= 2.2.3)!"),
+            (", \"2.2.3\", OPTS", "rack (= 2.2.3)!"),
+            (", \"2.2.3\", OTHER, require: false", "rack (~> 2.2.3)!"),
+            (", \"2.2.3\", \"< 3\"", "rack (~> 2.2.3)!"),
+            (", \"2.2.3\", { require: false }", "rack (= 2.2.3)!"),
+            (
+                ", \"2.2.3\", require: false, group: :web",
+                "rack (= 2.2.3)!",
+            ),
+            (", \"2.2.3\", *MORE", "rack (~> 2.2.3)!"),
+        ];
+        for (tail, entry) in rows {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\
+                 source \"https://patch.test/gem/tok/uuid/\" do\n  \
+                 gem \"rack\"{tail}\nend\n"
+            );
+            let lock = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (~> 2.2.3)"]);
+            let (out, locked, _) = gem_redirect(&gemfile, &lock, gem_override("rack", "2.2.3"));
+            assert_eq!(out, gemfile, "{tail}");
+            assert!(
+                locked.contains(&format!("\nDEPENDENCIES\n  {entry}\n")),
+                "`gem \"rack\"{tail}`: {locked}"
+            );
+        }
     }
 
     /// The CLI derives `token` from the reference URLs (`scan/hosted.rs`,
