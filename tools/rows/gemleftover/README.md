@@ -28,3 +28,13 @@ the app runs the unpatched gem; hosted `unset` says the installed gems
 already hold the patched builds. The hosted scan lists 1 gem under `path`
 and 18 under `other`: the default root also hides the Ruby install's own
 gems (not run further).
+
+- `defaulthome.sh <work-dir> <cli> bundle|gems`: the same project under
+  `path = vendor/bundle` and `path = vendor/gems`, with a record for
+  `rack` and for the Bundler that runs (its only copy is in the Ruby
+  install's gem home). Dry runs only.
+
+12-20 01Z (L1009): under `vendor/bundle` Bundler's copy is "not found on
+disk" and omitted from VEX as not installed; under `vendor/gems` it can be
+patched. The contract says so ("Copy classes"); a comment on #2998. A
+default gem the lock names is fetched into the path under both.
