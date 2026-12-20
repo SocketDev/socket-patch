@@ -1,0 +1,185 @@
+From cf1d0045f02a0fa91de852d41f8bd735513a0f2b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 09:08:06 +0000
+Subject: [PATCH] Test NuGet scans under a signed-packages policy
+
+A nuget.config with signatureValidationMode=require installs the
+upstream package (nuget.org's repository certificates are trusted)
+and refuses an unsigned one. The patched package carries no
+signature. The new real-SDK test scans such a project in vendored
+and hosted mode and fails when a scan leaves a project that
+`dotnet restore` refuses, or when a refusal has written something.
+It first shows that the SDK enforces the policy, and skips where it
+does not.
+
+Fails on main: both scans wire the Socket source and exit 0 with
+`success`, and the restore fails with NU3004.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_nuget_dotnet_build.rs           | 152 ++++++++++++++++++
+ 1 file changed, 152 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+index d6e3b2f9..6df8201f 100644
+--- a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+@@ -1216,3 +1216,155 @@ fn nuget_vendored_solution_member_and_named_locks_restore() {
+         );
+     }
+ }
++
++// ── a project that requires signed packages ───────────────────────────
++
++/// `signatureValidationMode=require` with nuget.org's repository
++/// certificates trusted: NuGet installs the upstream package and refuses an
++/// unsigned one (NU3004).
++const REQUIRE_SIGNED: &str = "  <config>\n    \
++    <add key=\"signatureValidationMode\" value=\"require\" />\n  </config>\n  \
++    <trustedSigners>\n    \
++    <repository name=\"nuget.org\" serviceIndex=\"https://api.nuget.org/v3/index.json\">\n      \
++    <certificate fingerprint=\"0e5f38f57dc1bcc806d8494f4f90fbcedd988b46760709cbeec6f4219aa6157d\" hashAlgorithm=\"SHA256\" allowUntrustedRoot=\"false\" />\n      \
++    <certificate fingerprint=\"5a2901d6ada3d18260b9c6dfe2133c95d74b9eef6ae0e5dc334c8454d1477df4\" hashAlgorithm=\"SHA256\" allowUntrustedRoot=\"false\" />\n      \
++    <certificate fingerprint=\"1f4b311d9acc115c8dc8018b5a49e00fce6da8e2855f9f014ca6f34570bc482d\" hashAlgorithm=\"SHA256\" allowUntrustedRoot=\"false\" />\n    \
++    </repository>\n  </trustedSigners>\n";
++
++/// The patched package carries no signature (the upstream one no longer
++/// matches its content), so a project whose `nuget.config` requires signed
++/// packages cannot install it. A scan of such a project either refuses the
++/// package and writes nothing, or leaves a project that still restores. It
++/// never reports success for a project `dotnet restore` then refuses.
++#[test]
++#[ignore = "real .NET SDK + nuget.org: run with --ignored (CI e2e matrix pins each SDK major)"]
++fn nuget_signed_packages_policy_is_refused_or_still_restores() {
++    let sb = Sandbox::new();
++    let Some(dn) = Dotnet::probe("signed-policy", &sb) else {
++        return;
++    };
++    let config = REGISTRY_CONFIG.replace(
++        "</configuration>",
++        &format!("{REQUIRE_SIGNED}</configuration>"),
++    );
++    let first_error = |out: &Output| -> String {
++        String::from_utf8_lossy(&out.stdout)
++            .lines()
++            .find(|l| l.contains("error"))
++            .and_then(|l| l.split(" : ").nth(1))
++            .unwrap_or("")
++            .trim()
++            .to_string()
++    };
++    let mut failures = Vec::new();
++    for mode in ["vendored", "hosted"] {
++        let repo = sb.dir(&format!("signed-{mode}"));
++        let store_fx = sb.dir(&format!("signed-store-{mode}"));
++        std::fs::write(repo.join("app.csproj"), dn.csproj()).unwrap();
++        std::fs::write(repo.join("nuget.config"), &config).unwrap();
++        dn.restore_ok(
++            &sb,
++            &repo,
++            &store_fx,
++            &[],
++            "the upstream package restores under the policy",
++        );
++        let lock = std::fs::read_to_string(repo.join("packages.lock.json")).unwrap();
++        let pristine = std::fs::read(pkg_dir(&store_fx).join(FILE_KEY)).unwrap();
++        let mut patched = pristine.clone();
++        patched.extend_from_slice(MARKER);
++        let upstream = std::fs::read(pkg_dir(&store_fx).join(NUPKG_NAME)).unwrap();
++        let nupkg = patched_nupkg(&upstream, &patched);
++
++        // The SDK enforces the policy here (Linux from .NET 8, Windows):
++        // the unsigned package, offered from a folder source, is refused.
++        // Where it does not, the rows below would pass without a fix.
++        let probe = sb.dir(&format!("signed-probe-{mode}"));
++        let feed = sb.dir(&format!("signed-probe-feed-{mode}"));
++        std::fs::write(feed.join(NUPKG_NAME), &nupkg).unwrap();
++        std::fs::write(probe.join("app.csproj"), dn.csproj()).unwrap();
++        std::fs::write(
++            probe.join("nuget.config"),
++            format!(
++                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<configuration>\n  <packageSources>\n    \
++                 <clear />\n    <add key=\"feed\" value=\"{}\" />\n  </packageSources>\n\
++                 {REQUIRE_SIGNED}</configuration>\n",
++                feed.display()
++            ),
++        )
++        .unwrap();
++        let refused = dn.restore(
++            &sb,
++            &probe,
++            &sb.dir(&format!("signed-probe-store-{mode}")),
++            &[],
++        );
++        if refused.status.success() {
++            println!(
++                "SKIP: SDK {} installs an unsigned package under signatureValidationMode=require",
++                dn.version
++            );
++            return;
++        }
++        assert!(
++            first_error(&refused).contains("NU3004"),
++            "the probe is refused for its missing signature: {}",
++            first_error(&refused)
++        );
++
++        let uuid = if mode == "hosted" {
++            HOSTED_UUID
++        } else {
++            VENDORED_UUID
++        };
++        let backend = Backend::start(uuid, &pristine, &patched, Some(&nupkg));
++        let uri = backend.uri();
++        let mut args = vec![
++            "scan",
++            "--mode",
++            mode,
++            "--json",
++            "--yes",
++            "--api-url",
++            &uri,
++            "--org",
++            ORG,
++            "--api-token",
++            "fake-token",
++            "--patch-server-url",
++            &uri,
++        ];
++        if mode == "vendored" {
++            args.extend(["--vendor-source", "service"]);
++        }
++        let (code, env, _) = socket_patch(&repo, &store_fx, &args);
++        let config_after = std::fs::read_to_string(repo.join("nuget.config")).unwrap();
++        let wired = config_after.contains("socket-patch-");
++        if !wired {
++            // A refusal writes nothing.
++            if config_after != config {
++                failures.push(format!(
++                    "{mode}: the scan wired no Socket source and changed nuget.config"
++                ));
++            }
++            if std::fs::read_to_string(repo.join("packages.lock.json")).unwrap() != lock {
++                failures.push(format!(
++                    "{mode}: the scan wired no Socket source and changed packages.lock.json"
++                ));
++            }
++        }
++        if mode == "hosted" && wired {
++            allow_http_source(&repo.join("nuget.config"), uuid);
++        }
++        let out = dn.restore(&sb, &repo, &sb.dir(&format!("signed-after-{mode}")), &[]);
++        if !out.status.success() {
++            failures.push(format!(
++                "{mode}: scan exit {code:?} ({}) left a project that `dotnet restore` refuses \
++                 (Socket source wired: {wired}): {}",
++                env["status"].as_str().unwrap_or("?"),
++                first_error(&out)
++            ));
++        }
++    }
++    assert!(failures.is_empty(), "{}", failures.join("\n"));
++}
+-- 
+2.43.0
+
