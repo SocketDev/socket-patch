@@ -56,3 +56,4 @@ Moved from state/cargo.md on 2026-12-10 (runs 1–17), then one line per newly r
 - 2026-12-18: an undo judging or writing the hosted patch registry's own cache copy (behind a crates.io mirror the vendored unwind refuses with "the record cannot identify the registry") is #2898's class; the mirror regression is a comment there, not a separate issue.
 - Hosted `vex` in a virtual workspace (no root `[package]`) exits 2 asking for `--product`: documented, the message names the remedy (2026-12-19).
 - `.cargo/config` symlinked to `config.toml`: hosted refuses with `redirect_symlinked_file_unsupported` (documented leaf-only guard); its remedy works (2026-12-19).
+- 2026-12-20: an I/O error injected with strace into hosted Cargo undo renames reports that the put-back failed too; strace counts per thread, so the put-back rename was hit as well. A method artifact, not a bug.
