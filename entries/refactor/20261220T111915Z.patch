@@ -1,0 +1,79 @@
+From ba2394ce5e16edac2acd72b35cf4326979976161 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 11:15:35 +0000
+Subject: [PATCH] Test a manifest that is a broken link
+
+A project can keep `.socket` or `.socket/manifest.json` as a link to
+a manifest its repository holds in one place. Copied without the
+target (a Docker COPY of the project alone, a sparse checkout), the
+link dangles. The link is in the project and names the manifest;
+what it names cannot be read. Three twins of the #998 tests ask for
+`manifest_unreadable` (or the ledger's error) there, as for a link
+to itself.
+
+Fails on main: `list`, `apply` and `apply --check` report a project
+with no patches and exit 0, and a target is "not found" while the
+vendor ledger link dangles.
+
+Assisted-by: Claude Code
+---
+ .../tests/manifest_load_error_matrix.rs       | 36 +++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs b/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
+index 806f4a6b..71bdf323 100644
+--- a/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
++++ b/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
+@@ -188,6 +188,33 @@ fn manifest_symlink_loop_is_manifest_unreadable_on_every_command() {
+     );
+ }
+ 
++/// The stat error #998 left as absence: a manifest that is a link to a
++/// file that is not there (a shared manifest outside a Docker build
++/// context or a sparse checkout). The link is in the project and names
++/// the manifest; what it names cannot be read. `apply` and `apply --check`
++/// must not report a project with no patches and exit 0.
++#[cfg(unix)]
++#[test]
++fn dangling_manifest_symlink_is_manifest_unreadable_on_every_command() {
++    assert_matrix(
++        |path| std::os::unix::fs::symlink("../../shared/manifest.json", path).unwrap(),
++        "manifest_unreadable",
++    );
++}
++
++/// The same one level up: `.socket` itself is a link whose target is not
++/// there.
++#[cfg(unix)]
++#[test]
++fn dangling_socket_dir_symlink_is_manifest_unreadable_on_every_command() {
++    assert_matrix_in(
++        project_root,
++        &|root| std::os::unix::fs::symlink("../shared/.socket", root.join(".socket")).unwrap(),
++        &["manifest_unreadable", "vendor_state_unreadable"],
++        Spelling::Default,
++    );
++}
++
+ /// #1123: a directory at the manifest path gets the same verdict however
+ /// the path is spelled. A spelled-out path used to exit 2 from argument
+ /// validation with no `--json` document.
+@@ -406,6 +433,15 @@ fn a_target_is_never_not_found_while_the_vendor_ledger_cannot_be_stat() {
+     });
+ }
+ 
++/// The same for a ledger that is a link to a file that is not there.
++#[cfg(unix)]
++#[test]
++fn a_target_is_never_not_found_while_the_vendor_ledger_link_dangles() {
++    assert_ledger_error_on_every_targeted_command(&|ledger| {
++        std::os::unix::fs::symlink("../../shared/state.json", ledger).unwrap()
++    });
++}
++
+ /// `rollback <name>` keeps its "to target a directory instead" hint when
+ /// the ledger is what failed, and the hint stays with the target. After
+ /// the ledger's own error it read as part of it: `… key must be a string
+-- 
+2.43.0
+
