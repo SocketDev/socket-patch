@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-18 (run 57), main `585a105` (33 commits after `b0f3040`, incl. #2887 `--cwd` spelling walks), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #2967 (new), #2910, #2511, #2341 (still reproduces on `585a105`).
+Last run: 2026-12-20 (run 58), main `585a105` (unchanged since run 57), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #3012 (new), #2967 (fix PR #2970 open), #2910, #2511, #2341.
 
 ## Coverage matrix
 
@@ -44,18 +44,20 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
 | #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass 1.22.22 / 1.10.1 / 1.7.0 / 1.0.2, same lock bytes both ways (2026-12-16) | n/a | n/a |
 | Dependency-changing patch: adds (locked / unlocked), removes, changes a range; then rollback / `remove` | scan pass 1.22.22 (2026-12-16); rollback / remove keep the patched sub-map: fail #2910 (1.22.22, 1.7.0, v5.1.0 too) | untested (needs vendor-service mock) | n/a |
+| Two patches of one release offered at once (older + newer uuid); re-scan after the newer is published; newer `forbidden` | pass 1.22.22 / 1.7.0: pins newest, re-scan repins A→B, fresh frozen + vex + rollback; forbidden newer keeps A (2026-12-20) | untested (needs vendor-service mock) | pass 1.22.22: newest applied, re-scan updates A→B (2026-12-20) |
+| Parent-`.yarnrc` `--modules-folder` under a symlinked `--cwd` | n/a | n/a | fail #3012 (1.22.22 / 1.7.0, v5.2.0 too, 2026-12-20): scan skips `package_not_installed`, rollback drops the record and leaves patched bytes, vex refuses |
 | macOS / Windows | probes off; last results in history (run 31 / 18) | same | same |
 
 ## Backlog
 
-1. #2967 follow-up: when fixed, re-run the symlinked `--cwd` mirror cell (link to the project, and to a directory between project and rc), plus a workspace member linked from inside the repo.
-2. Other `RcLayout` users under a symlinked `--cwd`: agent-mode `--modules-folder` / global folder set in a parent `.yarnrc` (yarnrc.rs:231 / :406), and the member-mirror lookup.
-3. #2910 follow-up: when fixed, re-run the dep-removing / range-changing rollback and `remove` cells on 1.22.22 and 1.7.0. Also the vendored revert of the same patches (needs a vendor-service mock: `SOCKET_VENDOR_URL`).
-4. #2910 sibling check: npm `package-lock.json` / pnpm hosted rollback of a dependency-changing patch. Hand it over to npm / pnpm if it reproduces.
-5. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
-6. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
-7. Two patches of one release offered at once (older + newer uuid in one batch): which one each mode pins, and a re-scan once the newer is published (H→H, V→V) with a fresh frozen install.
-8. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
+1. #2967 / PR #2970 follow-up: once merged, re-run the symlinked `--cwd` mirror cell (link to the project, and to a directory between project and rc), plus a workspace member linked from inside the repo.
+2. #3012 follow-up: when fixed, re-run scan / apply / rollback / vex via `--cwd link` with a parent-rc modules folder (`--modules-folder` and `--install.modules-folder`), and check the `yarn --cwd link` layout (node_modules) still works.
+3. Remaining symlinked-`--cwd` lookups: `configured_yarn_global_folders` (yarnrc.rs:400) for agent `-g`, and the member-mirror lookup (`resolve_member_yarn_mirror`) with a member reached through a link.
+4. #2910 follow-up: when fixed, re-run the dep-removing / range-changing rollback and `remove` cells on 1.22.22 and 1.7.0. Also the vendored revert of the same patches (needs a vendor-service mock: `SOCKET_VENDOR_URL`).
+5. #2910 sibling check: npm `package-lock.json` / pnpm hosted rollback of a dependency-changing patch. Hand it over to npm / pnpm if it reproduces.
+6. Vendored two-patch cell (older + newer uuid, re-scan V→V) once a vendor-service mock exists (see `tests/prebuilt_common`).
+7. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
+8. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
 9. Superseded record (#2593 / #2620) in a workspace with the package only in a member, and with a CRLF lock.
 10. #2627 reference path with a workspace + CRLF lock and a dependency-changing patch (compare with the download path).
 
@@ -65,7 +67,7 @@ Full list: `known-non-bugs/yarn-classic.md` (search it with `git grep`). The one
 - yarn 1.0.2–1.6.x install nothing (exit 0) for `file:` tarball lock entries (a yarn bug). The missing warning / docs for vendored mode is #2511, so don't re-file.
 - Hosted rollback of a lock without `integrity` lines (yarn < 1.10) adds `integrity` lines; yarn 1.7 still installs it frozen.
 - With a mock patch host, hosted pins count as hosted wiring only when `--patch-server-url` names it; rollback otherwise says "Manifest not found".
-- Hosted mode refuses a yarn offline mirror (`redirect_yarn_classic_offline_mirror`) and skips `npm:` alias entries (`redirect_yarn_classic_alias_skipped`); both documented. With a symlinked `--cwd` it misses a parent-dir mirror: that is #2967.
+- Hosted mode refuses a yarn offline mirror (`redirect_yarn_classic_offline_mirror`) and skips `npm:` alias entries (`redirect_yarn_classic_alias_skipped`); both documented. With a symlinked `--cwd` it misses a parent-dir mirror: that is #2967; the modules-folder walk is #3012. Note yarn itself reads the link's spelled parents under `yarn --cwd link` and the real parents under `cd link`.
 - Agent mode patches yarn-cache copies when `--cache-folder` is a non-hidden dir inside the project; keep harness caches outside the project.
 - Lock / ledger mixed merges fail closed (`vendor --check` / `rollback` exit 1); the remedy loop is the #1072 / #991 class.
 - `yarn upgrade <pkg>` / an exact `yarn add <pkg>@<ver>` re-resolve and drop a hosted or vendored pin. socket-patch fails closed (`vendor --check` exit 1, vex omits).
