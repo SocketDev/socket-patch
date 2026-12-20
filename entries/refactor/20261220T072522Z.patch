@@ -1,0 +1,184 @@
+From 7a7d45504f272349625be78b15bfdd89545b816d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 07:16:09 +0000
+Subject: [PATCH] Test agent Maven apply under the split local repository
+
+With -Daether.enhancedLocalRepository.split=true Maven keeps what it
+downloads under cached/ and stops reading the copy an earlier build
+left at the repository's root. The new real-Maven test resolves a
+release both ways, runs apply and vex in the same environment, and
+fails when a run that reports the patch applied (or a VEX statement)
+leaves the copy Maven builds with on the upstream bytes.
+
+Fails on main: apply patches the copy at the root and exits 0, and
+vex attests not_affected.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vendor_maven_build.rs           | 153 ++++++++++++++++++
+ 1 file changed, 153 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vendor_maven_build.rs b/crates/socket-patch-cli/tests/e2e_vendor_maven_build.rs
+index 18f07e9d..9bafb44a 100644
+--- a/crates/socket-patch-cli/tests/e2e_vendor_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_vendor_maven_build.rs
+@@ -1437,3 +1437,156 @@ fn maven_config_local_repository_is_the_one_maven_and_socket_patch_use() {
+     agent("rollback", Some(&args_value));
+     assert_eq!(std::fs::read(cached(&from_args)).unwrap(), pristine);
+ }
++
++/// The layout inside the local repository is the build's too. With the
++/// split local repository on (`-Daether.enhancedLocalRepository.split=true`,
++/// Maven 3.9 and later; here in the project's `.mvn/maven.config`) Maven
++/// keeps what it downloads under `cached/` and no longer reads the copy an
++/// earlier build left at the repository's root. socket-patch, in the same
++/// environment, patches the copy Maven reads: a run that patches the one
++/// at the root and reports the patch applied leaves the build on the
++/// upstream bytes, and `vex` attests them.
++#[test]
++#[ignore = "real Maven + Maven Central (fixture); run with --ignored"]
++fn maven_split_local_repository_copy_is_the_one_socket_patch_patches() {
++    let Some(mvn) = Mvn::detect(SUITE) else {
++        return;
++    };
++    if mvn.numeric() < vec![3, 9, 0] {
++        println!(
++            "{SUITE}: Maven {} has no split local repository; skipped",
++            mvn.version
++        );
++        return;
++    }
++    let tmp = tempfile::tempdir().unwrap();
++    let root: PathBuf = tmp.path().canonicalize().unwrap();
++    let proj = root.join("proj");
++    let home = root.join("home");
++    let repo = root.join("repo");
++    let settings = root.join("settings.xml");
++    write_settings(&settings, &[]);
++    std::fs::create_dir_all(proj.join(".mvn")).unwrap();
++    std::fs::create_dir_all(&home).unwrap();
++    std::fs::write(proj.join("pom.xml"), consumer_pom(VERSION)).unwrap();
++    let configure = |split: bool| {
++        let mut text = format!("-Dmaven.repo.local={}\n", repo.display());
++        if split {
++            text.push_str("-Daether.enhancedLocalRepository.split=true\n");
++        }
++        std::fs::write(proj.join(".mvn/maven.config"), text).unwrap();
++    };
++    // `user.home` keeps a Maven that took another repository out of the
++    // real `~/.m2`.
++    let opts = format!("-Duser.home={}", home.display());
++    let goal = format!("{DEPENDENCY_PLUGIN}:copy-dependencies");
++    let resolve = |settings: &Path, extra: &[&str]| {
++        let _ = std::fs::remove_dir_all(proj.join("target"));
++        let mut args = vec![goal.as_str(), "-DoutputDirectory=target/deps"];
++        args.extend_from_slice(extra);
++        mvn.run_unpinned(&proj, settings, &args, |cmd| {
++            cmd.env("MAVEN_OPTS", &opts);
++        })
++    };
++    let pom_leaf = format!("{ARTIFACT}-{VERSION}.pom");
++    let at_root = repo_dir(&repo, VERSION).join(&pom_leaf);
++    let read_by_maven = repo_dir(&repo.join("cached"), VERSION).join(&pom_leaf);
++
++    // 1. An earlier build, before the project turned the layout on.
++    configure(false);
++    let out = with_central_fallback(SUITE, "resolution at the root", &settings, &resolve);
++    if !ok(&out) {
++        skip(
++            SUITE,
++            &format!("resolving against Maven Central failed:\n{}", dump(&out)),
++        );
++        return;
++    }
++    assert!(at_root.is_file(), "{}", dump(&out));
++
++    // 2. The layout on: Maven resolves the release again, under `cached/`.
++    configure(true);
++    let out = with_central_fallback(SUITE, "split resolution", &settings, &resolve);
++    if !ok(&out) {
++        skip(
++            SUITE,
++            &format!("resolving against Maven Central failed:\n{}", dump(&out)),
++        );
++        return;
++    }
++    assert!(
++        read_by_maven.is_file(),
++        "Maven {} did not resolve into cached/ under the split layout:\n{}",
++        mvn.version,
++        dump(&out)
++    );
++    let pristine = std::fs::read(&read_by_maven).unwrap();
++    assert_eq!(
++        std::fs::read(&at_root).unwrap(),
++        pristine,
++        "one release, two copies"
++    );
++
++    // 3. socket-patch, in the same environment.
++    let patched = [
++        pristine.as_slice(),
++        b"<!-- socket-patch split layout e2e -->\n",
++    ]
++    .concat();
++    stage_manifest_of(
++        &proj,
++        &purl(),
++        &format!("package/{pom_leaf}"),
++        &pristine,
++        &patched,
++    );
++    let agent = |args: &[&str]| {
++        let mut cmd = hermetic::command(&binary());
++        hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Venv]);
++        prebuilt_common::jvm_env::isolate_cli(&mut cmd);
++        cmd.args(args)
++            .args(["--offline", "--cwd"])
++            .arg(&proj)
++            .env("MAVEN_OPTS", &opts)
++            .env_remove("MAVEN_REPO_LOCAL")
++            .env_remove("M2_HOME");
++        cmd.output().expect("run socket-patch")
++    };
++    let state = |path: &Path| match std::fs::read(path).unwrap() {
++        bytes if bytes == patched => "patched",
++        bytes if bytes == pristine => "upstream",
++        _ => "neither",
++    };
++    let apply = agent(&["apply", "--json"]);
++    let vex = agent(&["vex", "--output", root.join("vex.json").to_str().unwrap()]);
++    let attested = std::fs::read_to_string(root.join("vex.json"))
++        .is_ok_and(|document| document.contains("not_affected"));
++    let mut failures = Vec::new();
++    if apply.status.success() && state(&read_by_maven) != "patched" {
++        failures.push(format!(
++            "apply exited 0 and the copy Maven builds with (cached/) is {}; the copy at the \
++             root, which Maven no longer reads, is {}:\n{}",
++            state(&read_by_maven),
++            state(&at_root),
++            dump(&apply)
++        ));
++    }
++    if !apply.status.success()
++        && (state(&read_by_maven), state(&at_root)) != ("upstream", "upstream")
++    {
++        failures.push(format!(
++            "apply failed and still wrote (cached/: {}, the root: {}):\n{}",
++            state(&read_by_maven),
++            state(&at_root),
++            dump(&apply)
++        ));
++    }
++    if attested && state(&read_by_maven) != "patched" {
++        failures.push(format!(
++            "vex attests not_affected while the copy Maven builds with is {}:\n{}",
++            state(&read_by_maven),
++            dump(&vex)
++        ));
++    }
++    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
++}
+-- 
+2.43.0
+
