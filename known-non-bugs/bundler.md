@@ -361,3 +361,7 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - Vendored mode refuses a native gem in a `group` block with "is indented"; following its `group:` remedy then meets `native_extensions_unsupported`. Both refusals are documented, and the first error also names `--mode hosted` (#2091) (2026-12-19).
 - `vex` after a vendored scan warns that the installed upstream copies do not match the vendored artifact and still attests: documented; `bundle clean` removes the copies and the warning (2026-12-19).
 - Bundler 4.1.2 refuses a lock with bare `CHECKSUMS` entries under frozen mode (exit 16) before any scan; 2.6.9 installs it. Not socket-patch; noted on #2848 (2026-12-19).
+- Bundler 4.1.2 as a non-root user on a root-owned Ruby fails `bundle install` with `Bundler::PermissionError` before any patch: Bundler has no user-install fallback; test non-root with `path` or `GEM_HOME` (2026-12-20).
+- No installed gem has a file without the owner's write bit, so there is no real "read-only gem file" cell (2026-12-20).
+- An agent scan with a `.bundle/config` `path` outside the project reports the gems as "not installed; run your package manager's install first": the `gem_bundle_config_path_ignored` warning above it names the cause (#709 contract); the lingering warning is #3001 (2026-12-20).
+- rbenv shims with a project `.ruby-version` other than the global Ruby: every Ruby and `gem` call runs in the project directory, so the shim follows the project (pass, 2026-12-20).
