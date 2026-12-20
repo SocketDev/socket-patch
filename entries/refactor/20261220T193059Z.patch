@@ -1,0 +1,132 @@
+From 96593845df85702646b44e7f081454479346ed0a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 19:30:59 +0000
+Subject: [PATCH] Test a vendored undo beside a migrated Bun lock
+
+`bun install` in an npm or pnpm project migrates the lock into a
+bun.lock and carries a vendored tarball with it, as a tuple the
+vendor ledger never wired. The revert of the npm and the pnpm
+backend restores the files its records name and then deletes the
+artifact, so bun.lock is left resolving through a deleted tarball
+and a `bun install` with a cold cache fails with ENOENT.
+
+Two tests, one per backend, write that tuple beside a vendored
+lock and revert. Both fail on main: the artifact is gone and the
+outcome carries no warning. The neighbours they are modelled on
+pass: the npm guard for a renamed lock and the Bun revert's keep
+for a tuple the ledger never recorded.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vendor/npm_lock.rs  | 46 +++++++++++++++++++
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 37 +++++++++++++++
+ 2 files changed, 83 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/npm_lock.rs b/crates/socket-patch-core/src/vendor/npm_lock.rs
+index 06d9042a..cf20d580 100644
+--- a/crates/socket-patch-core/src/vendor/npm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/npm_lock.rs
+@@ -5811,6 +5811,52 @@ mod tests {
+         );
+     }
+ 
++    /// `bun install` in an npm project migrates package-lock.json into a
++    /// bun.lock and carries the vendored tarball with it, as a tuple the
++    /// ledger never wired. The revert restores package-lock.json, the one
++    /// file its record names; deleting the artifact anyway leaves bun.lock
++    /// resolving through a deleted tarball, and every later `bun install`
++    /// with a cold cache fails with ENOENT. The artifact must stay, as it
++    /// does for the renamed lock above.
++    #[tokio::test]
++    async fn revert_keeps_the_artifact_another_tools_lock_still_resolves_through() {
++        let fx = fixture().await;
++        let (_, entry, _) = expect_done(fx.vendor(false).await);
++        let entry = entry.unwrap();
++        // The entry Bun 1.4.4 writes for the vendored lock entry.
++        let bun_lock = format!(
++            "{{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {{\n    \"\": {{\n      \"name\": \"fixture\",\n      \"dependencies\": {{\n        \"left-pad\": \"^1.3.0\",\n      }},\n    }},\n  }},\n  \"packages\": {{\n    \"left-pad\": [\"left-pad@{}\", {{}}, \"sha512-patched==\"],\n  }}\n}}\n",
++            fx.expected_rel_tgz()
++        );
++        tokio::fs::write(fx.root().join("bun.lock"), &bun_lock)
++            .await
++            .unwrap();
++
++        let outcome = revert_npm(&entry, fx.root(), false).await;
++        assert!(
++            fx.root().join(fx.expected_rel_tgz()).exists(),
++            "bun.lock still installs from the artifact, so it must survive the revert: {:?}",
++            outcome.warnings
++        );
++        // The refusal the renamed-lock guard gives, or the keep a Bun
++        // revert gives for a tuple the ledger never recorded.
++        assert!(
++            outcome.warnings.iter().any(|w| matches!(
++                w.code,
++                "vendor_lock_still_wired_revert_blocked" | "vendor_revert_residual_reference"
++            ) && w.detail.contains("bun.lock")),
++            "the outcome must name bun.lock: {:?}",
++            outcome.warnings
++        );
++        assert_eq!(
++            tokio::fs::read_to_string(fx.root().join("bun.lock"))
++                .await
++                .unwrap(),
++            bun_lock,
++            "bun.lock untouched"
++        );
++    }
++
+     #[tokio::test]
+     async fn traversal_uuid_is_refused_before_any_write() {
+         let mut fx = fixture().await;
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..2929df13 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -9148,6 +9148,43 @@ snapshots:
+         }
+     }
+ 
++    /// `bun install` in a pnpm project migrates pnpm-lock.yaml into a
++    /// bun.lock and carries the vendored tarball with it, as a tuple the
++    /// ledger never wired. The revert restores the files its records name;
++    /// deleting the artifact anyway leaves bun.lock resolving through a
++    /// deleted tarball, and every later `bun install` with a cold cache
++    /// fails with ENOENT.
++    #[tokio::test]
++    async fn revert_keeps_the_artifact_another_tools_lock_still_resolves_through() {
++        let fx = fixture_with(P1_BEFORE_PKG, P1_BEFORE_LOCK).await;
++        let (_, entry, _) = expect_done(fx.vendor(false).await);
++        let entry = entry.unwrap();
++        let rel = fx.rel_tgz();
++        // The entry Bun 1.4.4 writes for the vendored lock entry.
++        let bun_lock = format!(
++            "{{\n  \"lockfileVersion\": 1,\n  \"packages\": {{\n    \"left-pad\": [\"left-pad@{rel}\", {{}}, \"sha512-patched==\"],\n  }}\n}}\n"
++        );
++        tokio::fs::write(fx.root().join("bun.lock"), &bun_lock)
++            .await
++            .unwrap();
++
++        let outcome = revert_pnpm(&entry, fx.root(), false).await;
++        assert!(
++            fx.root().join(&rel).exists(),
++            "bun.lock still installs from the artifact, so it must survive the revert: {:?}",
++            outcome.warnings
++        );
++        assert!(
++            outcome.warnings.iter().any(|w| matches!(
++                w.code,
++                "vendor_lock_still_wired_revert_blocked" | "vendor_revert_residual_reference"
++            ) && w.detail.contains("bun.lock")),
++            "the outcome must name bun.lock: {:?}",
++            outcome.warnings
++        );
++        assert_eq!(fx.read("bun.lock").await, bun_lock, "bun.lock untouched");
++    }
++
+     /// Upgrading past the patched version is the normal end of a vendored
+     /// patch. The lock then resolves the dependency from the registry and
+     /// nothing references the artifact: the revert removes the override
+-- 
+2.43.0
+

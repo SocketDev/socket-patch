@@ -22,3 +22,7 @@ do (comment on #3011). A signal from another process leaves the terminal
 changed (raw; the browser: alternate screen, hidden cursor).
 
 The built fix and its red tests: `entries/refactor/20261220T173038Z.patch`.
+
+12-20 19Z: a menu of 14 options (`mkproxy.py`'s stand-in with one release
+named 14 times) at 24, 6, 4 and 3 rows: it pages (`[Page 1/2]`, the left
+and right arrows), wraps, and the patch recorded is the one picked.
