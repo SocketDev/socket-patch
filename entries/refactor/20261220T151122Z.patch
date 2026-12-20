@@ -1,0 +1,302 @@
+From feabcebd74ec3624418f961c4529120f4d830752 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 15:09:35 +0000
+Subject: [PATCH] Test control characters in what scan and get print
+
+`show` and `list` leave control characters out of the text a patch
+record supplies, so a description cannot retitle the terminal or
+clear the screen. The rows of `scan`, its `--verbose` preview and
+the search listing of `get` print the same fields as they came.
+So does the error that quotes a response body, whoever answered,
+and so do `apply`, `rollback`, `remove` and `vex` for a package
+key or a file path of a committed manifest.
+
+Four tests ask for the rule `show` follows: an escape sequence, a
+one-byte CSI, a backspace and a bell in those fields reach neither
+stream. They fail on main.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/tests/get/get_render.rs  |  55 +++++++++
+ .../tests/manifest_load_error_matrix.rs       |  77 ++++++++++++
+ .../tests/scan/scan_render.rs                 | 110 ++++++++++++++++++
+ 3 files changed, 242 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/get/get_render.rs b/crates/socket-patch-cli/tests/get/get_render.rs
+index 5c307409..dae1f846 100644
+--- a/crates/socket-patch-cli/tests/get/get_render.rs
++++ b/crates/socket-patch-cli/tests/get/get_render.rs
+@@ -532,6 +532,61 @@ async fn human_search_fixes_line_falls_back_to_advisory_id_without_cves() {
+     assert!(!tmp.path().join(".socket").exists());
+ }
+ 
++/// What the patch service says about a patch is shown as text, as `show`
++/// and `list` show it: a control sequence in the description or in an
++/// advisory's id is not passed on to the terminal by the search listing.
++#[tokio::test]
++async fn human_search_listing_leaves_out_the_services_control_characters() {
++    // A title change, a screen clear (as ESC [ and as the one-byte CSI),
++    // a backspace and a bell.
++    const HOSTILE: &str = "\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}2J\u{8}";
++    let server = MockServer::start().await;
++    let cve = "CVE-2024-31338";
++    Mock::given(method("GET"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/by-cve/{cve}")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "patches": [{
++                "uuid": UUID, "purl": PURL,
++                "publishedAt": "2024-01-01T00:00:00Z",
++                "description": format!("guards the parser{HOSTILE}"),
++                "license": "MIT", "tier": "free",
++                "vulnerabilities": {
++                    "GHSA-ctrl-1111-2222": {
++                        "cves": [format!("{cve}{HOSTILE}")], "summary": "s",
++                        "severity": "high", "description": "d"
++                    }
++                }
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(&server)
++        .await;
++
++    // As above: the listing prints and the run stops at the preview.
++    let tmp = tempfile::tempdir().unwrap();
++    let (code, stdout, stderr) = run_get_bin(
++        tmp.path(),
++        &server.uri(),
++        &[cve, "--all-releases", "--dry-run"],
++    );
++    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
++    assert!(
++        stdout.contains("Description: guards the parser") && stdout.contains(cve),
++        "the listing shows the description and the advisory; stdout={stdout:?}"
++    );
++    for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
++        let passed_on: Vec<char> = text
++            .chars()
++            .filter(|c| HOSTILE.contains(*c) && c.is_control())
++            .collect();
++        assert!(
++            passed_on.is_empty(),
++            "{stream} carries the service's control characters {passed_on:?}: {text:?}"
++        );
++    }
++    assert!(!tmp.path().join(".socket").exists());
++}
++
+ /// Human search-path vendored SUCCESS: the vendored flow commits the
+ /// artifact and rewires the lock in human mode too — and no whole-manifest
+ /// blast-radius note prints (the detached vendor step touches exactly the
+diff --git a/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs b/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
+index 806f4a6b..ad651d5c 100644
+--- a/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
++++ b/crates/socket-patch-cli/tests/manifest_load_error_matrix.rs
+@@ -82,6 +82,83 @@ fn project_root(seed: &dyn Fn(&Path)) -> tempfile::TempDir {
+     tmp
+ }
+ 
++/// What a committed manifest says is shown as text, as `list` shows it: a
++/// control sequence in a package key or in a file's path is not passed
++/// on to the terminal by any command that reads the manifest.
++#[test]
++fn a_manifests_control_characters_reach_no_terminal() {
++    // A title change, a screen clear (as ESC [ and as the one-byte CSI),
++    // a backspace and a bell.
++    const HOSTILE: &str = "\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}2J\u{8}";
++    let record = |uuid: &str, file: &str| {
++        serde_json::json!({
++            "uuid": uuid,
++            "exportedAt": "2026-01-01T00:00:00Z",
++            "files": { file: { "beforeHash": "a".repeat(64), "afterHash": "b".repeat(64) } },
++            "vulnerabilities": {},
++            "description": "x",
++            "license": "MIT",
++            "tier": "free"
++        })
++    };
++    let manifest = serde_json::json!({ "patches": {
++        "pkg:npm/left-pad@1.3.0": record(
++            "a0000000-1111-4111-8111-000000000000",
++            &format!("package/index.js{HOSTILE}"),
++        ),
++        format!("pkg:npm/is-odd@3.0.1{HOSTILE}"): record(
++            "a0000001-1111-4111-8111-000000000001",
++            "package/index.js",
++        ),
++    } })
++    .to_string();
++    let seed = |path: &Path| {
++        std::fs::write(path, &manifest).unwrap();
++        let pkg = path
++            .parent()
++            .unwrap()
++            .parent()
++            .unwrap()
++            .join("node_modules/left-pad");
++        std::fs::create_dir_all(&pkg).unwrap();
++        std::fs::write(
++            pkg.join("package.json"),
++            r#"{"name":"left-pad","version":"1.3.0"}"#,
++        )
++        .unwrap();
++        std::fs::write(pkg.join("index.js"), "module.exports = 1;\n").unwrap();
++    };
++    let mut failures = Vec::new();
++    for argv in [
++        &["list"][..],
++        &["apply", "--offline"],
++        &["apply", "--check", "--offline"],
++        &["rollback", "--offline", "--yes", "--dry-run"],
++        &[
++            "remove",
++            "pkg:npm/left-pad@1.3.0",
++            "--offline",
++            "--yes",
++            "--dry-run",
++        ],
++        &["repair", "--offline", "--dry-run"],
++        &["vex", "--offline"],
++    ] {
++        let tmp = project(&seed);
++        let (_code, stdout, stderr) = run(tmp.path(), argv, &[]);
++        for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
++            if text.chars().any(|c| HOSTILE.contains(c) && c.is_control()) {
++                failures.push(format!("{argv:?}: {stream}: {text:?}"));
++            }
++        }
++    }
++    assert!(
++        failures.is_empty(),
++        "the manifest's control characters reached the terminal:\n{}",
++        failures.join("\n")
++    );
++}
++
+ /// How a run names the manifest (#1123): the default, or spelled out
+ /// through the flag (relative or absolute) or the environment.
+ #[derive(Clone, Copy, Debug)]
+diff --git a/crates/socket-patch-cli/tests/scan/scan_render.rs b/crates/socket-patch-cli/tests/scan/scan_render.rs
+index 880e75c1..798a04e0 100644
+--- a/crates/socket-patch-cli/tests/scan/scan_render.rs
++++ b/crates/socket-patch-cli/tests/scan/scan_render.rs
+@@ -297,6 +297,116 @@ async fn scan_human_row_names_the_package_in_full_with_its_version() {
+     );
+ }
+ 
++/// What the patch service says about a patch is shown as text, as `show`
++/// and `list` show it: a control sequence in an advisory's id, in its
++/// summary or in the patch's description is not passed on to the terminal
++/// by a scan's rows or by the `--verbose` preview.
++#[tokio::test]
++async fn scan_human_rows_and_preview_leave_out_the_services_control_characters() {
++    // A title change, a screen clear (as ESC [ and as the one-byte CSI),
++    // a backspace and a bell.
++    const HOSTILE: &str = "\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}2J\u{8}";
++    let cve = format!("CVE-2024-9999{HOSTILE}");
++    let mock = MockServer::start().await;
++    mount_batch_one(&mock, MINIMIST, UUID, "free", &[&cve], false).await;
++    mount_by_package_body(
++        &mock,
++        MINIMIST,
++        serde_json::json!({
++            "patches": [{
++                "uuid": UUID,
++                "purl": MINIMIST,
++                "publishedAt": "2024-01-01T00:00:00Z",
++                "description": format!("guards the parser{HOSTILE}"),
++                "license": "MIT",
++                "tier": "free",
++                "vulnerabilities": {
++                    "GHSA-aaaa-bbbb-cccc": {
++                        "cves": [cve],
++                        "summary": format!("heap overflow in parse{HOSTILE}"),
++                        "severity": "HIGH",
++                        "description": "d"
++                    }
++                },
++            }],
++            "canAccessPaidPatches": false,
++        }),
++    )
++    .await;
++    let tmp = minimist_project(b"x\n");
++
++    for extra in [
++        &["--dry-run", "--yes"][..],
++        &["--dry-run", "--yes", "--verbose"],
++    ] {
++        let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), extra);
++        assert_eq!(code, 0, "{extra:?}: stdout={stdout}; stderr={stderr}");
++        assert!(
++            stdout.contains("CVE-2024-9999"),
++            "{extra:?}: the row names the advisory; got {stdout:?}"
++        );
++        if extra.contains(&"--verbose") {
++            assert!(
++                stdout.contains("heap overflow in parse") && stdout.contains("guards the parser"),
++                "{extra:?}: the preview shows the summary and the description; got {stdout:?}"
++            );
++        }
++        for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
++            let passed_on: Vec<char> = text
++                .chars()
++                .filter(|c| HOSTILE.contains(*c) && c.is_control())
++                .collect();
++            assert!(
++                passed_on.is_empty(),
++                "{extra:?}: {stream} carries the service's control characters \
++                 {passed_on:?}: {text:?}"
++            );
++        }
++    }
++}
++
++/// An error body is shown as text too, whoever wrote it: the patch
++/// service's own error shape, or the plain body of some other host that
++/// answered (a proxy, a captive portal, a mistyped `--api-url`).
++#[tokio::test]
++async fn scan_human_error_leaves_out_the_answering_hosts_control_characters() {
++    use wiremock::matchers::method;
++    use wiremock::{Mock, ResponseTemplate};
++    const HOSTILE: &str = "\u{1b}]0;owned\u{7}\u{1b}[2J\u{9b}2J\u{8}";
++    let tmp = minimist_project(b"x\n");
++    for (status, body) in [
++        (
++            500,
++            serde_json::json!({ "error": { "message": format!("store down{HOSTILE}") } })
++                .to_string(),
++        ),
++        (400, format!("store down{HOSTILE}")),
++    ] {
++        let mock = MockServer::start().await;
++        Mock::given(method("POST"))
++            .respond_with(ResponseTemplate::new(status).set_body_string(body))
++            .mount(&mock)
++            .await;
++        let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--dry-run"]);
++        assert_eq!(code, 1, "{status}: stdout={stdout}; stderr={stderr}");
++        assert!(
++            stderr.contains("store down"),
++            "{status}: the error quotes the body; got {stderr:?}"
++        );
++        for (stream, text) in [("stdout", &stdout), ("stderr", &stderr)] {
++            let passed_on: Vec<char> = text
++                .chars()
++                .filter(|c| HOSTILE.contains(*c) && c.is_control())
++                .collect();
++            assert!(
++                passed_on.is_empty(),
++                "{status}: {stream} carries the body's control characters \
++                 {passed_on:?}: {text:?}"
++            );
++        }
++    }
++}
++
+ /// Per-patch vulnerability rendering in the `--verbose` "Patches to apply"
+ /// preview. Every other human-path fixture ships `vulnerabilities: {}`, so
+ /// the CVE/GHSA fold, the "Fixes:" line, and the per-vuln summary lines had
+-- 
+2.43.0
+
