@@ -365,3 +365,4 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - No installed gem has a file without the owner's write bit, so there is no real "read-only gem file" cell (2026-12-20).
 - An agent scan with a `.bundle/config` `path` outside the project reports the gems as "not installed; run your package manager's install first": the `gem_bundle_config_path_ignored` warning above it names the cause (#709 contract); the lingering warning is #3001 (2026-12-20).
 - rbenv shims with a project `.ruby-version` other than the global Ruby: every Ruby and `gem` call runs in the project directory, so the shim follows the project (pass, 2026-12-20).
+- A stand-in front that derives patch uuids from `String#hash` serves new uuids after each restart, so a re-scan reports "newer patches available": derive them from a digest of the gem name and the mark (harness, 2026-12-20).
