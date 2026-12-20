@@ -175,3 +175,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - Mock artifact: hosted `npm ci` EINTEGRITY when the mock's tarball gzip header carries the current time (each request differs); build the tarball with `mtime=0` (2026-12-14).
 - `npm audit signatures` can't run in the sandbox (sigstore TUF host blocked): blocked, not a product result (2026-12-14).
 - `vendor --check` "re-run `socket-patch vendor`" for a drifted npm copy after `npm dedupe`: bare `vendor` prints "No manifest to vendor from", but the bare `scan --mode vendored` the flow already uses rewires it (2026-12-19).
+- 2026-12-20: agent `scan` counts platform-skipped optional copies (lockfile-only `libc` / `cpu` variants) in "N vulnerabilities left to patch … in packages this run did not patch"; that matches the CLI_CONTRACT "left to patch" definition.
