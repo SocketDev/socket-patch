@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pnpm bug-hunt routine (label pm:pnpm).
 
-Last run: 2026-12-19 (run 73), main `585a105` (incl. #2945 vendored refusal of dist-tag / URL / alias specifiers), release v5.2.0, newest pnpm 12.30.1 (`latest`), 13.0.0-alpha.0; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 latest per major. Rush 5.182.1.
+Last run: 2026-12-20 (run 74), main `585a105` (unchanged), release v5.2.0, newest pnpm 12.30.1 (`latest`), 13.0.0-alpha.0; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 latest per major. Rush 5.182.1.
 
 Method: vendored = uncommitted `#[ignore]` test (`tests/zz_probe_server.rs`) that starts `prebuilt_common::Server::project(PROBE_ROOT)`, writes its URI to `../uri`, waits for `../stop`; then plain `vendor` with `SOCKET_VENDOR_URL` over a hand-staged `.socket/` (manifest + after blob); pnpm binaries via `npm i pnpm@X` in scratch. Agent = real npmjs packages + staged `.socket/` + `apply --offline`. Hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (corepack pnpm 12 fails against the mock registry), or a probe reusing `mount_route_registry` / `mount_route_patch_server`. Override oracle: add `left-pad@1.3.0: npm:left-pad@1.2.0` override (pkg.json <11, ws file 11+), `--lockfile-only`, see if 1.2.0 is locked. Release v5.2.0 binary: `gh api .../releases/assets/<id>` (octet-stream). pnpm 7/8 vendored locks are path-bound (`vendor_pnpm_legacy_absolute_specifier`): frozen-test them in place. Release focus: cells last tested before 2026-11-11 count as untested.
 
@@ -33,6 +33,7 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 | Config dependency (`pnpm add --config`, #2592 / #2606) | project copy patched, `.pnpm-config` copy left (store), no warning: known non-bug, 12.29.0 (12-10) | n/a | pass 12.29.0 trust + registry route (`engines` pin, probe) and config-only, 12.28.0 route; 11.29.0 `pnpm11_config_*` incl. earlier-release pin + rollback (12-10) |
 | `-g` global install | fail #2602 on 11.x / 12.16+ (global virtual store by default; remedy names modes `-g` refuses); pass 10.34.9 / 12.0–12.15, 12.28.0 with GVS off (12-09); two isolated global installs sharing a dep, GVS off: both copies patched, store clean, rollback restores both 12.29.0 (12-11) | n/a | n/a |
 | pnpm 13.0.0-alpha.0 (12-12 – 12-16) | GVS refusal now names `virtualStoreType: project`; following it: apply, store clean, vex, byte-exact rollback, frozen reinstall pass (12-16, #2708 closed); JSON `.modules.yaml`, hoisted, peer-suffixed workspace pass (12-13) | pinned lifecycle + manifestless vex and #2849 `pnpm update` legs pass (12-16); #2760 closed | pinned matrix pass incl. route v13, workspace peer instances, catalog + directory, tar integrity (12-16, #2709 closed); 12.29 route still writes `namedRegistries` (deprecation warning, pin bump to 13 fails until re-scan, re-scan converts to prefixes): #2707 open, partly fixed |
+| Hosted pin → pnpm 13 upgrade (`pnpm@13 install` migrates v9 → v13) | n/a | untested (docs: rollback reads v9 records) | trust path (10.34.10 unpinned, 12.30.1 `>=11`): pin silently re-resolved to upstream, `vex` / `rollback` see no patch; re-scan recovers (v13 prefixes, frozen patched); on main + v5.2.0, noted on #2364 (12-20); route path fails #2707; `npm:` alias direct dep → trust fallback, frozen patched, vex pass 12.30.1 (12-20) |
 | macOS / Windows | probes switched off (INSTRUCTIONS.md) | — | — |
 
 ## Backlog
@@ -41,7 +42,7 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 2. #2917 siblings: vendored `rules:` form with lockfile off is moot (refused for no lock, #2976; with a lock pnpm records the patch and it's caught, 12-19). Left: patches loaded from `configDependencies` via `include`; v13 lock `settings.patchedDependencies` shape.
 3. Hosted route with 12.30 override-specificity changes (`* 0.0.0-0`, equal-specificity warning) next to a user override of the patched package.
 4. Hosted route with a digit-led and a scoped prerelease on 12.29+ (needs the route harness generalised past `ROUTE_VERSION`).
-5. Rollback of a hosted / vendored v9 patch after the user migrates the lock to v13 (refusal text, upgrade direction).
+5. Vendored v9 patch, then `pnpm@13 install` migration: frozen install patched? `vendor --revert` / `rollback` on the v13 lock (hosted half done 12-20, #2364 comment).
 6. #2566 siblings: hosted / vendored scan after an upgrade that leaves an orphan; stale record in a member with `sharedWorkspaceLockfile: false`.
 7. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main; Rush + pnpm 13 alpha.
 8. 12.30 runtimes in the global virtual store (`devEngines.runtime`): blocked in the sandbox (Node.js download host unreachable).
