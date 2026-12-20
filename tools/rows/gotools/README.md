@@ -13,6 +13,13 @@ the unpatched module. `apply -g` warns `go_installed_tool_stale` and
   the printed remedy, `vex -g` before and after, with and without `GOBIN`
   in the environment.
 
+- `nogo.sh <work-dir> <cli>`: the same tool, with `go` off `PATH` for
+  `apply -g` and `vex -g`, then on it again.
+
+12-20 03Z: with `go` off `PATH` both warn "could not run `go version -m`"
+under `go_installed_tool_stale` and `vex -g` attests; the contract says so
+("VEX is not withheld"). With `go` back, `vex -g` withholds.
+
 12-20 01Z: clean. Each tool is named, the remedy rebuilds it from the
 patched cache, and `vex -g` then attests. A tool in a `GOBIN` no setting
 names any more is out of reach, as the docs say. `apply --check -g` is in

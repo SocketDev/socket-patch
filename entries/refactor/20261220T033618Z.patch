@@ -1,0 +1,687 @@
+From 59c12dd089d361763c13a5d420d2d90e6b0a8642 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 03:33:10 +0000
+Subject: [PATCH 1/2] Add red test: stale build when already patched
+
+Two projects build one copy of a crate, and both were built before
+the patch. The first apply rewrites the crate and drops its own
+compiled copy. The second finds the bytes already patched and
+deletes nothing, so its next build links the rlib from before the
+patch. The test fails there on main ("world", not "PATCHED").
+
+It also pins what a fix must not do: an apply over a build made
+since the patch leaves that build's fingerprints alone.
+
+Refs #3002
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_safety_cargo_build.rs           | 100 ++++++++++++++++++
+ 1 file changed, 100 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_safety_cargo_build.rs b/crates/socket-patch-cli/tests/e2e_safety_cargo_build.rs
+index cbe790c..e1da9e9 100644
+--- a/crates/socket-patch-cli/tests/e2e_safety_cargo_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_safety_cargo_build.rs
+@@ -1311,6 +1311,106 @@ fn warm_build_cache_relinks_after_apply_and_rollback() {
+     warm_cache_round_trip(TargetDirSpec::Default);
+ }
+ 
++/// The fixture crate's fingerprint directories in the project's default
++/// `target/`.
++fn fixture_fingerprints(consumer: &Path) -> Vec<PathBuf> {
++    let mut found: Vec<PathBuf> = std::fs::read_dir(consumer.join("target/debug/.fingerprint"))
++        .unwrap()
++        .flatten()
++        .map(|entry| entry.path())
++        .filter(|path| {
++            path.file_name()
++                .is_some_and(|name| name.to_string_lossy().starts_with("safety-fixture-"))
++        })
++        .collect();
++    found.sort();
++    found
++}
++
++/// Two projects that build one copy of a crate, each built before the
++/// patch: two checkouts sharing the registry cache, or as here two
++/// projects under one `cargo vendor` directory. The first `apply`
++/// rewrites the crate and drops its own project's compiled copy. The
++/// second finds the bytes already patched, and its next build must
++/// compile them too instead of linking the rlib from before the patch.
++/// `rollback` mirrors it: the second project finds the bytes already
++/// original while its build cache still holds the patched rlib. A build
++/// made since the patch is left alone, so applying again forces no
++/// rebuild.
++#[test]
++#[ignore]
++fn warm_build_cache_of_a_second_project_relinks_when_already_patched() {
++    if !cargo_e2e_matrix::cargo_available("e2e_safety_cargo_build") {
++        return;
++    }
++    let root = tempfile::tempdir().unwrap();
++    let first = stage_consumer(&root.path().join("first"));
++    let second = stage_consumer(&root.path().join("second"));
++    // One directory source for both, wired above them.
++    relocate_vendor(&first, root.path(), "vendor");
++    std::fs::remove_dir_all(second.join("vendor")).unwrap();
++    std::fs::remove_dir_all(second.join(".cargo")).unwrap();
++    let cargo_home = root.path().join(".cargo-home");
++    let sp_env: Vec<(&str, &str)> = vec![
++        ("CARGO_HOME", cargo_home.to_str().unwrap()),
++        ("CARGO_TARGET_DIR", ""),
++        ("CARGO_BUILD_TARGET_DIR", ""),
++        ("CARGO_BUILD_BUILD_DIR", ""),
++    ];
++    for project in [&first, &second] {
++        generate_lockfile(project, &cargo_home);
++        assert_eq!(warm_run(project, &cargo_home, None), "world");
++        let (before, _after) = stage_socket_manifest(project);
++        write_blob(
++            &project.join(".socket"),
++            &before,
++            ORIGINAL_LIB_RS.as_bytes(),
++        );
++    }
++
++    for (project, which) in [(&first, "first"), (&second, "second")] {
++        let cwd = project.to_str().unwrap();
++        let (code, stdout, stderr) =
++            common::run_with_env(project, &["apply", "--json", "--cwd", cwd], &sp_env);
++        assert_eq!(code, 0, "apply in the {which} project:\n{stdout}\n{stderr}");
++        assert_eq!(
++            warm_run(project, &cargo_home, None),
++            "PATCHED",
++            "the {which} project's next build after apply must compile the patched \
++             sources, not reuse the rlib from before the patch: {stdout}"
++        );
++        let built = fixture_fingerprints(project);
++        assert!(!built.is_empty(), "the build must leave a fingerprint");
++        let (code, stdout, stderr) =
++            common::run_with_env(project, &["apply", "--json", "--cwd", cwd], &sp_env);
++        assert_eq!(
++            code, 0,
++            "apply again in the {which} project:\n{stdout}\n{stderr}"
++        );
++        assert_eq!(
++            fixture_fingerprints(project),
++            built,
++            "apply over a build made since the patch must leave it alone: {stdout}"
++        );
++    }
++
++    for (project, which) in [(&first, "first"), (&second, "second")] {
++        let cwd = project.to_str().unwrap();
++        let (code, stdout, stderr) =
++            common::run_with_env(project, &["rollback", "--json", "--cwd", cwd], &sp_env);
++        assert_eq!(
++            code, 0,
++            "rollback in the {which} project:\n{stdout}\n{stderr}"
++        );
++        assert_eq!(
++            warm_run(project, &cargo_home, None),
++            "world",
++            "the {which} project's next build after rollback must compile the original \
++             sources, not reuse the patched rlib: {stdout}"
++        );
++    }
++}
++
+ #[test]
+ #[ignore]
+ fn warm_build_cache_in_cargo_target_dir_relinks() {
+-- 
+2.43.0
+
+
+From c6f97f64c0f7fff66045a9d5f87596d5ba26251f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 03:33:11 +0000
+Subject: [PATCH 2/2] Drop a Cargo build that predates the patch
+
+Agent mode deleted a patched crate's fingerprints only in the run
+that wrote the bytes (#387). A run that found the crate already
+patched left the project's build cache alone: a second checkout
+sharing the registry cache, a project after a global apply, or a
+CI job restoring target/ from before the patch kept linking the
+unpatched rlib while apply --check was in sync and vex attested.
+Rollback and remove had the mirror for a crate already original.
+
+Such a crate is now dated by the newest of the record's files, as
+the stale Go tool check dates a module, and the fingerprint
+directories compiled no later than that are deleted. A build made
+since is left alone, so apply after every install forces no
+rebuild. The cargo_build_cache_stale warnings (a build directory
+that can't be resolved, a config above the repository, a
+fingerprint that can't be removed) now come from these runs too.
+
+The Go check and the build cache share one function for dating a
+copy by its record's files.
+
+Fixes #3002
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   6 +-
+ crates/socket-patch-cli/src/commands/apply.rs |  47 +++-
+ .../src/commands/cargo_cache_restore.rs       |  16 +-
+ .../socket-patch-cli/src/commands/rollback.rs |  29 ++-
+ crates/socket-patch-core/src/patch/apply.rs   |  16 ++
+ .../src/utils/cargo_build_cache.rs            | 203 +++++++++++++++---
+ .../src/utils/go_installed_tools.rs           |   6 +-
+ docs/ecosystems.md                            |  14 +-
+ 8 files changed, 287 insertions(+), 50 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f589..a23a8d9 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -1075,8 +1075,10 @@ are patched by `socket-patch apply` like every other ecosystem:
+   / a cache prune. Vendor the dependency for a project-local, committable patch. After apply or
+   rollback changes a crate's bytes, that crate's fingerprints in the project's build directories are
+   deleted so the next `cargo build` recompiles it instead of reusing the cached rlib — cargo never
+-  re-checks registry or `cargo vendor` sources — see docs/ecosystems.md "Cargo: shared registry
+-  cache"; what cannot be invalidated is a `cargo_build_cache_stale` warning.)*
++  re-checks registry or `cargo vendor` sources. A run that finds the bytes already changed (another
++  checkout sharing the cache, a global run, a `target/` restored from an older cache) deletes the
++  fingerprints compiled no later than those files were written — see docs/ecosystems.md "Cargo:
++  shared registry cache"; what cannot be invalidated is a `cargo_build_cache_stale` warning.)*
+ - **golang** — `apply` writes a project-local **patched copy** under `.socket/go-patches/<module>@<ver>/`
+   and a `go.mod` `replace` directive pointing at it; `go build` links the copy (the module cache is
+   `go.sum`-verified, so in-place patching can't build). Commit `go.mod` + `.socket/go-patches/` + your
+diff --git a/crates/socket-patch-cli/src/commands/apply.rs b/crates/socket-patch-cli/src/commands/apply.rs
+index 5cebb4f..f8d4d29 100644
+--- a/crates/socket-patch-cli/src/commands/apply.rs
++++ b/crates/socket-patch-cli/src/commands/apply.rs
+@@ -2373,21 +2373,20 @@ pub(crate) async fn run_locked(
+             // artifacts on its package id, never its source bytes: a
+             // project built before this apply would keep linking the
+             // pre-patch rlib (#387). Invalidate this project's compiled
+-            // copies of every crate whose bytes just changed.
++            // copies of every crate whose bytes just changed. A crate an
++            // earlier run left patched counts too (another checkout sharing
++            // the registry cache, a global run, a `target/` restored in
++            // CI): the copies compiled before its bytes were written are
++            // as stale (#3002).
+             // The warnings also ride the report, for a nested caller's
+             // envelope (`scan` / `get`).
+             let mut cache_warnings: Vec<RunWarning> = Vec::new();
+             if !args.common.dry_run {
+-                let rewritten = results.iter().filter(|r| {
+-                    r.success
+-                        && !r.files_patched.is_empty()
+-                        && r.package_path != VENDOR_OWNED_MARKER
+-                });
+                 cache_warnings.extend(
+                     socket_patch_core::utils::cargo_build_cache::invalidate_project(
+                         args.common.read_scope(),
+                         &args.common.cwd,
+-                        rewritten.map(|r| r.package_key.as_str()),
++                        patched_cargo_crates(&results),
+                     )
+                     .into_iter()
+                     .map(|(code, detail)| RunWarning { code, detail }),
+@@ -5525,6 +5524,40 @@ async fn go_sync_warnings(
+     warnings
+ }
+ 
++/// The Cargo crates an apply left patched in place, each with when its
++/// bytes were written, for the build cache invalidation (#387): now for a
++/// copy this run wrote, else the newest of the files it found already
++/// patched (#3002).
++fn patched_cargo_crates(
++    results: &[ApplyResult],
++) -> Vec<(&str, socket_patch_core::utils::cargo_build_cache::Written)> {
++    use socket_patch_core::utils::cargo_build_cache::{cargo_purl_name, Written};
++    results
++        .iter()
++        .filter(|r| {
++            r.success
++                && r.package_path != VENDOR_OWNED_MARKER
++                && cargo_purl_name(&r.package_key).is_some()
++        })
++        .filter_map(|r| {
++            let written = if r.files_patched.is_empty() {
++                let patched = r
++                    .files_verified
++                    .iter()
++                    .filter(|f| f.status == VerifyStatus::AlreadyPatched)
++                    .map(|f| f.file.as_str());
++                Written::At(socket_patch_core::patch::apply::newest_file_mtime(
++                    Path::new(&r.package_path),
++                    patched,
++                )?)
++            } else {
++                Written::Now
++            };
++            Some((r.package_key.as_str(), written))
++        })
++        .collect()
++}
++
+ /// The Go modules a (global, in-place) apply left patched in the module
+ /// cache, and their cache copies, for the installed-tool check (#422).
+ /// Already-patched copies count too: a tool built before an earlier run
+diff --git a/crates/socket-patch-cli/src/commands/cargo_cache_restore.rs b/crates/socket-patch-cli/src/commands/cargo_cache_restore.rs
+index 70fb733..c60c66f 100644
+--- a/crates/socket-patch-cli/src/commands/cargo_cache_restore.rs
++++ b/crates/socket-patch-cli/src/commands/cargo_cache_restore.rs
+@@ -530,13 +530,21 @@ pub(crate) async fn restore(
+     // code cargo keyed on the package id, as after a `rollback` (#387).
+     // A copy already restored before a later one failed needs it as well.
+     if partial {
+-        let _ = cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl]);
++        let _ = cargo_build_cache::invalidate_project(
++            common.read_scope(),
++            &common.cwd,
++            [(purl, cargo_build_cache::Written::Now)],
++        );
+     }
+     restored.files = outcome?;
+     restored.advisories.extend(
+-        cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl])
+-            .into_iter()
+-            .map(|(_, detail)| VendorWarning::new(cargo_build_cache::STALE_WARNING, detail)),
++        cargo_build_cache::invalidate_project(
++            common.read_scope(),
++            &common.cwd,
++            [(purl, cargo_build_cache::Written::Now)],
++        )
++        .into_iter()
++        .map(|(_, detail)| VendorWarning::new(cargo_build_cache::STALE_WARNING, detail)),
+     );
+     Ok(Some(restored))
+ }
+diff --git a/crates/socket-patch-cli/src/commands/rollback.rs b/crates/socket-patch-cli/src/commands/rollback.rs
+index ad64cd4..c9711f9 100644
+--- a/crates/socket-patch-cli/src/commands/rollback.rs
++++ b/crates/socket-patch-cli/src/commands/rollback.rs
+@@ -4375,16 +4375,35 @@ pub(crate) async fn rollback_patches_inner(
+     }
+ 
+     // The restored crates' compiled copies in this project's build cache
+-    // still hold the patched code cargo keyed on the package id (#387).
++    // still hold the patched code cargo keyed on the package id (#387). A
++    // crate an earlier run restored counts too, as in `apply`: the copies
++    // compiled before its bytes were written back (#3002).
+     if !common.dry_run {
++        use socket_patch_core::utils::cargo_build_cache::{cargo_purl_name, Written};
++        let restored = results
++            .iter()
++            .filter(|r| r.success && cargo_purl_name(&r.package_key).is_some())
++            .filter_map(|r| {
++                let written = if r.files_rolled_back.is_empty() {
++                    let original = r
++                        .files_verified
++                        .iter()
++                        .filter(|f| f.status == VerifyRollbackStatus::AlreadyOriginal)
++                        .map(|f| f.file.as_str());
++                    Written::At(socket_patch_core::patch::apply::newest_file_mtime(
++                        Path::new(&r.package_path),
++                        original,
++                    )?)
++                } else {
++                    Written::Now
++                };
++                Some((r.package_key.as_str(), written))
++            });
+         warnings.extend(
+             socket_patch_core::utils::cargo_build_cache::invalidate_project(
+                 common.read_scope(),
+                 &common.cwd,
+-                results
+-                    .iter()
+-                    .filter(|r| r.success && !r.files_rolled_back.is_empty())
+-                    .map(|r| r.package_key.as_str()),
++                restored,
+             ),
+         );
+     }
+diff --git a/crates/socket-patch-core/src/patch/apply.rs b/crates/socket-patch-core/src/patch/apply.rs
+index c8793da..c5b3fda 100644
+--- a/crates/socket-patch-core/src/patch/apply.rs
++++ b/crates/socket-patch-core/src/patch/apply.rs
+@@ -292,6 +292,22 @@ pub(crate) fn normalize_file_path(file_name: &str) -> &str {
+     }
+ }
+ 
++/// When the record's `files` in the copy at `dir` were last written: the
++/// newest of their modification times (keys may carry the API's `package/`
++/// prefix), or `None` when none of them can be read. It dates a copy an
++/// earlier run left patched or restored: whatever was built from the copy
++/// no later than this was built from the bytes before.
++pub fn newest_file_mtime<'a>(
++    dir: &Path,
++    files: impl IntoIterator<Item = &'a str>,
++) -> Option<std::time::SystemTime> {
++    files
++        .into_iter()
++        .map(normalize_file_path)
++        .filter_map(|f| std::fs::metadata(dir.join(f)).ok()?.modified().ok())
++        .max()
++}
++
+ /// True if a (post-`normalize_file_path`) manifest key is a safe relative path
+ /// that stays inside the package directory when joined to it.
+ ///
+diff --git a/crates/socket-patch-core/src/utils/cargo_build_cache.rs b/crates/socket-patch-core/src/utils/cargo_build_cache.rs
+index e1747c2..fdbef9a 100644
+--- a/crates/socket-patch-core/src/utils/cargo_build_cache.rs
++++ b/crates/socket-patch-core/src/utils/cargo_build_cache.rs
+@@ -11,6 +11,13 @@
+ //! recompiles it from the bytes on disk, and every dependent relinks
+ //! because the rebuilt output is newer than theirs.
+ //!
++//! The bytes may also have been written by an earlier run while this
++//! project's build cache still predates them: another checkout sharing the
++//! registry cache, a global run, a `target/` restored in CI (#3002). Such
++//! a crate is dated by its files, and only the fingerprint directories
++//! compiled no later than that are deleted, so a run over a build made
++//! since the patch forces no rebuild.
++//!
+ //! Only build directories reachable from the project are known here: the
+ //! `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR` / `CARGO_BUILD_BUILD_DIR`
+ //! overrides, `build.target-dir` / `build.build-dir` in the `.cargo/config`
+@@ -20,9 +27,31 @@
+ //! linking stale code is not.
+ 
+ use std::path::{Path, PathBuf};
++use std::time::SystemTime;
+ 
+ use crate::formats::cargo::source_replacement::config_layer_paths;
+ 
++/// When a crate's bytes on disk were written, which decides the compiled
++/// copies that predate them.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Written {
++    /// By this run: every compiled copy was built from the bytes before.
++    Now,
++    /// By an earlier run, at this time: a copy compiled since then already
++    /// holds them.
++    At(SystemTime),
++}
++
++impl Written {
++    /// The later of two writes of one crate's copies.
++    fn later(self, other: Self) -> Self {
++        match (self, other) {
++            (Written::At(a), Written::At(b)) => Written::At(a.max(b)),
++            _ => Written::Now,
++        }
++    }
++}
++
+ /// The build directories of the project at `cwd`, and the config values
+ /// naming one this module cannot resolve (a `{workspace-path-hash}`
+ /// template) — the caller tells the user to clean those by hand.
+@@ -280,18 +309,38 @@ fn crate_fingerprints(profile: &Path, crate_names: &[String]) -> Vec<PathBuf> {
+     hits
+ }
+ 
+-/// Remove every fingerprint directory of `crate_names` under `dirs`.
+-pub fn invalidate(dirs: &[PathBuf], crate_names: &[String]) -> Invalidation {
++/// Whether the unit of the fingerprint directory `fp` was compiled from
++/// the bytes before `written`. Cargo writes every file of the directory
++/// again when it compiles the unit, so the oldest one dates the build. A
++/// directory that can't be dated counts as compiled before.
++fn predates(fp: &Path, written: Written) -> bool {
++    let Written::At(at) = written else {
++        return true;
++    };
++    std::fs::read_dir(fp)
++        .into_iter()
++        .flatten()
++        .flatten()
++        .filter_map(|e| e.metadata().ok()?.modified().ok())
++        .min()
++        .is_none_or(|compiled| compiled <= at)
++}
++
++/// Remove the fingerprint directories under `dirs` of each crate in
++/// `crates` that predate its bytes on disk.
++pub fn invalidate(dirs: &[PathBuf], crates: &[(String, Written)]) -> Invalidation {
+     let mut out = Invalidation::default();
+-    if crate_names.is_empty() {
+-        return out;
+-    }
+     for dir in dirs {
+         for profile in profile_dirs(dir) {
+-            for hit in crate_fingerprints(&profile, crate_names) {
+-                match std::fs::remove_dir_all(&hit) {
+-                    Ok(()) => out.removed.push(hit),
+-                    Err(e) => out.failed.push((hit, e.to_string())),
++            for (name, written) in crates {
++                for hit in crate_fingerprints(&profile, std::slice::from_ref(name)) {
++                    if !predates(&hit, *written) {
++                        continue;
++                    }
++                    match std::fs::remove_dir_all(&hit) {
++                        Ok(()) => out.removed.push(hit),
++                        Err(e) => out.failed.push((hit, e.to_string())),
++                    }
+                 }
+             }
+         }
+@@ -304,26 +353,32 @@ pub fn invalidate(dirs: &[PathBuf], crate_names: &[String]) -> Invalidation {
+ pub const STALE_WARNING: &str = "cargo_build_cache_stale";
+ 
+ /// Invalidate the project's compiled copies of the cargo crates in
+-/// `purls` (non-cargo purls are ignored). Returns the run warnings
+-/// `(code, detail)` for what could not be invalidated, each naming the
+-/// `cargo clean -p` remedy.
++/// `purls` that predate each one's bytes on disk (non-cargo purls are
++/// ignored; of a crate named twice the later write counts). Returns the
++/// run warnings `(code, detail)` for what could not be invalidated, each
++/// naming the `cargo clean -p` remedy.
+ pub fn invalidate_project<'a>(
+     scope: crate::utils::repo_root::ReadScope,
+     cwd: &Path,
+-    purls: impl IntoIterator<Item = &'a str>,
++    purls: impl IntoIterator<Item = (&'a str, Written)>,
+ ) -> Vec<(String, String)> {
+-    let mut names: Vec<String> = purls
+-        .into_iter()
+-        .filter_map(cargo_purl_name)
+-        .map(str::to_string)
+-        .collect();
+-    names.sort();
+-    names.dedup();
+-    if names.is_empty() {
++    let mut crates: Vec<(String, Written)> = Vec::new();
++    for (purl, written) in purls {
++        let Some(name) = cargo_purl_name(purl) else {
++            continue;
++        };
++        match crates.iter_mut().find(|(known, _)| known == name) {
++            Some((_, known)) => *known = known.later(written),
++            None => crates.push((name.to_string(), written)),
++        }
++    }
++    if crates.is_empty() {
+         return Vec::new();
+     }
++    crates.sort_by(|a, b| a.0.cmp(&b.0));
++    let names: Vec<&str> = crates.iter().map(|(name, _)| name.as_str()).collect();
+     let dirs = build_dirs(scope, cwd);
+-    let inv = invalidate(&dirs.dirs, &names);
++    let inv = invalidate(&dirs.dirs, &crates);
+     let mut warnings = Vec::new();
+     for (path, err) in &inv.failed {
+         warnings.push((
+@@ -415,7 +470,7 @@ mod tests {
+         let app = outer.join("repo");
+         std::fs::create_dir_all(app.join(".git")).unwrap();
+         std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+-        let purls = ["pkg:cargo/serde@1.0.0"];
++        let purls = [("pkg:cargo/serde@1.0.0", Written::Now)];
+         assert!(invalidate_project(ReadScope::Workspace, &app, purls).is_empty());
+         std::fs::create_dir_all(outer.join(".cargo")).unwrap();
+         std::fs::write(
+@@ -456,7 +511,10 @@ mod tests {
+         let keep1 = mkfp(&target, "debug/.fingerprint/cfg-if-extra-0123456789abcdef");
+         let keep2 = mkfp(&target, "debug/.fingerprint/app-0123456789abcdef");
+         let keep3 = mkfp(&target, "debug/.fingerprint/cfg-if-notahash");
+-        let inv = invalidate(std::slice::from_ref(&target), &["cfg-if".to_string()]);
++        let inv = invalidate(
++            std::slice::from_ref(&target),
++            &[("cfg-if".to_string(), Written::Now)],
++        );
+         assert!(inv.failed.is_empty());
+         assert_eq!(inv.removed.len(), 3, "{:?}", inv.removed);
+         for p in [a, b, c] {
+@@ -486,7 +544,10 @@ mod tests {
+             "debug/build/cfg-if-extra/9a1d16c6d1ca6d4f/fingerprint",
+         );
+         let keep3 = mkfp(&target, "debug/build/cfg-if-0123456789abcdef/out");
+-        let inv = invalidate(std::slice::from_ref(&target), &["cfg-if".to_string()]);
++        let inv = invalidate(
++            std::slice::from_ref(&target),
++            &[("cfg-if".to_string(), Written::Now)],
++        );
+         assert!(inv.failed.is_empty());
+         assert_eq!(inv.removed.len(), 2, "{:?}", inv.removed);
+         for p in [a, b] {
+@@ -497,6 +558,98 @@ mod tests {
+         }
+     }
+ 
++    /// A crate an earlier run wrote (another checkout sharing the registry
++    /// cache, a restored `target/`): the units compiled no later than its
++    /// bytes go, in both layouts; one compiled since stays, and so does
++    /// another crate's.
++    #[test]
++    fn a_crate_written_earlier_loses_only_the_copies_compiled_before_it() {
++        use std::time::Duration;
++        let t = tempfile::tempdir().unwrap();
++        let target = t.path().join("target");
++        let written = SystemTime::now() - Duration::from_secs(3600);
++        let dated = |rel: &str, files: &[(&str, i64)]| {
++            let fp = target.join(rel);
++            std::fs::create_dir_all(&fp).unwrap();
++            for (name, secs) in files {
++                let at = if *secs < 0 {
++                    written - Duration::from_secs(secs.unsigned_abs())
++                } else {
++                    written + Duration::from_secs(secs.unsigned_abs())
++                };
++                let file = std::fs::File::create(fp.join(name)).unwrap();
++                file.set_modified(at).unwrap();
++            }
++            fp
++        };
++        let before = dated(
++            "debug/.fingerprint/cfg-if-0123456789abcdef",
++            &[("invoked.timestamp", -60), ("lib-cfg_if", -59)],
++        );
++        // A build script's run has no `invoked.timestamp`.
++        let script = dated(
++            "debug/.fingerprint/cfg-if-00000000000000aa",
++            &[("run-build-script-build-script-build", -60)],
++        );
++        let same_instant = dated(
++            "release/.fingerprint/cfg-if-fedcba9876543210",
++            &[("invoked.timestamp", 0)],
++        );
++        // One file touched since does not make the unit a later build.
++        let touched = dated(
++            "release/.fingerprint/cfg-if-00000000000000bb",
++            &[("invoked.timestamp", -60), ("lib-cfg_if", 60)],
++        );
++        let new_layout = dated(
++            "debug/build/cfg-if/9a1d16c6d1ca6d4f/fingerprint",
++            &[("invoked.timestamp", -60)],
++        );
++        let undated = dated("debug/.fingerprint/cfg-if-00000000000000cc", &[]);
++        let since = dated(
++            "debug/.fingerprint/cfg-if-00000000000000dd",
++            &[("invoked.timestamp", 60), ("lib-cfg_if", 61)],
++        );
++        let since_new_layout = dated(
++            "debug/build/cfg-if/00000000000000ee/fingerprint",
++            &[("invoked.timestamp", 60)],
++        );
++        let other = dated(
++            "debug/.fingerprint/app-0123456789abcdef",
++            &[("invoked.timestamp", -60)],
++        );
++
++        let inv = invalidate(
++            std::slice::from_ref(&target),
++            &[("cfg-if".to_string(), Written::At(written))],
++        );
++        assert!(inv.failed.is_empty(), "{:?}", inv.failed);
++        for p in [before, script, same_instant, touched, new_layout, undated] {
++            assert!(!p.exists(), "{p:?} was compiled before the bytes");
++        }
++        for p in [since, since_new_layout, other] {
++            assert!(p.exists(), "{p:?} must be kept");
++        }
++    }
++
++    /// Of a crate named twice the later write counts: a copy this run
++    /// wrote makes every compiled copy stale.
++    #[test]
++    fn the_later_write_of_a_crate_named_twice_counts() {
++        use std::time::Duration;
++        let early = SystemTime::now() - Duration::from_secs(7200);
++        let late = early + Duration::from_secs(3600);
++        assert_eq!(
++            Written::At(early).later(Written::At(late)),
++            Written::At(late)
++        );
++        assert_eq!(
++            Written::At(late).later(Written::At(early)),
++            Written::At(late)
++        );
++        assert_eq!(Written::At(late).later(Written::Now), Written::Now);
++        assert_eq!(Written::Now.later(Written::At(late)), Written::Now);
++    }
++
+     /// With both `.cargo/config` and `.cargo/config.toml`, cargo reads the
+     /// extensionless one; so must the cleaner.
+     #[test]
+diff --git a/crates/socket-patch-core/src/utils/go_installed_tools.rs b/crates/socket-patch-core/src/utils/go_installed_tools.rs
+index c0b41d1..438202a 100644
+--- a/crates/socket-patch-core/src/utils/go_installed_tools.rs
++++ b/crates/socket-patch-core/src/utils/go_installed_tools.rs
+@@ -116,11 +116,7 @@ impl PatchedModule {
+         files: impl IntoIterator<Item = &'a str>,
+     ) -> Option<Self> {
+         let (module, version) = crate::utils::purl::parse_golang_purl(purl)?;
+-        let patched_at = files
+-            .into_iter()
+-            .map(crate::patch::apply::normalize_file_path)
+-            .filter_map(|f| std::fs::metadata(dir.join(f)).ok()?.modified().ok())
+-            .max()?;
++        let patched_at = crate::patch::apply::newest_file_mtime(dir, files)?;
+         Some(Self {
+             module: module.into_owned(),
+             version: version.into_owned(),
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b9..59902cb 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -4331,8 +4331,18 @@ dependents. Those directories are `CARGO_TARGET_DIR` / `CARGO_BUILD_TARGET_DIR`,
+ `.cargo/config.toml` files and `$CARGO_HOME/config.toml`, and `<workspace root>/target`.
+ A fingerprint that can't be removed, or a `build.build-dir` using
+ `{workspace-path-hash}`, adds a `cargo_build_cache_stale` warning that names the crates
+-to `cargo clean -p`. Other projects that share the registry cache keep their own build
+-caches: run `cargo clean -p <crate>` there too.
++to `cargo clean -p`.
++
++The bytes may already be changed when a run gets to them: another checkout that shares
++the registry cache ran `apply` first, a `--global` run did, or CI restored `target/` from
++a cache saved before the patch. `apply` then reports the crate as already patched
++(`rollback` and `remove` as already original) and checks the same build directories. It
++deletes the fingerprints compiled no later than the patched files were written and
++leaves a build made since alone, so `apply` after every install forces no rebuild. The
++comparison uses file times, so restore caches with their timestamps (`tar`,
++`actions/cache` and `cp -a` keep them). Other projects that share the registry cache
++keep their own build caches: run `socket-patch apply` in the ones that record the patch,
++and `cargo clean -p <crate>` in the rest.
+ 
+ Run `cargo fetch` before `apply` on a fresh checkout or CI runner. Cargo unpacks a
+ locked crate into `registry/src` only when it fetches or builds, so on a cold or pruned
+-- 
+2.43.0
+
