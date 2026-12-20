@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Bundler (RubyGems) bug-hunt routine (label pm:bundler).
 
-Last run: 2026-12-20, main `585a105` (153 commits after release 5.2.0, `d987721`), newest Bundler 4.1.2 (no newer prerelease). Tested: Bundler 1.17.3, 2.2.15 to 4.1.2, Ruby 3.1.6 to 3.3.6.
+Last run: 2026-12-20, main `585a105` (153 commits after release 5.2.0, `d987721`), newest Bundler 4.1.2 (no newer prerelease). Tested: Bundler 1.17.3, 2.2.15 to 4.1.2, Ruby 3.1 to 3.3.
 
-Harness: rubygems.org is reachable, the Socket patch API is not. The stand-in `tests/nokogiri/patch_service.rb`: one instance marks `lib/<name>.rb` of ONE real gem, one patch per platform gem. Several gems: one loopback front over several instances (subclass, override `url`, public `respond`): merge `batch` and `package`, route `by-package` by purl, the rest to the first non-404 (`require "uri"`). Agent cells: add base64 `blobContent` / `beforeBlobContent` to the view's `files` entry. A superseding patch: the front restarted on the SAME port, another mark. Set `SOURCE_DATE_EPOCH` on the front. Every command: `--api-url <mock> --patch-server-url <mock> --api-token fake --org nokogiri-e2e`. `vex` needs `--output` and an `origin` remote or `--product`. Quick native gem: bcrypt 3.1.20 (no platform gems). rbenv shims: `/opt/rbenv/shims`. Non-root: user `ubuntu` through `setpriv`. Rubies: `/opt/rbenv/versions` (3.1 to 3.3); `gem install bundler -v <v>`, `BUNDLER_VERSION`. Releases: npm `@socketsecurity/socket-patch` (main also prints 5.2.0). Build: 10 min.
+Harness: rubygems.org is reachable, the Socket patch API is not. The stand-in `tests/nokogiri/patch_service.rb`: one instance marks `lib/<name>.rb` of ONE real gem, one patch per platform gem. Several gems: one loopback front over several instances (subclass, override `url`, public `respond`): merge `batch` and `package`, route `by-package` by purl, the rest to the first non-404 (`require "uri"`). Agent cells: add base64 `blobContent` / `beforeBlobContent` to the view's `files` entry. A superseding patch: restart the front on the SAME port with another mark. Set `SOURCE_DATE_EPOCH`. Every command: `--api-url <mock> --patch-server-url <mock> --api-token fake --org nokogiri-e2e`. `vex` needs `--output` and an `origin` remote or `--product`. Quick native gem: bcrypt 3.1.20 (no platform gems). rbenv shims: `/opt/rbenv/shims`. Non-root: user `ubuntu` through `setpriv`. Rubies: `/opt/rbenv/versions` (3.1 to 3.3); `gem install bundler -v <v>`, `BUNDLER_VERSION`. Releases: npm `@socketsecurity/socket-patch` (main also prints 5.2.0). Build: 10 min.
 
 ## Coverage matrix
 
@@ -56,8 +56,7 @@ Harness: rubygems.org is reachable, the Socket patch API is not. The stand-in `t
 6. Platform records with binaries: a record that leaves out one Ruby's binary; a `ruby`-build manifest on a platform build; the #2512 fix.
 7. Vendored and git: a gem-shipped `.gitattributes` with a `filter` rule (after #2483); a Rails lock that keeps the generic `aarch64-linux` platform after `--remove-platform`.
 8. Agent native rebuild: a private source, sass-embedded; nokogiri with `--use-system-libraries` (#2136).
-9. Agent tests where each build has its own mark (override `repack`).
-10. Ruby 3.4, 4.0 and 2.7: none under `/opt`, a downloaded prebuilt Ruby is refused (12-12): a maintainer has to add one. A gem home shared by two Rubies; env `BUNDLE_PATH` under `path.system`. asdf / mise shims (none here).
+9. Ruby 3.4, 4.0 and 2.7: none under `/opt`, a downloaded prebuilt Ruby is refused (12-12): a maintainer has to add one. A gem home shared by two Rubies; env `BUNDLE_PATH` under `path.system`. asdf / mise shims (none here).
 
 ## Known non-bugs
 
@@ -65,4 +64,3 @@ Full list: `known-non-bugs/bundler.md` (`git grep` it, append one line per rulin
 
 - A superseding patch served from another port than the wired one: `redirect_gem_source_option` (harness).
 - `vex` / `list` report no patches on a hosted project whose patch URLs are on loopback: pass `--patch-server-url`.
-- A checkout or restored CI cache keeps the upstream gem after pulling a hosted pair: documented; `vex` exits 1 and names `socket-patch scan` (#2219).
