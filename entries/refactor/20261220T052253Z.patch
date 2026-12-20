@@ -1,0 +1,344 @@
+From 7501f14c69af30ce53a7ee142231c8c9bcbb1e3c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 05:08:40 +0000
+Subject: [PATCH 1/2] Add red test: lock path in Directory.Build.props
+
+MSBuild imports the nearest Directory.Build.props into every
+project below it, so a NuGetLockFilePath set there moves the
+project's lock as one in the project file does. The lock reader
+opens project files only. A vendored or hosted scan then wires the
+Socket source, says success, and leaves that lock on its upstream
+hash: every later restore fails NU1403.
+
+The test runs a literal value and an MSBuild expression through
+both modes with the real SDK. It fails on main in all four rows.
+A literal must be pinned and an expression refused with nothing
+written, as for the same values in the project file (#514).
+
+Refs #3003
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_nuget_dotnet_build.rs           | 169 ++++++++++++++++++
+ 1 file changed, 169 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+index d6e3b2f9..633ae93d 100644
+--- a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+@@ -1216,3 +1216,172 @@ fn nuget_vendored_solution_member_and_named_locks_restore() {
+         );
+     }
+ }
++
++/// MSBuild imports the nearest `Directory.Build.props` into every project
++/// below it, so a `NuGetLockFilePath` set there names the project's lock
++/// exactly as one in the project file does (#514). A run must treat the two
++/// alike: pin the lock a literal value names, and write nothing for a value
++/// it cannot evaluate. Either way a fresh checkout still restores; a run
++/// that wires the Socket source and leaves that lock on its upstream hash
++/// fails every later restore with NU1403.
++#[test]
++#[ignore = "real .NET SDK + nuget.org: run with --ignored (CI e2e matrix pins each SDK major)"]
++fn nuget_lock_path_in_directory_build_props_is_pinned_or_refused() {
++    const LOCK: &str = "locks/app.lock.json";
++    let sb = Sandbox::new();
++    let Some(dn) = Dotnet::probe("props-lock-path", &sb) else {
++        return;
++    };
++    let sdk = dn.version.clone();
++    let rows = [
++        ("literal", LOCK),
++        (
++            "expression",
++            "$(MSBuildProjectDirectory)/locks/$(MSBuildProjectName).lock.json",
++        ),
++    ];
++    let mut failures: Vec<String> = Vec::new();
++    for mode in ["vendored", "hosted"] {
++        for (label, value) in rows {
++            let tag = format!("{mode}-{label}");
++            let root = sb.dir(&tag);
++            let store_fx = sb.dir(&format!("store-{tag}"));
++            std::fs::write(root.join("nuget.config"), REGISTRY_CONFIG).unwrap();
++            std::fs::write(root.join("app.csproj"), dn.csproj()).unwrap();
++            std::fs::write(
++                root.join("Directory.Build.props"),
++                format!(
++                    "<Project>\n  <PropertyGroup>\n    \
++                     <NuGetLockFilePath>{value}</NuGetLockFilePath>\n  \
++                     </PropertyGroup>\n</Project>\n"
++                ),
++            )
++            .unwrap();
++            dn.restore_ok(&sb, &root, &store_fx, &[], "restore from nuget.org");
++            // The real tool: the property in the props file moves the lock.
++            assert!(
++                root.join(LOCK).is_file() && !root.join("packages.lock.json").exists(),
++                "SDK {sdk} {tag}: NuGet writes the lock where Directory.Build.props says"
++            );
++            let lock_before = std::fs::read_to_string(root.join(LOCK)).unwrap();
++
++            let pristine = std::fs::read(pkg_dir(&store_fx).join(FILE_KEY)).unwrap();
++            let mut patched = pristine.clone();
++            patched.extend_from_slice(MARKER);
++            let upstream = std::fs::read(pkg_dir(&store_fx).join(NUPKG_NAME)).unwrap();
++            let nupkg = patched_nupkg(&upstream, &patched);
++            let uuid = if mode == "hosted" {
++                HOSTED_UUID
++            } else {
++                VENDORED_UUID
++            };
++            let backend = Backend::start(uuid, &pristine, &patched, Some(&nupkg));
++            let uri = backend.uri();
++            let mut args = vec![
++                "scan",
++                "--mode",
++                mode,
++                "--json",
++                "--yes",
++                "--api-url",
++                &uri,
++                "--org",
++                ORG,
++                "--api-token",
++                "fake-token",
++            ];
++            if mode == "hosted" {
++                args.extend(["--patch-server-url", &uri]);
++            } else {
++                args.extend(["--vendor-source", "service"]);
++            }
++            let (code, env, _stderr) = socket_patch(&root, &store_fx, &args);
++            let status = env["status"].as_str().unwrap_or("?").to_string();
++            let config = std::fs::read_to_string(root.join("nuget.config")).unwrap();
++            let lock_after = std::fs::read_to_string(root.join(LOCK)).unwrap();
++            let wired = config.contains("socket-patch-");
++
++            if label == "literal" {
++                // Pinned, like a literal in the project file.
++                let pin = if mode == "hosted" {
++                    content_hash(&nupkg)
++                } else {
++                    let artifact = root.join(format!(".socket/vendor/nuget/{uuid}/{NUPKG_NAME}"));
++                    std::fs::read(&artifact)
++                        .map(|bytes| content_hash(&bytes))
++                        .unwrap_or_default()
++                };
++                if !wired || pin.is_empty() || !lock_after.contains(&pin) {
++                    failures.push(format!(
++                        "{tag}: scan exit {code:?} ({status}) left {LOCK} on its upstream \
++                         hash (Socket source wired: {wired})"
++                    ));
++                }
++            } else {
++                // Refused with nothing written, like an expression in the
++                // project file.
++                if !env.to_string().contains("nuget_lock_path_unresolved") {
++                    failures.push(format!(
++                        "{tag}: scan exit {code:?} ({status}) did not report the lock path \
++                         as unresolved"
++                    ));
++                }
++                if wired || lock_after != lock_before {
++                    failures.push(format!(
++                        "{tag}: scan exit {code:?} ({status}) wrote the Socket source for a \
++                         lock it could not find (wired: {wired})"
++                    ));
++                }
++            }
++
++            // Fresh checkout of the committable files, cold cache.
++            let checkout = sb.dir(&format!("checkout-{tag}"));
++            for file in ["app.csproj", "nuget.config", "Directory.Build.props", LOCK] {
++                let to = checkout.join(file);
++                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
++                std::fs::copy(root.join(file), to).unwrap();
++            }
++            if root.join(".socket").is_dir() {
++                fs_tree::copy_tree(&root.join(".socket"), &checkout.join(".socket"));
++                strip_manifest(&checkout);
++                let blobs = checkout.join(".socket/blobs");
++                if blobs.exists() {
++                    std::fs::remove_dir_all(blobs).unwrap();
++                }
++            }
++            if mode == "hosted" && wired {
++                allow_http_source(&checkout.join("nuget.config"), uuid);
++            }
++            let store = sb.dir(&format!("store-checkout-{tag}"));
++            let out = dn.restore(&sb, &checkout, &store, &["--locked-mode"]);
++            let installed = std::fs::read(pkg_dir(&store).join(FILE_KEY)).ok();
++            let expected = if label == "literal" {
++                &patched
++            } else {
++                &pristine
++            };
++            if !out.status.success() {
++                let text = String::from_utf8_lossy(&out.stdout).into_owned();
++                let error = text
++                    .lines()
++                    .find(|line| line.contains("error"))
++                    .and_then(|line| line.split(" : ").nth(1))
++                    .unwrap_or("no error line")
++                    .to_string();
++                failures.push(format!(
++                    "{tag}: a fresh `dotnet restore --locked-mode` fails after a scan that \
++                     said {status}: {error}"
++                ));
++            } else if installed.as_ref() != Some(expected) {
++                failures.push(format!(
++                    "{tag}: the fresh restore installed other bytes than expected"
++                ));
++            }
++        }
++    }
++    assert!(
++        failures.is_empty(),
++        "SDK {sdk}: a NuGetLockFilePath in Directory.Build.props:\n  {}",
++        failures.join("\n  ")
++    );
++}
+-- 
+2.43.0
+
+
+From 453b7b3c8a573d1d73449335ac7c189c2f59954c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 05:19:11 +0000
+Subject: [PATCH 2/2] Add red test: restore under the artifacts layout
+
+The SDK's artifacts layout writes a project's restore record to
+artifacts/obj/<project>/project.assets.json. Agent mode looks for
+it at obj/project.assets.json only, so it never learns which
+folder the project restores into. A project with its own
+RestorePackagesPath then gets the global folder's copy patched and
+reported, and its own copy stays unpatched (#397 again).
+
+The test runs the classic layout, which passes, and the artifacts
+layout, which fails on main: the project's copy must be the one
+patched and the global copy left alone.
+
+Refs #3005
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_nuget_dotnet_build.rs           | 105 ++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+index 633ae93d..4cdb992f 100644
+--- a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+@@ -1385,3 +1385,108 @@ fn nuget_lock_path_in_directory_build_props_is_pinned_or_refused() {
+         failures.join("\n  ")
+     );
+ }
++
++/// The SDK's artifacts layout (`UseArtifactsOutput`) writes a project's
++/// restore under `artifacts/obj/<project>/`, not `obj/`. Agent mode reads
++/// that restore's `packageFolders` to find the folder the project restores
++/// into (#397), so it must find the record there too: a project with a
++/// `RestorePackagesPath` of its own gets its own copy patched, and the
++/// global folder's copy, which another project restored, is left alone.
++#[test]
++#[ignore = "real .NET SDK + nuget.org: run with --ignored (CI e2e matrix pins each SDK major)"]
++fn nuget_agent_patches_the_restore_folder_under_the_artifacts_layout() {
++    let sb = Sandbox::new();
++    let Some(dn) = Dotnet::probe("agent-artifacts-layout", &sb) else {
++        return;
++    };
++    let sdk = dn.version.clone();
++    if dn.major < 8 {
++        println!("SKIP: SDK {sdk} has no artifacts layout (.NET 8 and newer)");
++        return;
++    }
++    // Another project on this machine restored the package into the global
++    // packages folder.
++    let store = sb.dir("store-global");
++    let other = sb.dir("other");
++    std::fs::write(other.join("nuget.config"), REGISTRY_CONFIG).unwrap();
++    std::fs::write(other.join("other.csproj"), dn.csproj()).unwrap();
++    dn.restore_ok(&sb, &other, &store, &[], "the other project's restore");
++
++    for layout in ["classic", "artifacts"] {
++        let root = sb.dir(&format!("app-{layout}"));
++        std::fs::write(root.join("nuget.config"), REGISTRY_CONFIG).unwrap();
++        std::fs::write(
++            root.join("app.csproj"),
++            dn.csproj().replace(
++                "<NuGetAudit>false</NuGetAudit>",
++                "<NuGetAudit>false</NuGetAudit>\n    \
++                 <RestorePackagesPath>pkgs</RestorePackagesPath>",
++            ),
++        )
++        .unwrap();
++        if layout == "artifacts" {
++            std::fs::write(
++                root.join("Directory.Build.props"),
++                "<Project>\n  <PropertyGroup>\n    \
++                 <UseArtifactsOutput>true</UseArtifactsOutput>\n  \
++                 </PropertyGroup>\n</Project>\n",
++            )
++            .unwrap();
++        }
++        dn.restore_ok(&sb, &root, &store, &[], "the project's restore");
++        let assets = if layout == "artifacts" {
++            "artifacts/obj/app/project.assets.json"
++        } else {
++            "obj/project.assets.json"
++        };
++        assert!(
++            root.join(assets).is_file(),
++            "SDK {sdk} {layout}: the restore is recorded in {assets}"
++        );
++        let own = root
++            .join("pkgs")
++            .join(ID_LOWER)
++            .join(VERSION)
++            .join(FILE_KEY);
++        let global = pkg_dir(&store).join(FILE_KEY);
++        let pristine = std::fs::read(&global).unwrap();
++        assert_eq!(std::fs::read(&own).unwrap(), pristine, "SDK {sdk} {layout}");
++        let mut patched = pristine.clone();
++        patched.extend_from_slice(MARKER);
++        let upstream = std::fs::read(pkg_dir(&store).join(NUPKG_NAME)).unwrap();
++        let nupkg = patched_nupkg(&upstream, &patched);
++        let backend = Backend::start(VENDORED_UUID, &pristine, &patched, Some(&nupkg));
++        let uri = backend.uri();
++
++        let (code, env, stderr) = socket_patch(
++            &root,
++            &store,
++            &[
++                "scan",
++                "--mode",
++                "agent",
++                "--json",
++                "--yes",
++                "--api-url",
++                &uri,
++                "--org",
++                ORG,
++                "--api-token",
++                "fake-token",
++            ],
++        );
++        assert_eq!(code, Some(0), "SDK {sdk} {layout}: {env:#}\n{stderr}");
++        assert_eq!(env["summary"]["applied"], 1, "SDK {sdk} {layout}: {env:#}");
++        assert_eq!(
++            std::fs::read(&own).unwrap(),
++            patched,
++            "SDK {sdk} {layout}: the copy the project restores into (pkgs/) is the one \
++             patched: {env:#}"
++        );
++        assert_eq!(
++            std::fs::read(&global).unwrap(),
++            pristine,
++            "SDK {sdk} {layout}: the global folder's copy belongs to the other project"
++        );
++    }
++}
+-- 
+2.43.0
+

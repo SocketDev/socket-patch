@@ -24,3 +24,11 @@ does record `transport-options`): a directory with a `packages.json` whose
 dist URLs start with the server's address, behind
 `python3 -m http.server`, and `"config": {"secure-http": false}` with
 `{"packagist.org": false}` in the project.
+
+`lockoff.sh <work-dir> <cli>`: Composer's `config.lock: false` beside a
+`composer.lock` left in the tree (#3004, entry 12-20 05Z). Real Composer
+prints "./composer.lock is present but ignored as the "lock" config option
+is disabled" and resolves from Packagist. The hosted scan pins that lock
+and says to reinstall; the stand-in then sees no request for the archive
+(`CAPI_LOG`), and `vex` on a checkout with no `vendor/` attests. The
+control without the setting asks the stand-in once.

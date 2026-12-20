@@ -5,7 +5,10 @@ zip is never fetched by these rows).
 usage: capi.py <port> <vendor/name@version>
 Env: CAPI_SEED=<n> another patch (uuid) of the release;
 CAPI_WITHDRAWN=<seed> that seed's uuid answers `withdrawn`;
-CAPI_NONE=1 no patch on offer.
+CAPI_NONE=1 no patch on offer; CAPI_LOG=<file> appends each request line
+(did Composer ask for the patched archive?); CAPI_FILE=<key> the file the
+record names (default src/Monolog/Logger.php; give one the package holds
+to get `hash_mismatch` from `vex` instead of `file_not_found`).
 """
 import hashlib, json, os, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,12 +39,14 @@ batch = {"uuid": uuid, "purl": purl, "tier": "free", "cveIds": ["CVE-2024-0001"]
 vuln = {"GHSA-aaaa-bbbb-cccc": {"cves": ["CVE-2024-0001"], "summary": "stand-in", "severity": "high", "description": "stand-in"}}
 record = {"uuid": uuid, "purl": purl, "publishedAt": published, "description": "stand-in", "license": "MIT",
           "tier": "free", "vulnerabilities": vuln}
-view = dict(record, files={"src/Monolog/Logger.php": {"beforeHash": "a" * 64, "afterHash": "b" * 64}})
+view = dict(record, files={os.environ.get("CAPI_FILE", "src/Monolog/Logger.php"): {"beforeHash": "a" * 64, "afterHash": "b" * 64}})
 print(purl, uuid, "offered" if offered else "withdrawn", flush=True)
 def norm(p): return urllib.parse.unquote(p).split("?")[0]
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    def log_message(self, *a): pass
+    def log_message(self, *a):
+        if os.environ.get("CAPI_LOG"):
+            open(os.environ["CAPI_LOG"], "a").write(f"{self.command} {self.path}\n")
     def send(self, status, body):
         body = json.dumps(body).encode()
         self.send_response(status); self.send_header("Content-Type", "application/json")
