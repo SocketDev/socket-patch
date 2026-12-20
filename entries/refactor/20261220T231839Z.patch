@@ -1,0 +1,182 @@
+From 95a4643775c1f2a51fac7026f5e70cdf3ddbb15d Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 23:14:00 +0000
+Subject: [PATCH] Red tests: a Python undo after its lock is gone
+
+Two tests in the PyPI vendor module that fail on main.
+
+A vendored entry whose wired file was deleted (the lock of the
+tool a project left, or a requirements.txt another tool imported)
+fails every undo with "cannot read <file>" in the Poetry, PDM,
+Pipenv, uv and requirements backends. The script and PEP 751
+locks, gem and the npm family warn vendor_lockfile_missing there
+and finish.
+
+After the move to another tool and a second vendor the entry
+carries the first tool's record beside the second's, and the undo
+fails the same way on every run, leaving the lock in use wired.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vendor/pypi.rs | 145 ++++++++++++++++++++
+ 1 file changed, 145 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pypi.rs b/crates/socket-patch-core/src/vendor/pypi.rs
+index 4ebe6c61..c9121c0a 100644
+--- a/crates/socket-patch-core/src/vendor/pypi.rs
++++ b/crates/socket-patch-core/src/vendor/pypi.rs
+@@ -12659,6 +12659,151 @@ wheels = [{url = "https://files.pythonhosted.org/six.whl", hashes = {sha256 = "u
+         assert!(!uuid_dir_of(&fx).exists());
+     }
+ 
++    /// A project that leaves its tool deletes that tool's lock, and a file
++    /// that no longer exists has no wiring left to restore. The script and
++    /// PEP 751 locks (#890) and the npm, pnpm and Yarn backends warn
++    /// `vendor_lockfile_missing` there and finish the undo; so must every
++    /// other Python backend, or no command can retire the entry again.
++    #[tokio::test]
++    async fn revert_finishes_after_the_wired_lock_was_deleted() {
++        let cases: [(&str, &[(&str, &str)], &str); 5] = [
++            (
++                "poetry",
++                &[("poetry.lock", POETRY_LOCK_REGISTRY)],
++                "poetry.lock",
++            ),
++            ("pdm", &[("pdm.lock", PDM_LOCK_REGISTRY)], "pdm.lock"),
++            (
++                "pipenv",
++                &[("Pipfile.lock", PIPENV_LOCK_REGISTRY)],
++                "Pipfile.lock",
++            ),
++            (
++                "uv",
++                &[
++                    ("pyproject.toml", UV_PYPROJECT),
++                    ("uv.lock", UV_LOCK_REGISTRY),
++                ],
++                "uv.lock",
++            ),
++            ("requirements", &[], "requirements.txt"),
++        ];
++        let mut stuck = Vec::new();
++        for (flavor, files, gone) in cases {
++            let fx = e2e_fixture().await;
++            if !files.is_empty() {
++                swap_to_lock_flavor(&fx, files).await;
++            }
++            let sources = PatchSources::blobs_only(&fx.blobs);
++            let (result, entry, _) =
++                crate::vendor::test_support::expect_done(vendor_six(&fx, &sources, None).await);
++            assert!(result.success, "{flavor}: {:?}", result.error);
++            let entry = entry.unwrap();
++            assert_eq!(entry.flavor.as_deref(), Some(flavor));
++            assert!(uuid_dir_of(&fx).exists(), "{flavor}");
++
++            tokio::fs::remove_file(fx.root.join(gone)).await.unwrap();
++
++            // Every backend runs, so one failure names each that is stuck.
++            let reverted = revert_pypi(&entry, &fx.root, false).await;
++            if !reverted.success {
++                stuck.push(format!("{flavor}: {:?}", reverted.error));
++                continue;
++            }
++            assert!(!reverted.kept_artifact, "{flavor}: {:?}", reverted.warnings);
++            assert!(
++                reverted
++                    .warnings
++                    .iter()
++                    .any(|w| w.code == "vendor_lockfile_missing" && w.detail.contains(gone)),
++                "{flavor}: {:?}",
++                reverted.warnings
++            );
++            assert!(
++                !fx.root.join(gone).exists(),
++                "{flavor}: {gone} must stay gone"
++            );
++            if flavor == "uv" {
++                assert_eq!(
++                    tokio::fs::read_to_string(fx.root.join("pyproject.toml"))
++                        .await
++                        .unwrap(),
++                    UV_PYPROJECT,
++                    "the half of the pair that still exists is restored"
++                );
++            }
++            assert!(
++                !uuid_dir_of(&fx).exists(),
++                "{flavor}: nothing names the artifact any more"
++            );
++        }
++        assert!(
++            stuck.is_empty(),
++            "the undo must finish once the wired lock is gone: {stuck:#?}"
++        );
++    }
++
++    /// The same after the project moved to another tool and was vendored
++    /// again: the entry then carries the first tool's record beside the
++    /// second's (`carry_forward_wiring`), the second lock is restored byte
++    /// for byte, and the record of the deleted lock does not hold the undo.
++    #[tokio::test]
++    async fn revert_finishes_after_a_move_to_another_tool_and_a_second_vendor() {
++        let key = "pkg:pypi/six@1.16.0";
++        for (first, first_text, second, second_text) in [
++            (
++                "poetry.lock",
++                POETRY_LOCK_REGISTRY,
++                "pdm.lock",
++                PDM_LOCK_REGISTRY,
++            ),
++            (
++                "pdm.lock",
++                PDM_LOCK_REGISTRY,
++                "poetry.lock",
++                POETRY_LOCK_REGISTRY,
++            ),
++        ] {
++            let fx = e2e_fixture().await;
++            swap_to_lock_flavor(&fx, &[(first, first_text)]).await;
++            let sources = PatchSources::blobs_only(&fx.blobs);
++            let (result, entry, _) =
++                crate::vendor::test_support::expect_done(vendor_six(&fx, &sources, None).await);
++            assert!(result.success, "{first}: {:?}", result.error);
++            crate::vendor::test_support::persist(&fx.root, key, entry.unwrap()).await;
++
++            tokio::fs::remove_file(fx.root.join(first)).await.unwrap();
++            touch(&fx.root, second, second_text).await;
++            let (result, entry, _) =
++                crate::vendor::test_support::expect_done(vendor_six(&fx, &sources, None).await);
++            assert!(result.success, "{first} to {second}: {:?}", result.error);
++            crate::vendor::test_support::persist(&fx.root, key, entry.unwrap()).await;
++            let state = crate::vendor::state::load_state(&fx.root).await.unwrap();
++            let entry = state.entries.get(key).unwrap().clone();
++
++            let reverted = revert_pypi(&entry, &fx.root, false).await;
++            assert!(
++                reverted.success,
++                "{first} to {second}: no command can undo the patch: {:?}",
++                reverted.error
++            );
++            assert!(
++                !reverted.kept_artifact,
++                "{first} to {second}: {:?}",
++                reverted.warnings
++            );
++            assert_eq!(
++                tokio::fs::read_to_string(fx.root.join(second))
++                    .await
++                    .unwrap(),
++                second_text,
++                "{first} to {second}: the lock in use is restored byte for byte"
++            );
++            assert!(!fx.root.join(first).exists(), "{first} must stay gone");
++            assert!(!uuid_dir_of(&fx).exists(), "{first} to {second}");
++        }
++    }
++
+     #[tokio::test]
+     async fn script_python_lock_pairs_metadata_and_restores_original_bytes() {
+         let fx = e2e_fixture().await;
+-- 
+2.43.0
+
