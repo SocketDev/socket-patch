@@ -43,9 +43,7 @@ Full list: `known-non-bugs/cargo.md` (search it with `git grep`). The entries mo
 - patches-api.socket.dev is blocked (403). Use the wiremock / `prebuilt_common` harnesses, or `--proxy-url` stand-ins that also answer `/patch/by-package/<purl>`.
 - An "unpatched" build right after apply/rollback is usually cargo's rlib cache. `cargo clean -p <crate>` before judging.
 - The sandbox CLI can't reach index.crates.io. Hosted `remove`/`rollback` need `SOCKET_CRATES_INDEX` pointed at a local mirror.
-- Run oracle builds from inside the checkout (`--manifest-path` from elsewhere ignores `.cargo/config*`).
 - `vendor -g`, `scan -g --mode hosted`, `vex -g` without `--product`: exit 2 by design.
-- A `[[patch.unused]]` left after a revert or prune is cosmetic; `--locked` builds.
 - Old-cargo harness artifacts (1.56, 1.74): an empty registry skeleton in an offline fresh home, the `const` assert oracle (needs 1.57+), pkgid spellings, the leg that expects a v4 baseline; and the harness lock parser misses a BOM right before `[[package]]`.
 - The standalone `vendor` keeps the manifest record. Only `scan`/`get --mode vendored` migrate it to the ledger.
 - The patch registry's cache copy being judged or written by an undo is #2898's class (mirror case commented 2026-12-18). Don't file it separately.
