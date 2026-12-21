@@ -1,0 +1,205 @@
+From 2c85c533ad5151e8b48cee41db9ba4e2096b161e Mon Sep 17 00:00:00 2001
+From: socket-patch routine <noreply@example.invalid>
+Date: Mon, 21 Dec 2026 09:17:42 +0000
+Subject: [PATCH] Test a pnpm key that gained a peer suffix
+
+A vendored package gets a peer suffix on its snapshot key and on the
+importer's version when its optional peer is installed after
+vendoring. Two tests on the module's fixture ask the undo and a newer
+patch for one of the two correct outcomes: every spelling moved, or
+nothing written. Both fail on main: the undo restores the importer
+and leaves the snapshot on the tarball key, and the newer patch moves
+the override and the packages entry and leaves the importer and the
+snapshot on the replaced tarball.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 172 ++++++++++++++++++
+ 1 file changed, 172 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..a321b286 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -9079,6 +9079,178 @@ snapshots:
+         assert!(!fx.root().join(".socket/vendor").exists());
+     }
+ 
++    const PEER_PKG: &str = r#"{
++  "name": "app",
++  "version": "1.0.0",
++  "private": true,
++  "dependencies": {
++    "left-pad": "1.3.0"
++  }
++}
++"#;
++    /// A release that declares an optional peer nothing installs yet, as
++    /// pnpm 10.28 locks `ws@8.17.0` without `bufferutil`: no peer suffix.
++    const PEER_LOCK: &str = "lockfileVersion: '9.0'
++
++settings:
++  autoInstallPeers: true
++  excludeLinksFromLockfile: false
++
++importers:
++
++  .:
++    dependencies:
++      left-pad:
++        specifier: 1.3.0
++        version: 1.3.0
++
++packages:
++
++  left-pad@1.3.0:
++    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}
++    peerDependencies:
++      bufferutil: ^4.0.1
++    peerDependenciesMeta:
++      bufferutil:
++        optional: true
++
++snapshots:
++
++  left-pad@1.3.0: {}
++";
++
++    /// What `pnpm add bufferutil@4.0.8` writes into a lock that holds
++    /// `left-pad` at `version` (`1.3.0` from the registry, `file:<tarball>`
++    /// once vendored): the new dependency, and the peer in the importer's
++    /// version and in the snapshot key of the package that declares it.
++    /// Copied from the locks pnpm 9.15, 10.28 and 11.29 write for `ws`.
++    fn peer_installed(lock: &str, version: &str) -> String {
++        let plain_importer = format!("        version: {version}\n");
++        let plain_snapshot = format!("  left-pad@{version}: {{}}\n");
++        assert!(
++            lock.contains(&plain_importer) && lock.contains(&plain_snapshot),
++            "the lock holds left-pad at {version} with no peer:\n{lock}"
++        );
++        lock.replacen(
++            "      left-pad:\n",
++            "      bufferutil:\n        specifier: 4.0.8\n        version: 4.0.8\n      left-pad:\n",
++            1,
++        )
++        .replacen(
++            &plain_importer,
++            &format!("        version: {version}(bufferutil@4.0.8)\n"),
++            1,
++        )
++        .replacen(
++            "\npackages:\n\n",
++            "\npackages:\n\n  bufferutil@4.0.8:\n    resolution: {integrity: sha512-4T53u4PdgsXqKaIctwF8ifXlRTTmEPJ8iEPWFdGZvcf7sbwYo6FKFEX9eNNAnzFZ7EzJAQ3CJeOtCRA4rDp7Pw==}\n\n",
++            1,
++        )
++        .replacen(
++            "\nsnapshots:\n\n",
++            "\nsnapshots:\n\n  bufferutil@4.0.8: {}\n\n",
++            1,
++        )
++        .replacen(
++            &plain_snapshot,
++            &format!(
++                "  left-pad@{version}(bufferutil@4.0.8):\n    optionalDependencies:\n      bufferutil: 4.0.8\n"
++            ),
++            1,
++        )
++    }
++
++    /// pnpm writes a resolved peer into the key of the package that
++    /// declares it. A vendored package gains that suffix when its optional
++    /// peer is installed after vendoring (`pnpm add bufferutil` beside a
++    /// vendored `ws`): `name@file:<tarball>(peer@version)`. The undo puts
++    /// every spelling back on the registry release or writes nothing. A
++    /// lock whose importer names `left-pad@1.3.0` while the snapshot keeps
++    /// the tarball key is one pnpm rejects ("Broken lockfile: no entry for
++    /// 'left-pad@1.3.0'").
++    #[tokio::test]
++    async fn revert_of_a_key_that_gained_a_peer_suffix_is_whole_or_writes_nothing() {
++        let fx = fixture_with(PEER_PKG, PEER_LOCK).await;
++        let entry = vendored(&fx).await;
++        let vendored_pkg = fx.read(PACKAGE_JSON).await;
++        let with_peer =
++            peer_installed(&fx.read(PNPM_LOCK).await, &format!("file:{}", fx.rel_tgz()));
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &with_peer)
++            .await
++            .unwrap();
++
++        let outcome = revert_pnpm(&entry, fx.root(), false).await;
++        let lock = fx.read(PNPM_LOCK).await;
++        let restored = peer_installed(PEER_LOCK, "1.3.0");
++        assert!(
++            lock == restored || lock == with_peer,
++            "the undo wrote half of the lock (success: {}, kept: {}, warnings: {:?}):\n{lock}",
++            outcome.success,
++            outcome.kept_artifact,
++            outcome.warnings
++        );
++        let whole = lock == restored;
++        assert_eq!(
++            fx.read(PACKAGE_JSON).await,
++            if whole {
++                PEER_PKG
++            } else {
++                vendored_pkg.as_str()
++            },
++            "package.json goes with the lock"
++        );
++        assert_eq!(
++            fx.root().join(fx.rel_tgz()).is_file(),
++            !whole,
++            "the artifact goes with the wiring and stays without it"
++        );
++    }
++
++    /// The same key under a newer patch of the release: every spelling
++    /// moves to the new tarball, or the run refuses before it writes. Left
++    /// on the replaced tarball, the importer and the snapshot name a file
++    /// the update deletes, and `pnpm install --frozen-lockfile` fails after
++    /// a run that reported success.
++    #[tokio::test]
++    async fn a_newer_patch_moves_a_peer_suffixed_key_or_writes_nothing() {
++        let mut fx = fixture_with(PEER_PKG, PEER_LOCK).await;
++        vendored(&fx).await;
++        let old = format!("file:{}", fx.rel_tgz());
++        let with_peer = peer_installed(&fx.read(PNPM_LOCK).await, &old);
++        tokio::fs::write(fx.root().join(PNPM_LOCK), &with_peer)
++            .await
++            .unwrap();
++
++        // The same patch again is in sync, peer or no peer.
++        let (rerun, none, _) = expect_done(fx.vendor(false).await);
++        assert!(rerun.success && none.is_none(), "{:?}", rerun.error);
++        assert_eq!(fx.read(PNPM_LOCK).await, with_peer);
++
++        fx.record.uuid = NEWER_UUID.to_string();
++        match fx.vendor(false).await {
++            VendorOutcome::Refused { .. } => {
++                assert_eq!(
++                    fx.read(PNPM_LOCK).await,
++                    with_peer,
++                    "a refusal writes nothing"
++                );
++            }
++            VendorOutcome::Done { result, .. } => {
++                let lock = fx.read(PNPM_LOCK).await;
++                let new = old.replace(UUID, NEWER_UUID);
++                assert!(
++                    result.success
++                        && !lock.contains(UUID)
++                        && lock.contains(&format!("        version: {new}(bufferutil@4.0.8)\n"))
++                        && lock.contains(&format!("  left-pad@{new}(bufferutil@4.0.8):\n")),
++                    "the run reported success (success: {}) and left the importer or the \
++                     snapshot on the replaced tarball:\n{lock}",
++                    result.success
++                );
++            }
++        }
++    }
++
+     /// The same for a workspace importer added after vendoring: its
+     /// `specifier:` goes back to the range its own package.json declares.
+     /// When that range cannot be read the revert refuses before any write,
+-- 
+2.43.0
+

@@ -47,6 +47,24 @@ a pnpm release with `npm i pnpm@<v>` and pass its `node_modules/.bin/pnpm`.
   `sp-main`, reporting any difference in exit code, files or envelope. It
   expects `hapi.py` on 8473 and a newer-patch one (`HAPI_SEED=1`) on 8474;
   two ports are two patch origins, so use `seq.sh` for a hosted undo.
+- `peeradd.sh <label> <pnpm> <port>` (`PKG`, default `ws@8.17.0`; `ADD`,
+  default `bufferutil@4.0.8`; `MEMBER`, the patched file when it is not
+  `index.js`; `DEPS`, the project's dependencies as JSON; `ROWS_TOOLS`):
+  a package vendored while its optional peer is absent, then `pnpm add` of
+  the peer, which puts the peer into the vendored snapshot key and the
+  importer's version. Then: a fresh vendor over the same final shape (the
+  guard), a frozen install of what pnpm wrote, the check, a re-scan, each
+  undo against the same add on the unpatched project, a newer patch and
+  its undo. It starts its own `hapi.py`. pnpm 9 needs `ADD='-w <peer>'`;
+  on pnpm 11 pick a peer with no build script (`PKG=debug@4.3.4
+  MEMBER=src/index.js ADD=supports-color@8.1.1 DEPS='{"debug":"4.3.4"}'`).
+- `mkpeer.sh <label> <pnpm>` and `peerrow.sh <label> <pnpm>
+  <agent|hosted|vendored> <tag>` (`PORT`, a running `hapi.py`; `MARK`): a
+  workspace whose two members install `use-sync-external-store@1.2.0`
+  beside `react` 18.2.0 and 17.0.2, so the lock holds two peer-suffixed
+  snapshots of one release; the scan, a frozen install, a relock, a second
+  scan, `vex`, the undo. `hapi.py` serves no blobs, so the agent row needs
+  `stage.py` and `apply --offline`.
 
 `moddir.sh <work-dir> <cli>`: 24 spellings of pnpm's modules directory
 (`modules-dir` in `.npmrc`, `modulesDir` in `pnpm-workspace.yaml`: quoted,
@@ -55,3 +73,17 @@ root, a multi-line and a block scalar) through a real `pnpm install`, then
 an offline agent `apply` of a hand-written left-pad record. 12-19 23Z, pnpm
 10.28: pnpm installs under 22, and `apply` patches the installed copy in
 each (the crawler reads pnpm's own install record).
+
+12-21 09Z on 585a105, pnpm 10.28 (the first two) and 9.15, 10.28, 11.29, 8.15:
+- Two peer-suffixed snapshots of one release: a hosted pin patches both
+  and its undo restores the lock; an agent `apply --offline` patches both
+  copies; vendored mode refuses the package before any write
+  (`vendor_lock_entry_unsupported`).
+- A package that is itself a peer (`react@18.2.0`): vendored with the
+  suffix of its dependents rewritten, frozen install and relock clean, the
+  undo byte for byte.
+- A vendored package that gains a peer suffix after vendoring: a newer
+  patch exits 0 and leaves the importer and the snapshot on the replaced
+  tarball, and `vendor --revert` exits 0 over a lock with no entry for the
+  importer's version (the issue filed this run; pnpm 9.15, 10.28, 11.29;
+  the undo half on pnpm 8.15, where a re-scan and a newer patch exit 1).
