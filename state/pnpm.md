@@ -13,7 +13,7 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 | Common path: scan → fresh frozen install → vex → rollback byte-exact | pass 12.30.1 minimist apply / check / vex / store clean / byte-exact rollback / frozen offline reinstall (`95ba6b5`, 12-18); 9.15.9 / 10.34.10 / 11.29.1 / 12.29.0 peer-suffixed workspace × plain / relocated `virtualStoreDir` / `virtualStoreDirMaxLength: 40` / hoisted: both copies patched, store clean, vex, byte-exact rollback; online rollback downloads a before-blob only a store peer needs (12.29.0, 3.8.1 / 4.14.4 / 5.18.10), offline refuses with `missing_blob` (12-15, `612e29a`) | pass `e2e_vendor_pnpm_build` 12.30.1 (16 legs + pinned matrix, `95ba6b5`, 12-18); 7.33.7 / 8.15.9 legs + pinned matrix (`95ba6b5`, 12-18); digit-led prerelease 7–12 (12-09) | pass all `pnpm12_*` + pinned matrix 12.30.1, pnpm 7.33.7 / 8.15.9 legs + matrix (`95ba6b5`, 12-18); 12.30.0, `pnpm11_*` + matrix 11.29.1, `pnpm10_*` 10.34.10, pnpm9 9.15.9 on `952611e` (12-17) |
 | Registry route: re-lock byte-identical, `update`, `dedupe` keep patch | n/a | n/a | pass 11.20.0 / 11.29.0 / 12.23.0 (11-26) |
 | Registry route: `remove` one patch, `repair --offline` after `pnpm remove` | n/a | n/a | pass 11.29.0 / 12.23.0 (11-26) |
-| Registry route beside user override selectors (12.17+ wildcard `lea*` / `mid>lea*`, pseudo `leaf:prod` / `leaf:optional: '-'`) | n/a | n/a | pass 12.30.1 (12-21): routes beside them, user choices kept, re-lock identical, frozen + plain install patched; plain `mid>leaf` → trust |
+| Route beside user wildcard / pseudo-selector overrides (`lea*`, `leaf:prod`, `leaf:optional: '-'`) | n/a | n/a | pass 12.30.1 (12-21): user choices kept, re-lock identical, installs patched |
 | Registry route: `packageManager` with `+sha512.` suffix | n/a | n/a | pass 12.23.0 (11-26) |
 | Registry route: scoped package (`@scope/name`, direct + transitive, with and without `@scope:registry=`) | n/a | n/a | pass 11.29.0 / 12.12.1 / 12.27.0: re-lock identical, frozen install patched, vex, byte-exact rollback (12-07); #1619 `tarball:` lock shape not reproduced with a standard tarball path |
 | Registry route: pin drops below 11.20 after scan, then re-scan | n/a | n/a | pass 10.34.9 / 11.0.2 (12-07): routed lock still installs; re-scan switches to trustLockfile, frozen install patched, vex |
@@ -41,7 +41,7 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 
 1. Re-verify #2917, #2264, #2352, #2391, #2495, #2566, #2602, #2707 (residual: pins 12.28+ still get `namedRegistries`) once a fix lands.
 2. #2917 siblings: vendored `rules:` form with lockfile off is moot (refused for no lock, #2976; with a lock pnpm records the patch and it's caught, 12-19). Left: patches loaded from `configDependencies` via `include`; v13 lock `settings.patchedDependencies` shape.
-3. Hosted route with a digit-led and a scoped prerelease on 12.29+ (needs the route harness generalised past `ROUTE_VERSION`).
+3. Hosted route with a digit-led and a scoped prerelease on 12.29+.
 4. Vendored v9 patch, then `pnpm@13 install` migration: frozen install patched? `vendor --revert` / `rollback` on the v13 lock (hosted half done 12-20, #2364 comment).
 5. #2566 siblings: hosted / vendored scan after an upgrade that leaves an orphan; stale record in a member with `sharedWorkspaceLockfile: false`.
 6. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main; Rush + pnpm 13 alpha.
