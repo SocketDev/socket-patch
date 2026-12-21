@@ -1,0 +1,121 @@
+diff --git a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+index 75ed503..d1f0696 100644
+--- a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+@@ -768,8 +768,8 @@ fn scan_crate_source(src_path: &Path, seen: &mut HashSet<String>) -> Vec<Crawled
+ 
+         let dir_name_str = entry.name.to_string_lossy();
+ 
+-        // Skip hidden directories
+-        if dir_name_str.starts_with('.') {
++        // Skip hidden directories (4: they are scanned)
++        if dir_name_str.starts_with('.') && !crate::spmut(4) {
+             continue;
+         }
+ 
+diff --git a/crates/socket-patch-core/src/crawlers/composer_crawler.rs b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+index 9fea767..aba84c7 100644
+--- a/crates/socket-patch-core/src/crawlers/composer_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+@@ -1030,7 +1030,17 @@ async fn first_existing_dirs(candidates: Vec<Vec<PathBuf>>) -> Vec<Option<PathBu
+         .map(|list| {
+             let mut found = None;
+             for dir in list {
+-                if on_disk.next() == Some(true) && found.is_none() {
++                if crate::spmut(1) {
++                    // 1: stop at the first hit, leaving this list's later
++                    // answers for the next entry.
++                    if on_disk.next() == Some(true) {
++                        found = Some(dir);
++                        break;
++                    }
++                    continue;
++                }
++                // 2: the last directory that exists wins.
++                if on_disk.next() == Some(true) && (found.is_none() || crate::spmut(2)) {
+                     found = Some(dir);
+                 }
+             }
+diff --git a/crates/socket-patch-core/src/crawlers/go_crawler.rs b/crates/socket-patch-core/src/crawlers/go_crawler.rs
+index 9ac4b25..1c8bdda 100644
+--- a/crates/socket-patch-core/src/crawlers/go_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/go_crawler.rs
+@@ -259,7 +259,10 @@ fn locate_module(
+     // Go module cache layout: <encoded-module-path>@<encoded-version>/
+     let module_dir = cache_path.join(format!("{encoded}@{encoded_version}"));
+ 
+-    if !is_dir_sync(&module_dir) || is_partially_extracted(cache_path, &encoded, &encoded_version) {
++    // 9: a partially extracted module is reported.
++    if !is_dir_sync(&module_dir)
++        || (is_partially_extracted(cache_path, &encoded, &encoded_version) && !crate::spmut(9))
++    {
+         return None;
+     }
+     let (namespace, name) = split_module_path(module_path);
+@@ -533,7 +536,8 @@ fn locate_recorded(
+     results: &mut Vec<CrawledPackage>,
+ ) {
+     for (module_path, version) in recorded {
+-        if !walk_reaches(module_path, version) {
++        // 7: the scoped lookup reports what the walk never could.
++        if !walk_reaches(module_path, version) && !crate::spmut(7) {
+             continue;
+         }
+         let purl = crate::utils::purl::build_golang_purl(module_path, version);
+@@ -595,7 +599,8 @@ fn scan_cache_sync(
+         // (e.g. `github.com/go-redis/cache/v9@v9.0.0`) and must not be
+         // pruned, or the versioned dir beneath it is never discovered.
+         if dir_name_str.starts_with('.')
+-            || (dir_name_str == "cache" && current_path.as_path() == base_path)
++            // 3: `cache` is skipped at any depth.
++            || (dir_name_str == "cache" && (current_path.as_path() == base_path || crate::spmut(3)))
+         {
+             continue;
+         }
+diff --git a/crates/socket-patch-core/src/crawlers/nuget_crawler.rs b/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
+index c8fb05b..1407e29 100644
+--- a/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
+@@ -204,9 +204,11 @@ fn find_by_purls_sync(pkg_path: &Path, purls: &[String]) -> HashMap<String, Craw
+         // tried first, so a cache holding both `1.0.0.0/` and `1.0.0/`
+         // keeps resolving `@1.0.0.0` to the folder it always did.
+         let name_dir = pkg_path.join(name.to_lowercase());
++        // 8: the as-written spelling is not tried; 5: the normalized one is not.
+         let global_dirs = [
+-            Some(name_dir.join(version.to_lowercase())),
+-            (normalized != version.to_lowercase()).then(|| name_dir.join(&normalized)),
++            (!crate::spmut(8)).then(|| name_dir.join(version.to_lowercase())),
++            (normalized != version.to_lowercase() && !crate::spmut(5))
++                .then(|| name_dir.join(&normalized)),
+         ];
+         // Legacy layout: <Name>.<Version>/, tried exact-case first, then
+         // by identity (case-insensitive id, normalized version) over the
+@@ -391,6 +393,10 @@ fn find_legacy_dir_by_identity(
+         .filter(|dir_name| dir_name.to_lowercase() == target)
+         .find_map(verified)
+         .or_else(|| {
++            // 6: no legacy folder is matched by its normalized version.
++            if crate::spmut(6) {
++                return None;
++            }
+             root_names
+                 .iter()
+                 .filter(|dir_name| legacy_dir_is(dir_name, name, normalized))
+diff --git a/crates/socket-patch-core/src/lib.rs b/crates/socket-patch-core/src/lib.rs
+index 31b991b..bfd756d 100644
+--- a/crates/socket-patch-core/src/lib.rs
++++ b/crates/socket-patch-core/src/lib.rs
+@@ -64,3 +64,13 @@ mod test_env;
+ mod test_env_tests;
+ #[cfg(test)]
+ mod test_rng;
++
++/// Scratch only: mutant `n` is on when the file named by `SPMUT_FILE` at
++/// build time holds `n`. A file reaches every process a suite starts.
++#[doc(hidden)]
++pub fn spmut(n: u32) -> bool {
++    std::fs::read_to_string(env!("SPMUT_FILE"))
++        .ok()
++        .and_then(|v| v.trim().parse::<u32>().ok())
++        == Some(n)
++}

@@ -1,0 +1,208 @@
+From 6a724d505e8faba186d98432da9ab2e6c30f6bcb Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:33:29 +0000
+Subject: [PATCH] Test Composer entries after a relocated package
+
+On a Composer 1 tree with composer/installers, a relocated type
+has two candidate directories: the installer's, then vendor/. The
+crawler stats every candidate of every entry in one batch and hands
+the answers back in order, so the answers of a two-candidate entry
+must be consumed in full before the next entry reads its own.
+
+No test held that. Every test with a relocated package lists it
+last, and the randomized oracle test never lists composer/installers
+or a type, so each of its entries has one candidate. A batch that
+stops at the first directory it finds, and leaves the vendor/
+answer for the next entry, passed all 9,698 core unit tests, the 52
+Composer crawler integration tests and the four CLI Composer
+suites.
+
+The oracle test's generator now makes about a third of its projects
+Composer 1 trees with composer/installers, typed entries and
+relocated directories that are missing, a file or a directory, and
+asserts that relocated packages were crawled (41 over the 64
+seeds). A new integration test lists a library and a package with
+no directory after a relocated plugin, in both orders, with and
+without a stale vendor/ copy, for crawl_all and find_by_purls.
+
+Both fail on the misaligned batch and pass on the code as it is.
+No production code changes.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/composer_crawler.rs          | 50 ++++++++++++++-
+ .../tests/crawler_composer_e2e.rs             | 64 +++++++++++++++++++
+ 2 files changed, 111 insertions(+), 3 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/crawlers/composer_crawler.rs b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+index 152bc48..9fea767 100644
+--- a/crates/socket-patch-core/src/crawlers/composer_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+@@ -2620,16 +2620,38 @@ mod tests {
+             "wp/plugin",
+         ];
+         const VERSIONS: &[&str] = &["3.5.0", "v6.4.1", "dev-main", "1.0.x-dev"];
++        /// Package types and, for the ones composer/installers relocates,
++        /// its built-in directory under the project root.
++        const TYPES: &[(&str, Option<&str>)] = &[
++            ("library", None),
++            ("composer-plugin", None),
++            ("wordpress-plugin", Some("wp-content/plugins")),
++            ("drupal-module", Some("modules")),
++        ];
+ 
+         fn project(rng: &mut Rng, root: &Path) -> Vec<(String, String)> {
+             let vendor = root.join("vendor");
+             write(&root.join("composer.json"), "{}");
+             let mut listed = Vec::new();
+             let mut packages = Vec::new();
++            // A Composer 1 tree with composer/installers: no entry records
++            // an `install-path`, so a relocated type has two candidate
++            // directories (the installer's, then `vendor/`).
++            let composer1 = rng.chance(30);
++            if composer1 {
++                listed.push(serde_json::json!({
++                    "name": "composer/installers",
++                    "version": "v1.12.0",
++                    "type": "composer-plugin",
++                }));
++                mkdir(&vendor.join("composer").join("installers"));
++                packages.push(("composer/installers".to_string(), "v1.12.0".to_string()));
++            }
+             for i in 0..rng.below(16) {
+                 let name = rng.pick(NAMES).to_string();
+                 let version = rng.pick(VERSIONS).to_string();
+                 let install_path = match rng.below(6) {
++                    _ if composer1 => None,
+                     0 => None,
+                     1 => Some(format!("../../web/plugins/p{i}")),
+                     2 => Some("../../../outside".to_string()),
+@@ -2651,6 +2673,20 @@ mod tests {
+                 if let Some(p) = &install_path {
+                     entry["install-path"] = serde_json::json!(p);
+                 }
++                if composer1 {
++                    let (package_type, base) = TYPES[rng.below(TYPES.len())];
++                    entry["type"] = serde_json::json!(package_type);
++                    // Where composer/installers would have put it, beside
++                    // (or instead of) the `vendor/` copy made above.
++                    if let (Some(base), Some((_, short))) = (base, name.split_once('/')) {
++                        let relocated = root.join(base).join(short);
++                        match rng.below(6) {
++                            0 => {}
++                            1 => write(&relocated, "file"),
++                            _ => mkdir(&relocated),
++                        }
++                    }
++                }
+                 listed.push(entry);
+                 packages.push((name, version));
+             }
+@@ -2668,7 +2704,7 @@ mod tests {
+ 
+         #[tokio::test]
+         async fn randomized_vendor_trees_match_the_async_oracle() {
+-            let (mut crawled, mut found) = (0, 0);
++            let (mut crawled, mut found, mut relocated) = (0, 0, 0);
+             for seed in 0..64u64 {
+                 let mut rng = Rng::new(seed);
+                 let tmp = tempfile::tempdir().unwrap();
+@@ -2705,10 +2741,18 @@ mod tests {
+                 );
+                 crawled += old.len();
+                 found += old_found.len();
++                // Only the composer/installers layout names these two.
++                relocated += old
++                    .iter()
++                    .filter(|p| {
++                        p.path.starts_with(root.join("wp-content"))
++                            || p.path.starts_with(root.join("modules"))
++                    })
++                    .count();
+             }
+             assert!(
+-                crawled > 50 && found > 50,
+-                "vacuous fixtures: {crawled}/{found}"
++                crawled > 50 && found > 50 && relocated > 10,
++                "vacuous fixtures: {crawled}/{found}/{relocated}"
+             );
+         }
+     }
+diff --git a/crates/socket-patch-core/tests/crawler_composer_e2e.rs b/crates/socket-patch-core/tests/crawler_composer_e2e.rs
+index 9dab4a6..7bfc3b3 100644
+--- a/crates/socket-patch-core/tests/crawler_composer_e2e.rs
++++ b/crates/socket-patch-core/tests/crawler_composer_e2e.rs
+@@ -1856,6 +1856,70 @@ async fn composer1_installer_path_preferred_over_stale_vendor_copy() {
+     assert_eq!(found, Some(plugin));
+ }
+ 
++/// A package composer/installers relocated has two candidate directories
++/// (the installer's, then `vendor/`). The entries listed after it must
++/// still get the answer for their own directory: a library in `vendor/`
++/// is found there, and a listed package with no directory is not found,
++/// whether or not the relocated package also has a `vendor/` copy.
++#[tokio::test]
++async fn composer1_entries_after_a_relocated_package_keep_their_own_directories() {
++    const LIB: &str = r#"{"name":"acme/lib","version":"2.0.0","type":"library"}"#;
++    const GONE: &str = r#"{"name":"acme/gone","version":"3.0.0","type":"library"}"#;
++    const LIB_PURL: &str = "pkg:composer/acme/lib@2.0.0";
++    const GONE_PURL: &str = "pkg:composer/acme/gone@3.0.0";
++
++    for (stale_vendor_copy, after) in [
++        (false, [LIB, GONE]),
++        (true, [GONE, LIB]),
++        (false, [GONE, LIB]),
++        (true, [LIB, GONE]),
++    ] {
++        let dir = tempfile::tempdir().unwrap();
++        let root = dir.path();
++        composer1_project(root, "{}", &format!("{WP_TOOL},{},{}", after[0], after[1])).await;
++        let plugin = root.join("wp-content/plugins/tool");
++        tokio::fs::create_dir_all(&plugin).await.unwrap();
++        let vendor = root.join("vendor");
++        if stale_vendor_copy {
++            tokio::fs::create_dir_all(vendor.join("acme").join("tool"))
++                .await
++                .unwrap();
++        }
++        let lib = vendor.join("acme").join("lib");
++        tokio::fs::create_dir_all(&lib).await.unwrap();
++        let case = format!("stale vendor copy: {stale_vendor_copy}, then {after:?}");
++
++        let crawler = ComposerCrawler;
++        let mut crawled: Vec<(String, std::path::PathBuf)> = crawler
++            .crawl_all(&options_at(root))
++            .await
++            .into_iter()
++            .filter(|p| !p.purl.starts_with("pkg:composer/composer/installers@"))
++            .map(|p| (p.purl, p.path))
++            .collect();
++        crawled.sort();
++        assert_eq!(
++            crawled,
++            vec![
++                (LIB_PURL.to_string(), lib.clone()),
++                (TOOL_PURL.to_string(), plugin.clone()),
++            ],
++            "crawl_all, {case}"
++        );
++
++        let purls = [TOOL_PURL, LIB_PURL, GONE_PURL].map(String::from);
++        let found = crawler.find_by_purls(&vendor, &purls).await.unwrap();
++        let mut found: Vec<(String, std::path::PathBuf)> =
++            found.into_iter().map(|(purl, p)| (purl, p.path)).collect();
++        found.sort();
++        assert_eq!(
++            found,
++            vec![(LIB_PURL.to_string(), lib), (TOOL_PURL.to_string(), plugin)],
++            "find_by_purls, {case}"
++        );
++    }
++}
++
+ /// Controls: only composer/installers relocates packages, and only types
+ /// it handles. Without it installed, or for a plain `library`, the
+ /// conventional `vendor/<ns>/<name>` stays the only location, even when a
+-- 
+2.43.0
+
