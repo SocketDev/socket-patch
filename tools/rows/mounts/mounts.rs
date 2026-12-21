@@ -94,6 +94,10 @@ fn read_only_mount() {
                 }
                 "agent" => {
                     let f = Fixture::new(eco);
+                    // what an offline rollback reads
+                    for p in &f.patches {
+                        std::fs::write(f.root.join(".socket/blobs").join(common::git_sha256(&p.before)), &p.before).unwrap();
+                    }
                     let (code, out, err) = f.run(&["apply", "--offline", "--json"], &[]);
                     if code != 0 {
                         println!("    (agent apply exit {code}: {} {})", codes(&out), err.trim().chars().take(200).collect::<String>());
@@ -123,7 +127,14 @@ fn read_only_mount() {
             std::fs::create_dir_all(&rotmp).unwrap();
             std::fs::create_dir_all(f.store.join("home")).unwrap();
             let mut m = Mounts::new();
-            m.ro(&f.root);
+            if ro == "installed" {
+                for d in installed_dirs(&f) {
+                    m.ro(&d);
+                }
+            } else {
+                m.ro(&f.root);
+            }
+            let before_f = f.tree();
             let mut env: Vec<(&str, &str)> = Vec::new();
             if ro == "all" || ro == "tmp" {
                 m.ro(&f.store);
@@ -133,7 +144,35 @@ fn read_only_mount() {
                 env.push(("TMPDIR", rotmp.to_str().unwrap()));
             }
             let (rc, rout, rerr) = f.run(&args_f, &env);
+            let mut then_ro = String::new();
+            if let Ok(then) = std::env::var("THEN_RO") {
+                for t in then.split(';').map(str::trim).filter(|t| !t.is_empty()) {
+                    let a: Vec<String> = t.split_whitespace().map(|a| a.replace("{ALPHA}", &alpha(&f))).collect();
+                    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let (c3, o3, e3) = f.run(&a, &env);
+                    then_ro.push_str(&format!("\n      still read-only, `{t}`: exit {c3} {}", norm(&row_digest(&o3, &e3), &f)));
+                }
+            }
             drop(m);
+            let after_f = f.tree();
+            let ro_wrote: Vec<String> = {
+                let a: Vec<(String, String)> = before_f.iter().map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).to_string())).collect();
+                let b: Vec<(String, String)> = after_f.iter().map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).to_string())).collect();
+                diff_trees(&a, &b)
+            };
+            let mut then_rw = String::new();
+            if let Ok(then) = std::env::var("THEN") {
+                for t in then.split(';').map(str::trim).filter(|t| !t.is_empty()) {
+                    let a: Vec<String> = t.split_whitespace().map(|a| a.replace("{ALPHA}", &alpha(&f))).collect();
+                    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let (c3, o3, e3) = f.run(&a, &[]);
+                    then_rw.push_str(&format!("\n      writable again, `{t}`: exit {c3} {}", norm(&row_digest(&o3, &e3), &f)));
+                }
+                let end: Vec<(String, String)> = f.tree().iter().map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).to_string())).collect();
+                let goal: Vec<(String, String)> = after_c.iter().map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).to_string())).collect();
+                let d: Vec<String> = diff_trees(&goal, &end).into_iter().filter(|l| !l.contains("state.json")).collect();
+                then_rw.push_str(&format!("\n      tree against the writable run's: {}", if d.is_empty() { "same".to_string() } else { short(d) }));
+            }
             // Events keep their order here, and two packages can swap between
             // runs: read a DIFFERENT row before believing it.
             let digest = |out: &str, err: &str| -> String {
@@ -155,6 +194,12 @@ fn read_only_mount() {
                 println!("  $ {cmd:<44} same: exit {cc} {dc}{}", if wrote.is_empty() { String::new() } else { format!("  (writable run WROTE {})", short(wrote.clone())) });
             } else {
                 println!("  $ {cmd:<44} DIFFERENT\n      writable:  exit {cc} {dc}{}\n      read-only: exit {rc} {dr}", if wrote.is_empty() { String::new() } else { format!("  (WROTE {})", short(wrote.clone())) });
+            }
+            if !ro_wrote.is_empty() {
+                println!("      the read-only run WROTE {}", short(ro_wrote.clone()));
+            }
+            if !then_ro.is_empty() || !then_rw.is_empty() {
+                println!("{}{}", then_ro.trim_start_matches('\n'), then_rw);
             }
             if detail {
                 println!("      writable stdout: {}\n      writable stderr: {}\n      read-only stdout: {}\n      read-only stderr: {}", first_lines(&norm(&cout, &c), 40).chars().take(1500).collect::<String>(), first_lines(&norm(&cerr, &c), 12), first_lines(&norm(&rout, &f), 40).chars().take(1500).collect::<String>(), first_lines(&norm(&rerr, &f), 12));
@@ -545,5 +590,31 @@ fn full_disk() {
         for (o, n) in &outcomes {
             println!("    {n:>3} x {}", o.chars().take(260).collect::<String>());
         }
+    }
+}
+
+
+// ───────────────────────── a read-only installed tree (12-21 13Z) ─────────────────────────
+
+/// Where a fixture's installed copies live: in the project (node_modules,
+/// .venv, vendor) or in the store (the Cargo registry, the Go module cache,
+/// the local Maven repository, the NuGet packages folder).
+fn installed_dirs(f: &Fixture) -> Vec<std::path::PathBuf> {
+    [f.root.join("node_modules"), f.root.join(".venv"), f.root.join("vendor"), f.store.join("cargo-home"), f.store.join("modcache"), f.store.join("m2"), f.store.join("nuget")]
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .collect()
+}
+
+fn row_digest(out: &str, err: &str) -> String {
+    let v: Value = serde_json::from_str(out).unwrap_or(Value::Null);
+    if v["statements"].is_array() {
+        let mut st: Vec<String> = v["statements"].as_array().unwrap().iter().map(|s| format!("{}={}", s["vulnerability"]["name"].as_str().unwrap_or("?"), s["status"].as_str().unwrap_or("?"))).collect();
+        st.sort();
+        format!("vex {} statement(s) [{}]", st.len(), st.join(", "))
+    } else if v["events"].is_array() || v["status"].is_string() {
+        format!("{}{}{}", codes(out), v["error"]["code"].as_str().map(|c| format!(" error `{c}`: {}", v["error"]["message"].as_str().unwrap_or("").chars().take(200).collect::<String>())).unwrap_or_default(), v["warnings"].as_array().map(|w| format!(" warnings {:?}", w.iter().map(|x| x["code"].as_str().unwrap_or("?").to_string()).collect::<Vec<_>>())).unwrap_or_default())
+    } else {
+        format!("stdout {:?} stderr {:?}", out.trim().chars().take(200).collect::<String>(), err.trim().chars().take(300).collect::<String>())
     }
 }

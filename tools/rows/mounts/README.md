@@ -14,7 +14,16 @@ row ends; `mount | grep /tmp/.tmp` should print nothing afterwards.
   bind mount remounted read-only (`RO=root`), with the caches and HOME too
   (`RO=all`), with `TMPDIR` too (`RO=tmp`). EROFS binds root, where
   permission bits do not. A row that differs only in the order of two
-  events prints DIFFERENT: read it.
+  events prints DIFFERENT: read it. `RO=installed` leaves the project
+  writable and mounts only the installed tree read-only (`node_modules`,
+  `.venv`, `vendor`, the Cargo registry, the Go module cache, the Maven
+  repository, the NuGet packages folder). `THEN_RO` runs more commands
+  while it is still read-only, `THEN` after the mount is gone, and the
+  tree is then compared with the writable run's. The `agent` state holds
+  the before-blobs an offline rollback reads.
+- `nugetro.sh <cli>`: files only, no fixture: one NuGet package patched by
+  an agent `apply`, then `apply` again with the packages folder on a
+  read-only mount (#3029).
 - `second_filesystem`: `STEPS` per layout (`one`, `tmpdir`, `proj`,
   `store`, `socket`, `installed`), exit codes, event codes and the masked
   tree against the one-filesystem control.
@@ -50,3 +59,19 @@ row ends; `mount | grep /tmp/.tmp` should print nothing afterwards.
   With `DISK=all` an agent `rollback` for npm and pnpm keeps failing its
   manifest write up to 480 kB free: the `npm` child fills `TMPDIR` with
   node's compile cache first.
+
+12-21 13Z on 585a105 (`RO=installed`, about 200 pairs):
+- A first `apply`, `rollback` and `remove` fail their packages, exit 1,
+  with `Read-only file system (os error 30)` in the event, and leave the
+  tree as it was; the same command without the mount then finishes. Go's
+  agent mode writes only project files and works either way.
+- `apply` over an already-patched tree: `already_patched`, exit 0, in
+  eight fixtures. NuGet exits 1 with `sidecar fixup failed (the files are
+  already patched)`: the step asks for the delete of a `.nupkg.metadata`
+  that is gone, and `unlink` of an absent name is EROFS on a read-only
+  mount (#3029; green with the patch beside the 13Z entry).
+- `remove <purl> --json` whose rollback fails has `events: []`;
+  `rollback <purl> --json` has the `failed` event (#2942, a comment).
+- Vendored mode never writes the installed tree: `vendor`, `--check`,
+  `--revert`, `rollback`, `remove`, `repair`, `list` and `vex` give the
+  writable rows in all ten, and so does a first `vendor`.

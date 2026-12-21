@@ -1,0 +1,156 @@
+From cea08ee567dd022ea8df078316b411d5ddee7be8 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 13:28:28 +0000
+Subject: [PATCH 1/2] Test a NuGet sidecar that needs no write
+
+A package whose .nupkg.metadata is already gone is in sync, and
+the contract says an in-sync sidecar is not rewritten. The test
+gives the sidecar step a read-only (0o555) package directory with
+no metadata file and asserts that the directory is not changed.
+
+On main the step lifts and restores the directory's mode and asks
+for the delete of the absent file, so the directory's change time
+moves and the test fails. The same unconditional write is what
+fails every already-patched package of a packages folder on a
+read-only mount, where unlink(2) of an absent name answers EROFS
+before it looks the name up.
+
+Assisted-by: Claude Code
+---
+ .../src/patch/sidecars/nuget.rs               | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/patch/sidecars/nuget.rs b/crates/socket-patch-core/src/patch/sidecars/nuget.rs
+index 1e672cd..47c689e 100644
+--- a/crates/socket-patch-core/src/patch/sidecars/nuget.rs
++++ b/crates/socket-patch-core/src/patch/sidecars/nuget.rs
+@@ -230,6 +230,44 @@ mod tests {
+         );
+     }
+ 
++    /// A package whose metadata is already gone is in sync, and an in-sync
++    /// sidecar is not written: not the file, and not the mode of its
++    /// directory. A write attempted for it is what fails every
++    /// already-patched package of a packages folder on a read-only mount,
++    /// where `unlink(2)` of an absent name is `EROFS` (the kernel checks
++    /// the mount before the name), not `ENOENT`.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn absent_metadata_leaves_a_read_only_dir_untouched() {
++        use std::os::unix::fs::{MetadataExt, PermissionsExt};
++
++        let d = tempfile::tempdir().unwrap();
++        let pkg = d.path();
++        tokio::fs::set_permissions(pkg, std::fs::Permissions::from_mode(0o555))
++            .await
++            .unwrap();
++        let changed = |meta: std::fs::Metadata| (meta.ctime(), meta.ctime_nsec());
++        let before = changed(tokio::fs::metadata(pkg).await.unwrap());
++        // The clock behind `ctime` is coarse: let it tick, so a change of
++        // the directory's mode shows.
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++
++        let out = fixup(pkg).await;
++
++        let after = changed(tokio::fs::metadata(pkg).await.unwrap());
++        // Re-grant write so the TempDir can clean itself up regardless
++        // of the assertion outcome.
++        tokio::fs::set_permissions(pkg, std::fs::Permissions::from_mode(0o755))
++            .await
++            .unwrap();
++
++        assert!(out.expect("an absent sidecar is not an error").is_none());
++        assert_eq!(
++            after, before,
++            "the package directory was changed for a sidecar that is in sync"
++        );
++    }
++
+     /// Directory false-positive: a *directory* whose name ends in
+     /// `.nupkg.sha512` is NOT a content-signing marker and must not emit
+     /// a spurious "package may be flagged as tampered" advisory. There's
+-- 
+2.43.0
+
+
+From 0b63dad03e3955aba4589f8872f94e158885d6c7 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 13:28:29 +0000
+Subject: [PATCH 2/2] Skip the delete of an absent NuGet sidecar
+
+An agent apply over an already-patched NuGet package exited 1
+when the packages folder was on a read-only mount: "sidecar fixup
+failed (the files are already patched)", with EROFS for a
+.nupkg.metadata that was not there. The other ecosystems answer
+already_patched, exit 0, on the same tree, and apply --check and
+vex call the package patched.
+
+The step now looks before it deletes. With no metadata file it
+does nothing: no directory guard and no unlink. With the file
+present it deletes it as before, so a stale hash on a read-only
+mount still fails the package.
+
+Assisted-by: Claude Code
+---
+ .../src/patch/sidecars/nuget.rs               | 39 ++++++++++++++-----
+ 1 file changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/patch/sidecars/nuget.rs b/crates/socket-patch-core/src/patch/sidecars/nuget.rs
+index 47c689e..8dcfef5 100644
+--- a/crates/socket-patch-core/src/patch/sidecars/nuget.rs
++++ b/crates/socket-patch-core/src/patch/sidecars/nuget.rs
+@@ -58,22 +58,41 @@ pub(crate) async fn fixup(pkg_path: &Path) -> Result<Option<SidecarPayload>, Sid
+     // future `dotnet restore` flags the (correctly) patched package as
+     // tampered. Grant directory-write for the unlink, then restore the
+     // directory's exact mode — even if the unlink itself errors.
+-    let dir_guard = DirWriteGuard::acquire(Some(pkg_path)).await;
+-    let remove_result = tokio::fs::remove_file(&metadata_path).await;
+-    dir_guard.restore().await;
+-
+-    match remove_result {
+-        Ok(()) => files.push(SidecarFile {
+-            path: METADATA_FILE.to_string(),
+-            action: SidecarFileAction::Deleted,
+-        }),
+-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => { /* nothing to do */ }
++    //
++    // Only when there is a file to delete. A package whose metadata is
++    // already gone is in sync, and asking the filesystem to delete the
++    // absent name is still a write: on a read-only mount `unlink(2)`
++    // answers `EROFS` before it looks the name up, which failed every
++    // already-patched package of a read-only packages folder.
++    let present = match tokio::fs::symlink_metadata(&metadata_path).await {
++        Ok(_) => true,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+         Err(source) => {
+             return Err(SidecarError::Io {
+                 path: metadata_path.display().to_string(),
+                 source,
+             });
+         }
++    };
++    if present {
++        let dir_guard = DirWriteGuard::acquire(Some(pkg_path)).await;
++        let remove_result = tokio::fs::remove_file(&metadata_path).await;
++        dir_guard.restore().await;
++
++        match remove_result {
++            Ok(()) => files.push(SidecarFile {
++                path: METADATA_FILE.to_string(),
++                action: SidecarFileAction::Deleted,
++            }),
++            // Another process deleted it first.
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(source) => {
++                return Err(SidecarError::Io {
++                    path: metadata_path.display().to_string(),
++                    source,
++                });
++            }
++        }
+     }
+ 
+     // If a `*.nupkg.sha512` sibling exists, the package is signed at
+-- 
+2.43.0
+
