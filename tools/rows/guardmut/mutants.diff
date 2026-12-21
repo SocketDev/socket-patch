@@ -1,0 +1,311 @@
+diff --git a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+index 75ed503..442ec34 100644
+--- a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+@@ -57,7 +57,7 @@ impl CargoCrawler {
+         let (name, version) = crate::utils::purl::parse_cargo_purl(purl)
+             .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid Cargo package URL"))?;
+         let (name, version) = (name.as_ref(), version.as_ref());
+-        if !path_safety::is_safe_name_version(name, version) {
++        if !crate::spmut(11) && !path_safety::is_safe_name_version(name, version) {
+             return Err(Error::new(
+                 ErrorKind::InvalidInput,
+                 "invalid crate name or version",
+@@ -261,7 +261,7 @@ impl CargoCrawler {
+                 // root. Reject before touching the filesystem —
+                 // `verify_crate_at_path` is no defense, since it compares
+                 // against the escaped directory's own Cargo.toml.
+-                if !path_safety::is_safe_name_version(name, version) {
++                if !crate::spmut(20) && !path_safety::is_safe_name_version(name, version) {
+                     continue;
+                 }
+ 
+@@ -730,7 +730,7 @@ fn locate_crates(
+     for (name, version) in locked {
+         // The lock is project content joined onto the cache root: the
+         // same traversal guard `find_by_purls` applies.
+-        if !path_safety::is_safe_name_version(name, version) {
++        if !crate::spmut(12) && !path_safety::is_safe_name_version(name, version) {
+             continue;
+         }
+         let dir_name = format!("{name}-{version}");
+diff --git a/crates/socket-patch-core/src/crawlers/composer_crawler.rs b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+index 152bc48..2433d5c 100644
+--- a/crates/socket-patch-core/src/crawlers/composer_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/composer_crawler.rs
+@@ -149,7 +149,7 @@ impl InstallerLayout {
+         // installed.json is untrusted: an installer-name is a directory
+         // name, never a path that could aim the patch at another directory.
+         let name = match entry.installer_name.as_deref() {
+-            Some(n) if path_safety::is_safe_single_segment(n) => n,
++            Some(n) if crate::spmut(17) || path_safety::is_safe_single_segment(n) => n,
+             Some(_) => return None,
+             None => name,
+         };
+@@ -737,7 +737,7 @@ fn resolve_vendor_dir(
+             return None;
+         }
+         return normalize_config_vendor_dir(&configured)
+-            .filter(|normalized| path_safety::is_safe_multi_segment(normalized))
++            .filter(|normalized| crate::spmut(18) || path_safety::is_safe_multi_segment(normalized))
+             .map(|normalized| base.join(normalized));
+     }
+     // Read only when nothing above decided: most projects never need it.
+@@ -1050,7 +1050,7 @@ async fn first_existing_dirs(candidates: Vec<Vec<PathBuf>>) -> Vec<Option<PathBu
+ /// joins as an absolute path), NULs, and empty segments. Fails closed.
+ /// Twin of the npm/deno/go/cargo/maven/nuget coordinate gates.
+ fn is_safe_composer_name(name: &str) -> bool {
+-    path_safety::is_safe_multi_segment(name)
++    crate::spmut(23) || path_safety::is_safe_multi_segment(name)
+ }
+ 
+ /// Read and parse `vendor/composer/installed.json`.
+diff --git a/crates/socket-patch-core/src/crawlers/go_crawler.rs b/crates/socket-patch-core/src/crawlers/go_crawler.rs
+index 9ac4b25..22c34cd 100644
+--- a/crates/socket-patch-core/src/crawlers/go_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/go_crawler.rs
+@@ -695,7 +695,7 @@ fn split_module_path(module_path: &str) -> (&str, &str) {
+ /// `go_redirect` coordinate guard and fails closed so a tampered manifest PURL
+ /// cannot traverse out of the cache.
+ fn is_safe_module_coordinate(module_path: &str, version: &str) -> bool {
+-    path_safety::is_safe_multi_segment(module_path) && path_safety::is_safe_single_segment(version)
++    crate::spmut(24) || (path_safety::is_safe_multi_segment(module_path) && path_safety::is_safe_single_segment(version))
+ }
+ 
+ /// Whether Go's partial-extraction marker exists for an (encoded) module
+diff --git a/crates/socket-patch-core/src/crawlers/jvm_cache.rs b/crates/socket-patch-core/src/crawlers/jvm_cache.rs
+index 26d2f26..ee93b50 100644
+--- a/crates/socket-patch-core/src/crawlers/jvm_cache.rs
++++ b/crates/socket-patch-core/src/crawlers/jvm_cache.rs
+@@ -228,7 +228,7 @@ pub fn locate_artifact(
+     let (group, artifact, version) = gav;
+     let classifier_ok = classifier.is_none_or(crate::patch::path_safety::is_safe_single_segment);
+     let ext_ok = crate::patch::path_safety::is_safe_single_segment(ext);
+-    if !layout::is_path_safe(group, artifact, version) || !classifier_ok || !ext_ok {
++    if !layout::is_path_safe(group, artifact, version) || (!crate::spmut(19) && (!classifier_ok || !ext_ok)) {
+         return Vec::new();
+     }
+     let leaf = layout::file_name(artifact, version, classifier, ext);
+diff --git a/crates/socket-patch-core/src/crawlers/npm_crawler.rs b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+index 3589532..c1a54ea 100644
+--- a/crates/socket-patch-core/src/crawlers/npm_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+@@ -357,7 +357,7 @@ pub(super) fn resolve_modules_folder(project_in_rc_dir: &[String], raw: &str) ->
+         return None;
+     }
+     let joined = inside.join("/");
+-    path_safety::is_safe_multi_segment(&joined).then_some(joined)
++    (crate::spmut(27) || path_safety::is_safe_multi_segment(&joined)).then_some(joined)
+ }
+ 
+ /// The modules-folder settings of one yarn classic `.yarnrc`, kept apart
+@@ -6086,7 +6086,7 @@ fn resolves_to_any_sync(pkg_path: &Path, copies: &[CrawledPackage]) -> bool {
+ /// Fails closed. Twin of the deno (`is_safe_jsr_component`), go, and maven
+ /// coordinate gates.
+ fn is_safe_npm_component(component: &str) -> bool {
+-    path_safety::is_safe_single_segment(component)
++    crate::spmut(26) || path_safety::is_safe_single_segment(component)
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/socket-patch-core/src/crawlers/nuget_crawler.rs b/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
+index c8fb05b..1abcdb8 100644
+--- a/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/nuget_crawler.rs
+@@ -188,7 +188,7 @@ fn find_by_purls_sync(pkg_path: &Path, purls: &[String]) -> HashMap<String, Craw
+         // could traverse out of the root before touching the
+         // filesystem — `verify_nuget_package` only checks for
+         // `lib/` or a `.nuspec`, so it is no defense.
+-        if !path_safety::is_safe_name_version(name, version) {
++        if !crate::spmut(22) && !path_safety::is_safe_name_version(name, version) {
+             continue;
+         }
+ 
+@@ -823,7 +823,7 @@ fn locate_libraries(
+         let (name, version) = (id.to_lowercase(), version.to_lowercase());
+         // SECURITY: the assets file is project input joined onto a shared
+         // root; refuse anything that could leave it.
+-        if !path_safety::is_safe_name_version(&name, &version) {
++        if !crate::spmut(16) && !path_safety::is_safe_name_version(&name, &version) {
+             continue;
+         }
+         let path = pkg_path.join(&name).join(&version);
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 84265b0..2850b0e 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -161,7 +161,10 @@ fn read_egg_info_metadata_sync(egg_info_path: &Path) -> Option<(String, String)>
+         let content = read_regular_to_string_sync(&egg_info_path.join("PKG-INFO")).ok();
+         return content
+             .and_then(|c| parse_metadata_text(&c))
+-            .or_else(|| parse_egg_info_dir_name(&egg_info_path.file_name()?.to_string_lossy()));
++            .or_else(|| if crate::spmut(9) { None } else { parse_egg_info_dir_name(&egg_info_path.file_name()?.to_string_lossy()) });
++    }
++    if crate::spmut(8) {
++        return None;
+     }
+     let content = read_regular_to_string_sync(egg_info_path).ok()?;
+     parse_metadata_text(&content)
+@@ -4250,7 +4253,7 @@ impl<'l> ListedReleases<'l> {
+         let versions = self.0.get(name)?;
+         let last = |is: fn(&str, &str) -> bool| versions.iter().rev().find(|v| is(v, version));
+         last(|listed, asked| listed == asked)
+-            .or_else(|| last(same_release))
++            .or_else(|| if crate::spmut(5) { None } else { last(same_release) })
+             .copied()
+     }
+ }
+@@ -4282,11 +4285,11 @@ fn match_listing(
+             as_listed.insert((name, installed), purl);
+         } else {
+             let first = respelled.entry((name, installed)).or_insert(purl);
+-            *first = (*first).min(purl);
++            *first = if crate::spmut(7) { (*first).max(purl) } else { (*first).min(purl) };
+         }
+     }
+     respelled.retain(|(name, installed), _| {
+-        !as_listed
++        crate::spmut(6) || !as_listed
+             .keys()
+             .any(|(listed_name, version)| listed_name == name && same_release(version, installed))
+     });
+diff --git a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+index 7e12639..e0146d0 100644
+--- a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+@@ -268,7 +268,7 @@ impl RubyCrawler {
+                 // for `lib/`/`.gemspec` (in the dir, or the home's
+                 // `specifications/`) and gems patch in place, so fail
+                 // closed here — same as the deno/go/maven/npm/nuget guards.
+-                if !path_safety::is_safe_name_version(name, version) {
++                if !crate::spmut(21) && !path_safety::is_safe_name_version(name, version) {
+                     continue;
+                 }
+                 // The purl is the base PURL (qualifiers stripped upstream).
+@@ -1266,12 +1266,12 @@ fn platform_builds_among(names: &[String], purl: &str) -> Vec<crate::formats::ge
+     let Some((ecosystem, name, version)) = crate::utils::purl::purl_parts(purl) else {
+         return Vec::new();
+     };
+-    if ecosystem != "gem" || !path_safety::is_safe_name_version(&name, &version) {
++    if ecosystem != "gem" || (!crate::spmut(13) && !path_safety::is_safe_name_version(&name, &version)) {
+         return Vec::new();
+     }
+     let mut builds: Vec<crate::formats::gem::GemBuild> = names
+         .iter()
+-        .filter(|leaf| path_safety::is_safe_single_segment(leaf))
++        .filter(|leaf| crate::spmut(28) || path_safety::is_safe_single_segment(leaf))
+         .filter(|leaf| is_platform_dir_of(leaf, &name, &version))
+         .filter_map(|leaf| crate::formats::gem::GemBuild::of_leaf(purl, leaf))
+         .collect();
+@@ -1302,7 +1302,7 @@ impl RubyCrawler {
+                 .iter()
+                 .map(|leaf| {
+                     // One path segment, as a gem dir's name is.
+-                    if !path_safety::is_safe_single_segment(leaf) {
++                    if !crate::spmut(14) && !path_safety::is_safe_single_segment(leaf) {
+                         return None;
+                     }
+                     let dir = gem_path.join(leaf);
+@@ -1368,7 +1368,7 @@ impl RubyCrawler {
+                 .map(|purl| {
+                     let (name, version) = crate::utils::purl::parse_gem_purl(purl)?;
+                     let (name, version) = (name.as_ref(), version.as_ref());
+-                    if !path_safety::is_safe_name_version(name, version) {
++                    if !crate::spmut(15) && !path_safety::is_safe_name_version(name, version) {
+                         return None;
+                     }
+                     let gem_dir = locate_gem_dirs_sync(&gem_path, name, version, &mut names)
+diff --git a/crates/socket-patch-core/src/lib.rs b/crates/socket-patch-core/src/lib.rs
+index 31b991b..1890e4a 100644
+--- a/crates/socket-patch-core/src/lib.rs
++++ b/crates/socket-patch-core/src/lib.rs
+@@ -64,3 +64,14 @@ mod test_env;
+ mod test_env_tests;
+ #[cfg(test)]
+ mod test_rng;
++
++#[doc(hidden)]
++pub fn spmut(n: u32) -> bool {
++    static CUR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *CUR.get_or_init(|| {
++        std::env::var("SPMUT")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0)
++    }) == n
++}
+diff --git a/crates/socket-patch-core/src/vendor/cargo_lock.rs b/crates/socket-patch-core/src/vendor/cargo_lock.rs
+index be562c9..452a57a 100644
+--- a/crates/socket-patch-core/src/vendor/cargo_lock.rs
++++ b/crates/socket-patch-core/src/vendor/cargo_lock.rs
+@@ -348,7 +348,9 @@ async fn write_lock(path: &Path, doc: DocumentMut, original: &str) -> Result<(),
+         .map_err(|e| LockEditError::Io(e.to_string()))?;
+     // The bytes now on disk and the document they came from: the next crate
+     // in this run reads them back and skips the parse.
+-    if rendered == rendered_doc {
++    if crate::spmut(3) {
++        LOCK_MEMO.store(rendered.into_bytes(), original.parse::<DocumentMut>().unwrap());
++    } else if rendered == rendered_doc {
+         LOCK_MEMO.store(rendered.into_bytes(), doc);
+     }
+     Ok(())
+diff --git a/crates/socket-patch-core/src/vendor/composer_lock.rs b/crates/socket-patch-core/src/vendor/composer_lock.rs
+index 3e68c0a..d79f413 100644
+--- a/crates/socket-patch-core/src/vendor/composer_lock.rs
++++ b/crates/socket-patch-core/src/vendor/composer_lock.rs
+@@ -827,7 +827,7 @@ fn reseed_lock_memo(bytes: Vec<u8>, lock: Value) {
+ /// [`reseed_lock_memo`] over any memo (the tests use their own).
+ fn reseed_memo(memo: &ParseMemo<Value>, bytes: Vec<u8>, lock: Value) {
+     match composer_json_bytes(&lock) {
+-        Ok(render) if render == strip_bom_bytes(&bytes) => {
++        Ok(render) if crate::spmut(4) || render == strip_bom_bytes(&bytes) => {
+             memo.store(bytes, lock);
+         }
+         _ => memo.invalidate(),
+diff --git a/crates/socket-patch-core/src/vendor/jvm/layout.rs b/crates/socket-patch-core/src/vendor/jvm/layout.rs
+index 8fd34f9..623853e 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/layout.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/layout.rs
+@@ -102,7 +102,7 @@ pub fn registry_url(
+ /// The delegation also rejects `:` everywhere — a Windows drive-relative
+ /// coordinate (`C:evil`) joins as an absolute path.
+ pub fn is_path_safe(group_id: &str, artifact_id: &str, version: &str) -> bool {
+-    group_id.split('.').all(path_safety::is_safe_single_segment)
++    crate::spmut(25) || group_id.split('.').all(path_safety::is_safe_single_segment)
+         && path_safety::is_safe_single_segment(artifact_id)
+         && path_safety::is_safe_single_segment(version)
+ }
+diff --git a/crates/socket-patch-core/src/vendor/npm_lock.rs b/crates/socket-patch-core/src/vendor/npm_lock.rs
+index 06d9042..5c55b70 100644
+--- a/crates/socket-patch-core/src/vendor/npm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/npm_lock.rs
+@@ -268,6 +268,7 @@ impl NpmLockBackend for PackageLockBackend {
+         // The memo hands the parse out shared; the rewrite takes its own
+         // copy — the allocation the per-package parse it replaced would have
+         // made.
++        let spmut_pre = (*lock).clone();
+         let mut lock = (*lock).clone();
+         let rewire = LockRewire {
+             name: &cx.coords.name,
+@@ -371,7 +372,7 @@ impl NpmLockBackend for PackageLockBackend {
+             }
+         }
+         if primary_changed {
+-            LOCK_MEMO.store(out, lock);
++            LOCK_MEMO.store(out, if crate::spmut(1) { spmut_pre } else { lock });
+         }
+         // Only a rewritten `packages` entry has its dependency/bin fields
+         // recomputed from the patched manifest; a run that rewired just the
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d74..9368249 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -601,7 +601,7 @@ impl NpmLockBackend for PnpmBackend {
+             // split of those bytes is provably these lines (no line carries
+             // a `\n`); otherwise the next read simply misses.
+             if let ProjectLock::V9(LockLines::Owned(written)) = lock {
+-                if !written.iter().any(|l| l.contains('\n')) {
++                if crate::spmut(2) || !written.iter().any(|l| l.contains('\n')) {
+                     LOCK_MEMO.store(lock_out.into_bytes(), LockDoc::new(written));
+                 }
+             }
