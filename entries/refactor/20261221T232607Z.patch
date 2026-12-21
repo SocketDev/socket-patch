@@ -1,0 +1,215 @@
+From 150a3bd76d424d204228cad03ca2bf9d746f1475 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:26:07 +0000
+Subject: [PATCH] Test the undo of a Pipenv-written pylock entry
+
+Pipenv writes pylock.toml beside Pipfile.lock when the Pipfile sets
+use_pylock. Since 2026.11 the file names PyPI's real files, and
+2026.14 adds each file's size and its upload-time in microseconds.
+Every release spells an inline table with no space inside the
+braces.
+
+A hosted undo rebuilds the entry from PyPI's JSON API in the
+spelling its neighbours show. It learns their keys, their order and
+their table form, but renders every inline table as uv does, with a
+space inside the braces, and cuts a fraction of a second to
+milliseconds. So rollback and remove leave two lines of pylock.toml
+unlike the file Pipenv wrote, and git shows it modified after an
+undo that reports success.
+
+Two round-trip tests hold the project that pipenv lock wrote for
+six and idna, under 2026.13.1 and under 2026.14.3. Both fail on the
+code as it is; the uv and pip pylock tests beside them pass. No
+production code changes.
+
+Assisted-by: Claude Code
+---
+ .../tests/upstream_restore_golden.rs          | 172 ++++++++++++++++++
+ 1 file changed, 172 insertions(+)
+
+diff --git a/crates/socket-patch-core/tests/upstream_restore_golden.rs b/crates/socket-patch-core/tests/upstream_restore_golden.rs
+index 560ff488..49d9d8cc 100644
+--- a/crates/socket-patch-core/tests/upstream_restore_golden.rs
++++ b/crates/socket-patch-core/tests/upstream_restore_golden.rs
+@@ -3461,6 +3461,178 @@ async fn pip_pylock_round_trips() {
+     }
+ }
+ 
++const SIX_WHEEL: &str = "https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl";
++const SIX_WHEEL_SHA: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254";
++const SIX_SDIST: &str = "https://files.pythonhosted.org/packages/71/39/171f1c67cd00715f190ba0b100d606d440a28c93c7714febeca8b79af85e/six-1.16.0.tar.gz";
++const SIX_SDIST_SHA: &str = "1e61c37477a1626458e36f7b1d82aa5c9b094fa4802892072e49de9c60c4c926";
++
++/// six 1.16.0 as PyPI's JSON API reports it.
++fn six_release() -> Release<'static> {
++    (
++        "six",
++        "1.16.0",
++        vec![
++            (
++                SIX_WHEEL,
++                SIX_WHEEL_SHA,
++                11053,
++                "2021-05-05T14:18:17.237677Z",
++            ),
++            (
++                SIX_SDIST,
++                SIX_SDIST_SHA,
++                34041,
++                "2021-05-05T14:18:18.379524Z",
++            ),
++        ],
++    )
++}
++
++/// The project `pipenv lock` writes for `six==1.16.0` and `idna==3.7` under
++/// `[pipenv] use_pylock = true`: `Pipfile.lock`, and the `pylock.toml`
++/// Pipenv derives from it. Both are the tool's own bytes. Pipenv spells an
++/// inline table with no space inside the braces. From 2026.11 the pylock
++/// names PyPI's real files; 2026.14 (`times`) adds each file's `size` and
++/// its `upload-time` in microseconds, and drops `environments` / `extras`.
++fn pipenv_pylock_project(times: bool) -> BTreeMap<String, String> {
++    let pipfile = "[[source]]\nurl = \"https://pypi.org/simple\"\nverify_ssl = true\nname = \"pypi\"\n\n\
++[packages]\nsix = \"==1.16.0\"\nidna = \"==3.7\"\n\n[dev-packages]\n\n[pipenv]\nuse_pylock = true\n";
++    let pipfile_lock = r#"{
++    "_meta": {
++        "hash": {
++            "sha256": "b16d39010e4586ae3d3c137bcc4b973aa85193a147dd2830408330208a6c6c7d"
++        },
++        "pipfile-spec": 6,
++        "requires": {},
++        "sources": [
++            {
++                "name": "pypi",
++                "url": "https://pypi.org/simple",
++                "verify_ssl": true
++            }
++        ]
++    },
++    "default": {
++        "idna": {
++            "hashes": [
++                "sha256:028ff3aadf0609c1fd278d8ea3089299412a7a8b9bd005dd08b9f8285bcb5cfc",
++                "sha256:82fee1fc78add43492d3a1898bfa6d8a904cc97d8427f683ed8e798d07761aa0"
++            ],
++            "index": "pypi",
++            "markers": "python_version >= '3.5'",
++            "version": "==3.7"
++        },
++        "six": {
++            "hashes": [
++                "sha256:1e61c37477a1626458e36f7b1d82aa5c9b094fa4802892072e49de9c60c4c926",
++                "sha256:8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254"
++            ],
++            "index": "pypi",
++            "markers": "python_version >= '2.7' and python_version != '3.0' and python_version != '3.1' and python_version != '3.2'",
++            "version": "==1.16.0"
++        }
++    },
++    "develop": {}
++}
++"#;
++    let header = if times {
++        ""
++    } else {
++        "environments = []\nextras = []\n"
++    };
++    let file = |name: &str, time: &str, url: &str, size: u32, sha: &str| {
++        let (time, size) = if times {
++            (
++                format!("upload-time = {time}, "),
++                format!("size = {size}, "),
++            )
++        } else {
++            (String::new(), String::new())
++        };
++        format!(
++            "{{name = \"{name}\", {time}url = \"{url}\", {size}hashes = {{sha256 = \"{sha}\"}}}}"
++        )
++    };
++    let pylock = format!(
++        "lock-version = \"1.0\"\n{header}dependency-groups = [\"dev\"]\ndefault-groups = [\"default\"]\ncreated-by = \"pipenv\"\n\n\
++[[packages]]\nname = \"idna\"\nversion = \"3.7\"\n\
++marker = \"('default' in dependency_groups) and (python_version >= '3.5')\"\n\
++index = \"https://pypi.org/simple/\"\nwheels = [\n    {idna_wheel},\n]\nsdist = {idna_sdist}\n\n\n\
++[[packages]]\nname = \"six\"\nversion = \"1.16.0\"\n\
++marker = \"('default' in dependency_groups) and (python_version >= '2.7' and python_version != '3.0' and python_version != '3.1' and python_version != '3.2')\"\n\
++index = \"https://pypi.org/simple/\"\nwheels = [\n    {six_wheel},\n]\nsdist = {six_sdist}\n\n\
++[tool.pipenv]\ngenerated_from = \"Pipfile.lock\"\ngeneration_date = \"2026-12-21T23:14:25.885844+00:00\"\n\
++pipfile_hash = \"b16d39010e4586ae3d3c137bcc4b973aa85193a147dd2830408330208a6c6c7d\"\n\n\
++[tool.pipenv.categories]\ndev = \"develop\"\n",
++        idna_wheel = file(
++            "idna-3.7-py3-none-any.whl",
++            "2024-04-11T03:34:41.447563Z",
++            "https://files.pythonhosted.org/packages/e5/3e/741d8c82801c347547f8a2a06aa57dbb1992be9e948df2ea0eda2c8b79e8/idna-3.7-py3-none-any.whl",
++            66836,
++            "82fee1fc78add43492d3a1898bfa6d8a904cc97d8427f683ed8e798d07761aa0",
++        ),
++        idna_sdist = file(
++            "idna-3.7.tar.gz",
++            "2024-04-11T03:34:43.276991Z",
++            "https://files.pythonhosted.org/packages/21/ed/f86a79a07470cb07819390452f178b3bef1d375f2ec021ecfc709fc7cf07/idna-3.7.tar.gz",
++            189575,
++            "028ff3aadf0609c1fd278d8ea3089299412a7a8b9bd005dd08b9f8285bcb5cfc",
++        ),
++        six_wheel = file(
++            "six-1.16.0-py2.py3-none-any.whl",
++            "2021-05-05T14:18:17.237677Z",
++            SIX_WHEEL,
++            11053,
++            SIX_WHEEL_SHA,
++        ),
++        six_sdist = file(
++            "six-1.16.0.tar.gz",
++            "2021-05-05T14:18:18.379524Z",
++            SIX_SDIST,
++            34041,
++            SIX_SDIST_SHA,
++        ),
++    );
++    tree(&[
++        ("Pipfile", pipfile.to_string()),
++        ("Pipfile.lock", pipfile_lock.to_string()),
++        ("pylock.toml", pylock),
++    ])
++}
++
++/// The restored entry of a Pipenv-written pylock is spelled as Pipenv
++/// spells its neighbours (2026.11 to 2026.13: the files' names, URLs and
++/// hashes).
++#[tokio::test]
++#[serial]
++async fn pipenv_2026_13_pylock_round_trips() {
++    let (_server, _env) = pypi_mock(&[six_release()]).await;
++    let input = pipenv_pylock_project(false);
++    let dep = pypi_dep(
++        "six",
++        "1.16.0",
++        "six-1.16.0-py2.py3-none-any.whl",
++        PYPI_UUID,
++    );
++    assert_pypi_round_trip("pipenv 2026.13 use_pylock", &input, &[dep], Some(2026)).await;
++}
++
++/// Pipenv 2026.14 records `upload-time` in microseconds, as PyPI reports
++/// it, and the restored entry keeps them.
++#[tokio::test]
++#[serial]
++async fn pipenv_2026_14_pylock_round_trips() {
++    let (_server, _env) = pypi_mock(&[six_release()]).await;
++    let input = pipenv_pylock_project(true);
++    let dep = pypi_dep(
++        "six",
++        "1.16.0",
++        "six-1.16.0-py2.py3-none-any.whl",
++        PYPI_UUID,
++    );
++    assert_pypi_round_trip("pipenv 2026.14 use_pylock", &input, &[dep], Some(2026)).await;
++}
++
+ /// #804: a release with no wheel is recorded by pip as a
+ /// `[packages.sdist]` table, and restored as one.
+ #[tokio::test]
+-- 
+2.43.0
+
