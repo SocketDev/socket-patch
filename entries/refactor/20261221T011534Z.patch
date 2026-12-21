@@ -1,0 +1,134 @@
+From 8712d225d3a4b77b632f75606b0fb93d945d9be4 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 01:15:34 +0000
+Subject: [PATCH] Red test: a lost ledger entry on Maven
+
+One test in the tamper suite that fails on main, for Maven only.
+
+A git merge that keeps one side of .socket/vendor/state.json loses
+a ledger entry while the other side's wiring and artifact merge
+in (#991). For nine ecosystem fixtures vendor refuses the package
+(vendor_ledger_entry_missing), vendor --check fails and an
+unscoped rollback refuses and writes nothing
+(vendor_ledger_missing).
+
+The Maven tree is not a .socket/vendor/<eco>/<uuid>/ directory, so
+the reference scan cannot name it, and the JVM check only fires
+when the ledger holds no JVM entry at all. With one entry left,
+vendor calls the lost package already vendored and records
+nothing, vendor --check exits 0, and rollback exits 0, deletes the
+ledger and leaves pom.xml on the patched jar.
+
+The test runs every fixture and lists each that passes over the
+package. It accepts a rollback that refuses or one that unwinds.
+
+Assisted-by: Claude Code
+---
+ .../tests/vendor_revert_tamper_e2e.rs         | 94 +++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/vendor_revert_tamper_e2e.rs b/crates/socket-patch-cli/tests/vendor_revert_tamper_e2e.rs
+index c5e127a6..5ee33ff7 100644
+--- a/crates/socket-patch-cli/tests/vendor_revert_tamper_e2e.rs
++++ b/crates/socket-patch-cli/tests/vendor_revert_tamper_e2e.rs
+@@ -673,3 +673,97 @@ fn requirements_record_cannot_write_through_a_linked_directory() {
+         format!("{wheel_line}\n")
+     );
+ }
++
++/// Remove the ledger entry whose purl contains `name`, as a git merge that
++/// kept one side of `state.json` does (#991): the other side's wiring and
++/// artifact merged in, its entry did not.
++fn lose_entry(f: &Fixture, name: &str) {
++    let rt = tokio::runtime::Runtime::new().unwrap();
++    let state = rt
++        .block_on(socket_patch_core::vendor::load_state(&f.root))
++        .unwrap();
++    let mut ledger = serde_json::to_value(&state).unwrap();
++    let entries = ledger["entries"].as_object_mut().unwrap();
++    let purl = entries
++        .keys()
++        .find(|purl| purl.to_lowercase().contains(name))
++        .unwrap_or_else(|| panic!("no ledger entry for {name}"))
++        .clone();
++    entries.remove(&purl);
++    std::fs::write(
++        f.root.join(LEDGER),
++        serde_json::to_vec_pretty(&ledger).unwrap(),
++    )
++    .unwrap();
++}
++
++/// The project files (everything outside `.socket/`) that still name the
++/// vendor directory.
++fn files_naming_the_vendor_dir(f: &Fixture) -> Vec<String> {
++    f.tree()
++        .into_iter()
++        .filter(|(rel, bytes)| {
++            !rel.starts_with(".socket/")
++                && String::from_utf8_lossy(bytes).contains(".socket/vendor")
++        })
++        .map(|(rel, _)| rel)
++        .collect()
++}
++
++/// A vendored package whose ledger entry is lost is still wired and still
++/// installs the patched artifact. No command may pass over it: `vendor`
++/// must not call it vendored and leave a tree its own check rejects,
++/// `vendor --check` must fail, and an unscoped `rollback` must either
++/// refuse and write nothing (`vendor_ledger_missing`, #991) or unwind it.
++/// Every ecosystem is run and every one that passes over the package is
++/// listed.
++#[test]
++fn a_lost_ledger_entry_is_never_passed_over() {
++    let mut passed_over = Vec::new();
++    for eco in fx::ALL {
++        let f = vendored(eco);
++        lose_entry(&f, "alpha");
++        let (vendor, ..) = f.vendor(&[], &[]);
++        let (check_after_vendor, ..) = f.vendor(&["--check"], &[]);
++        if vendor == 0 && check_after_vendor != 0 {
++            passed_over.push(format!(
++                "{eco}: `vendor` exits 0 and `vendor --check` still fails"
++            ));
++        }
++
++        let f = vendored(eco);
++        lose_entry(&f, "alpha");
++        // A `scan --mode vendored` project keeps no manifest.
++        std::fs::remove_file(f.root.join(".socket/manifest.json")).unwrap();
++        std::fs::remove_dir_all(f.root.join(".socket/blobs")).unwrap();
++
++        let (check, ..) = f.vendor(&["--check"], &[]);
++        if check == 0 {
++            passed_over.push(format!("{eco}: `vendor --check` exits 0"));
++        }
++
++        let before = f.tree();
++        let (rollback, stdout, _) = f.run(&["rollback", "--yes", "--json"], &[]);
++        let named = files_naming_the_vendor_dir(&f);
++        if rollback == 0 && !named.is_empty() {
++            passed_over.push(format!(
++                "{eco}: `rollback` exits 0 and {named:?} still name the vendored artifact"
++            ));
++        }
++        if rollback != 0 {
++            assert!(
++                stdout.contains("vendor_ledger_missing"),
++                "{eco}: the refusal names the lost ledger entry: {stdout}"
++            );
++            assert!(
++                f.tree() == before,
++                "{eco}: a refused rollback writes nothing"
++            );
++        }
++    }
++    assert!(
++        passed_over.is_empty(),
++        "a vendored package with no ledger entry was passed over:\n{}",
++        passed_over.join("\n")
++    );
++}
+-- 
+2.43.0
+
