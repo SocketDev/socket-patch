@@ -89,3 +89,5 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - 2026-12-17: 0.0.0-20 hosted without `"modifiers": {}`: `vlt ci` re-resolves the lock (documented advisory), so a later `rollback` exits 1 "No patches … nothing to roll back". Expected.
 - 2026-12-17: `vlt deploy <dir>` at a workspace root fails "Choose the workspace to deploy with --workspace": vlt usage, not socket-patch.
 - 2026-12-17: a CRLF `vlt-lock.json` is LF after hosted scan → `vlt ci` → rollback: `vlt ci` re-saved it LF; the scan itself keeps CRLF.
+- 2026-12-21: Hosted scan of a vlt project with `node_modules` but no `vlt-lock.json` exits 0 (`redirect_vlt_no_lockfile`, `skipped: 1`), documented; `vlt install` + re-scan works.
+- 2026-12-21: Patched files in the vlt XDG cache after a hosted run are vlt's cache of the hosted patched artifact, not an agent write-through.
