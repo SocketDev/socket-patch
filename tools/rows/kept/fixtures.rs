@@ -1135,3 +1135,281 @@ fn fresh_lines() {
         }
     }
 }
+
+
+// ───────────── a preserving undo, then the lock moves alpha to another release ─────────────
+
+/// Move `alpha` from 1.0.0 to 1.0.1 in the project's own files, the way the
+/// package manager's bump writes them (every pair must hit).
+fn bump_alpha(eco: &str, root: &Path) -> Vec<String> {
+    let touched = std::cell::RefCell::new(Vec::new());
+    let rep = |rel: &str, pairs: &[(&str, &str)]| {
+        let p = root.join(rel);
+        let mut s = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{eco}: {rel}: {e}"));
+        for (from, to) in pairs {
+            assert!(s.contains(from), "{eco}: {rel} has no {from:?}:\n{s}");
+            s = s.replace(from, to);
+        }
+        std::fs::write(&p, s).unwrap();
+        touched.borrow_mut().push(rel.to_string());
+    };
+    match eco {
+        "npm" => {
+            rep("package.json", &[("\"alpha\":\"1.0.0\"", "\"alpha\":\"1.0.1\"")]);
+            let p = root.join("package-lock.json");
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            v["packages"][""]["dependencies"]["alpha"] = "1.0.1".into();
+            let e = &mut v["packages"]["node_modules/alpha"];
+            assert_eq!(e["version"], "1.0.0", "{eco}: the lock entry is not the pristine one: {e}");
+            e["version"] = "1.0.1".into();
+            e["resolved"] = "https://registry.npmjs.org/alpha/-/alpha-1.0.1.tgz".into();
+            e["integrity"] = "sha512-next==".into();
+            let mut bytes = serde_json::to_vec_pretty(&v).unwrap();
+            bytes.push(b'\n');
+            std::fs::write(&p, bytes).unwrap();
+            touched.borrow_mut().push("package-lock.json".into());
+            rep("node_modules/alpha/package.json", &[("\"version\":\"1.0.0\"", "\"version\":\"1.0.1\"")]);
+        }
+        "pnpm" => {
+            rep("package.json", &[("\"alpha\":\"1.0.0\"", "\"alpha\":\"1.0.1\"")]);
+            rep("pnpm-lock.yaml", &[
+                ("      alpha:\n        specifier: 1.0.0\n        version: 1.0.0", "      alpha:\n        specifier: 1.0.1\n        version: 1.0.1"),
+                ("  alpha@1.0.0:\n    resolution: {integrity: sha512-orig==}", "  alpha@1.0.1:\n    resolution: {integrity: sha512-next==}"),
+                ("  alpha@1.0.0: {}", "  alpha@1.0.1: {}"),
+            ]);
+            rep("node_modules/alpha/package.json", &[("\"version\":\"1.0.0\"", "\"version\":\"1.0.1\"")]);
+        }
+        "cargo" => rep("Cargo.lock", &[(
+            &format!("name = \"alpha\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"", "a".repeat(64)),
+            &format!("name = \"alpha\"\nversion = \"1.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"", "d".repeat(64)),
+        )]),
+        "golang" => rep("go.mod", &[("github.com/fx/alpha v1.0.0", "github.com/fx/alpha v1.0.1")]),
+        "pypi-requirements" => rep("requirements.txt", &[("alpha==1.0.0", "alpha==1.0.1")]),
+        "pylock" => rep("pylock.toml", &[
+            ("name = \"alpha\"\nversion = \"1.0.0\"", "name = \"alpha\"\nversion = \"1.0.1\""),
+            ("alpha-1.0.0-py3-none-any.whl", "alpha-1.0.1-py3-none-any.whl"),
+        ]),
+        "gem" => rep("Gemfile.lock", &[("    alpha (1.0.0)", "    alpha (1.0.1)")]),
+        "composer" => {
+            let p = root.join("composer.lock");
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            let e = v["packages"].as_array_mut().unwrap().iter_mut().find(|e| e["name"] == "fx/alpha").unwrap();
+            assert_eq!(e["version"], "1.0.0", "{eco}: the lock entry is not the pristine one: {e}");
+            e["version"] = "1.0.1".into();
+            e["source"]["reference"] = "bbbb".into();
+            e["dist"]["reference"] = "bbbb".into();
+            e["dist"]["url"] = "https://api.github.com/repos/fx/alpha/zipball/bbbb".into();
+            let mut bytes = Vec::new();
+            let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+            let mut ser = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+            serde::Serialize::serialize(&v, &mut ser).unwrap();
+            bytes.push(b'\n');
+            std::fs::write(&p, bytes).unwrap();
+            touched.borrow_mut().push("composer.lock".into());
+        }
+        "maven" => rep("pom.xml", &[(
+            "<artifactId>alpha</artifactId>\n      <version>1.0.0</version>",
+            "<artifactId>alpha</artifactId>\n      <version>1.0.1</version>",
+        )]),
+        "nuget" => {
+            let proj = std::fs::read_dir(root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).find(|n| n.ends_with(".csproj")).unwrap();
+            rep(&proj, &[("Include=\"Fx.Alpha\" Version=\"1.0.0\"", "Include=\"Fx.Alpha\" Version=\"1.0.1\"")]);
+            let p = root.join("packages.lock.json");
+            let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            let e = &mut v["dependencies"]["net8.0"]["Fx.Alpha"];
+            assert_eq!(e["resolved"], "1.0.0", "{eco}: the lock entry is not the pristine one: {e}");
+            e["resolved"] = "1.0.1".into();
+            e["requested"] = "[1.0.1, )".into();
+            e["contentHash"] = "bmV4dA==".into();
+            std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            touched.borrow_mut().push("packages.lock.json".into());
+        }
+        other => panic!("no bump for {other}"),
+    }
+    touched.into_inner()
+}
+
+/// `PRE` (default the preserving rollback; `none`: stay wired; `fresh`: a
+/// never-vendored project), then `alpha` moves to 1.0.1 in the project's
+/// files, then each of `STEPS`. The tree is compared with a never-vendored
+/// project that had the same bump (`.socket/` left out).
+#[test]
+fn preserved_then_bumped() {
+    let only = std::env::var("ECO").ok();
+    let pre = std::env::var("PRE").unwrap_or_else(|_| "rollback --preserve-state --yes --json".into());
+    let steps = std::env::var("STEPS").unwrap_or_else(|_| "vendor --json;OFF:vendor --json;vendor --check --json;repair --json".into());
+    let show = std::env::var("DETAIL").is_ok();
+    for eco in fx::ALL {
+        if let Some(o) = &only {
+            if !o.split(',').any(|e| e == *eco) {
+                continue;
+            }
+        }
+        println!("\n######## {eco}");
+        for line in steps.split(';') {
+            let fresh = Fixture::new(eco);
+            let f = if pre == "fresh" { Fixture::new(eco) } else { vendored(eco) };
+            let alpha = f.patches.iter().find(|p| p.purl.to_lowercase().contains("alpha")).unwrap().purl.clone();
+            let beta = f.patches.iter().find(|p| p.purl.to_lowercase().contains("beta")).unwrap().purl.clone();
+            let pre_out = if pre == "none" || pre == "fresh" { vec![] } else { run_line(&f, &pre, &alpha, &beta, show) };
+            let touched = bump_alpha(eco, &f.root);
+            bump_alpha(eco, &fresh.root);
+            let outside = |t: Vec<(String, String)>| -> Vec<(String, String)> { t.into_iter().filter(|(rel, _)| !rel.starts_with(".socket/")).collect() };
+            let expect = outside(fx::masked_tree(&fresh.root));
+            let out = run_line(&f, line, &alpha, &beta, show);
+            let off: Vec<String> = diff_trees(&expect, &outside(fx::masked_tree(&f.root)));
+            println!(
+                "  pre {:?}; bumped {touched:?}\n    {line}: {:?}\n      project files vs the unvendored project with the same bump: {}\n      {}",
+                pre_out.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+                out,
+                short(off),
+                after(&f)
+            );
+            if let Ok(showf) = std::env::var("SHOW") {
+                for rel in showf.split(',') {
+                    println!("==== {rel}\n{}", std::fs::read_to_string(f.root.join(rel)).unwrap_or_else(|_| "<absent>".into()));
+                }
+            }
+        }
+    }
+}
+
+
+// ───────────── the gitignore probe under a hook's GIT_DIR ─────────────
+
+/// A git work tree one directory above the project (`RULE` in its root
+/// `.gitignore`, default `.socket/`), then `CMD` (default `vendor --json`)
+/// with each of: no git variable; `GIT_DIR` as a hook of a linked worktree
+/// gets it (absolute); with `GIT_WORK_TREE`; relative; another repository's.
+/// Prints the outcome and whether `git add -A` would stage the artifact.
+#[test]
+fn gitignore_probe_under_git_dir() {
+    let only = std::env::var("ECO").ok();
+    let rule = std::env::var("RULE").unwrap_or_else(|_| ".socket/".into());
+    let cmd = std::env::var("CMD").unwrap_or_else(|_| "vendor --json".into());
+    let at_root = std::env::var("AT_ROOT").is_ok();
+    for eco in fx::ALL {
+        if let Some(o) = &only {
+            if !o.split(',').any(|e| e == *eco) {
+                continue;
+            }
+        }
+        println!("\n######## {eco} (rule {rule:?}, project {} the work tree)", if at_root { "is the root of" } else { "is a subdirectory of" });
+        for row in ["none", "abs", "abs+worktree", "relative", "other"] {
+            let f = Fixture::new(eco);
+            let top = if at_root { f.root.clone() } else { f.root.parent().unwrap().to_path_buf() };
+            let other_tmp = tempfile::tempdir().unwrap();
+            let other = other_tmp.path().join("other-repo");
+            std::fs::create_dir_all(&other).unwrap();
+            let clean_env: [(&str, &str); 2] = [("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")];
+            for dir in [&top, &other] {
+                let ok = std::process::Command::new("git").arg("-C").arg(dir).args(["init", "-q"]).envs(clean_env).env_remove("GIT_DIR").status().unwrap().success();
+                assert!(ok);
+            }
+            std::fs::write(top.join(".gitignore"), format!("{rule}\n")).unwrap();
+            let git_dir = top.join(".git").to_string_lossy().to_string();
+            let top_s = top.to_string_lossy().to_string();
+            let other_dir = other.join(".git").to_string_lossy().to_string();
+            let env: Vec<(&str, &str)> = match row {
+                "none" => vec![],
+                "abs" => vec![("GIT_DIR", git_dir.as_str())],
+                "abs+worktree" => vec![("GIT_DIR", git_dir.as_str()), ("GIT_WORK_TREE", top_s.as_str())],
+                "relative" => vec![("GIT_DIR", ".git")],
+                _ => vec![("GIT_DIR", other_dir.as_str())],
+            };
+            let args: Vec<&str> = cmd.split_whitespace().collect();
+            let (code, stdout, stderr) = f.run(&args, &env);
+            let v: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+            let detail: Vec<String> = v["events"].as_array().into_iter().flatten().filter(|e| e["action"] != "applied").map(|e| format!("{} {}: {}", e["action"].as_str().unwrap_or("?"), e["errorCode"].as_str().unwrap_or("-"), e["error"].as_str().or(e["message"].as_str()).unwrap_or("").chars().take(170).collect::<String>())).take(2).collect();
+            let artifacts = artifact_files(&f);
+            let staged = std::process::Command::new("git").arg("-C").arg(&top).args(["add", "-A", "--dry-run"]).envs(clean_env).env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").output().unwrap();
+            let staged = String::from_utf8_lossy(&staged.stdout).to_string();
+            let would_commit = staged.lines().filter(|l| l.contains(".socket/vendor/")).count();
+            let wired: Vec<String> = staged.lines().filter(|l| !l.contains(".socket/") && !l.contains(".gitignore")).map(|l| l.trim_start_matches("add ").trim_matches('\'').to_string()).filter(|l| ["lock", "go.mod", "go.sum", "requirements.txt", "pom.xml", "nuget.config", "Gemfile", "Cargo.toml", "package.json", "pylock.toml", ".mvn", "pnpm-workspace"].iter().any(|k| l.contains(k))).collect();
+            println!(
+                "  GIT_DIR {row:<13} exit {code} {}  artifacts written: {}; git would stage {} of them; {}{}",
+                codes(&stdout),
+                artifacts.len(),
+                would_commit,
+                if detail.is_empty() { String::new() } else { format!("\n      {}", detail.join("\n      ")) },
+                if std::env::var("DETAIL").is_ok() { format!("\n      stderr: {}\n      staged project files: {wired:?}", stderr.trim().chars().take(300).collect::<String>()) } else { String::new() },
+            );
+        }
+    }
+}
+
+
+fn sh_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C").arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env_remove("GIT_INDEX_FILE")
+        .output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// A real `pre-commit` hook that runs `HOOK_CMD` (default `vendor --json
+/// --cwd proj`) and stages what it wrote, in a main checkout and in a
+/// linked worktree. The project is `proj/` under the work tree's root,
+/// whose `.gitignore` holds `RULE` (default `.socket/`).
+#[test]
+fn vendor_in_a_pre_commit_hook() {
+    let ecos = std::env::var("ECO").unwrap_or_else(|_| "npm".into());
+    let rule = std::env::var("RULE").unwrap_or_else(|_| ".socket/".into());
+    let hook_cmd = std::env::var("HOOK_CMD").unwrap_or_else(|_| "vendor --json --cwd proj".into());
+    let bin = env!("CARGO_BIN_EXE_socket-patch");
+    for eco in ecos.split(',') {
+        for layout in ["main checkout", "linked worktree"] {
+            println!("\n######## {eco}: a pre-commit hook in a {layout}; root .gitignore: {rule:?}; hook: socket-patch {hook_cmd}");
+            let f = Fixture::new(eco);
+            let top = f.root.parent().unwrap().to_path_buf();
+            let main_tmp = tempfile::tempdir().unwrap();
+            let hooks = if layout == "linked worktree" {
+                let main = main_tmp.path().join("main");
+                std::fs::create_dir_all(&main).unwrap();
+                sh_git(&main, &["init", "-q", "-b", "main"]);
+                sh_git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+                let stub = main_tmp.path().join("stub");
+                print!("{}", sh_git(&main, &["worktree", "add", "-q", "--no-checkout", "-b", "wt", stub.to_str().unwrap()]));
+                std::fs::rename(stub.join(".git"), top.join(".git")).unwrap();
+                print!("{}", sh_git(&main, &["worktree", "repair", top.to_str().unwrap()]));
+                main.join(".git/hooks")
+            } else {
+                sh_git(&top, &["init", "-q", "-b", "main"]);
+                top.join(".git/hooks")
+            };
+            std::fs::write(top.join(".gitignore"), format!("store/\n{rule}\n")).unwrap();
+            // The project as a team has it before vendoring.
+            sh_git(&top, &["add", "-A"]);
+            print!("{}", sh_git(&top, &["commit", "-q", "-m", "the project"]));
+            let out = top.join("store/hook.out");
+            let hook = format!(
+                "#!/bin/sh\n{{ echo \"cwd=$(pwd)\"; env | grep '^GIT_DIR\\|^GIT_WORK_TREE'; }} > '{o}.env'\n'{bin}' {hook_cmd} > '{o}' 2> '{o}.err'\necho $? > '{o}.code'\ngit add -A .\nexit 0\n",
+                o = out.display()
+            );
+            std::fs::create_dir_all(&hooks).unwrap();
+            std::fs::write(hooks.join("pre-commit"), hook).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(hooks.join("pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            // A change to commit, from the project's directory, with the fixture's environment.
+            std::fs::write(f.root.join("NOTES.md"), "a change\n").unwrap();
+            sh_git(&top, &["add", "-A"]);
+            let (code, o, e) = f.run_bin("git", &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "a change"], &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_SYSTEM", "/dev/null")]);
+            println!("$ git commit -m 'a change'    (in proj/): exit {code} {}{}", o.trim(), e.trim());
+            let read = |ext: &str| std::fs::read_to_string(format!("{}{ext}", out.display())).unwrap_or_default();
+            println!("  the hook's environment: {}", read(".env").trim().replace('\n', "; ").replace(top.to_str().unwrap(), "<worktree>").replace(main_tmp.path().to_str().unwrap(), "<main>"));
+            let stdout = read("");
+            let v: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+            let first_err = v["events"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str()).next().or(v["error"]["message"].as_str()).unwrap_or("").chars().take(230).collect::<String>();
+            println!("  socket-patch {hook_cmd}: exit {} {} {}{}", read(".code").trim(), codes(&stdout), first_err, read(".err").trim().chars().take(300).collect::<String>());
+            println!("  $ git show --stat --format=%s HEAD\n{}", sh_git(&top, &["show", "--stat", "--format=%s", "HEAD"]).lines().map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n"));
+            let tracked = sh_git(&top, &["ls-tree", "-r", "--name-only", "HEAD"]);
+            println!("  files of the commit under proj/.socket/vendor/: {}", tracked.lines().filter(|l| l.contains(".socket/vendor/")).count());
+            println!("  $ git status --short --ignored\n{}", sh_git(&top, &["status", "--short", "--ignored"]).lines().filter(|l| !l.contains("store/")).map(|l| format!("      {l}")).collect::<Vec<_>>().join("\n"));
+            let locks: Vec<String> = tracked.lines().filter(|l| !l.contains("node_modules/") && !l.contains("/vendor/")).filter(|rel| sh_git(&top, &["show", &format!("HEAD:{rel}")]).contains(".socket/vendor")).map(String::from).collect();
+            println!("  committed files that name .socket/vendor: {locks:?}");
+        }
+    }
+}

@@ -52,6 +52,32 @@ patch, and `ROW_API=http://127.0.0.1:<port>` hands it to the rows.
   `|` between sequences, `COMPACT=1`, `WIRING=1`, `SHOW=<rel>`): the output
   of `LINES`, and after each command what changed.
 
+- `preserved_then_bumped`: `PRE` (default the preserving rollback; `none`;
+  `fresh`: a never-vendored project), then `alpha` moves to 1.0.1 in the
+  project's own files (`bump_alpha`, one edit per fixture), then each of
+  `STEPS`. The tree is compared with a never-vendored project that had the
+  same bump.
+- `gitignore_probe_under_git_dir`: a git work tree one directory above the
+  project (`AT_ROOT=1`: at the project), `RULE` in its root `.gitignore`
+  (default `.socket/`), then `CMD` with `GIT_DIR` unset, absolute, absolute
+  with `GIT_WORK_TREE`, relative, and another repository's.
+- `vendor_in_a_pre_commit_hook`: a real `pre-commit` hook that runs
+  `HOOK_CMD` (default `vendor --json --cwd proj`) and `git add -A`, in a
+  main checkout and in a linked worktree (the fixture's parent directory is
+  made one with `git worktree add --no-checkout` and `git worktree repair`).
+
+12-21 07Z on 585a105:
+- With `GIT_DIR` set (absolute as a linked worktree's hook gets it,
+  relative, or another repository's) a project in a subdirectory is
+  vendored over a `.socket/` or `vendor/` rule of the root `.gitignore`,
+  and over a `state.json` rule: all ten fixtures (#3025). The real hook
+  commits a lock that names artifacts the commit does not hold.
+- A preserving rollback, then `alpha` bumped to 1.0.1, then `vendor`,
+  offline `vendor`, the check, `repair` and each undo: no kept artifact is
+  wired over the moved lock in any of the ten, and the rows equal a
+  never-vendored project's. Gem and Maven skip the moved package with
+  exit 0 and the other eight fail it with exit 1; the contract states each.
+
 12-21 05Z on 585a105:
 - `--maven-config=none`, then `--maven-config=auto`: every later `vendor`
   without the flag exits 1, and with two packages every undo leaves

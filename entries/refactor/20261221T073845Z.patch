@@ -1,0 +1,271 @@
+From 4109101de498a4eefb71092b6cf346842b69ef20 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 07:38:00 +0000
+Subject: [PATCH 1/2] Test the ignore check under a hook's GIT_DIR
+
+Git exports GIT_DIR to the hooks of a linked worktree, with no
+GIT_WORK_TREE, and a git started with it takes its own working
+directory for the top of the work tree.
+
+The test puts each ecosystem fixture in a subdirectory of a work
+tree whose root .gitignore ignores .socket/, and runs vendor with
+GIT_DIR unset, absolute, relative and naming another repository,
+and with a work tree that only GIT_DIR and GIT_WORK_TREE name.
+Every row has to refuse and write nothing.
+
+On main the absolute, relative and other-repository rows vendor
+and exit 0 in all ten fixtures.
+
+Assisted-by: Claude Code
+---
+ .../tests/vendor_group_commit_e2e.rs          | 85 +++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/vendor_group_commit_e2e.rs b/crates/socket-patch-cli/tests/vendor_group_commit_e2e.rs
+index bb4dff4..b125430 100644
+--- a/crates/socket-patch-cli/tests/vendor_group_commit_e2e.rs
++++ b/crates/socket-patch-cli/tests/vendor_group_commit_e2e.rs
+@@ -571,3 +571,88 @@ fn gem_rollback_previews_shared_references_and_honors_preservation() {
+         assert_eq!(read(".socket/vendor/state.json"), ledger);
+     }
+ }
++
++/// `git init` at `dir`, or with the repository at `git_dir` and no `.git`
++/// in `dir`.
++fn git_init(dir: &std::path::Path, git_dir: Option<&std::path::Path>) {
++    let mut git = std::process::Command::new("git");
++    git.arg("-C").arg(dir).args(["init", "-q"]);
++    git.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
++    if let Some(git_dir) = git_dir {
++        git.env("GIT_DIR", git_dir);
++    }
++    let out = git.output().expect("run git init");
++    assert!(out.status.success(), "git init: {out:?}");
++}
++
++/// Whether git would commit what a vendored run writes is asked of the
++/// checkout the project is in, whatever `GIT_DIR` the run inherits.
++///
++/// Git exports `GIT_DIR` to the hooks of a linked worktree (an absolute
++/// path, with no `GIT_WORK_TREE`), and a git that is started with it takes
++/// its own working directory for the top of the work tree. A project in a
++/// subdirectory then has the ignore rules above it left out of the answer.
++/// The project here is `proj/` of a work tree whose root `.gitignore`
++/// ignores `.socket/`. Every backend refuses the run and writes nothing
++/// without the variable, and has to with it: set as that hook gets it, set
++/// relative, and set to another repository. A work tree with no `.git` on
++/// disk, which only `GIT_DIR` and `GIT_WORK_TREE` name, is still asked
++/// about through them.
++#[test]
++fn the_ignore_check_asks_the_projects_checkout_whatever_git_dir_says() {
++    const EXPORTED_ONLY: &str = "the only repository, with GIT_WORK_TREE";
++    // Without git there is no check to test.
++    let git = std::process::Command::new("git").arg("--version").output();
++    if !git.is_ok_and(|out| out.status.success()) {
++        return;
++    }
++    let mut wrong = Vec::new();
++    for eco in fx::ALL {
++        for row in [
++            "unset",
++            "absolute",
++            "relative",
++            "another repository",
++            EXPORTED_ONLY,
++        ] {
++            let f = Fixture::new(eco);
++            let top = f.root.parent().unwrap();
++            let elsewhere = tempfile::tempdir().unwrap();
++            let outside = elsewhere.path().join("repository.git");
++            let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
++            let on_disk = row != EXPORTED_ONLY;
++            git_init(top, (!on_disk).then_some(&outside));
++            git_init(elsewhere.path(), on_disk.then_some(&outside));
++            // No ignore rule of the machine's own answers for the root's.
++            let no_config = path(&elsewhere.path().join("gitconfig"));
++            std::fs::write(&no_config, "").unwrap();
++            std::fs::write(top.join(".gitignore"), ".socket/\n").unwrap();
++            let pristine = masked_tree(&f.root);
++            let git_dir = match row {
++                "unset" => None,
++                "absolute" => Some(path(&top.join(".git"))),
++                "relative" => Some(".git".to_string()),
++                _ => Some(path(&outside)),
++            };
++            let work_tree = (!on_disk).then(|| path(top));
++            let env: Vec<(&str, &str)> = [("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &work_tree)]
++                .into_iter()
++                .filter_map(|(name, value)| Some((name, value.as_deref()?)))
++                .chain([("GIT_CONFIG_GLOBAL", no_config.as_str())])
++                .collect();
++            let (code, stdout, _) = f.vendor(&[], &env);
++            let written = differing(&pristine, &masked_tree(&f.root));
++            if code != 1 || !stdout.contains("gitignored") || !written.is_empty() {
++                wrong.push(format!(
++                    "{eco}, GIT_DIR {row}: exit {code}, {} project files written or changed",
++                    written.len()
++                ));
++            }
++        }
++    }
++    assert!(
++        wrong.is_empty(),
++        "vendored over a `.socket/` that git ignores:\n{}",
++        wrong.join("\n")
++    );
++}
+-- 
+2.43.0
+
+
+From f35f9a68d3c9c7d2850d551c89b3e37e0b106a01 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 07:38:00 +0000
+Subject: [PATCH 2/2] Ask git about the project's own checkout
+
+Before a vendored run writes, it asks git whether the commit
+would hold the artifact and the ledger. The git it started
+inherited GIT_DIR. Under the GIT_DIR a linked worktree's hook
+gets, git took a project in a subdirectory for the top of the
+work tree, so a .socket/ or vendor/ rule above the project was
+not seen: the run vendored, exited 0, and the commit left the
+artifact out. A relative GIT_DIR made git fail, which read as
+"not a work tree", and another repository's answered for that
+repository.
+
+The probe now asks about the checkout the project's directory is
+in on disk. The variables that name another repository, work
+tree or index are taken out of the child's environment: git's
+own list of repository-local variables, less the ones that carry
+configuration (GIT_CONFIG_COUNT is how a container grants
+safe.directory).
+
+A project in no checkout on disk is still asked about under an
+exported GIT_DIR, so a work tree that only GIT_DIR and
+GIT_WORK_TREE name keeps its check.
+
+Two things change beside the fix. Inside a hook the "is this
+file tracked" half of the ledger and manifest checks reads the
+checkout's index on disk, not GIT_INDEX_FILE. And a checkout on
+disk now outranks an exported repository whose work tree lies
+inside it.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vendor/npm_dir.rs   | 79 ++++++++++++++++---
+ 1 file changed, 69 insertions(+), 10 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vendor/npm_dir.rs b/crates/socket-patch-core/src/vendor/npm_dir.rs
+index 735d198..a6c6573 100644
+--- a/crates/socket-patch-core/src/vendor/npm_dir.rs
++++ b/crates/socket-patch-core/src/vendor/npm_dir.rs
+@@ -873,14 +873,58 @@ pub(crate) async fn write_uuid_metadata(uuid_dir: &Path, gitignore: &str) -> std
+ 
+ // ── gitignore probe ──────────────────────────────────────────────────────
+ 
++/// The variables that make git answer for another repository, work tree or
++/// index than the ones it finds from the directory it is started in: its
++/// own list of the variables local to a repository (`git rev-parse
++/// --local-env-vars`, git 2.43) less the ones that carry configuration,
++/// which the probe needs (`GIT_CONFIG_COUNT` is how a container grants
++/// `safe.directory`).
++///
++/// Git exports `GIT_DIR` to the hooks of a linked worktree, with no
++/// `GIT_WORK_TREE`, and a git started with it takes its own working
++/// directory for the top of the work tree. Started in a project below
++/// that top, it leaves every ignore rule above the project out of its
++/// answer.
++const GIT_REPOSITORY_ENV: &[&str] = &[
++    "GIT_DIR",
++    "GIT_WORK_TREE",
++    "GIT_IMPLICIT_WORK_TREE",
++    "GIT_COMMON_DIR",
++    "GIT_INDEX_FILE",
++    "GIT_OBJECT_DIRECTORY",
++    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
++    "GIT_GRAFT_FILE",
++    "GIT_NO_REPLACE_OBJECTS",
++    "GIT_REPLACE_REF_BASE",
++    "GIT_SHALLOW_FILE",
++    "GIT_PREFIX",
++];
++
++/// Which repository a probe's git answers for.
++#[derive(Clone, Copy, PartialEq)]
++enum Asked {
++    /// The checkout `root` is in on disk, found by git from `root`
++    /// ([`GIT_REPOSITORY_ENV`] is taken out of its environment).
++    Checkout,
++    /// The repository and work tree the environment names.
++    Exported,
++}
++
+ async fn git_output(
+     git: &Path,
+     root: &Path,
++    asked: Asked,
+     args: &[&str],
+     stdin: Option<String>,
+ ) -> Option<(i32, String)> {
+     use tokio::io::AsyncWriteExt as _;
+-    let mut child = tokio::process::Command::from(crate::utils::process::command_for(git))
++    let mut command = tokio::process::Command::from(crate::utils::process::command_for(git));
++    if asked == Asked::Checkout {
++        for name in GIT_REPOSITORY_ENV {
++            command.env_remove(name);
++        }
++    }
++    let mut child = command
+         .arg("-C")
+         .arg(root)
+         .args(args)
+@@ -955,14 +999,29 @@ pub(crate) async fn ignoring_rule_lines(
+     let Some(git) = crate::utils::process::resolve_tool("git") else {
+         return Ok(None);
+     };
+-    let (code, inside) = git_output(
+-        &git,
+-        project_root,
+-        &["rev-parse", "--is-inside-work-tree"],
+-        None,
+-    )
+-    .await
+-    .ok_or("`git rev-parse` did not run to completion")?;
++    let git = git.as_path();
++    let inside_work_tree = |asked| async move {
++        git_output(
++            git,
++            project_root,
++            asked,
++            &["rev-parse", "--is-inside-work-tree"],
++            None,
++        )
++        .await
++        .ok_or("`git rev-parse` did not run to completion")
++    };
++    // The checkout the project's directory is in answers, whatever
++    // repository the environment names: that is the one whose ignore
++    // rules reach the project. A project in no checkout is asked about
++    // under a `GIT_DIR` as it stands, since the repository and work tree
++    // the caller exported are then the only ones there are.
++    let mut asked = Asked::Checkout;
++    let (mut code, mut inside) = inside_work_tree(asked).await?;
++    if inside.trim() != "true" && std::env::var_os("GIT_DIR").is_some() {
++        asked = Asked::Exported;
++        (code, inside) = inside_work_tree(asked).await?;
++    }
+     if inside.trim() != "true" {
+         return match code {
+             0 | 128 => Ok(None),
+@@ -974,7 +1033,7 @@ pub(crate) async fn ignoring_rule_lines(
+     if no_index {
+         check.push("--no-index");
+     }
+-    let (code, out) = git_output(&git, project_root, &check, Some(input))
++    let (code, out) = git_output(git, project_root, asked, &check, Some(input))
+         .await
+         .ok_or("`git check-ignore` did not run to completion")?;
+     if code != 0 && code != 1 {
+-- 
+2.43.0
+
