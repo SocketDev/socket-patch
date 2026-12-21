@@ -36,6 +36,37 @@ patch, and `ROW_API=http://127.0.0.1:<port>` hands it to the rows.
   against the one before vendoring.
 - `transcript`: the human output of the flow for one `ECO`.
 
+- `other_bytes_for_a_committed_uuid`: the stand-in service fixes a uuid's
+  bytes per project root for the life of the test process, so the row runs
+  the binary through a link to the project (`alias_root`) after adding a
+  file to the installed copy (`mutate_installed`; a member for a jar or
+  nupkg). `SERVE=same` is the control, `OFFLINE=1` the offline rows,
+  `ROWS=<state>:<command>,…` with the states `deleted`, `tampered`,
+  `preserved`, `insync`. Maven's rows with other bytes are confounded:
+  the row changes the local repository's jar, which Maven compares.
+- `preserved_then_edited_then_undo`: `PRE` (default the preserving
+  rollback; `none`), `EDIT=all|lock|none` (a newline appended to each
+  wired project file), then each of `STEPS` (`OFF:` runs a command
+  offline).
+- `human_lines` (a vendored fixture) and `fresh_lines` (an unvendored one;
+  `|` between sequences, `COMPACT=1`, `WIRING=1`, `SHOW=<rel>`): the output
+  of `LINES`, and after each command what changed.
+
+12-21 05Z on 585a105:
+- `--maven-config=none`, then `--maven-config=auto`: every later `vendor`
+  without the flag exits 1, and with two packages every undo leaves
+  `.mvn/maven.config` (#3024). `ECO=maven COMPACT=1 LINES='vendor --json
+  --maven-config none;vendor --json --maven-config auto;vendor --json;
+  rollback --yes --json' … fresh_lines`.
+- Other bytes for a committed uuid: refused by `vendor` and `repair` in
+  all ten once the artifact is deleted or edited; never asked for in sync.
+  After a preserving rollback the five backends of #3023 adopt them (its
+  comment).
+- `remove <purl> --preserve-state`: #3023's split again.
+- A preserving rollback, a newline appended to each wired file, then
+  `rollback`, `vendor --revert`, `remove` of each: right in all ten.
+- A deleted or edited Maven jar: restored online, refused offline.
+
 12-21 03Z on 585a105:
 - A kept artifact is wired again with no network by npm, pnpm, PyPI and
   Maven. Cargo, Go, gem, Composer and NuGet ask the patch service first:

@@ -748,3 +748,390 @@ fn transcript() {
     show("socket-patch vendor --verbose", f.run(&["vendor", "--verbose"], &[]));
     show("socket-patch vendor --check", f.run(&["vendor", "--check"], &[]));
 }
+
+// ───────────── 12-21 05Z: other bytes for a committed uuid ─────────────
+
+/// Make the stand-in service pack other bytes for `alpha`: one extra file
+/// in each installed copy (a member added to a jar or nupkg). Returns what
+/// was touched.
+fn mutate_installed(f: &Fixture) -> Vec<String> {
+    use std::io::{Read as _, Write as _};
+    let mut touched = Vec::new();
+    let real_root = std::fs::canonicalize(&f.root).unwrap();
+    let mut stack = vec![real_root.clone(), f.store.clone()];
+    while let Some(dir) = stack.pop() {
+        let leaf = dir.file_name().unwrap().to_string_lossy().to_string();
+        if leaf == ".socket" || leaf == ".git" {
+            continue;
+        }
+        let mut is_alpha = false;
+        for manifest in ["package.json", "composer.json"] {
+            if let Ok(b) = std::fs::read(dir.join(manifest)) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                    if v["name"].as_str().is_some_and(|n| n.contains("alpha")) {
+                        is_alpha = true;
+                    }
+                }
+            }
+        }
+        let l = leaf.to_lowercase();
+        if l.starts_with("alpha-") || l.starts_with("alpha@") {
+            is_alpha = true;
+        }
+        if leaf == "site-packages" && dir.join("alpha").is_dir() {
+            std::fs::write(dir.join("alpha/zz_extra.py"), b"# other bytes\n").unwrap();
+            touched.push(format!("{}/alpha/zz_extra.py", dir.display()));
+        }
+        if is_alpha && dir != real_root {
+            std::fs::write(dir.join("zz_extra.txt"), b"other bytes\n").unwrap();
+            touched.push(format!("{}/zz_extra.txt", dir.display()));
+        }
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let ft = entry.file_type().unwrap();
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && name.contains("alpha") && (name.ends_with(".jar") || name.ends_with(".nupkg")) {
+                let bytes = std::fs::read(&path).unwrap();
+                let mut za = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+                let opts = zip::write::SimpleFileOptions::default().system(zip::System::Unix);
+                for i in 0..za.len() {
+                    let mut m = za.by_index(i).unwrap();
+                    let mut buf = Vec::new();
+                    m.read_to_end(&mut buf).unwrap();
+                    if m.is_dir() {
+                        zw.add_directory(m.name().unwrap().to_string(), opts).unwrap();
+                    } else {
+                        zw.start_file(m.name().unwrap().to_string(), opts).unwrap();
+                        zw.write_all(&buf).unwrap();
+                    }
+                }
+                zw.start_file("zz_extra.txt", opts).unwrap();
+                zw.write_all(b"other bytes\n").unwrap();
+                std::fs::write(&path, zw.finish().unwrap().into_inner()).unwrap();
+                touched.push(format!("{} (+member)", path.display()));
+            }
+        }
+    }
+    touched
+}
+
+/// The stand-in service fixes a uuid's bytes per project root for the life
+/// of the test process. A link to the project is another root to it, so the
+/// next run packs the installed copy again.
+fn alias_root(f: &mut Fixture) {
+    let mut n = 0;
+    loop {
+        let alt = f.root.with_file_name(format!("proj-alt{n}"));
+        if std::os::unix::fs::symlink(std::fs::canonicalize(&f.root).unwrap(), &alt).is_ok() {
+            f.root = alt;
+            return;
+        }
+        n += 1;
+    }
+}
+
+fn alpha_entry(f: &Fixture) -> (String, Value) {
+    let l = ledger(&f.root);
+    let entries = l["entries"].as_object().unwrap();
+    let purl = entries.keys().find(|p| p.to_lowercase().contains("alpha")).unwrap().clone();
+    (purl.clone(), entries[&purl].clone())
+}
+
+fn delete_alpha_artifact(f: &Fixture) -> String {
+    let (_, e) = alpha_entry(f);
+    let rel = e["artifact"]["path"].as_str().unwrap().to_string();
+    let p = f.root.join(&rel);
+    if p.is_dir() {
+        std::fs::remove_dir_all(&p).unwrap();
+        format!("dir {rel}")
+    } else if p.is_file() {
+        std::fs::remove_file(&p).unwrap();
+        format!("file {rel}")
+    } else {
+        format!("ABSENT {rel}")
+    }
+}
+
+fn corrupt_alpha_artifact(f: &Fixture) -> String {
+    let (_, e) = alpha_entry(f);
+    let rel = e["artifact"]["path"].as_str().unwrap().to_string();
+    let p = f.root.join(&rel);
+    let victim = if p.is_dir() {
+        let mut files: Vec<_> = walk_files(&p);
+        files.sort();
+        files.into_iter().find(|x| !x.to_string_lossy().ends_with("socket-patch.vendor.json")).unwrap()
+    } else {
+        p
+    };
+    let mut b = std::fs::read(&victim).unwrap();
+    b.extend_from_slice(b"\n// tampered\n");
+    std::fs::write(&victim, b).unwrap();
+    victim.strip_prefix(&f.root).unwrap().to_string_lossy().to_string()
+}
+
+fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+fn short(changes: Vec<String>) -> String {
+    if changes.is_empty() {
+        "nothing".into()
+    } else {
+        format!("{:?}", changes.into_iter().map(|c| c.chars().rev().take(70).collect::<String>().chars().rev().collect::<String>()).collect::<Vec<_>>())
+    }
+}
+
+fn codes(stdout: &str) -> String {
+    let v: Value = serde_json::from_str(stdout).unwrap_or(Value::Null);
+    let set: Vec<String> = v["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            format!(
+                "{}{}{}",
+                e["action"].as_str().unwrap_or("?"),
+                e["errorCode"].as_str().map(|c| format!(" `{c}`")).unwrap_or_default(),
+                if e["purl"].as_str().unwrap_or("").to_lowercase().contains("alpha") { " (alpha)" } else { " (beta)" }
+            )
+        })
+        .collect();
+    format!("status={} [{}]", v["status"], set.join(", "))
+}
+
+/// `SERVE=same|other` (default other). Rows: the artifact deleted or
+/// tampered, then `vendor` or `repair`; a preserving rollback then
+/// `vendor`; in sync then `vendor`.
+#[test]
+fn other_bytes_for_a_committed_uuid() {
+    let only = std::env::var("ECO").ok();
+    let other = std::env::var("SERVE").map(|s| s != "same").unwrap_or(true);
+    let rows: Vec<String> = std::env::var("ROWS")
+        .unwrap_or_else(|_| "deleted:vendor,deleted:repair,tampered:vendor,tampered:repair,preserved:vendor,insync:vendor,insync:repair".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    for eco in fx::ALL {
+        if let Some(o) = &only {
+            if !o.split(',').any(|e| e == *eco) {
+                continue;
+            }
+        }
+        println!("\n######## {eco} (the service serves {} bytes for alpha's uuid)", if other { "OTHER" } else { "the same" });
+        // control: what a first vendoring from the mutated service commits
+        if other {
+            let plain = vendored(eco);
+            let a = fx::masked_tree(&plain.root);
+            let mut m = Fixture::new(eco);
+            let touched = mutate_installed(&m);
+            alias_root(&mut m);
+            let (code, _, _) = m.vendor(&[], &[]);
+            let b = fx::masked_tree(&m.root);
+            let d: Vec<String> = diff_trees(&a, &b);
+            println!("  control: touched {} installed paths; a first vendoring from it: exit {code}; differs from the plain one in {}", touched.len(), short(d));
+        }
+        for row in &rows {
+            let (state, cmd) = row.split_once(':').unwrap();
+            let mut f = vendored(eco);
+            let wired = fx::masked_tree(&f.root);
+            let what = match state {
+                "deleted" => delete_alpha_artifact(&f),
+                "tampered" => corrupt_alpha_artifact(&f),
+                "preserved" => {
+                    let (code, _, _) = f.run(&["rollback", "--preserve-state", "--yes", "--json"], &[]);
+                    format!("rollback --preserve-state exit {code}")
+                }
+                _ => String::new(),
+            };
+            if other {
+                mutate_installed(&f);
+            }
+            alias_root(&mut f);
+            let before = fx::masked_tree(&f.root);
+            let off: Vec<(&str, &str)> = if std::env::var("OFFLINE").is_ok() { vec![("SOCKET_OFFLINE", "true")] } else { vec![] };
+            let (code, stdout, stderr) = f.run(&[cmd, "--json"], &off);
+            let now = fx::masked_tree(&f.root);
+            let (ccode, cstdout, _) = f.vendor(&["--check"], &[]);
+            let cv: Value = serde_json::from_str(&cstdout).unwrap_or(Value::Null);
+            println!(
+                "  {state} ({what}); {cmd}: exit {code} {}\n      changed by the command: {}\n      vs the first vendoring: {}\n      then vendor --check: exit {ccode} status={}",
+                codes(&stdout),
+                short(diff_trees(&before, &now)),
+                short(diff_trees(&wired, &now)),
+                cv["status"]
+            );
+            if std::env::var("DETAIL").is_ok() {
+                println!("      {}\n      stderr: {}", summarize(&stdout), stderr.trim().chars().take(600).collect::<String>().replace('\n', " | "));
+                println!("      check: {}", summarize(&cstdout).chars().take(900).collect::<String>());
+            }
+        }
+    }
+}
+
+
+// ───────────── a preserving undo, then the project moves on, then the undo ─────────────
+
+fn run_line(f: &Fixture, line: &str, alpha: &str, beta: &str, show: bool) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for cmd in line.split("&&") {
+        let cmd = cmd.trim();
+        let (env, cmd): (Vec<(&str, &str)>, &str) = match cmd.strip_prefix("OFF:") {
+            Some(rest) => (vec![("SOCKET_OFFLINE", "true")], rest),
+            None => (vec![], cmd),
+        };
+        let args: Vec<String> = cmd.split_whitespace().map(|a| a.replace("{ALPHA}", alpha).replace("{BETA}", beta)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, stdout, stderr) = f.run(&args, &env);
+        if show {
+            println!("      $ {}: exit {code}\n        {}\n        stderr: {}", args.join(" "), summarize(&stdout).chars().take(1200).collect::<String>(), stderr.trim().chars().take(500).collect::<String>().replace('\n', " | "));
+        }
+        out.push((code, codes(&stdout)));
+    }
+    out
+}
+
+/// `PRE` (default `rollback --preserve-state --yes --json`), then `EDIT`
+/// (`all`: a newline appended to every file the ledger wires; `lock`: only
+/// to files whose name holds "lock" or is go.sum / requirements.txt;
+/// `none`), then each of `STEPS` in a fresh project.
+#[test]
+fn preserved_then_edited_then_undo() {
+    let only = std::env::var("ECO").ok();
+    let pre = std::env::var("PRE").unwrap_or_else(|_| "rollback --preserve-state --yes --json".into());
+    let edit = std::env::var("EDIT").unwrap_or_else(|_| "all".into());
+    let steps = std::env::var("STEPS").unwrap_or_else(|_| "rollback --yes --json;vendor --revert --json;remove {ALPHA} --yes --json && remove {BETA} --yes --json".into());
+    let show = std::env::var("DETAIL").is_ok();
+    for eco in fx::ALL {
+        if let Some(o) = &only {
+            if !o.split(',').any(|e| e == *eco) {
+                continue;
+            }
+        }
+        println!("\n######## {eco}");
+        for line in steps.split(';') {
+            let fresh = Fixture::new(eco);
+            let f = vendored(eco);
+            let files: BTreeSet<String> = wired_files(&f.root).into_iter().map(|(f, _)| f).collect();
+            let l = ledger(&f.root);
+            let purl = |name: &str| l["entries"].as_object().unwrap().keys().find(|p| p.to_lowercase().contains(name)).cloned().unwrap();
+            let (alpha, beta) = (purl("alpha"), purl("beta"));
+            let pre_out = if pre == "none" { vec![] } else { run_line(&f, &pre, &alpha, &beta, show) };
+            let mut edited = Vec::new();
+            for rel in &files {
+                let is_lock = rel.to_lowercase().contains("lock") || rel == "go.sum" || rel == "requirements.txt";
+                if edit == "none" || (edit == "lock" && !is_lock) || rel.starts_with(".socket/") || !f.root.join(rel).is_file() {
+                    continue;
+                }
+                for root in [&f.root, &fresh.root] {
+                    let p = root.join(rel);
+                    if let Ok(mut b) = std::fs::read(&p) {
+                        b.extend_from_slice(b"\n");
+                        std::fs::write(&p, b).unwrap();
+                    }
+                }
+                edited.push(rel.clone());
+            }
+            let expect = fx::masked_tree(&fresh.root);
+            let out = run_line(&f, line, &alpha, &beta, show);
+            let off: Vec<String> = diff_trees(&expect, &fx::masked_tree(&f.root));
+            println!(
+                "  pre {:?}; edited {edited:?}\n    {line}: {:?}\n      vs the unvendored project with the same edit: {}\n      {}",
+                pre_out.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+                out,
+                short(off),
+                after(&f)
+            );
+        }
+    }
+}
+
+/// Human output of `LINES` (`;` between commands, `{ALPHA}`/`{BETA}`,
+/// `OFF:` prefix for offline) on a vendored fixture (`ECO`).
+#[test]
+fn human_lines() {
+    let lines = std::env::var("LINES").unwrap();
+    for eco in std::env::var("ECO").unwrap().split(',') {
+        println!("\n######## {eco}");
+        let f = vendored(eco);
+        let l = ledger(&f.root);
+        let purl = |name: &str| l["entries"].as_object().unwrap().keys().find(|p| p.to_lowercase().contains(name)).cloned().unwrap();
+        let (alpha, beta) = (purl("alpha"), purl("beta"));
+        for cmd in lines.split(';') {
+            let cmd = cmd.trim();
+            let (env, cmd): (Vec<(&str, &str)>, &str) = match cmd.strip_prefix("OFF:") {
+                Some(rest) => (vec![("SOCKET_OFFLINE", "true")], rest),
+                None => (vec![], cmd),
+            };
+            let args: Vec<String> = cmd.split_whitespace().map(|a| a.replace("{ALPHA}", &alpha).replace("{BETA}", &beta)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (code, stdout, stderr) = f.run(&args, &env);
+            println!("$ socket-patch {}\n{}{}[exit {code}]", args.join(" "), stdout, stderr);
+        }
+        println!("{}", after(&f));
+    }
+}
+
+/// `LINES` on a FRESH (unvendored) fixture; after each command the files
+/// changed since the previous one. `SHOW=<rel>,<rel>` prints files at the end.
+#[test]
+fn fresh_lines() {
+    let lines = std::env::var("LINES").unwrap();
+    for (eco, lines) in std::env::var("ECO").unwrap().split(',').flat_map(|e| lines.split('|').map(move |l| (e, l))) {
+        println!("\n######## {eco}: {lines}");
+        let f = Fixture::new(eco);
+        let pristine = fx::masked_tree(&f.root);
+        let mut prev = pristine.clone();
+        let alpha = f.patches.iter().find(|p| p.purl.to_lowercase().contains("alpha")).unwrap().purl.clone();
+        let beta = f.patches.iter().find(|p| p.purl.to_lowercase().contains("beta")).unwrap().purl.clone();
+        for cmd in lines.split(';') {
+            let cmd = cmd.trim();
+            let (env, cmd): (Vec<(&str, &str)>, &str) = match cmd.strip_prefix("OFF:") {
+                Some(rest) => (vec![("SOCKET_OFFLINE", "true")], rest),
+                None => (vec![], cmd),
+            };
+            let args: Vec<String> = cmd.split_whitespace().map(|a| a.replace("{ALPHA}", &alpha).replace("{BETA}", &beta)).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (code, stdout, stderr) = f.run(&args, &env);
+            let now = fx::masked_tree(&f.root);
+            let body = if args.contains(&"--json") { summarize(&stdout) } else { stdout.clone() };
+            if std::env::var("COMPACT").is_ok() {
+                let outside = |d: Vec<String>| -> Vec<String> { d.into_iter().filter(|c| !c.contains(".socket/")).collect() };
+                let errs: Vec<String> = serde_json::from_str::<Value>(&stdout).ok().map(|v| v["events"].as_array().into_iter().flatten().filter(|e| e["action"] == "failed").map(|e| e["error"].as_str().unwrap_or("").chars().take(300).collect::<String>()).collect()).unwrap_or_default();
+                println!("$ {}: exit {code} {}\n    project files changed: {:?}; project files vs pristine: {:?}; {}{}", args.join(" "), codes(&stdout), outside(diff_trees(&prev, &now)), outside(diff_trees(&pristine, &now)), after(&f), if errs.is_empty() { String::new() } else { format!("\n    errors: {errs:?}") });
+            } else {
+            println!("$ socket-patch {}\n{}{}[exit {code}] changed: {}; vs pristine: {}", args.join(" "), body, stderr, short(diff_trees(&prev, &now)), short(diff_trees(&pristine, &now)));
+            }
+            prev = now;
+        }
+        if let Ok(show) = std::env::var("SHOW") {
+            for rel in show.split(',') {
+                println!("==== {rel}\n{}", std::fs::read_to_string(f.root.join(rel)).unwrap_or_else(|_| "<absent>".into()));
+            }
+        }
+        if std::env::var("WIRING").is_ok() {
+            let l = ledger(&f.root);
+            for (purl, e) in l["entries"].as_object().unwrap() {
+                println!("  {purl}:");
+                for w in e["wiring"].as_array().into_iter().flatten() {
+                    println!("    {} {} key={} op={}", w["file"], w["kind"], w["key"], w.get("op").or_else(|| w.get("data").and_then(|d| d.get("op"))).unwrap_or(&Value::Null));
+                }
+            }
+        }
+    }
+}

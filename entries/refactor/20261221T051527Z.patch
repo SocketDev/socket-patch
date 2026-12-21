@@ -1,0 +1,81 @@
+diff --git a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+index b319bed..1e17326 100644
+--- a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
++++ b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+@@ -708,6 +708,76 @@ fn maven_config_none_survives_rerun_and_checks_conflicting_local_cache() {
+     assert_eq!(snapshot(root), before);
+ }
+ 
++/// `--maven-config=auto` over a tree vendored with `none` is accepted and
++/// writes the repository tail. From then on `auto` is the recorded choice:
++/// a run that omits the flag is in sync, a preserving rollback is wired
++/// again without the flag, and each undo takes the tail out again, for
++/// one vendored package and for two.
++#[test]
++fn maven_config_switched_to_auto_is_the_recorded_choice_and_reverts() {
++    let one = &[("foo", FOO_UUID)][..];
++    let two = &[("foo", FOO_UUID), ("bar", BAR_UUID)][..];
++    let config = "proj/.mvn/maven.config";
++    let mut wrong = Vec::new();
++    for packages in [one, two] {
++        for undo in [
++            &["vendor", "--revert"][..],
++            &["rollback", "--yes"][..],
++            &[][..],
++        ] {
++            let tmp = tempfile::tempdir().unwrap();
++            let root = tmp.path();
++            fixture(root, Shape::Reactor, packages);
++            let before = snapshot(root);
++            ok(root, &["vendor", "--maven-config=none"]);
++            assert!(!root.join(config).exists());
++            ok(root, &["vendor", "--maven-config=auto"]);
++            assert!(root.join(config).exists());
++            ok(root, &["vendor", "--check"]);
++            let switched = snapshot(root);
++            let row = format!("{} package(s)", packages.len());
++            if undo.is_empty() {
++                // Omitting the flag keeps what the ledger records.
++                let (code, env) = socket(root, &["vendor"]);
++                if code != Some(0) || snapshot(root) != switched {
++                    wrong.push(format!(
++                        "{row}, `vendor` after the switch: exit {code:?}, {}",
++                        env["events"]
++                            .as_array()
++                            .into_iter()
++                            .flatten()
++                            .filter_map(|e| e["error"].as_str())
++                            .collect::<Vec<_>>()
++                            .join("; ")
++                    ));
++                }
++                ok(root, &["rollback", "--preserve-state", "--yes"]);
++                let (code, _) = socket(root, &["vendor"]);
++                if code != Some(0) || snapshot(root) != switched {
++                    wrong.push(format!(
++                        "{row}, `vendor` after a preserving rollback: exit {code:?}"
++                    ));
++                }
++                continue;
++            }
++            let (code, _) = socket(root, undo);
++            let after = snapshot(root);
++            if code != Some(0) || after != before {
++                let left: Vec<_> = after.keys().filter(|k| !before.contains_key(*k)).collect();
++                wrong.push(format!(
++                    "{row}, `{}`: exit {code:?}, left {left:?}",
++                    undo.join(" ")
++                ));
++            }
++        }
++    }
++    assert!(
++        wrong.is_empty(),
++        "after `--maven-config=none` then `--maven-config=auto`:\n{}",
++        wrong.join("\n")
++    );
++}
++
+ #[test]
+ fn gradle_old_wrapper_refuses_before_writes() {
+     let tmp = tempfile::tempdir().unwrap();
