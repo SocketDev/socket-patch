@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-19 (run 40), main `585a105`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.3.2, 1.8.5 and 2.5.3).
+Last run: 2026-12-21 (run 41), main `585a105`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.0.10, 1.1.15 and 2.5.3).
 
-Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `585a105`, 2026-12-19), #2426, #2634 (both re-checked on `7b4cb80`, 2026-12-17), #2997 (new, r40). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `585a105`, 2026-12-19), #2426, #2634 (both re-checked on `585a105`, 2026-12-21), #2997 (r40). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
@@ -20,15 +20,15 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | Compiled wheel with macOS + manylinux + sdist records, every #2688 id spelling: apply, `--check`, rollback, `sync`, `vex` | pass 2.4.3 (2026-12-11; v5.2.0 applied the sdist record over the wheel's), single manylinux record markupsafe 2.5.3 (2026-12-19); `vex` fail #2426 (`hash_mismatch` for the other platform's record) | platform wheel refused before writing, documented, markupsafe 2.5.3 (2026-12-19) | pass markupsafe 2.5.3 incl. `vendor_platform_locked` warning, `--revert` (2026-12-19) |
 | PyPI release with several records (wheel + sdist, platform wheels; #2409): apply, `apply --check`, rollback, `vex` | apply / check / rollback pass 1.3.2, 1.8.5, 2.5.2 incl. `installer.no-binary` local build (2026-12-01); `vex` fail #2426 | untested | untested (`own_wheel_record`) |
 | Mode switch hosted → vendored → hosted, agent → hosted, fresh install after each, rollback (#2838 one ledger entry) | agent → hosted pass 2.5.3 (2026-12-15) | pass 2.5.3 agent+hosted → vendored → hosted (2026-12-15) | pass 2.5.3 (2026-12-15) |
-| Lock formats 1.0 / 1.1 / 2.0 / 2.1, CRLF / mixed EOL, hand-edited units; 2.5.3 over a 1.8.5 lock 2.0 | untested since v5.1.0 | 1.0 (Poetry 1.0.10, pip 24) / 1.1 / 2.0 / 2.1 pass (2026-11-29); full CRLF 2.5.3 rollback byte-identical, 2.5.3 over 1.8.5 lock 2.0 incl. relock to 2.1 (2026-12-15) | 1.0 / 1.1 / 2.1 pass (2026-11-29); full CRLF 2.5.3, 2.5.3 over 1.8.5 lock 2.0 (2026-12-15) |
+| Lock formats 1.0 / 1.1 / 2.0 / 2.1, CRLF / mixed EOL, hand-edited units; 2.5.3 over a 1.8.5 lock 2.0 | 1.0 (Poetry 1.0.10) / 1.1 (1.1.15) common path + stale record after `add` pass (2026-12-21) | 1.0 (Poetry 1.0.10, pip 24) / 1.1 / 2.0 / 2.1 pass (2026-11-29); full CRLF 2.5.3 rollback byte-identical, 2.5.3 over 1.8.5 lock 2.0 incl. relock to 2.1 (2026-12-15) | 1.0 / 1.1 / 2.1 pass (2026-11-29); full CRLF 2.5.3, 2.5.3 over 1.8.5 lock 2.0 (2026-12-15) |
 | PEP 440 respelled release (certifi 2015.04.28 locked as 2015.4.28, #2913 / #2972) | pass 2.5.3 wheel + `installer.no-binary` sdist (2026-12-19) | refused, #2972 (not bughunt) | refused, #2972 (not bughunt) |
 | Package that declares extras (urllib3 `socks`) | n/a | pass 2.5.3 incl. `lock`, `sync`, rollback (2026-12-19) | pass 2.5.3 incl. `--revert` (2026-12-19) |
-| Groups, extras, markers, PEP 735 `[dependency-groups]`, `install --sync` / `sync`, `--without`, transitive dep, optional group | pass pre-release (r19, 2.5.1) | pass 2.5.3 transitive six (python-dateutil) + optional group `--with` (2026-12-15), 1.8.5 `install --sync --without dev` after rollback (2026-12-13), 2.5.2 (2026-11-29); PEP 621 extra + `--all-extras` / `lock` / `sync` 2.5.3 (2026-12-13), extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) | pass 2.5.3 transitive + optional group (2026-12-15), 2.5.2 (2026-11-29); extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) |
+| Groups, extras, markers, PEP 735 `[dependency-groups]`, `install --sync` / `sync`, `--without`, transitive dep, optional group | optional group not installed / `--with` / `sync` removal 2.5.3 pass (2026-12-21) | pass 2.5.3 transitive six (python-dateutil) + optional group `--with` (2026-12-15), 1.8.5 `install --sync --without dev` after rollback (2026-12-13), 2.5.2 (2026-11-29); PEP 621 extra + `--all-extras` / `lock` / `sync` 2.5.3 (2026-12-13), extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) | pass 2.5.3 transitive + optional group (2026-12-15), 2.5.2 (2026-11-29); extras 1.8.5 + 2.5.2, PEP 735 2.5.2 (2026-12-05) |
 | Sources with priority (primary / secondary / supplemental / explicit / default), `source = "pypi"` pins | n/a | named primary mirror refused before writing 2.5.3 (2026-12-13, documented), supplemental 2.5.2, explicit + primary 1.8.5 pass (2026-11-29); `source = "pypi"` 2.5.2 pass, 1.8.5 refused as documented (2026-12-07) | supplemental 2.5.2 pass (2026-11-29); `source = "pypi"` 2.5.2 pass, 1.8.5 refused (2026-12-07) |
 | `socket.yml` `ignorePackages` / `--package` under PEP 440 respellings (#2896) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) |
 | `poetry export` requirements.txt beside the pin | n/a | pass 2.5.3, `pip --require-hashes` patched, rollback (2026-12-17) | #2550 (not bughunt) |
 | Path / URL / git deps of the patched package | n/a | refused before writing (documented, r12) | refused before writing (documented) |
-| Venv discovery: in-project, default path, `virtualenvs.path` templates, `envs.toml`, `env use`, `VIRTUAL_ENV` / conda | two envs + `env use`: apply patches the activated env 2.5.3 (2026-12-19); rollback / remove after switching env fail #2997 (2.5.3, 1.8.5); rest pre-release (r9–r13, r27) | VEX stale check, out-of-tree `virtualenvs.path` 2.5.2 pass (2026-12-07) | n/a |
+| Venv discovery: in-project, default path, `virtualenvs.path` templates, `envs.toml`, `env use`, `VIRTUAL_ENV` / conda | two envs + `env use`: apply patches the activated env 2.5.3 (2026-12-19); rollback / remove after switching env fail #2997 (2.5.3, 1.8.5); `XDG_CONFIG_HOME`, `POETRY_CONFIG_DIR`, `cache-dir`, `POETRY_CACHE_DIR`, `XDG_CACHE_HOME`, `{cache-dir}` placeholder, env over local `poetry.toml`, `in-project = false` beside `.venv` pass 2.5.3 (2026-12-21) | VEX stale check, out-of-tree `virtualenvs.path` 2.5.2 pass (2026-12-07) | n/a |
 | `virtualenvs.create = false` / system-site-packages | lockless PEP 621 Poetry 2.5.2 into the PATH interpreter: scoped to 1 package, apply + rollback pass (2026-11-29, #2170); dpkg-copy lead open | pass pre-release | pass pre-release |
 | Relock after patch (`poetry lock`, `add --lock`, cross-major relock) | n/a | 2.5.3 `lock` keeps the pin, `add` keeps it, `lock --regenerate` drops it and re-scan restores it (2026-12-13); 2.5→1.8 `lock --no-update` + rollback pass (2026-11-29) | 1.8→2.5 and 2.5→1.8 relock + `vendor --revert` pass (#1615, 2026-11-29) |
 | Supersede A → B, `remove` of one of two packages | pass 2.5.3 A → B incl. rollback (2026-12-17) | pass 2.5.3 A → B + `remove` toml of two + rollback six, 1.8.5 A → B (2026-12-17) | pass 2.5.3 A → B + `--revert` (2026-12-17) |
@@ -38,14 +38,15 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 ## Backlog
 
-1. Re-check #2426 and #2634 next (last 2026-12-17 on `7b4cb80`), then #2997.
-2. #2997 neighbours: `scan --prune` and the stale-patch notice with two Poetry envs (the Poetry twin of #2572); `apply` then `env use` other minor then `apply` then rollback (both envs patched, one rollback); in-project `.venv` plus an activated `VIRTUAL_ENV`.
-3. #2634 follow-up: `apply --vex` beside a stale record (the r40 mock answers only the exact release, so it can now serve six 1.17.0 nothing).
+1. Re-check #2373 and #2320 next (last 2026-12-19), then #2997; #2426 / #2634 after that.
+2. Hosted / vendored `virtualenvs.create = false` and system-site-packages (pre-release only). Needs the full mock (org routes incl. `patches/package` grants).
+3. #2634 follow-up: `apply --vex` beside a stale record (mock serving six 1.17.0 nothing).
 4. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs vendor artifact routes per record in the mock.
-5. Agent-mode lock formats 1.0 / 1.1 (Poetry 1.0.10 / 1.1.15) common path; untested since v5.1.0.
-6. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
-7. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
-8. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
+5. `scan --prune` and the stale-patch notice with two Poetry envs (Poetry twin of #2572); needs the mock. Other #2997 neighbours are covered by the maintainer comment on #2997 (every tool's other env).
+6. Agent cells for Poetry 0.12 (expect a clean refusal or no-op) and ownership of agent-written files (pre-release only).
+7. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
+8. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
+9. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
 
 ## Known non-bugs
 
