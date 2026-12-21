@@ -75,3 +75,27 @@ row ends; `mount | grep /tmp/.tmp` should print nothing afterwards.
 - Vendored mode never writes the installed tree: `vendor`, `--check`,
   `--revert`, `rollback`, `remove`, `repair`, `list` and `vex` give the
   writable rows in all ten, and so does a first `vendor`.
+
+Files only, no fixture (each row once writable, once on the mount):
+- `ro.sh <work> <cli> <state-dir> <subdir> <command…>`: the command on a
+  copy of `<state-dir>` at `<work>/proj`, writable and with `<subdir>` on a
+  read-only bind mount; `THEN='<command>'` runs one more while it is still
+  read-only. Prints the exit code, the events and what changed in the copy.
+- `gemext.sh <work> <cli>`: a Bundler project with a native gem (bcrypt
+  3.1.20), a record that changes a C source, the rebuild, then the rows
+  through `ro.sh`, and the `--no-gem-native-rebuild` rows (flag and
+  variable). Needs ruby, bundler, gcc and rubygems.org.
+- `mvnrow.sh <work> <cli> both|none|stale` (with `mvnmk.py`): a leaf record
+  for a pom in a local Maven repository whose checksum files match, are
+  absent, or describe another file.
+
+12-21 15Z on 585a105:
+- The native gem: `apply` again, `apply --check`, `list`, `vex` and
+  `repair` answer as on the writable copy with `vendor/bundle` read-only;
+  `rollback` and `remove` exit 1, name the errno (`remove`: #2942) and
+  leave the tree. A writable `rollback` leaves the installed tree byte for
+  byte.
+- `--no-gem-native-rebuild`: as the contract states (`apply` exit 0 with
+  the warning, `apply --check` exit 1, `vex` omits the package, a later
+  `apply` rebuilds and both then attest).
+- The Maven repository: 30 rows, each no-op row as the writable one.

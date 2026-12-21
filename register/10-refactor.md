@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-21 · 304 charter runs · `main` at 585a105._
+_Updated 2026-12-21 · 305 charter runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,14 +22,14 @@ _Updated 2026-12-21 · 304 charter runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 461 leads, L01 to L1097 | — | in the entries | rejected (458) or already fixed (L05, L11, L12) |
+| 464 leads, L01 to L1102 | — | in the entries | rejected (461) or already fixed (L05, L11, L12) |
 | 57 leads, L04 to L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261 to #2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 86 leads, L535 to L1093 | — | in the issues | filed #2898 to #3029 (#2968: `agent/` PR #2973; #2974: #2977; #2982: #2983; #2923: in #2925; L799: fixed (#2913); L535: fixed (#2916); L800: #2900, L852: #2930, L1008: #2998, L1011: #2999, Decide; L894: in PR #2956; L845: in PR #2958) |
 | L903, L908 to L911 | — | in the entries | L903: in PR #2956; L908 to L911: in PR #2958 |
 | L796, L813, L815 to L817, L820 to L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 127 leads, L119 to L1094, L797 | — | in the entries | filed as comments, #905, #2292 to #3023; L1094: #2942; L1090: #2349; L1074: #2501; L1052: #2924; L1053: #2455; L1038: #2579; L889: #2324; L951: #2357; L967: #2759; L829: decision; L797: #2787; L855 to L857, L859, L863: #2929; L868: #2933 |
-| 86 leads, L08 to L1054 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895, L1015. L130, L131: #2419 |
-| other leads, L06 to L790 | — | in the issues | filed #2259 to #2881 (#2881: fixed); L22: #1910: in Next PR; L1012: #2552 again |
+| 87 leads, L08 to L1099 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895, L1015. L130, L131: #2419 |
+| other leads, L06 to L790 | — | in the issues | filed #2259 to #2881 (#2881: fixed); L22: #1910: in Next PR; L1012: #2552, L1098: #2645 again |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548, #2757, #2607, #2904, #2903.
 
