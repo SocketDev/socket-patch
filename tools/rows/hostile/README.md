@@ -51,3 +51,24 @@ to a sibling package, a new file behind the link, a linked leaf file). On
 585a105 a linked directory is refused ("reached through a link and lies
 outside the install tree"), exit 1, nothing written; a linked leaf is
 replaced by a private file and the link's target is left alone.
+
+## PyPI, and npm in a flat tree, Bun's store and vlt's store
+
+`hostile3.py <cli> <work> [pypi|npm-flat|npm-bun|npm-vlt ...]`: the same
+rows for a PyPI release in a project `.venv` and for an npm package in a
+flat `node_modules`, Bun's isolated `.bun` store and vlt's `.vlt` store:
+the name, the scope and the version as a traversal, percent-encoded and
+literal, a `?artifact_id=` qualifier, and for the two stores a version
+that climbs out of the store to a decoy shaped like a store entry.
+
+On 585a105 (entry 12-22 05Z, L1133) no row changes a decoy or a file
+outside `.socket`: a hostile name or scope is `package_not_installed`
+(`apply` exit 1), a hostile version `patch_stale` (exit 0), and a hostile
+qualifier is dropped (the real package is patched, as for the plain
+purl). PyPI and the two stores match a purl against a directory listing
+and never join it to a path.
+
+A store-shaped decoy must sit outside the project: any `node_modules`
+below the project root is one the crawl reads by itself, and the control
+then patches both copies. A project `rollback` runs `npm root -g`, which
+leaves a log under `$HOME/.npm/_logs`: not a file the record aimed at.

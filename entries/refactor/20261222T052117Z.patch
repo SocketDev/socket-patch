@@ -1,0 +1,77 @@
+From 7d0c5d99c4ae1aa5572016baf4ab426248443454 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 05:18:38 +0000
+Subject: [PATCH] Test vex below a cargo config above the root
+
+A red test for a hosted Cargo pin in a git checkout that sits below
+a directory holding a cargo config. The crawl reads no registry
+copy there, and the hosted gate takes that for "nothing installed":
+vex writes not_affected from the lock's pin while the copy the
+build consumes holds the original bytes, or tampered ones. The same
+checkout without that file omits the crate, which the test's
+control shows.
+
+Fails on main at the step after the control, for both copies.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vex_lockfile/cargo.rs           | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vex_lockfile/cargo.rs b/crates/socket-patch-cli/tests/e2e_vex_lockfile/cargo.rs
+index aa5877ee..e7bacd31 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex_lockfile/cargo.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex_lockfile/cargo.rs
+@@ -1189,6 +1189,49 @@ fn cargo_hosted_g_installed_copy_basis() {
+     );
+ }
+ 
++/// g, inside a git checkout below a directory that holds a cargo config.
++/// The crawl reads no registry copy there (cargo merges a file the run
++/// never reads), so "not installed" is not an answer it looked for: the
++/// copy the build consumes still decides. Patched: attests. Pristine or
++/// tampered: omitted, as in the same project without that file.
++#[test]
++fn cargo_hosted_g_config_above_the_repository_root_keeps_the_installed_basis() {
++    let api = Api::start(vec![(U, cargo_view(U))]);
++    let uri = api.uri();
++    let args = ["--proxy-url", uri.as_str()];
++
++    for (what, lib) in [("pristine", PRISTINE_RS), ("tampered", b"// tampered\n")] {
++        // The control: the same checkout with nothing above it.
++        let fx = Fx::new();
++        write_cargo_hosted(&fx, U, "https://patch.socket.dev", CARGO_HOSTED);
++        std::fs::create_dir_all(fx.cwd.join(".git")).unwrap();
++        fx.install_crate(SOCKET_CARGO_SRC, lib);
++        let run = fx.vex(&args);
++        assert_eq!(run.code, Some(1), "{what}, no config above: {}", run.env);
++        assert!(run.doc.is_none(), "{what}, no config above");
++
++        // An unrelated setting in a config above the repository root.
++        put(
++            fx.cwd.parent().unwrap(),
++            ".cargo/config.toml",
++            b"[build]\njobs = 2\n",
++        );
++        let run = fx.vex(&args);
++        assert!(
++            run.doc
++                .as_ref()
++                .map(subcomponents)
++                .unwrap_or_default()
++                .iter()
++                .all(|purl| purl != CARGO_PURL),
++            "{what}, a cargo config above the repository root: the consumed copy does not \
++             hold the patch, yet the pin attests: {}",
++            run.env
++        );
++        assert_eq!(run.code, Some(1), "{what}, config above: {}", run.env);
++    }
++}
++
+ /// Lock v1 (cargo < 1.41): the pin lives in `[metadata]` under
+ /// `"checksum <name> <version> (<source>)"` (where the hosted rewriter
+ /// writes it for a v1 lock) and is the lockfile basis like v2+'s inline
+-- 
+2.43.0
+

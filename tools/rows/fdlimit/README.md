@@ -19,3 +19,18 @@ from 16 to 1024 scans 10,740 packages with no `EMFILE`. At 14 the scan still
 counts 10,740 with 1,032 failed calls; at 12, 11 and 10 it exits 0 with
 `scannedPackages: 9240` and no warning (one ecosystem's 1,500 dropped). No
 real limit is that low (macOS's default is 256).
+
+## `apply`, `apply --check`, `vex` and `rollback` under a limit
+
+- `mkmanifest.py <dir> <n>`: after `mk.py`, an agent manifest with one
+  record (one file) for each npm, PyPI and gem package, and both blobs.
+- `applyrows.sh <cli> <work> [n] [limits...]`: a new project per limit;
+  the four commands under `strace`, each command's event counts, how
+  many of the 3n files hold the patch afterwards, and the `EMFILE` count.
+
+On 585a105 with n = 300 (900 records), limits 1024, 64, 32, 20, 16 and
+12 (entry 12-22 05Z, L1136): `apply` applies 900, `apply --check` reads
+900 as patched, `vex` writes 900 statements, `rollback` restores 900 and
+no file holds the patch. The CLI's own calls never fail with `EMFILE`;
+under 20 and below, the `npm root -g` and Yarn lookups a project
+`rollback` starts do (inside node), and the result is the same.
