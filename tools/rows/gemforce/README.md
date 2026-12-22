@@ -73,3 +73,18 @@ warning, `bundle install` keeps the prebuild, `scan --vex` writes
 
 The red test for #3048 is in `entries/refactor/20261222T112916Z.patch`; the
 red tests and the reader fix for #3049 are in the 13Z patch.
+
+- `undo.sh <cli> <condecl work-dir> <source-url> <service-url> <project dir>
+  [undo ...]` (`MODE=vendored` for the vendored row): each undo on a copy of
+  a `condecl.sh` project after its scan (`rollback`, `remove`,
+  `rollback-offline`, `remove-offline`, `revert`, `check`), what is left of
+  the scan against the `base` commit (tag it `base` first), and Bundler with
+  the condition false and true.
+
+On 585a105 (12-22 15Z), `evalfile-if`: hosted `rollback` and `remove`, and
+vendored `rollback`, `remove` and `vendor --revert`, leave nothing of the
+scan and Bundler installs under both values of the condition; `vendor
+--check` passes on the scanned project (a comment on #3049). An offline
+undo needs `--patch-server-url <service-url>` to know the stand-in's pins;
+with it, hosted `rollback --offline` refuses and names `git checkout`.
+

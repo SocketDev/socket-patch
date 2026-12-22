@@ -1,0 +1,82 @@
+From 35f8133ac0fd36712e0ef7bda1a841ebf9633bdb Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 15:23:32 +0000
+Subject: [PATCH] Test a PDM venv for a Python the project dropped
+
+A red test for a PDM project with venvs under venv.location for
+several Pythons, no saved interpreter, and a requires-python that
+no longer allows the Python of the venv made last. PDM reuses a
+venv only when its Python satisfies requires-python; the crawl
+takes the newest venv and never asks, so apply can patch a venv
+PDM cannot use.
+
+The test asks only that the dropped Python's venv is not read.
+Fails on main: that venv is the one taken.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/python_crawler.rs            | 48 +++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 84265b0..148ff52 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -8513,6 +8513,54 @@ G=
+         assert_eq!(local_sites_with(&project, &var).await, (vec![own], false));
+     }
+ 
++    /// PDM reuses a venv only when its Python satisfies the project's
++    /// `requires-python` (`match_version` in `resolve_interpreter`). A venv
++    /// made for a Python the project has since dropped is never the one in
++    /// use, however recently it was made.
++    #[tokio::test]
++    async fn pdm_passes_over_a_venv_whose_python_the_project_dropped() {
++        let tmp = tempfile::tempdir().unwrap();
++        let project = pdm_project_fixture(tmp.path());
++        std::fs::write(
++            project.join("pyproject.toml"),
++            "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\n\
++             dependencies = [\"six==1.16.0\"]\n\n[tool.pdm]\ndistribution = false\n",
++        )
++        .unwrap();
++        let (location, var) = pdm_location_env(tmp.path(), &[]);
++        let prefix = pdm_venv_prefix(&project).unwrap();
++        let now = std::time::SystemTime::now();
++        let mut dropped = None;
++        // A `pyvenv.cfg` as the virtualenv PDM runs writes it.
++        for (ident, version, age) in [("3.13", "3.13.18", 3600), ("3.11", "3.11.18", 60)] {
++            let site = fake_venv(&location, &format!("{prefix}{ident}"));
++            let cfg = location.join(format!("{prefix}{ident}")).join("pyvenv.cfg");
++            std::fs::write(
++                &cfg,
++                format!(
++                    "home = /usr/bin\nimplementation = CPython\npython-version = {ident}\n\
++                     version_info = {version}.final.0\nversion = {version}\n\
++                     include-system-site-packages = false\n"
++                ),
++            )
++            .unwrap();
++            std::fs::File::options()
++                .write(true)
++                .open(&cfg)
++                .unwrap()
++                .set_modified(now - std::time::Duration::from_secs(age))
++                .unwrap();
++            if ident == "3.11" {
++                dropped = Some(site);
++            }
++        }
++        let (sites, _) = local_sites_with(&project, &var).await;
++        assert!(
++            !sites.contains(&dropped.unwrap()),
++            "PDM cannot reuse the 3.11 venv under requires-python >=3.12: {sites:?}"
++        );
++    }
++
+     /// PDM uses one venv of the project: of several (one per Python it was
+     /// installed with), the most recently created.
+     #[tokio::test]
+-- 
+2.43.0
+
