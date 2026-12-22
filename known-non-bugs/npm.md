@@ -176,3 +176,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - `npm audit signatures` can't run in the sandbox (sigstore TUF host blocked): blocked, not a product result (2026-12-14).
 - `vendor --check` "re-run `socket-patch vendor`" for a drifted npm copy after `npm dedupe`: bare `vendor` prints "No manifest to vendor from", but the bare `scan --mode vendored` the flow already uses rewires it (2026-12-19).
 - 2026-12-20: agent `scan` counts platform-skipped optional copies (lockfile-only `libc` / `cpu` variants) in "N vulnerabilities left to patch … in packages this run did not patch"; that matches the CLI_CONTRACT "left to patch" definition.
+- socket.yml `ignorePaths`/`includePaths` in agent mode: a copy under a skipped nested project is still patched when an included project shares the version (`policy_shared_copy`, documented) (2026-12-22).

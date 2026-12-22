@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-21, main `585a105` (v5.2.0 + 153 commits; unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-22, main `585a105` (v5.2.0 + 153 commits; unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
 Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
 
@@ -20,7 +20,7 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | Common-path cycle, npm 6.14.18 (v1 lock) | pass (2026-12-18) | refused exit 1 (2026-12-18; documented; `Some(1)` wording #2732 not planned) | warned `redirect_npm_legacy_client`, cold-cache EINTEGRITY (documented, 2026-12-18) |
 | Patch mirror (`SOCKET_PATCH_MIRROR_URL`, #2180); v2 locks (legacy `dependencies` pinned too) | n/a | pass 10.9.9 (2026-12-04); 8.19.4 v2 (12-07) | pass 12.2.3, 6 pins; a scan without the mirror withholds all 6 (`redirect_pin_on_unconfigured_host`), lock untouched; rollback byte-exact (2026-12-18) |
 | Workspaces, root scan, 2 members, nested copy in a member (npm 12.2.3; 11.21.3) | pass (2026-12-15) | pass (2026-12-15) | pass (2026-12-15) |
-| Workspaces: `npm install` / `uninstall -w <member> <dep>` over pins, 12.2.3 | n/a | pass (2026-12-10; same-version install drops the pin = known non-bug) | pass (2026-12-11; same) |
+| Workspaces: `npm install` / `uninstall -w <member> <dep>` over pins, 12.2.3 | n/a | pass (2026-12-10; same-version install drops the pin, known non-bug) | pass (2026-12-11) |
 | Stale skip (#2515), workspace member nested at another version (`npm ci -w b` / `-w a` / `--include-workspace-root`), 12.2.3 | pass (2026-12-10) | n/a | n/a |
 | Workspaces: member dir (unhoisted copy), root cycle on a nested member copy | agent pass (2026-11-27) | member refused, root pass (2026-11-27) | member `redirect_workspace_lockfile_elsewhere`, root pass (2026-11-27) |
 | Dual lock (shrinkwrap + package-lock), 10.9.9 / 12.2.3 | pass 12.2.3 (2026-12-16, rollback both exact) | pass (2026-12-16, both locks byte-exact) | pass (2026-12-16) |
@@ -29,23 +29,23 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | `overrides` (flat, `$ref`; nested `{parent: {dep}}`; alias / URL target #1965 before 11-11), fresh `npm ci` and `npm install` | n/a | pass 12.2.3 (2026-11-27; nested 2026-12-15) | pass 12.2.3 (2026-11-27; nested 2026-12-15) |
 | Aliases + scoped (`lp@npm:left-pad`, `@tootallnate/once`), 12.2.3; two nested copies under an aliased and a plain parent + root alias (8.19.4 v2 incl. legacy mirror; npm 6 v1 hosted) | pass (2026-11-26; nested 2026-12-15) | pass (same) | pass (same; npm 6 cold EINTEGRITY documented) |
 | Alias to a scoped package (`once2@npm:@tootallnate/once@2.0.0`) + `left-pad`, 12.2.3 and 8.19.4 (v2); `npm ls --all` clean on npm 10/11/12 | pass (2026-12-18) | pass (2026-12-18) | pass (2026-12-18; 8.19.4 warns `redirect_npm_legacy_alias_client`) |
-| Platform-only optional deps: `fsevents` (`os: darwin`) single project; workspace member with rollup gnu/musl (`libc`) + esbuild arm64 (`cpu`), `npm ci` / `--libc=musl` / `--cpu=arm64`, 12.2.3 | lockfile-only skip, `vex` omits (2026-12-20) | pass (flags kept, each filter installs patched; 2026-12-20) | pass (same, 2026-12-20) |
+| Platform-only optional deps: `fsevents` (`os`); workspace rollup gnu/musl (`libc`) + esbuild arm64 (`cpu`), `npm ci --libc=musl` / `--cpu=arm64`, 12.2.3 | lockfile-only skip, `vex` omits (2026-12-20) | pass (flags kept, each filter installs patched; 2026-12-20) | pass (same, 2026-12-20) |
 | Workspace at a path with spaces + unicode (`proj ü x/packages/my app é`), 12.2.3, root cycle; project reached through a symlinked dir, rollback via `--cwd` | pass (2026-12-05; symlink 2026-12-15) | pass (same) | pass (same) |
 | Bundled deps (#1618), 12.2.3; `hasShrinkwrap` nested (#753), 10.9.9; dev dep bundle then `npm ci --omit=dev` (e36e3c5), 10.9.11 | pass (2026-12-15) | refused loudly exit 1; `vex` withholds (2026-12-07) | warned; `vex` wording #2341 (2026-12-07) |
 | Lock layout CRLF / BOM+CRLF / tab; CRLF-shebang bins (#1756) | bins pass 12.2.3 (2026-12-06) | layouts pass 12.2.3 (2026-11-27); bins pass 12.2.3 (2026-12-06) | layouts pass 12.2.3 (2026-11-27); bins pass 12.2.3 (2026-12-06) |
 | Unreadable vendor ledger (merge conflict in `state.json`) | n/a | **fail #2275** (open; 2026-12-18: `vendor` remedy fixed, `vex` / `repair` still loop) | n/a |
 | `vex -g` inside a project whose own copy is unpatched (10.9.9) | **fail #2502** (open) | n/a | n/a |
-| `--vex` on a failed `apply`/`scan` (3f15d74), `--cwd` relative to the doc path, 12.2.3 | pass (2026-12-17; doc removed with `vex_stale_doc_removed`, rewritten on success) | n/a | n/a |
+| `--vex` on a failed `apply`/`scan` (3f15d74), relative `--cwd`, 12.2.3 | pass (2026-12-17; `vex_stale_doc_removed`) | n/a | n/a |
 | `--cwd` spellings (abs / relative / `.` / `..`) from an npm 12 workspace member (24b6083) | n/a | n/a | same result for every spelling (2026-12-17; member-dir known non-bug) |
 | Mode switching hosted → vendored → agent → hosted → vendored → rollback (12.2.3); vendored → agent → vendored (10.9.9); workspaces (8.19.4 / 12.2.3) | **fail #2304** (open; re-checked 2026-12-18) | pass; hosted → vendored ledger (e736c27) 2026-12-16 | pass (2026-11-28) |
 | v3 pins then npm 6.14.18 `npm install` (rewrites a v1 lock) | n/a | pass (2026-12-13; `vex` fails closed `vendor_unwired`, rollback cleans) | pins dropped, known non-bug (`.npmrc` left, rollback exit 1) |
-| Version move onto another patched version (up, down, `npm dedupe`), 12.2.3 / 10.9.9 / 8.19.4 v2 | n/a | **fail #2984** (2026-12-20). To an unpatched version: pass (12-19) | pass 12.2.3 (2026-12-20) |
+| Version move onto another patched version (up, down, `npm dedupe`), 12.2.3 / 10.9.9 / 8.19.4 v2 | n/a | **fail #2984** (2026-12-20; workspace `-w b` same key too, 12-22; a move to a new lock key retires). To an unpatched version: pass (12-19) | pass 12.2.3 (2026-12-20) |
 | `install-strategy=linked` + workspaces (two versions each in `.store`); `nested` / `shallow` (copy only under `mkdirp/node_modules`), 12.2.3 | pass (linked 12-20; nested/shallow 12-21) | pass (same; `npm ci --prefix` from the parent 12-21) | pass (same; pre-existing `.npmrc` keeps `allow-remote=all` with a warning, documented) |
-| Agent CI path: commit `.socket/`, fresh clone, `npm ci`, `apply --offline`, `vex --offline`; blobs deleted → `repair` (after blobs only, documented), offline rollback exit 1 names the remedy, 12.2.3 | pass (2026-12-21) | n/a | n/a |
-| v4 `postinstall`/`dependencies` hook (`socket-patch apply --silent --ecosystems npm`) on `npm ci`, npm 10.9.9 / 11.21.3 / 12.2.3; hook left in a hosted / vendored project, no `.socket/`, empty manifest | pass (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) |
+| Agent CI path: commit `.socket/`, fresh clone, `npm ci`, `apply --offline`, `vex --offline`; blobs deleted → `repair`, 12.2.3 | pass (2026-12-21) | n/a | n/a |
+| v4 `postinstall` hook (`apply --silent --ecosystems npm`) on `npm ci`, npm 10.9.9 / 11.21.3 / 12.2.3; left in a hosted / vendored project, no `.socket/`, empty manifest | pass (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) |
 | `get <CVE>` in each mode; `node_modules` itself a symlink to a cache dir; mixed-case name `JSONStream@1.3.5`, 12.2.3 | pass (2026-12-21) | pass (2026-12-21) | pass (2026-12-21) |
-| `npm prune` / `install --prefer-dedupe` (lock unchanged, both copies patched); `npm ci --offline` / `--prefer-offline`, warm and cold cache, 12.2.3 | n/a | pass (2026-12-19; cold `--offline` ENOTCACHED is npm's) | pass (2026-12-19; same) |
-| Patch service failures, 12.2.3: tarball 500 (vendored), `forbidden` grant / view 500 (hosted) | n/a | pass (2026-12-13; exit 1, "1 failed") | pass (2026-12-13; skip named; view 500 pins, `vex` warns and withholds) |
+| `npm prune` / `install --prefer-dedupe`; `npm ci --offline` / `--prefer-offline`, warm and cold cache, 12.2.3 | n/a | pass (2026-12-19; cold ENOTCACHED is npm's) | pass (2026-12-19) |
+| Patch service failures, 12.2.3: tarball 500 (vendored), `forbidden` grant / view 500 (hosted) | n/a | pass (2026-12-13; exit 1) | pass (2026-12-13; `vex` withholds on view 500) |
 | v3 lock rewritten as v2 after pinning (npm 7.24.2 `npm install`; 12.2.3 `--lockfile-version=2`), then `rollback` | n/a | **fail #2358** (open; re-checked 2026-12-12 on `c93ae85`: rollback leaves the patched mirror integrity). v2 from the start: pass (2026-11-29) | pass 12.2.3 (2026-11-29) |
 | `file:./libs/a` dir dep with a nested dep (12.2.3 v3; 8.19.4 v2; npm 6 consumer); `install-links=true` 12.2.3 | pass (2026-11-30; install-links 2026-12-18) | pass (same) | pass (same; a pre-existing `.npmrc` keeps `allow-remote=all`, documented) |
 | No lock at all (`.npmrc` `package-lock=false`), 12.2.3 / 8.19.4 | n/a | **fail #2379** (open) | `redirect_npm_no_lockfile`, no hint at the setting (#2379) |
@@ -56,9 +56,10 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | Aliased git dep (`lp: github:left-pad…`) beside registry `left-pad@1.3.0`, 12.2.3 | pass (both copies patched) | pass (git copy refused, `vex` exit 1) | scan pass; standalone `vex` says "No patches … run scan" exit 2 (#2341) |
 | Credentials in lock URLs (#2445): token in a git dep `resolved` (npm 10.9.9 / 12.2.3 write it verbatim), userinfo in a registry `resolved` | pass (2026-12-03) | **fail #2676** (open; #2476 closed as its duplicate 2026-12-15) | pass (2026-12-03; rollback restores the registry URL without its userinfo) |
 | `dev` / `optional` / `peer` / `devOptional` lock flags kept after rewrite; `npm ci --omit=dev|optional|peer`, 12.2.3 | stale skip pass (2026-12-10) | pass (2026-12-10) | pass (2026-12-14; `--omit=peer` attests from the pin, documented) |
-| Stale-patch skip, single project: dev copy omitted by `npm ci --omit=dev`/`--only=prod` (v1 / v2 / v3 lock), aliased dev copy, shrinkwrap only, lockfile-only checkout | v2 / v3 / alias / shrinkwrap / lockfile-only pass (2026-12-09); **v1 lock fail #2609** | n/a | n/a |
+| Stale-patch skip, single project: dev copy omitted by `npm ci --omit=dev`/`--only=prod` (v1 / v2 / v3 lock), aliased dev copy, shrinkwrap only, lockfile-only checkout | v2 / v3 / alias / shrinkwrap / lockfile-only pass (2026-12-09); **v1 lock fail #2609** (also a v1 sibling sub-project, and `--prune` with no other version installed, v5.2.0 too, 12-22) | n/a | n/a |
 | BOM root `package.json`, all modes + `vex` + rollback; BOM in bundled copy + bundling parent (19f77cf), 12.2.3 | pass (2026-12-11) | pass; scan totals #2669 (2026-12-11) | pass; scan totals #2669 (2026-12-11) |
 | Stale rule (#2576 fix): shrinkwrap-only sub-project; leftover package-lock; root `.socket` over sibling sub-projects (lock / shrinkwrap / deep / unicode path) | pass (2026-12-20; a `.tools/` sibling is not crawled, documented) | n/a | n/a |
+| socket.yml (12.2.3): `ignorePackages`/`packages` over an alias (`lp@npm:left-pad`); `ignorePaths`/`includePaths` over nested projects (`policy_shared_copy`); `enabled: false` + `--prune` over pins; `--max-new-patches 1` over 3 committed runs | pass (2026-12-22) | pass (2026-12-22) | pass (2026-12-22; `vex` 2 statements) |
 | Project patch: npm 12.2.3 `npm patch` (v4 lock) / `patch-package` file (10.9.9) over a Socket patch | skip `user_patch_conflict`; `vex` remedy loops **#2731** (2026-12-15) | refused `user_patch_conflict` exit 1; consent wires (2026-12-12) | pass (2026-12-13) |
 | `remove` one of two patches; vendored clone under `* text eol=crlf`, 12.2.3 | pass (2026-12-14) | pass (2026-12-14) | pass (2026-12-14) |
 
@@ -66,14 +67,14 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 
 1. Re-check open issues when main moves (next re-triage oldest-first: #2275, #2304; main unchanged since their 12-18 re-check).
 2. Verify the live API's purl case for a mixed-case npm name (`JSONStream`): with a lowercased purl in the answer every mode fails (agent "matched no installed package", vendored "no rewritable entry", hosted 0 switched). Only file if the live service sends it.
-3. #2984 inside a workspace member (member moves, root keeps the old version).
-4. Stale-patch skip: `apply --offline` remedy (#2590 is generic); a sibling sub-project with a v1 lock (expect #2609).
+3. Stale-patch skip: `apply --offline` remedy (#2590 is generic).
+4. socket.yml `minSeverity` / `ignorePackages` added after hosted + vendored pins (retained), then `npm ci`, `vex`, rollback.
 5. Hosted dual lock after a version move (#2987 family).
 6. `npm audit signatures` over pins (blocked: sandbox can't reach sigstore TUF).
 7. VEX products (#2243): Grype / Trivy `%40scope` match (blocked: no download).
 8. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
 
-Mock tip: a ~130-line Python `http.server` mock of the org API (from `api/types.rs`; answer HEAD (mirror probe); scoped purls arrive as `%40scope`, normalise before matching; also `by-cve` / `by-ghsa` for `get`; derive CVE ids deterministically, not with Python `hash()`): POST `patches/batch` (`{components:[{purl}]}`), `by-package`, `view/<uuid>`, `blob/<git-sha256>`, POST `patches/package` granting `{status:granted,url,npmRegistryUrl,artifacts:[{kind:tarball,integrity:{sha512}}]}`; tarball = `npm pack` orig with the marked file, gzip `mtime=0`, served at `/patch/npm/<n>/<v>/tok/<uuid>/`. Pass `--api-url URL --api-token t --org o` (hosted `vex` too, it fetches records) and `--patch-server-url URL` on EVERY hosted command. The sandbox sets `NPM_CONFIG_USERCONFIG`; override that spelling. Release binary: `npm install @socketsecurity/socket-patch@<ver>`.
+Mock tip: a ~130-line Python `http.server` mock of the org API (from `api/types.rs`; answer HEAD; scoped purls arrive as `%40scope`; `by-cve` / `by-ghsa` for `get`; deterministic CVE ids): POST `patches/batch` (`{components:[{purl}]}`), `by-package`, `view/<uuid>`, `blob/<git-sha256>`, POST `patches/package` granting `{status:granted,url,npmRegistryUrl,artifacts:[{kind:tarball,integrity:{sha512}}]}`; tarball = `npm pack` orig with the marked file, gzip `mtime=0`, served at `/patch/npm/<n>/<v>/tok/<uuid>/`. Pass `--api-url URL --api-token t --org o` (hosted `vex` too, it fetches records) and `--patch-server-url URL` on EVERY hosted command. The sandbox sets `NPM_CONFIG_USERCONFIG`; override that spelling. Release binary: `npm install @socketsecurity/socket-patch@<ver>`.
 
 ## Known non-bugs
 
