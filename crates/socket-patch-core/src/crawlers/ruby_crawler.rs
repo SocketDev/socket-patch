@@ -1430,9 +1430,15 @@ fn locate_gem_dirs_sync(
 /// load the gem by. A spec under `specifications/default/` does not count:
 /// a default gem's `gems/<leaf>/` dir holds only its executables, while its
 /// code lives in Ruby's own lib dir.
+///
+/// A dir that really lies in a `.git` directory is never a gem, whatever
+/// a committed spec beside a link to it says.
 fn verify_gem_at_path_sync(path: &Path) -> bool {
     use crate::utils::fs::is_dir_sync;
-    if !is_dir_sync(path) {
+    if !is_dir_sync(path)
+        || std::fs::canonicalize(path)
+            .is_ok_and(|real| crate::utils::containment::in_git_dir(&real))
+    {
         return false;
     }
     if is_dir_sync(&path.join("lib")) || home_installed_spec(path) {
