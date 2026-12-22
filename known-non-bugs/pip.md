@@ -135,3 +135,6 @@ Moved from state/pip.md on 2026-11-26 when the state file was compacted. Search 
 - `get Six==1.16.0` is taken as a package-name search and finds nothing; `get SIX`, `get pkg:pypi/Six@1.16.0` and a uuid work. `name==version` isn't a documented identifier (2026-12-19).
 - Hosted `scan --json` re-run over an already-pinned requirements.txt reports `applied: 1` (file byte-identical), while vendored reports `skipped: 1`: the stateless hosted re-confirm, not a rewrite (2026-12-19).
 - Hosted mode over an offline wheelhouse stage (`pip download -r` then `pip install --no-index --find-links`) fails: the hosted URL pin is fetched from the patch host regardless; inherent to hosted mode, vendored is the offline option (2026-12-21).
+- CR-only (`\r`) requirements files: hosted skips with `No requirements.txt entry` (safe); vendored appends a `(transitive)` line that installs patched, and rollback leaves a trailing `\n`. Cosmetic, classic-Mac only (2026-12-22).
+- Vendored `repair` does not restore a deleted `socket-patch.vendor.json` marker; the contract calls it informational, never a trust input (2026-12-22).
+- Hosted `scan --vex` over a warm, stale venv exits 1 ("No applied patches … to attest"): documented fail-the-command for embedded `--vex` (2026-12-22).
