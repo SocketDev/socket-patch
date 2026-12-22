@@ -58,6 +58,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::utils::containment::in_git_dir;
+
 /// The substring every shared-store refusal carries, so callers and tests
 /// can recognize it without matching the full sentence.
 pub const SHARED_STORE_REFUSAL_MARKER: &str = "shared by other projects";
@@ -69,6 +71,14 @@ pub const LINKED_SOURCE_REFUSAL_MARKER: &str = "outside every node_modules tree"
 /// The substring every out-of-install-tree refusal carries (see
 /// [`SharedStoreKind::OutsideInstallTree`]).
 pub const OUTSIDE_INSTALL_TREE_REFUSAL_MARKER: &str = "outside the install tree";
+
+/// The substring every out-of-repository refusal carries (see
+/// [`SharedStoreKind::OutsideRepository`]).
+pub const OUTSIDE_REPOSITORY_REFUSAL_MARKER: &str = "outside the git repository";
+
+/// The substring every `.git` refusal carries (see
+/// [`SharedStoreKind::GitDirectory`]).
+pub const GIT_DIRECTORY_REFUSAL_MARKER: &str = "inside a .git directory";
 
 /// The `action` [`SharedStore::refusal`] is given by rollback.
 pub const ROLL_BACK_ACTION: &str = "roll back";
@@ -90,8 +100,14 @@ pub enum SharedStoreKind {
     LinkedSource,
     /// A written directory that resolves outside the install tree it was
     /// found in: a Composer path repository's link into first-party
-    /// source, or a directory linked out of the package.
+    /// source, a gem dir linked out of its gem home, or a directory linked
+    /// out of the package.
     OutsideInstallTree,
+    /// A written directory spelled inside a git checkout that really
+    /// lies outside it, reached through a link in the checkout.
+    OutsideRepository,
+    /// A written directory, or a file key, inside a `.git` directory.
+    GitDirectory,
 }
 
 /// Where a package directory really lives, when that is a shared store.
@@ -158,6 +174,24 @@ impl SharedStore {
                     path = self.real_path.display(),
                 );
             }
+            SharedStoreKind::OutsideRepository => {
+                return format!(
+                    "Refusing to {action} {path}: the package was found inside a git \
+                     repository, but a link there makes it really lie \
+                     {OUTSIDE_REPOSITORY_REFUSAL_MARKER}, so the change would land in \
+                     files this project does not own. Replace the link with an installed \
+                     copy of the package",
+                    path = self.real_path.display(),
+                );
+            }
+            SharedStoreKind::GitDirectory => {
+                return format!(
+                    "Refusing to {action} {path}: it is {GIT_DIRECTORY_REFUSAL_MARKER}, \
+                     where no package is installed and a change would reach the \
+                     repository's hooks and configuration",
+                    path = self.real_path.display(),
+                );
+            }
             SharedStoreKind::LinkedSource => {
                 return format!(
                     "Refusing to {action} {path}: node_modules links to it, but it is \
@@ -202,6 +236,13 @@ pub async fn shared_store_of(
 /// exist yet (a patch adding a file under a new subdir) is classified by
 /// its nearest existing ancestor at or below `pkg_path`. Keys that escape
 /// the package dir are skipped; the caller refuses them on its own.
+///
+/// No directory may resolve into a `.git` directory, nor may a key name
+/// one. In a [`ReadScope::Workspace`] run a package spelled inside a git
+/// checkout must also really lie inside it ([`spelled_checkout`]): a link
+/// committed to the repository may not carry a write out of it.
+///
+/// [`ReadScope::Workspace`]: crate::utils::repo_root::ReadScope::Workspace
 pub async fn shared_store_of_patch_dirs<'a>(
     scope: crate::utils::repo_root::ReadScope,
     pkg_path: &Path,
@@ -215,6 +256,16 @@ pub async fn shared_store_of_patch_dirs<'a>(
         .map(str::to_string)
         .collect();
     tokio::task::spawn_blocking(move || {
+        if let Some(key) = keys.iter().find(|k| in_git_dir(Path::new(k))) {
+            return Some(SharedStore {
+                kind: SharedStoreKind::GitDirectory,
+                real_path: pkg_path.join(key),
+            });
+        }
+        let checkout = match scope {
+            crate::utils::repo_root::ReadScope::Workspace => spelled_checkout(&pkg_path),
+            crate::utils::repo_root::ReadScope::Global => None,
+        };
         let mut seen = std::collections::HashSet::new();
         let dirs = std::iter::once(pkg_path.clone()).chain(keys.iter().filter_map(|key| {
             let mut dir = pkg_path.join(key).parent()?.to_path_buf();
@@ -224,7 +275,9 @@ pub async fn shared_store_of_patch_dirs<'a>(
             Some(dir)
         }));
         dirs.filter(|dir| seen.insert(dir.clone())).find_map(|dir| {
-            shared_store_of_blocking(scope, &dir).or_else(|| outside_install_tree(&pkg_path, &dir))
+            shared_store_of_blocking(scope, &dir)
+                .or_else(|| outside_repository(checkout.as_deref(), &dir))
+                .or_else(|| outside_install_tree(&pkg_path, &dir))
         })
     })
     .await
@@ -304,7 +357,7 @@ fn shared_store_of_blocking(
 /// below it.
 fn outside_install_tree(pkg_path: &Path, dir: &Path) -> Option<SharedStore> {
     let root = if dir == pkg_path {
-        composer_vendor_dir(pkg_path)?
+        composer_vendor_dir(pkg_path).or_else(|| gem_home(pkg_path))?
     } else {
         pkg_path
     };
@@ -315,6 +368,60 @@ fn outside_install_tree(pkg_path: &Path, dir: &Path) -> Option<SharedStore> {
         kind: SharedStoreKind::OutsideInstallTree,
         real_path: std::fs::canonicalize(dir).ok()?,
     })
+}
+
+/// [`SharedStoreKind::GitDirectory`] when `dir` really lies in a `.git`
+/// directory, [`SharedStoreKind::OutsideRepository`] when `checkout` is
+/// given and `dir` really lies outside it.
+fn outside_repository(checkout: Option<&Path>, dir: &Path) -> Option<SharedStore> {
+    let real = std::fs::canonicalize(dir).ok()?;
+    let kind = if in_git_dir(&real) {
+        SharedStoreKind::GitDirectory
+    } else if checkout.is_some_and(|root| !real.starts_with(root)) {
+        SharedStoreKind::OutsideRepository
+    } else {
+        return None;
+    };
+    Some(SharedStore {
+        kind,
+        real_path: real,
+    })
+}
+
+/// The real path of the git checkout `pkg_path` is spelled in: the
+/// deepest directory above it, below the home directory, that holds a
+/// `.git` entry and is reached without passing through a link inside an
+/// outer checkout. `None` outside any checkout. Spelled, not resolved: a
+/// link in the checkout must not pick the checkout it leads into.
+fn spelled_checkout(pkg_path: &Path) -> Option<PathBuf> {
+    let spelled = crate::utils::relpath::absolute_lexically(pkg_path);
+    let home = crate::utils::repo_root::home();
+    let levels: Vec<&Path> = spelled.ancestors().skip(1).collect();
+    let mut root = None;
+    for level in levels.into_iter().rev() {
+        if root.is_some() && crate::utils::containment::is_link(level) {
+            break;
+        }
+        if crate::utils::repo_root::at_or_above_home(level, home.as_deref()) {
+            continue;
+        }
+        if std::fs::symlink_metadata(level.join(".git")).is_ok() {
+            root = Some(level);
+        }
+    }
+    std::fs::canonicalize(root?).ok()
+}
+
+/// The gem home `pkg_path` (`<home>/gems/<leaf>`) was installed into,
+/// recognized by the `specifications/` dir RubyGems writes there; `None`
+/// for any other layout.
+fn gem_home(pkg_path: &Path) -> Option<&Path> {
+    let gems = pkg_path.parent()?;
+    if gems.file_name()? != "gems" {
+        return None;
+    }
+    let home = gems.parent()?;
+    home.join("specifications").is_dir().then_some(home)
 }
 
 /// The Composer vendor dir `pkg_path` (`<vendor-dir>/<ns>/<name>`) was
@@ -1329,6 +1436,106 @@ mod tests {
             .await,
             None
         );
+    }
+
+    /// A gem dir linked out of its gem home is outside the install tree,
+    /// with or without a checkout around it; a real one is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gem_dir_linked_out_of_its_home_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("vendor/bundle/ruby/3.4.0");
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        std::fs::create_dir_all(home.join("gems/real-1.0.0")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("gems/demo-1.0.0")).unwrap();
+        let scope = crate::utils::repo_root::ReadScope::Workspace;
+
+        let got = shared_store_of_patch_dirs(scope, &home.join("gems/demo-1.0.0"), ["x.rb"])
+            .await
+            .expect("refused");
+        assert_eq!(got.kind, SharedStoreKind::OutsideInstallTree);
+        assert_eq!(
+            shared_store_of_patch_dirs(scope, &home.join("gems/real-1.0.0"), ["lib/x.rb"]).await,
+            None
+        );
+    }
+
+    /// In a workspace run a package spelled inside a checkout must really
+    /// lie inside it; a link inside the checkout that stays there is fine,
+    /// and a global run is not bounded by the checkout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn package_linked_out_of_its_checkout_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let outside = dir.path().join("outside/crate");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), root.join("vendor/linked")).unwrap();
+        let inside = root.join("src-copy/crate");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::os::unix::fs::symlink(root.join("src-copy"), root.join("vendor/local")).unwrap();
+        let workspace = crate::utils::repo_root::ReadScope::Workspace;
+
+        let pkg = root.join("vendor/linked/crate");
+        let got = shared_store_of_patch_dirs(workspace, &pkg, ["src/lib.rs"])
+            .await
+            .expect("refused");
+        assert_eq!(got.kind, SharedStoreKind::OutsideRepository);
+        assert_eq!(got.real_path, std::fs::canonicalize(&outside).unwrap());
+        assert!(got
+            .refusal("patch")
+            .contains(OUTSIDE_REPOSITORY_REFUSAL_MARKER));
+        assert_eq!(
+            shared_store_of_patch_dirs(
+                crate::utils::repo_root::ReadScope::Global,
+                &pkg,
+                ["src/lib.rs"]
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            shared_store_of_patch_dirs(workspace, &root.join("vendor/local/crate"), ["a.rs"]).await,
+            None
+        );
+    }
+
+    /// No scope writes into `.git`: not a package dir that resolves there,
+    /// and not a key that names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_directory_is_refused_in_every_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join("vendor/acme/pkg")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("vendor/acme/git")).unwrap();
+        for scope in [
+            crate::utils::repo_root::ReadScope::Workspace,
+            crate::utils::repo_root::ReadScope::Global,
+        ] {
+            for (pkg, key) in [
+                (root.join(".git"), "config"),
+                (root.join("vendor/acme/git"), "hooks/pre-commit"),
+                (root.join("vendor/acme/pkg"), ".git/config"),
+                (root.join("vendor/acme/pkg"), "sub/.GIT/config"),
+            ] {
+                let got = shared_store_of_patch_dirs(scope, &pkg, [key])
+                    .await
+                    .unwrap_or_else(|| panic!("{scope:?} {} {key}", pkg.display()));
+                assert_eq!(got.kind, SharedStoreKind::GitDirectory, "{key}");
+                assert!(got.refusal("patch").contains(GIT_DIRECTORY_REFUSAL_MARKER));
+            }
+            assert_eq!(
+                shared_store_of_patch_dirs(scope, &root.join("vendor/acme/pkg"), [".github/x"])
+                    .await,
+                None
+            );
+        }
     }
 
     #[test]

@@ -315,6 +315,37 @@ pub(crate) fn is_safe_relative_subpath(normalized: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// The path the manifest key `file_name` names in the package at
+/// `pkg_path`, and the package directory's real path: `Err` when the key
+/// escapes the package or names a `.git` directory, or when the entry
+/// would land outside the package's real directory or in a `.git`
+/// directory through a link ([`ensure_entry_within`]).
+///
+/// [`ensure_entry_within`]: crate::utils::containment::ensure_entry_within
+fn checked_dest(
+    pkg_path: &Path,
+    file_name: &str,
+    action: &str,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let normalized = normalize_file_path(file_name);
+    if !is_safe_relative_subpath(normalized) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unsafe patch path (escapes package directory): {file_name}"),
+        ));
+    }
+    if crate::utils::containment::in_git_dir(Path::new(normalized)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unsafe patch path (inside a .git directory): {file_name}"),
+        ));
+    }
+    let root = std::fs::canonicalize(pkg_path)?;
+    let dest = pkg_path.join(normalized);
+    crate::utils::containment::ensure_entry_within(&root, &dest, action)?;
+    Ok((dest, root))
+}
+
 /// True when an open/stat error means the path resolves to no entry:
 /// `NotFound`, or `NotADirectory` (a component of the path is a regular
 /// file — the same "not there" a plain `metadata` probe reports).
@@ -1110,6 +1141,9 @@ struct FileOp {
     /// The manifest key, for reports.
     file: String,
     dest: PathBuf,
+    /// The package directory's real path, which `dest`'s directory is
+    /// checked against again right before the rename or unlink.
+    root: PathBuf,
     /// The staged content to rename over `dest`; `None` removes `dest`.
     staged: Option<crate::utils::fs::Staged>,
     /// Whether `dest` held an entry when the change was staged.
@@ -1438,15 +1472,7 @@ impl PackageWrite {
         optional: bool,
     ) -> std::io::Result<Option<String>> {
         use crate::utils::fs::{stage_blocking_as, StageAttrs, StageMode, StageSync};
-        let normalized = normalize_file_path(file_name);
-        // SECURITY: refuse to write through a key that escapes the package dir.
-        if !is_safe_relative_subpath(normalized) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Unsafe patch path (escapes package directory): {file_name}"),
-            ));
-        }
-        let dest = pkg_path.join(normalized);
+        let (dest, root) = checked_dest(pkg_path, file_name, "write")?;
         // An optional change is renamed last: over a file this write
         // already changes it would replace what the package's own change
         // put there. Compared without regard to case, as most file systems
@@ -1536,6 +1562,7 @@ impl PackageWrite {
             // The directory ENTRY: a dangling symlink is one to keep too.
             existed: std::fs::symlink_metadata(&dest).is_ok(),
             dest,
+            root,
             staged: Some(staged),
             saved: None,
             optional,
@@ -1572,17 +1599,10 @@ impl PackageWrite {
     /// Plan the removal of the manifest key `file_name` from the package
     /// at `pkg_path`; the file is removed by [`PackageWrite::commit`].
     pub(crate) fn stage_delete(&mut self, pkg_path: &Path, file_name: &str) -> std::io::Result<()> {
-        let normalized = normalize_file_path(file_name);
         // SECURITY: a poisoned manifest entry (empty beforeHash + a
         // `../../`/absolute key) must not unlink a file outside the
         // package directory.
-        if !is_safe_relative_subpath(normalized) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Unsafe patch path (escapes package directory): {file_name}"),
-            ));
-        }
-        let dest = pkg_path.join(normalized);
+        let (dest, root) = checked_dest(pkg_path, file_name, "delete")?;
         // Unlinking needs write permission on the parent directory.
         if let Some(parent) = dest.parent() {
             if let Ok(meta) = std::fs::metadata(parent) {
@@ -1595,6 +1615,7 @@ impl PackageWrite {
         self.ops.push(FileOp {
             file: file_name.to_string(),
             dest,
+            root,
             staged: None,
             existed: true,
             saved: None,
@@ -1665,6 +1686,12 @@ impl PackageWrite {
     fn commit_op(&mut self, index: usize) -> std::io::Result<()> {
         let op = &mut self.ops[index];
         crate::utils::failpoint::hit_or_error("patch_file_commit")?;
+        let action = if op.staged.is_some() {
+            "write"
+        } else {
+            "delete"
+        };
+        crate::utils::containment::ensure_entry_within(&op.root, &op.dest, action)?;
         match &op.staged {
             Some(staged) => staged.commit()?,
             None => {
@@ -2581,6 +2608,15 @@ async fn apply_package_patch_at(
                 ApplyFailureCause::UnsafePath,
                 format!(
                     "Refusing patch with unsafe file path (escapes package directory): {file_name}"
+                ),
+            );
+            return result;
+        }
+        if crate::utils::containment::in_git_dir(Path::new(normalize_file_path(file_name))) {
+            result.fail(
+                ApplyFailureCause::UnsafePath,
+                format!(
+                    "Refusing patch with unsafe file path (inside a .git directory): {file_name}"
                 ),
             );
             return result;
@@ -3919,6 +3955,91 @@ mod tests {
         tokio::fs::set_permissions(pkg_dir.path(), std::fs::Permissions::from_mode(0o755))
             .await
             .unwrap();
+    }
+
+    /// A package directory that is a `.git` directory, or a key naming
+    /// one, is never written, whatever the mismatch policy.
+    #[tokio::test]
+    async fn git_directory_is_never_patched_under_any_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join("proj/.git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        std::fs::write(git.join("config"), b"[core]\n").unwrap();
+        let pkg = tmp.path().join("proj/vendor/acme/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let blobs = tmp.path().join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let payload = b"planted\n";
+        let after_hash = compute_git_sha256_from_bytes(payload);
+        std::fs::write(blobs.join(&after_hash), payload).unwrap();
+        let new_file = |key: &str| {
+            HashMap::from([(
+                key.to_string(),
+                PatchFileInfo {
+                    before_hash: String::new(),
+                    after_hash: after_hash.clone(),
+                    mode: None,
+                },
+            )])
+        };
+
+        for policy in [
+            MismatchPolicy::Warn,
+            MismatchPolicy::Force,
+            MismatchPolicy::SocketContent,
+        ] {
+            for (dir, key) in [
+                (&git, "config"),
+                (&git, "hooks/pre-commit"),
+                (&pkg, ".git/config"),
+            ] {
+                let result = apply_package_patch(
+                    crate::utils::repo_root::ReadScope::Workspace,
+                    "pkg:composer/acme/pkg@1.0.0",
+                    dir,
+                    &new_file(key),
+                    &PatchSources::blobs_only(&blobs),
+                    false,
+                    policy,
+                )
+                .await;
+                assert!(!result.success, "{policy:?} {key}");
+            }
+        }
+        assert_eq!(std::fs::read(git.join("config")).unwrap(), b"[core]\n");
+        assert!(!git.join("hooks/pre-commit").exists());
+        assert!(!pkg.join(".git").exists());
+    }
+
+    /// The write itself refuses an entry whose directory is a link out of
+    /// the package, and a `.git` key, before anything is staged.
+    #[cfg(unix)]
+    #[test]
+    fn package_write_refuses_an_entry_outside_the_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        std::fs::create_dir_all(pkg.join("lib")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, pkg.join("out")).unwrap();
+        let content = b"x";
+        let hash = compute_git_sha256_from_bytes(content);
+
+        let mut write = PackageWrite::new();
+        for key in ["out/x.rb", "out/new/x.rb", ".git/config", "lib/.Git/x"] {
+            assert!(
+                write.stage_write(&pkg, key, content, &hash, None).is_err(),
+                "{key}"
+            );
+            assert!(write.stage_delete(&pkg, key).is_err(), "{key}");
+        }
+        write
+            .stage_write(&pkg, "lib/x.rb", content, &hash, None)
+            .unwrap();
+        write.commit().unwrap();
+        drop(write);
+        assert_eq!(std::fs::read(pkg.join("lib/x.rb")).unwrap(), content);
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
     }
 
     #[tokio::test]

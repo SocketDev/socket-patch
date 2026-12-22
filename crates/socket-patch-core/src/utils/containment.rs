@@ -166,6 +166,56 @@ pub fn names_dot_dir(component: &str, dir: &str) -> bool {
     true
 }
 
+/// Whether any component of `path` names a `.git` directory
+/// ([`names_dot_dir`]). No package lives inside one, and a write there
+/// reaches the hooks and config git runs.
+pub fn in_git_dir(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(part) => names_dot_dir(&part.to_string_lossy(), ".git"),
+        _ => false,
+    })
+}
+
+/// `Err` unless the entry `dest` would be created or replaced in a
+/// directory that really lives inside `real_root` (already canonical) and
+/// outside every `.git` directory. The nearest existing ancestor of
+/// `dest`'s parent is resolved, so a link at any level between the root
+/// and `dest` that leads out is caught; `dest` itself is not followed,
+/// since a rename or unlink replaces the entry, not its target.
+pub fn ensure_entry_within(real_root: &Path, dest: &Path, action: &str) -> std::io::Result<()> {
+    let refuse = |why: String| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to {action} {}: {why}", dest.display()),
+        ))
+    };
+    if in_git_dir(real_root) {
+        return refuse(format!(
+            "{} is inside a .git directory",
+            real_root.display()
+        ));
+    }
+    let mut dir = dest.parent();
+    while let Some(level) = dir {
+        match std::fs::canonicalize(level) {
+            Ok(real) if in_git_dir(&real) => {
+                return refuse(format!("{} is inside a .git directory", real.display()))
+            }
+            Ok(real) if !real.starts_with(real_root) => {
+                return refuse(format!(
+                    "it resolves to {}, outside {}",
+                    real.display(),
+                    real_root.display()
+                ))
+            }
+            Ok(_) => return Ok(()),
+            Err(e) if crate::patch::apply::is_missing_path(&e) => dir = level.parent(),
+            Err(e) => return Err(e),
+        }
+    }
+    refuse("none of its directories exist".to_string())
+}
+
 /// Whether `dir` really (canonically) lives inside `root`. Both must
 /// exist; an unresolvable path is reported as contained, so the caller's
 /// own missing-file handling runs instead of a spurious refusal.
@@ -310,6 +360,48 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
         assert!(err.to_string().contains("planted"), "{err}");
         assert!(!seen, "`is_link` reads the planted link as no link");
+    }
+
+    #[test]
+    fn in_git_dir_matches_git_spellings_only() {
+        for yes in [".git", "a/.git/hooks", "a/.GIT", "a/git~1/x", "a/.git. /x"] {
+            assert!(in_git_dir(Path::new(yes)), "{yes}");
+        }
+        for no in ["a/.github/x", ".gitignore", "repo.git/x", "git/x"] {
+            assert!(!in_git_dir(Path::new(no)), "{no}");
+        }
+    }
+
+    /// The entry's nearest existing directory must really lie inside the
+    /// root and outside `.git`; the entry itself is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_entry_within_resolves_the_entry_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("pkg");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        symlink(&outside, root.join("out")).unwrap();
+        symlink(tmp.path().join(".git"), root.join("git")).unwrap();
+        symlink(root.join("lib"), root.join("alias")).unwrap();
+        symlink(&outside, root.join("lib/leaf")).unwrap();
+        let real = std::fs::canonicalize(&root).unwrap();
+
+        for ok in ["lib/x", "lib/new/deeper/x", "alias/x", "lib/leaf", "x"] {
+            ensure_entry_within(&real, &root.join(ok), "write")
+                .unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["out/x", "out/new/x", "git/config"] {
+            assert!(
+                ensure_entry_within(&real, &root.join(bad), "write").is_err(),
+                "{bad}"
+            );
+        }
+        let in_git = std::fs::canonicalize(tmp.path().join(".git")).unwrap();
+        assert!(ensure_entry_within(&in_git, &root.join("git/config"), "write").is_err());
     }
 
     #[cfg(unix)]

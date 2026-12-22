@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::types::{CrawledPackage, CrawlerOptions};
 use crate::patch::path_safety;
 use crate::utils::composer_version::composer_versions_equivalent;
+use crate::utils::containment::in_git_dir;
 use crate::utils::fs::{is_dir, is_dir_sync, is_file, run_blocking};
 use crate::utils::process::{CommandRunner, EnvKeyedMemo, ProbeRunner};
 use crate::utils::relpath::{normalize_lexically_keeping_escapes, relative_inside};
@@ -304,7 +305,7 @@ impl ComposerCrawler {
                 .iter()
                 .map(|entry| resolve_package_dir(vendor_path, &project_root, &installers, entry))
                 .collect();
-            let resolved = first_existing_dirs(candidates).await;
+            let resolved = first_existing_dirs(&project_root, candidates).await;
             for (entry, pkg_path) in entries.into_iter().zip(resolved) {
                 if let Some((namespace, name)) = entry.name.split_once('/') {
                     // Skip packages that installed.json lists but that are
@@ -418,7 +419,7 @@ impl ComposerCrawler {
             .into_iter()
             .map(|(purl, coords, candidates)| ((purl, coords), candidates))
             .unzip();
-        let resolved = first_existing_dirs(candidates).await;
+        let resolved = first_existing_dirs(&project_root, candidates).await;
         for ((purl, (namespace, name, version)), pkg_dir) in matches.into_iter().zip(resolved) {
             let Some(pkg_dir) = pkg_dir else {
                 continue;
@@ -448,14 +449,33 @@ impl Default for ComposerCrawler {
 
 /// Whether each path is a directory (following symlinks; a failed stat is
 /// "no", `None` is "no" without a stat), in one blocking-pool task.
-async fn dirs_exist(paths: Vec<Option<PathBuf>>) -> Vec<bool> {
+///
+/// installed.json is untrusted, so a directory counts only when its real
+/// path lies inside the real `project_root` and outside every `.git`
+/// directory: a committed link (`install-path` naming it, or a package
+/// directory that is one) must not lead a patch out of the project.
+async fn dirs_exist(project_root: &Path, paths: Vec<Option<PathBuf>>) -> Vec<bool> {
     if paths.iter().all(Option::is_none) {
         return vec![false; paths.len()];
     }
+    let project_root = project_root.to_path_buf();
     run_blocking(move || {
+        // `--cwd .` folds the root to the empty path, which only resolves
+        // made absolute.
+        let real_root =
+            std::fs::canonicalize(crate::utils::relpath::absolute_lexically(&project_root)).ok();
+        let contained = |path: &Path| {
+            real_root.as_deref().is_some_and(|root| {
+                std::fs::canonicalize(path)
+                    .is_ok_and(|real| real.starts_with(root) && !in_git_dir(&real))
+            })
+        };
         paths
             .iter()
-            .map(|path| path.as_deref().is_some_and(is_dir_sync))
+            .map(|path| {
+                path.as_deref()
+                    .is_some_and(|path| is_dir_sync(path) && contained(path))
+            })
             .collect()
     })
     .await
@@ -948,9 +968,10 @@ fn resolve_install_path(
     )
 }
 
-/// `joined` when it stays inside `project_root`, spelled from the root
-/// (so in `--cwd`'s terms, and the root itself is the root's own
-/// spelling); else `None`.
+/// `joined` when it stays inside `project_root` and outside every `.git`
+/// directory, spelled from the root (so in `--cwd`'s terms, and the root
+/// itself is the root's own spelling); else `None`. Lexical: the real
+/// location is checked when the directory is looked up ([`dirs_exist`]).
 fn contain_in_project(project_root: &Path, joined: &Path) -> Option<PathBuf> {
     // A RELATIVE vendor path (the CLI default is `--cwd .`, and a CI step
     // in a subdirectory passes `--cwd ..`) yields a relative project
@@ -965,6 +986,9 @@ fn contain_in_project(project_root: &Path, joined: &Path) -> Option<PathBuf> {
     // start with `..`, where a climb out of the project (`../../evil`
     // under a root of `..`) starts with the root component for component.
     let inside = relative_inside(project_root, joined)?;
+    if in_git_dir(&inside) {
+        return None;
+    }
     Some(if inside.as_os_str().is_empty() {
         project_root.to_path_buf()
     } else {
@@ -1021,10 +1045,14 @@ fn resolve_package_dir(
 }
 
 /// The first directory of each candidate list that exists, stating every
-/// candidate in one blocking-pool task ([`dirs_exist`]).
-async fn first_existing_dirs(candidates: Vec<Vec<PathBuf>>) -> Vec<Option<PathBuf>> {
+/// candidate in one blocking-pool task ([`dirs_exist`]) and admitting
+/// only those that really lie inside `project_root`.
+async fn first_existing_dirs(
+    project_root: &Path,
+    candidates: Vec<Vec<PathBuf>>,
+) -> Vec<Option<PathBuf>> {
     let flat: Vec<Option<PathBuf>> = candidates.iter().flatten().cloned().map(Some).collect();
-    let mut on_disk = dirs_exist(flat).await.into_iter();
+    let mut on_disk = dirs_exist(project_root, flat).await.into_iter();
     candidates
         .into_iter()
         .map(|list| {
@@ -2331,6 +2359,65 @@ mod tests {
         assert_eq!(
             resolve_install_path(vendor, &root, "../.."),
             Some(PathBuf::from(".."))
+        );
+        for git in ["../../.git", "../../.GIT/hooks", "../../web/.git"] {
+            assert_eq!(resolve_install_path(vendor, &root, git), None, "{git}");
+        }
+    }
+
+    /// An `install-path` that reaches out of the project, or into `.git`,
+    /// through a link on disk finds nothing; one whose link stays inside
+    /// the project is found.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_path_through_a_link_must_really_stay_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        let vendor = root.join("vendor");
+        std::fs::create_dir_all(vendor.join("composer")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("web/plugins/c")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        std::fs::write(root.join("composer.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside"), root.join("out")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("g")).unwrap();
+        std::os::unix::fs::symlink(root.join("web"), root.join("site")).unwrap();
+        let entries = [
+            ("a/out", "../../out"),
+            ("a/git", "../../g"),
+            ("a/dot", "../../.git"),
+            ("a/site", "../../site/plugins/c"),
+        ];
+        let packages: Vec<_> = entries
+            .iter()
+            .map(|(name, path)| serde_json::json!({ "name": name, "version": "1.0.0", "install-path": path }))
+            .collect();
+        std::fs::write(
+            vendor.join("composer/installed.json"),
+            serde_json::json!({ "packages": packages }).to_string(),
+        )
+        .unwrap();
+
+        let purls: Vec<String> = entries
+            .iter()
+            .map(|(name, _)| format!("pkg:composer/{name}@1.0.0"))
+            .collect();
+        let found = ComposerCrawler::new()
+            .find_by_purls(&vendor, &purls)
+            .await
+            .unwrap();
+        let mut names: Vec<&str> = found.values().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["site"]);
+        let options = CrawlerOptions {
+            cwd: root.clone(),
+            global: false,
+            global_prefix: None,
+        };
+        let crawled = ComposerCrawler::new().crawl_all(&options).await;
+        assert_eq!(
+            crawled.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["site"]
         );
     }
 

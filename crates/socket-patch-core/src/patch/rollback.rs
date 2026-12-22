@@ -127,6 +127,16 @@ pub async fn verify_file_rollback(
             target_hash: None,
         };
     }
+    if crate::utils::containment::in_git_dir(Path::new(normalized)) {
+        return VerifyRollbackResult {
+            file: file_name.to_string(),
+            status: VerifyRollbackStatus::NotFound,
+            message: Some("Unsafe patch path (inside a .git directory)".to_string()),
+            current_hash: None,
+            expected_hash: None,
+            target_hash: None,
+        };
+    }
     let filepath = pkg_path.join(normalized);
 
     let is_new_file = file_info.before_hash.is_empty();
