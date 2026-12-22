@@ -17,6 +17,7 @@ pub(crate) mod npm_bin;
 pub mod package;
 pub(crate) mod path_safety;
 pub(crate) mod pnpm_cargo;
+pub(crate) mod pypi_owned;
 pub mod pypi_wheel;
 pub mod redirect;
 pub mod rollback;
