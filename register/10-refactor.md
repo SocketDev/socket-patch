@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-22 · 318 charter runs · `main` at 585a105._
+_Updated 2026-12-22 · 319 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-22 · 318 charter runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 498 leads, L01 to L1162 | — | in the entries | rejected (495) or already fixed (L05, L11, L12) |
+| 502 leads, L01 to L1166 | — | in the entries | rejected (499) or already fixed (L05, L11, L12) |
 | 57 leads, L04 to L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261 to #2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 102 leads, L535 to L1153 | — | in the issues | filed #2898 to #3049 (#2968: `agent/` PR #2973; #2974: #2977; #2982: #2983; #2923: in #2925; L799: fixed (#2913); L535: fixed (#2916); L800: #2900, L852: #2930, L1008: #2998, L1011: #2999, L1112: #3033, L1111: #3034, Decide; L894: in PR #2956; L845: in PR #2958) |
 | L903, L908 to L911 | — | in the entries | L903: in PR #2956; L908 to L911: in PR #2958 |
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock; a move to another tool; a read-only, second or full disk; conditional, computed `Gemfile` loads; hostile purls and links; outside installs; fd limits; tool releases; unread venvs; global runs; a config, a build or a workspace above the root; a tool's env pick; Python builds | 11-25 to 12-22 | 332b3e8 to 585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock; a move to another tool; a read-only, second or full disk; conditional, computed `Gemfile` loads; hostile purls and links; outside installs; fd limits; v4 locks; tool releases; unread venvs; global runs; a config, a build or a workspace above the root; a tool's env pick; Python builds | 11-25 to 12-22 | 332b3e8 to 585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB: a review subagent must not build), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`. Maven rows: `-Duser.home` in `MAVEN_OPTS`; its lookups: #2312 first.
