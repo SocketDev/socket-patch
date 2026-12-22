@@ -25,3 +25,16 @@ config above, every row attests `not_affected`, exit 0, no warning. A
 copy under `registry/src/index.crates.io-*` is never judged, with or
 without the file. In the same checkout `apply --check` over an agent
 record refuses with `cargo_config_outside_root`, exit 1.
+
+## The undo of that pin (`undo.sh`)
+
+`undo.sh <cli> <work> <repo-checkout> [command ...]` (L1139): the same
+fixture, committed, with no config above and with an unrelated one; one
+command per row (`list`, `rollback`, `remove`, `repair`, `scan-hosted`,
+`scan-agent`, `apply`, and `rollback-online`, `remove-online`, which ask
+crates.io for the upstream entry), then what git reports changed.
+
+On 585a105 the two layouts agree in every row. Offline, `rollback` and
+`remove` exit 1 and name the remedy (`git checkout -- Cargo.lock`). Online,
+both restore `Cargo.toml`, `Cargo.lock` (crates.io's checksum) and remove
+`.cargo/config.toml`, exit 0.

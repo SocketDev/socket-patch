@@ -1,0 +1,365 @@
+From 6b6224554dda381462d4b0051e2a3a4df6fd400d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:29:51 +0000
+Subject: [PATCH 1/2] Test a Gradle root build above the checkout
+
+A subproject that is its own git checkout (a submodule) has its
+settings script above the repository root, where nothing is read.
+The crawler takes the build for absent, so agent mode rules ~/.m2
+out although the root's settings add mavenLocal(), and rewrites the
+cache of a build whose root verifies its dependencies.
+
+Three tests, each with the checkout at the build's root as the
+control: the mavenLocal() verdict in core, and the two apply runs
+through the CLI. The subproject rows fail.
+
+Assisted-by: Claude Code
+---
+ .../tests/gradle_agent_cli.rs                 | 114 ++++++++++++++++++
+ .../src/utils/repo_root_upward_tests.rs       |  54 +++++++++
+ 2 files changed, 168 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/gradle_agent_cli.rs b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+index 76c4dbdd..813b3e94 100644
+--- a/crates/socket-patch-cli/tests/gradle_agent_cli.rs
++++ b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+@@ -753,6 +753,120 @@ fn verification_metadata_refuses_from_a_subproject_directory() {
+     );
+ }
+ 
++/// The root build of [`nested`]: its settings script, which may add
++/// repositories for every project, and whether it verifies dependencies.
++struct RootBuild<'a> {
++    settings: &'a str,
++    verifies: bool,
++}
++
++/// A multi-project build whose subproject `sub` holds the build script
++/// and the patch record, with the git checkout at the build's `root` or
++/// at the `subproject` itself (a submodule: the settings script is then
++/// above the repository root, and is never read).
++fn nested(checkout: &str, root: &RootBuild<'_>) -> (Fx, PathBuf) {
++    let f = fx("");
++    let sub = f.proj.join("sub");
++    std::fs::create_dir_all(&sub).unwrap();
++    let git = match checkout {
++        "root" => f.proj.join(".git"),
++        _ => sub.join(".git"),
++    };
++    std::fs::create_dir(git).unwrap();
++    std::fs::write(f.proj.join("settings.gradle"), root.settings).unwrap();
++    std::fs::rename(f.proj.join("build.gradle"), sub.join("build.gradle")).unwrap();
++    if root.verifies {
++        std::fs::create_dir_all(f.proj.join("gradle")).unwrap();
++        std::fs::write(
++            f.proj.join("gradle/verification-metadata.xml"),
++            r#"<?xml version="1.0" encoding="UTF-8"?>
++<verification-metadata xmlns="https://schema.gradle.org/dependency-verification">
++   <configuration>
++      <verify-metadata>true</verify-metadata>
++      <verify-signatures>false</verify-signatures>
++   </configuration>
++   <components/>
++</verification-metadata>
++"#,
++        )
++        .unwrap();
++    }
++    (f, sub)
++}
++
++const CHECKOUTS: [&str; 2] = ["root", "subproject"];
++
++/// The metadata of a multi-project build is in its root. When the
++/// subproject is its own git checkout the root is above the repository:
++/// its settings script is never read, but the metadata beside it still
++/// refuses the run (a stat). Reading that build as absent rewrote the
++/// cache of a build that verifies its dependencies and exited 0.
++#[test]
++fn verification_metadata_refuses_from_a_subproject_checkout() {
++    let root = RootBuild {
++        settings: "rootProject.name = 'app'\ninclude 'sub'\n",
++        verifies: true,
++    };
++    // Per checkout: the exit code, whether the refusal fired, and whether
++    // nothing was written.
++    let mut rows = Vec::new();
++    for checkout in CHECKOUTS {
++        let (f, sub) = nested(checkout, &root);
++        f.gradle(&as_refs(&pristine_files()));
++        f.leaf_manifest();
++        std::fs::rename(f.proj.join(".socket"), sub.join(".socket")).unwrap();
++        let before = f.snapshot();
++        let args = ["apply", "--offline", "--cwd", sub.to_str().unwrap()];
++        let out = f.run_from(None, &args, &[]);
++        let refused = out
++            .warning_codes()
++            .iter()
++            .any(|code| code == "gradle_verification_metadata_present");
++        rows.push((checkout, out.code, refused, f.snapshot() == before));
++    }
++    assert_eq!(
++        rows,
++        CHECKOUTS.map(|checkout| (checkout, Some(1), true, true))
++    );
++}
++
++/// A root build's settings script can add `mavenLocal()` for every
++/// project. When it sits above the repository root it is never read, so
++/// the subproject's own silence rules `~/.m2` out of nothing: the copy
++/// there is patched, as it is when the checkout holds the root. Reading
++/// that build as absent refused the run as `gradle_build_ignores_m2`
++/// ("this Gradle build never reads" a repository it reads).
++#[test]
++fn maven_local_of_a_root_build_above_the_checkout_patches_m2() {
++    let root = RootBuild {
++        settings: "dependencyResolutionManagement {\n    repositories {\n        \
++                   mavenLocal()\n        mavenCentral()\n    }\n}\n\
++                   rootProject.name = 'app'\ninclude 'sub'\n",
++        verifies: false,
++    };
++    // Per checkout: the exit code, the run's warning codes, and whether
++    // the `~/.m2` jar holds the patch.
++    let mut rows = Vec::new();
++    for checkout in CHECKOUTS {
++        let (f, sub) = nested(checkout, &root);
++        let m2 = f.m2(&as_refs(&pristine_files()));
++        f.leaf_manifest();
++        std::fs::rename(f.proj.join(".socket"), sub.join(".socket")).unwrap();
++        let args = ["apply", "--offline", "--cwd", sub.to_str().unwrap()];
++        let out = f.run_from(None, &args, &[]);
++        let ignored = out
++            .warning_codes()
++            .iter()
++            .any(|code| code == "gradle_build_ignores_m2");
++        let patched = std::fs::read(m2.join(JAR)).unwrap() == patched_jar();
++        rows.push((checkout, out.code, ignored, patched));
++    }
++    assert_eq!(
++        rows,
++        CHECKOUTS.map(|checkout| (checkout, Some(0), false, true))
++    );
++}
++
+ /// A copy in the read-only cache is never written and fails the run
+ /// (`gradle_ro_cache_shadows`); the writable copy is still patched.
+ #[test]
+diff --git a/crates/socket-patch-core/src/utils/repo_root_upward_tests.rs b/crates/socket-patch-core/src/utils/repo_root_upward_tests.rs
+index fc457106..d330c08c 100644
+--- a/crates/socket-patch-core/src/utils/repo_root_upward_tests.rs
++++ b/crates/socket-patch-core/src/utils/repo_root_upward_tests.rs
+@@ -234,6 +234,60 @@ fn gradle_settings_above_the_repository() {
+     }
+ }
+ 
++/// A settings script above the repository root is never read, and it may
++/// add `mavenLocal()` for the subproject below it (a centralized
++/// `dependencyResolutionManagement`): the subproject's own silence then
++/// rules nothing out. A verdict of "not declared" has agent mode pass
++/// over the `~/.m2` jar the build reads. A settings script inside the
++/// checkout is the build's, so the one above it decides nothing.
++#[test]
++fn gradle_settings_above_the_repository_cannot_rule_maven_local_out() {
++    use crate::gradle::graph::MavenLocal;
++    const CENTRAL: &str =
++        "dependencyResolutionManagement { repositories { mavenLocal() } }\ninclude 'repo:app'\n";
++    let home = |base: &Path| {
++        let user_home = base.join("gradle-home");
++        crate::gradle::home::GradleHome {
++            files21: crate::gradle::home::files21_of_user_home(&user_home),
++            user_home,
++            ro_files21: None,
++            gradle_home: None,
++        }
++    };
++    let verdict =
++        |l: &Layout| crate::crawlers::gradle_cache::maven_local(&l.app, Some(&home(&l.outer)));
++
++    for git in [true, false] {
++        let l = layout(git);
++        write(&l.app.join("build.gradle"), "plugins { id 'java' }\n");
++        write(&l.outer.join("settings.gradle"), CENTRAL);
++        let found = verdict(&l);
++        if git {
++            assert!(
++                matches!(&found, MavenLocal::Undetermined(why) if why.contains("settings.gradle")),
++                "unread settings above the repository root: {found:?}"
++            );
++        } else {
++            assert!(matches!(found, MavenLocal::Declared(_)), "{found:?}");
++        }
++    }
++
++    // The checkout's own settings script is the nearest one: Gradle never
++    // reaches the one above it.
++    let l = layout(true);
++    write(&l.app.join("build.gradle"), "plugins { id 'java' }\n");
++    write(&l.repo.join("settings.gradle"), "include 'app'\n");
++    write(&l.outer.join("settings.gradle"), CENTRAL);
++    assert_eq!(verdict(&l), MavenLocal::NotDeclared);
++
++    // So is the project's own.
++    let l = layout(true);
++    write(&l.app.join("build.gradle"), "plugins { id 'java' }\n");
++    write(&l.app.join("settings.gradle"), "rootProject.name = 'app'\n");
++    write(&l.outer.join("settings.gradle"), CENTRAL);
++    assert_eq!(verdict(&l), MavenLocal::NotDeclared);
++}
++
+ fn yarn_env() -> crate::crawlers::pkg_managers::YarnEnv {
+     crate::crawlers::pkg_managers::YarnEnv {
+         node_linker: None,
+-- 
+2.43.0
+
+
+From 49577a839157649acb92c7a01f5d96348e45312e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:40:17 +0000
+Subject: [PATCH 2/2] Keep a Gradle root above the checkout in view
+
+Inside a git checkout the crawler never reads a settings script
+above the repository root, and it took that build for absent. For a
+subproject that is its own checkout (a submodule) two readers then
+went wrong in agent mode:
+
+- the mavenLocal() verdict read "not declared" from the subproject's
+  own script, so ~/.m2 was ruled out although the root's settings
+  add it: the jar the build reads stayed unpatched, behind a refusal
+  that said the build never reads it, or behind a patched copy in
+  Gradle's cache that let apply, apply --check and vex report it
+  patched;
+- the root's gradle/verification-metadata.xml was not looked for, so
+  apply rewrote the cache and the build failed its verification.
+
+settings_above_repo names that script (a stat, as the other bounded
+lookups do). The verdict is now undetermined, which keeps ~/.m2, and
+the metadata beside the script refuses the run as it does from any
+other subproject. The lookup moves from the CLI into the crawler so
+both readers share one notion of the build's root.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  2 +-
+ .../src/ecosystem_dispatch.rs                 |  7 +--
+ .../src/crawlers/gradle_cache.rs              | 55 +++++++++++++++++--
+ 3 files changed, 53 insertions(+), 11 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..e5ccf13c 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -2128,7 +2128,7 @@ VEX discovery, the lock inventory, hosted mode and vendored mode never read a PR
+ - **Requirements includes**: a `-r` include outside the root is never read. Discovery and the lock inventory see it as missing; vendored mode refuses `pypi_requirements_outside_root`, since the pins pip installs from it are unknowable.
+ - **NuGet parent configs** (an upward lookup: without a checkout, as before): a `nuget.config` in a directory above the root is never read. Vendoring refuses (`… also merges <path>, which is outside the repository root …`) and hosted mode skips each NuGet dep with `redirect_nuget_inherited_config_outside_root`, writing nothing for it.
+ - **Relative and absolute references read through the project view** (yarn `file:` / `portal:` / `link:` copies, include chains, any `../` path a lockfile names) and the hosted upstream restore's staged reads: outside the root they read as missing, and the restore refuses.
+-- **Upward lookups** (a workspace root or settings file the package manager searches the project's ancestors for): inside a git checkout none reads above the repository root. When one of the files the lookup would read exists above it (a stat, never a read, and never in the home directory or above), the tool may honor it, so writers refuse and readers withhold: a lockless npm-family member or a member's own npm/Bun/vlt lock under a `package.json`, `pnpm-workspace.yaml` or `vlt.json` above (`redirect_workspace_lockfile_elsewhere` in hosted mode, `vendor_lockfile_missing` in vendored mode, unattested in discovery); the nearest `pnpm-workspace.yaml` above (but never one in the home directory or above it) counts as governing (`redirect_pnpm_settings_elsewhere`, `vendor_pnpm_settings_elsewhere`, and a `gitBranchLockfile` that may be on); a uv workspace `pyproject.toml` above (`redirect_workspace_lockfile_elsewhere`, `pypi_uv_workspace_unsupported`) or uv settings above (`pypi_uv_ancestor_settings`; hosted `redirect_uv_project_unsupported` / `redirect_uv_script_unsupported` / `redirect_uv_lock_unsupported`); a `Cargo.toml` above (`cargo_manifest_not_workspace_root`) or a `.cargo/config(.toml)` above (`user_authored_patch_entry` in vendored mode; hosted mode refuses the run with `redirect_cargo_config_outside_root`; agent-mode `apply` and `apply --check` refuse a run with Cargo patches with `cargo_config_outside_root`, naming the file, since it may replace crates.io while apply would patch the registry cache, and the cargo build-cache invalidation warns `cargo_build_cache_stale` that a `build.target-dir` / `build.build-dir` set there was not read); a `.yarnrc.yml` above (its `nodeLinker` reads as unknown, so PnP; no `pnpmStoreFolder` store is admitted; the Berry upstream restore refuses the registry lookup); a yarn classic `.yarnrc` / `.npmrc` above, or a workspace member linked from outside the repository (`redirect_yarn_classic_offline_mirror`, naming the file or member); a `pom.xml`, Gradle settings or `build.sbt` above (`not_build_root`). Gradle settings above are not analysed by the crawler, an `injectEnvironmentFiles` dotenv file outside the repository (other than beside the home rc) injects nothing, a cargo `[patch]` path outside it reads as unknown (`user_authored_patch_entry`), and agent mode's build-cache invalidation stays inside it. Without a git checkout every upward lookup walks on as before.
++- **Upward lookups** (a workspace root or settings file the package manager searches the project's ancestors for): inside a git checkout none reads above the repository root. When one of the files the lookup would read exists above it (a stat, never a read, and never in the home directory or above), the tool may honor it, so writers refuse and readers withhold: a lockless npm-family member or a member's own npm/Bun/vlt lock under a `package.json`, `pnpm-workspace.yaml` or `vlt.json` above (`redirect_workspace_lockfile_elsewhere` in hosted mode, `vendor_lockfile_missing` in vendored mode, unattested in discovery); the nearest `pnpm-workspace.yaml` above (but never one in the home directory or above it) counts as governing (`redirect_pnpm_settings_elsewhere`, `vendor_pnpm_settings_elsewhere`, and a `gitBranchLockfile` that may be on); a uv workspace `pyproject.toml` above (`redirect_workspace_lockfile_elsewhere`, `pypi_uv_workspace_unsupported`) or uv settings above (`pypi_uv_ancestor_settings`; hosted `redirect_uv_project_unsupported` / `redirect_uv_script_unsupported` / `redirect_uv_lock_unsupported`); a `Cargo.toml` above (`cargo_manifest_not_workspace_root`) or a `.cargo/config(.toml)` above (`user_authored_patch_entry` in vendored mode; hosted mode refuses the run with `redirect_cargo_config_outside_root`; agent-mode `apply` and `apply --check` refuse a run with Cargo patches with `cargo_config_outside_root`, naming the file, since it may replace crates.io while apply would patch the registry cache, and the cargo build-cache invalidation warns `cargo_build_cache_stale` that a `build.target-dir` / `build.build-dir` set there was not read); a `.yarnrc.yml` above (its `nodeLinker` reads as unknown, so PnP; no `pnpmStoreFolder` store is admitted; the Berry upstream restore refuses the registry lookup); a yarn classic `.yarnrc` / `.npmrc` above, or a workspace member linked from outside the repository (`redirect_yarn_classic_offline_mirror`, naming the file or member); a `pom.xml`, Gradle settings or `build.sbt` above (`not_build_root`). Gradle settings above are not analysed by the crawler, which then cannot rule out what they add: `mavenLocal()` counts as undetermined, so `~/.m2` is kept, and a `gradle/verification-metadata.xml` beside them (a stat) refuses an agent-mode `apply` with `gradle_verification_metadata_present`. An `injectEnvironmentFiles` dotenv file outside the repository (other than beside the home rc) injects nothing, a cargo `[patch]` path outside it reads as unknown (`user_authored_patch_entry`), and agent mode's build-cache invalidation stays inside it. Without a git checkout every upward lookup walks on as before.
+ - **Vendored ownership**: writers, reverters and the GC claim a lockfile reference only when it is root-anchored into THIS project's `.socket/vendor/` (`./.socket/vendor/…`, or `../` from a file below the root back to exactly the root). A sibling checkout's `../.socket/vendor/<eco>/<uuid>/…`, even for the same patch uuid, is never rewritten, reverted or deleted; the revert leaves it with `vendor_lock_entry_drifted` and keeps the artifact. The one exception is pnpm <= 8, which records override specifiers as machine-absolute paths itself: an absolute `…/.socket/vendor/npm/<uuid>/<leaf>` naming the entry's own uuid and leaf is still the entry's.
+ 
+ ## Vendor command contract
+diff --git a/crates/socket-patch-cli/src/ecosystem_dispatch.rs b/crates/socket-patch-cli/src/ecosystem_dispatch.rs
+index aac15069..d543afd8 100644
+--- a/crates/socket-patch-cli/src/ecosystem_dispatch.rs
++++ b/crates/socket-patch-cli/src/ecosystem_dispatch.rs
+@@ -2129,13 +2129,10 @@ impl JvmScope {
+         let probe = move || {
+             let gate = m2_gate(&cwd, &probe_env);
+             // A global run returned above: this is a project run.
+-            let metadata = gradle_cache::build_roots(
++            let metadata = gradle_cache::verification_metadata(
+                 socket_patch_core::utils::repo_root::ReadScope::Workspace,
+                 &cwd,
+-            )
+-            .into_iter()
+-            .map(|root| root.join("gradle").join("verification-metadata.xml"))
+-            .find(|p| p.is_file());
++            );
+             (gate, metadata)
+         };
+         // Script reads and stats: off the async workers.
+diff --git a/crates/socket-patch-core/src/crawlers/gradle_cache.rs b/crates/socket-patch-core/src/crawlers/gradle_cache.rs
+index f9501905..fbaeaec0 100644
+--- a/crates/socket-patch-core/src/crawlers/gradle_cache.rs
++++ b/crates/socket-patch-core/src/crawlers/gradle_cache.rs
+@@ -962,8 +962,9 @@ pub fn build_roots(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> Vec
+         // working directory to a join and nothing to the repository
+         // bound, so it is spelled `.`.
+         //
+-        // Settings above the repository root are never read: that build
+-        // reads as absent (the crawler is a reader).
++        // Settings above the repository root are never read (the crawler
++        // is a reader): that build is no root to analyse. It is not
++        // absent either, see [`settings_above_repo`].
+         if let Some(up) = crate::utils::relpath::ancestors_keeping_spelling(cwd)
+             .skip(1)
+             .map(|(_, up)| match up.as_os_str().is_empty() {
+@@ -979,6 +980,44 @@ pub fn build_roots(scope: crate::utils::repo_root::ReadScope, cwd: &Path) -> Vec
+     roots
+ }
+ 
++/// The settings script of the build `cwd` belongs to, when it sits above
++/// the repository root, with the reason it was not read: `cwd` is a Gradle
++/// project with no settings script of its own and none up to the root (a
++/// subproject that is its own checkout, such as a submodule). A stat,
++/// never a read. What that script adds for the project, a repository or
++/// dependency verification, is unknown, so its readers must not take the
++/// build for one without a root.
++fn settings_above_repo(
++    scope: crate::utils::repo_root::ReadScope,
++    cwd: &Path,
++) -> Option<(PathBuf, String)> {
++    if has_settings(cwd) || build_roots(scope, cwd).len() != 1 {
++        return None;
++    }
++    let bound = crate::utils::repo_root::upward_bound(scope, cwd)?;
++    let settings = bound.marker_above(layout::GRADLE_SETTINGS_FILES)?;
++    let why = bound.marker_refusal(&settings);
++    Some((settings, why))
++}
++
++/// The `gradle/verification-metadata.xml` that turns dependency
++/// verification on for the build at `cwd`: Gradle reads it in the root
++/// project's directory, which is a build root ([`build_roots`]) or the
++/// directory of the settings script above the repository root
++/// ([`settings_above_repo`]). A stat in either place, never a read.
++pub fn verification_metadata(
++    scope: crate::utils::repo_root::ReadScope,
++    cwd: &Path,
++) -> Option<PathBuf> {
++    let above = settings_above_repo(scope, cwd)
++        .and_then(|(settings, _)| settings.parent().map(Path::to_path_buf));
++    build_roots(scope, cwd)
++        .into_iter()
++        .chain(above)
++        .map(|root| root.join("gradle").join("verification-metadata.xml"))
++        .find(|metadata| metadata.is_file())
++}
++
+ /// The script graph of the build at `root`, with the init scripts that
+ /// apply to it (unreadable ones noted).
+ pub fn script_graph(root: &Path, init: &InitScripts) -> ScriptGraph {
+@@ -995,11 +1034,17 @@ pub fn script_graph(root: &Path, init: &InitScripts) -> ScriptGraph {
+ /// (`mavenLocal()`), across every build root ([`build_roots`]) and the init
+ /// scripts that apply. `home` is the Gradle user home (`None` = unknown,
+ /// so the init scripts are too). Declared wins over undetermined, which
+-/// wins over not declared.
++/// wins over not declared. A settings script above the repository root is
++/// never read and may add `mavenLocal()` for the project
++/// ([`settings_above_repo`]): the verdict is then undetermined at best.
+ pub fn maven_local(cwd: &Path, home: Option<&GradleHome>) -> MavenLocal {
+-    let mut verdict = MavenLocal::NotDeclared;
+     // Per-project (a global crawl never asks for a build's m2 gate).
+-    for root in build_roots(crate::utils::repo_root::ReadScope::Workspace, cwd) {
++    let scope = crate::utils::repo_root::ReadScope::Workspace;
++    let mut verdict = match settings_above_repo(scope, cwd) {
++        Some((_, why)) => MavenLocal::Undetermined(why),
++        None => MavenLocal::NotDeclared,
++    };
++    for root in build_roots(scope, cwd) {
+         let init = match home {
+             Some(home) => init_scripts_for_build(home, &root),
+             None => InitScripts {
+-- 
+2.43.0
+

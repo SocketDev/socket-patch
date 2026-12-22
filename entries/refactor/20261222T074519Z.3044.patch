@@ -1,0 +1,183 @@
+From 2442b7c3748e5d633f1704bce67acc17885b569a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:29:36 +0000
+Subject: [PATCH 1/2] Test that Gradle refusals say why
+
+Agent-mode apply refuses a Maven or Gradle package in five places.
+Without --json the run exits 1 and prints its summary alone: the
+reason and its remedy are in the envelope only. The new test runs
+two of the refusals both ways and fails on both.
+
+Assisted-by: Claude Code
+---
+ .../tests/gradle_agent_cli.rs                 | 49 +++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/gradle_agent_cli.rs b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+index 76c4dbdd..90270f32 100644
+--- a/crates/socket-patch-cli/tests/gradle_agent_cli.rs
++++ b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+@@ -551,6 +551,55 @@ fn m2_only_gradle_project_refuses() {
+     assert_eq!(statements, 0, "{}", out.json);
+ }
+ 
++/// A refusal says why without `--json` as well: the run exits 1 and
++/// stderr holds the sentence, with its remedy, that the envelope's
++/// warning carries. A warning that restates a failure's `Error:` line is
++/// not printed twice (#2117); these refusals printed no such line, so the
++/// run said "1 failed" and nothing else.
++#[test]
++fn refusals_say_why_without_json() {
++    let m2_only = fx(CENTRAL);
++    m2_only.m2(&as_refs(&pristine_files()));
++    m2_only.leaf_manifest();
++
++    let verified = fx(CENTRAL);
++    verified.gradle(&as_refs(&pristine_files()));
++    std::fs::create_dir_all(verified.proj.join("gradle")).unwrap();
++    std::fs::write(
++        verified.proj.join("gradle/verification-metadata.xml"),
++        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
++         <verification-metadata xmlns=\"https://schema.gradle.org/dependency-verification\">\n\
++         <configuration><verify-metadata>true</verify-metadata></configuration>\n\
++         <components/>\n</verification-metadata>\n",
++    )
++    .unwrap();
++    verified.leaf_manifest();
++
++    // Neither refusal writes anything, so one fixture serves both runs.
++    let mut silent = Vec::new();
++    for (f, code) in [
++        (&m2_only, "gradle_build_ignores_m2"),
++        (&verified, "gradle_verification_metadata_present"),
++    ] {
++        let out = f.run(&["apply", "--offline"]);
++        out.failed().has(code);
++        let detail = out.json["warnings"]
++            .as_array()
++            .and_then(|warnings| warnings.iter().find(|w| w["code"] == code))
++            .and_then(|w| w["detail"].as_str())
++            .expect("the refusal's warning")
++            .to_string();
++        let (exit, stderr) = f.run_human(&["apply", "--offline"]);
++        assert_eq!(exit, Some(1), "{code}: {stderr}");
++        if !stderr.contains(&detail) {
++            silent.push(format!(
++                "{code}: stderr does not say why\n  the envelope: {detail}\n  stderr: {stderr:?}"
++            ));
++        }
++    }
++    assert!(silent.is_empty(), "{}", silent.join("\n"));
++}
++
+ /// The #551 tree: the GAV in both `~/.m2` and the Gradle cache of a build
+ /// without mavenLocal(): only the Gradle copy is patched.
+ #[test]
+-- 
+2.43.0
+
+
+From c49491a5c26df0be014c231704f3baa1c745ec0d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:29:36 +0000
+Subject: [PATCH 2/2] Print why apply refused a Maven package
+
+A refused Maven or Gradle package is carried as a failed result and
+as a run warning with the same text. The run stopped printing a
+warning that restates a failure's error line, and these refusals
+never printed that line, so a run without --json exited 1 with only
+"1 failed".
+
+The refusal now goes through the same record step as every other
+failed copy and prints "Error: Failed to patch <purl>: <why>", under
+--silent as well. The envelope is unchanged.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/src/commands/apply.rs | 27 ++++++++++++++-----
+ 1 file changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/crates/socket-patch-cli/src/commands/apply.rs b/crates/socket-patch-cli/src/commands/apply.rs
+index 5cebb4fc..74357764 100644
+--- a/crates/socket-patch-cli/src/commands/apply.rs
++++ b/crates/socket-patch-cli/src/commands/apply.rs
+@@ -5602,9 +5602,19 @@ struct MavenApplied {
+ 
+ impl MavenApplied {
+     /// A refusal of `purl` with nothing written: a Failed event carrying
+-    /// `code` and a run warning with the same code.
+-    fn refuse(&mut self, purl: &str, path: &Path, code: &'static str, detail: String) {
+-        self.results.push(ApplyResult {
++    /// `code` and a run warning with the same code. The human path prints
++    /// it as the package's `Error: Failed to patch` line, like every other
++    /// failed copy ([`Self::record`]): the warning restates that line, so
++    /// the run prints it only there (`restates_a_failure`).
++    fn refuse(
++        &mut self,
++        args: &ApplyArgs,
++        purl: &str,
++        path: &Path,
++        code: &'static str,
++        detail: String,
++    ) {
++        let result = ApplyResult {
+             package_key: purl.to_string(),
+             package_path: path.display().to_string(),
+             success: false,
+@@ -5614,9 +5624,9 @@ impl MavenApplied {
+             error: Some(format!("{code}: {detail}")),
+             sidecar: None,
+             cause: Some(ApplyFailureCause::Coded(code)),
+-        });
++        };
+         self.warn(code, detail);
+-        self.failed = true;
++        self.record(args, result);
+     }
+ 
+     fn warn(&mut self, code: &str, detail: String) {
+@@ -5696,6 +5706,7 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
+     if let Some(metadata) = &m.scope.verification_metadata {
+         for variant in &variants {
+             out.refuse(
++                args,
+                 variant,
+                 metadata,
+                 "gradle_verification_metadata_present",
+@@ -5740,6 +5751,7 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
+         if copies.read_only.is_empty() {
+             if let Some(m2) = copies.m2_ignored.first() {
+                 out.refuse(
++                    args,
+                     m.base_purl,
+                     m2,
+                     "gradle_build_ignores_m2",
+@@ -5845,7 +5857,7 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
+                 dry_run: args.common.dry_run,
+             };
+             match Box::pin(jvm_jar::apply_jar_swap(&swap, &dirs, m.service)).await {
+-                Err(refusal) => out.refuse(variant, &dirs[0], refusal.code, refusal.message),
++                Err(refusal) => out.refuse(args, variant, &dirs[0], refusal.code, refusal.message),
+                 Ok(swapped) => {
+                     for copy in swapped {
+                         let jvm_jar::SwappedCopy {
+@@ -5923,7 +5935,7 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
+                 out.matched.push((*variant).clone());
+                 copy_attempted = true;
+                 if let Some(detail) = unexpected_gradle_bytes(&dir, &files).await {
+-                    out.refuse(variant, &dir, "gradle_copy_unexpected_bytes", detail);
++                    out.refuse(args, variant, &dir, "gradle_copy_unexpected_bytes", detail);
+                     continue;
+                 }
+                 attempted = true;
+@@ -5973,6 +5985,7 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
+         holders.dedup();
+         out.matched.extend(holders.iter().cloned());
+         out.refuse(
++            args,
+             &holders[0],
+             &dir,
+             "gradle_copy_unexpected_bytes",
+-- 
+2.43.0
+
