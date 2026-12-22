@@ -1,0 +1,76 @@
+From d60840ec785bb6df890a1959e7bdd51cebd3c26f Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:31:28 +0000
+Subject: [PATCH] Test which of several PDM venvs is read
+
+A red test for a PDM project with several venvs under venv.location
+and no saved interpreter. PDM reuses the first one its listing of
+the directory gives; the crawl takes the one created last, so apply
+can patch a venv that pdm run does not use.
+
+The listing order belongs to the file system, so the test reads it
+and makes the first listed venv the oldest. Fails on main: the
+newest is taken.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/python_crawler.rs            | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 7a43fe4a..dc414172 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -8596,6 +8596,49 @@ G=
+         );
+     }
+ 
++    /// With no saved interpreter PDM reuses the first venv of the project
++    /// that its listing of `venv.location` gives (`iter_venvs` globs the
++    /// directory and `resolve_interpreter` takes the first match),
++    /// whichever was created last. The listing order belongs to the file
++    /// system, so the test reads it and makes the first venv the oldest.
++    #[tokio::test]
++    async fn pdm_takes_the_venv_its_listing_gives_first() {
++        let tmp = tempfile::tempdir().unwrap();
++        let project = pdm_project_fixture(tmp.path());
++        let (location, var) = pdm_location_env(tmp.path(), &[]);
++        let prefix = pdm_venv_prefix(&project).unwrap();
++        for ident in ["3.11", "3.12", "3.13"] {
++            fake_venv(&location, &format!("{prefix}{ident}"));
++        }
++        let listed: Vec<String> = std::fs::read_dir(&location)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
++            .filter(|name| name.starts_with(&prefix))
++            .collect();
++        assert_eq!(listed.len(), 3);
++        let now = std::time::SystemTime::now();
++        for (age, name) in [3600, 1800, 60].into_iter().zip(&listed) {
++            let cfg = location.join(name).join("pyvenv.cfg");
++            std::fs::write(
++                &cfg,
++                "home = /usr/bin\ninclude-system-site-packages = false\n",
++            )
++            .unwrap();
++            std::fs::File::options()
++                .write(true)
++                .open(&cfg)
++                .unwrap()
++                .set_modified(now - std::time::Duration::from_secs(age))
++                .unwrap();
++        }
++        let first = fake_venv(&location, &listed[0]);
++        assert_eq!(
++            local_sites_with(&project, &var).await,
++            (vec![first], false),
++            "the listing gives {listed:?}"
++        );
++    }
++
+     /// With `python.use_venv` off PDM installs into `__pypackages__`, so a
+     /// leftover venv under `venv.location` (or `./.venv`, `./venv`,
+     /// `./env`) is not read.
+-- 
+2.43.0
+

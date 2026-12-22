@@ -1,0 +1,83 @@
+From b8565f4a844ca534dd5fedf35c34ea2d34cb166b Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:14:04 +0000
+Subject: [PATCH] Test a uv member that is its own checkout
+
+Two red tests for agent mode in a uv workspace member whose
+workspace root is above the repository root (a submodule, or a
+repository cloned into a members directory). The walk reads nothing
+above the root and answers "not a member", so the crawl takes a
+.venv left beside the member, or with none the interpreter on PATH.
+uv syncs the member into the root's env and reads neither.
+
+Each fails on main in the iteration with a checkout at the member;
+the same tree without one passes first.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/python_crawler.rs            | 49 +++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 84265b0a..7a43fe4a 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -6290,6 +6290,55 @@ mod tests {
+         );
+     }
+ 
++    /// A uv workspace member that is its own git checkout (a submodule, or
++    /// a repository cloned into a `members` directory) has the workspace
++    /// root above the repository root, where the walk reads nothing. uv
++    /// still syncs the member into the root's env, so a `.venv` left
++    /// beside the member is not its env. The same tree with no checkout
++    /// at the member is the control.
++    #[tokio::test]
++    async fn a_uv_workspace_member_in_its_own_checkout_does_not_read_a_leftover_venv() {
++        for own_checkout in [false, true] {
++            let tmp = tempfile::tempdir().unwrap();
++            let (root, member) = uv_workspace_fixture(tmp.path());
++            let workspace_site = fake_venv(&root, ".venv");
++            let leftover = fake_venv(&member, ".venv");
++            if own_checkout {
++                std::fs::create_dir_all(member.join(".git")).unwrap();
++            }
++            let (sites, shared) = local_sites_with(&member, &no_env).await;
++            assert!(
++                !sites.contains(&leftover),
++                "own checkout: {own_checkout}: the .venv left beside the member was read \
++                 as its env: {sites:?}"
++            );
++            assert!(!shared, "own checkout: {own_checkout}: {sites:?}");
++            if !own_checkout {
++                assert_eq!(sites, vec![workspace_site]);
++            }
++        }
++    }
++
++    /// The same member with no `.venv` beside it: the interpreter on PATH
++    /// (which may be the OS Python) is not its env either.
++    #[tokio::test]
++    async fn a_uv_workspace_member_in_its_own_checkout_is_not_given_the_path_interpreter() {
++        for own_checkout in [false, true] {
++            let tmp = tempfile::tempdir().unwrap();
++            let (root, member) = uv_workspace_fixture(tmp.path());
++            fake_venv(&root, ".venv");
++            if own_checkout {
++                std::fs::create_dir_all(member.join(".git")).unwrap();
++            }
++            let (sites, shared) = local_sites_with(&member, &no_env).await;
++            assert!(
++                !shared,
++                "own checkout: {own_checkout}: the member was given the interpreter on \
++                 PATH: {sites:?}"
++            );
++        }
++    }
++
+     /// A directory the workspace does not list is read as a project of its
+     /// own, and one with no env of its own keeps the interpreter fallback
+     /// (a `pyproject.toml` above that declares no workspace changes
+-- 
+2.43.0
+
