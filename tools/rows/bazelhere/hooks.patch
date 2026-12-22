@@ -1,0 +1,136 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_bazel_build/harness.rs b/crates/socket-patch-cli/tests/e2e_bazel_build/harness.rs
+index 20eb097..532ee3a 100644
+--- a/crates/socket-patch-cli/tests/e2e_bazel_build/harness.rs
++++ b/crates/socket-patch-cli/tests/e2e_bazel_build/harness.rs
+@@ -244,7 +244,7 @@ fn argument(path: &Path) -> &str {
+ }
+ 
+ /// The stand-alone `vex` that writes its document to `path`.
+-fn vex(path: &Path) -> [&str; 5] {
++pub fn vex(path: &Path) -> [&str; 5] {
+     ["vex", "--output", argument(path), "--product", PRODUCT]
+ }
+ 
+diff --git a/crates/socket-patch-cli/tests/e2e_bazel_build/maven.rs b/crates/socket-patch-cli/tests/e2e_bazel_build/maven.rs
+index 0a4d278..1378905 100644
+--- a/crates/socket-patch-cli/tests/e2e_bazel_build/maven.rs
++++ b/crates/socket-patch-cli/tests/e2e_bazel_build/maven.rs
+@@ -466,9 +466,18 @@ impl Pinned {
+         assert!(pin.ok(), "{test}: {}", pin.dump());
+         let lock = std::fs::read_to_string(cell.path("maven_install.json")).expect("the lock");
+         let raw: Value = serde_json::from_str(&lock).expect("the lock is JSON");
++        if let Ok(to) = std::env::var("BAZELHERE_LOCK_OUT") { std::fs::write(to, &lock).expect("copy of the lock"); }
+         // Nothing else is in it: no other Bazel module added to the hub,
+         // and its one repository is the stand-in.
+         let keys = |of: &str| {
++            if let Some(list) = raw[of].as_array() {
++                // bazelhere: format 4 (rules_jvm_external 7.3), a list of tuples.
++                let name = |entry: &Value| {
++                    let id = entry[0].as_str().expect("coordinates");
++                    id.rsplit_once(':').expect("a version").0.to_string()
++                };
++                return list.iter().map(name).collect::<Vec<_>>().join(" ");
++            }
+             let map = raw[of].as_object().expect("a map of the lock");
+             map.keys().map(String::as_str).collect::<Vec<_>>().join(" ")
+         };
+@@ -480,8 +489,14 @@ impl Pinned {
+             ),
+             "{test}: {raw:#}"
+         );
++        if std::env::var_os("BAZELHERE_NO_LOCK_READ").is_some() {
++            println!("{test}: bazelhere: production reads the lock as {:?}", Lock::parse(&lock).map(|l| l.format));
++            return Some(flow);
++        }
+         let lock = Lock::parse(&lock).unwrap_or_else(|why| panic!("{test}: {why}:\n{lock}"));
+         let format = if cell.numbers() >= (9, 0, 0) { 3 } else { 2 };
++        // bazelhere: the format of the ruleset release the fixture copy names.
++        let format = std::env::var("BAZELHERE_FORMAT").map_or(format, |f| f.parse().expect("a format"));
+         let jar = Jar {
+             version: VERSION.to_string(),
+             jar_sha256: Some(sha256_hex(&flow.upstream_jar())),
+@@ -1562,6 +1577,54 @@ fn an_agent_patch_beside_a_pinned_hub() {
+     );
+ }
+ 
++/// bazelhere: what agent mode, `apply`, `vex` and the next Bazel build say
++/// beside a pinned hub, as rows, with no assertion about the lock's format.
++#[test]
++#[ignore = "real Bazel; run with --ignored"]
++fn bazelhere_agent_beside_a_pinned_hub() {
++    let test = "maven::bazelhere_agent_beside_a_pinned_hub";
++    let Some(flow) = Pinned::open(test, true, &|_, _| {}) else {
++        return;
++    };
++    flow.builds_upstream();
++    let said = |name: &str, ran: &crate::harness::Ran, document: &Path| {
++        let codes = codes_in(&ran.envelope["warnings"]);
++        let text = std::fs::read_to_string(document).unwrap_or_default();
++        let doc: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
++        let none = Vec::new();
++        let states: Vec<String> = doc["statements"]
++            .as_array()
++            .unwrap_or(&none)
++            .iter()
++            .map(|s| format!("{} {}", s["vulnerability"]["name"], s["status"]))
++            .collect();
++        println!(
++            "ROW {name}: exit {} status {} applied {} warnings {codes:?} vex {} | document: {states:?}",
++            ran.code, ran.envelope["status"], ran.envelope["summary"]["applied"], ran.envelope["vex"]
++        );
++        for warning in ran.envelope["warnings"].as_array().unwrap_or(&none) {
++            println!("ROW {name}: warning {}: {}", warning["code"], warning["detail"]);
++        }
++    };
++    let in_run = flow.cell.document("in-run");
++    let agent = ["scan", "--mode", "agent", "--yes"];
++    let scan = flow.serviced(&flow.cell, &[&agent[..], &with_vex(&in_run)].concat());
++    said("scan --mode agent --yes --vex", &scan, &in_run);
++    let again = flow.cell.document("apply");
++    let apply = flow.serviced(&flow.cell, &[&["apply"][..], &with_vex(&again)].concat());
++    said("apply --vex", &apply, &again);
++    let check = flow.serviced(&flow.cell, &["apply", "--check"]);
++    said("apply --check", &check, Path::new("/nonexistent"));
++    let alone = flow.cell.document("stand-alone");
++    let stand = flow.serviced(&flow.cell, &crate::harness::vex(&alone));
++    said("vex", &stand, &alone);
++    for event in crate::envelope::events(&stand.envelope) {
++        println!("ROW vex: event {} {} {}", event["action"], event["errorCode"], event["details"]["status"]);
++    }
++    flow.cell.builds(&flow.upstream);
++    println!("ROW bazel build and run after the agent patch: {:?} (the upstream jar)", flow.upstream);
++}
++
+ /// A second hub, which has no lock: what is not known of it leaves the hub
+ /// that fetches the jar as it is.
+ const MORE: &str = "maven.artifact(\n    name = \"more\",\n    artifact = \"gson\",\n    group = \
+diff --git a/crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs b/crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs
+index be0d6e5..0db1895 100644
+--- a/crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs
++++ b/crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs
+@@ -336,6 +336,8 @@ fn forget(lock: &mut Value, name: &str) {
+     match lock {
+         Value::Object(entries) => {
+             entries.remove(name);
++            // bazelhere: rules_python 2.5.2 files it under `<name>@<index>`.
++            entries.retain(|key, _| !key.starts_with(&format!("{name}@")));
+             entries.values_mut().for_each(|entry| forget(entry, name));
+         }
+         Value::Array(items) => items.iter_mut().for_each(|item| forget(item, name)),
+@@ -433,6 +435,16 @@ fn hosted_pip_parse() {
+     let mut patched_lock = lock(&before);
+     forget(&mut patched_lock, NAME);
+     let recorded = cell.numbers() >= (8, 5, 0);
++    if let Ok(to) = std::env::var("BAZELHERE_LOCK_OUT") {
++        std::fs::write(to, &before[LOCK]).expect("copy of the lock");
++    }
++    // bazelhere: take what the lock holds for what a release is expected to hold.
++    let recorded = if std::env::var_os("BAZELHERE_NO_LOCK_READ").is_some() {
++        println!("{test}: bazelhere: the lock holds an entry under the package's name: {}", patched_lock != lock(&before));
++        patched_lock != lock(&before)
++    } else {
++        recorded
++    };
+     assert_eq!(
+         patched_lock != lock(&before),
+         recorded,
