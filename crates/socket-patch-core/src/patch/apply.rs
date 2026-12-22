@@ -2570,6 +2570,20 @@ async fn apply_package_patch_at(
         return result;
     }
 
+    // A PyPI copy's package directory is a site-packages directory other
+    // distributions share, where a `.pth` file runs on every Python start:
+    // a record writes only what its distribution owns (see `pypi_owned`).
+    // Refused before anything is written, under every mismatch policy.
+    if let Some((file_name, why)) =
+        crate::patch::pypi_owned::unowned_file(package_key, pkg_path, files).await
+    {
+        result.fail(
+            ApplyFailureCause::UnsafePath,
+            format!("Refusing patch: {file_name} - {why}"),
+        );
+        return result;
+    }
+
     // First, verify all files
     for (file_name, file_info) in files_in_order(files) {
         // SECURITY: reject any manifest key that would escape the package dir
