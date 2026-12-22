@@ -1,0 +1,103 @@
+From b4da96913a85fe20ad474dc76b792ce688758660 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:08:53 +0000
+Subject: [PATCH] Test a saved PDM interpreter the project dropped
+
+A red test for a PDM project whose saved interpreter (.pdm-python)
+is a venv for a Python that requires-python no longer allows. PDM
+keeps a saved interpreter only while it satisfies requires-python;
+on its next command it drops this one and reuses another venv or
+makes one. The crawl reads the saved venv and never asks, so apply
+can patch a venv PDM is about to leave.
+
+The test asks only that the dropped Python's venv is not read. Its
+first half, the same fixture under a requires-python that allows
+the saved Python, passes. Fails on main: the saved venv is taken.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/python_crawler.rs            | 68 +++++++++++++++++++
+ 1 file changed, 68 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 84265b0..42796df 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -8489,6 +8489,74 @@ G=
+         );
+     }
+ 
++    /// PDM keeps its saved interpreter only while that Python satisfies the
++    /// project's `requires-python` (`match_version` in
++    /// `resolve_interpreter`). One the project has since dropped is cleared
++    /// on PDM's next command, which reuses another venv or makes one, so
++    /// its venv is not the project's environment.
++    #[tokio::test]
++    async fn pdm_drops_a_saved_interpreter_whose_python_the_project_dropped() {
++        let tmp = tempfile::tempdir().unwrap();
++        let project = pdm_project_fixture(tmp.path());
++        let requires = |spec: &str| {
++            std::fs::write(
++                project.join("pyproject.toml"),
++                format!(
++                    "[project]\nname = \"app\"\nversion = \"0.1.0\"\nrequires-python = \"{spec}\"\n\
++                     dependencies = [\"six==1.16.0\"]\n\n[tool.pdm]\ndistribution = false\n"
++                ),
++            )
++            .unwrap();
++        };
++        let location = tmp.path().canonicalize().unwrap().join("pdm-venvs");
++        let config = tmp.path().join("pdm-config.toml");
++        std::fs::write(
++            &config,
++            format!("[venv]\nlocation = {:?}\n", location.to_string_lossy()),
++        )
++        .unwrap();
++        let var = env_of(&[("PDM_CONFIG_FILE", config.to_string_lossy().into_owned())]);
++        let prefix = pdm_venv_prefix(&project).unwrap();
++        let mut saved = None;
++        // A `pyvenv.cfg` as the virtualenv PDM runs writes it.
++        for (ident, version) in [("3.13", "3.13.18"), ("3.11", "3.11.18")] {
++            let root = location.join(format!("{prefix}{ident}"));
++            let (python, site) = fake_venv_root(&root);
++            std::fs::write(
++                root.join("pyvenv.cfg"),
++                format!(
++                    "home = /usr/bin\nimplementation = CPython\npython-version = {ident}\n\
++                     version_info = {version}.final.0\nversion = {version}\n\
++                     include-system-site-packages = false\n"
++                ),
++            )
++            .unwrap();
++            if ident == "3.11" {
++                std::fs::write(
++                    project.join(".pdm-python"),
++                    format!("{}\n", python.display()),
++                )
++                .unwrap();
++                saved = Some(site);
++            }
++        }
++        let saved = saved.unwrap();
++
++        // While the project allows 3.11 the saved venv is the one in use.
++        requires(">=3.9");
++        assert_eq!(
++            local_sites_with(&project, &var).await,
++            (vec![saved.clone()], false)
++        );
++
++        requires(">=3.12");
++        let (sites, _) = local_sites_with(&project, &var).await;
++        assert!(
++            !sites.contains(&saved),
++            "PDM drops a saved 3.11 interpreter under requires-python >=3.12: {sites:?}"
++        );
++    }
++
+     /// On Windows PDM expands a `~` in `venv.location` with `USERPROFILE`
+     /// (`Path.expanduser`), so a Git Bash `HOME` elsewhere is not used.
+     #[cfg(windows)]
+-- 
+2.43.0
+

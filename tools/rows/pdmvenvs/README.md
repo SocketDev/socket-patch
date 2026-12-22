@@ -41,3 +41,15 @@ and loads the registry's file. In `3.14,3.12` the listing gives the 3.12
 venv first and PDM passes it over. The control `3.11,3.13` is right. The
 red test for it is in `entries/refactor/20261222T152332Z.patch` (a comment on #3047).
 
+
+- `saved.sh <cli> <work-dir> <requires-python> [order ...]`: the rows of
+  `pyver.sh` with the saved interpreter kept: `.pdm-python` names the venv
+  made last, `requires-python` is raised in `pyproject.toml` alone, and no
+  PDM command runs before `apply`, `apply --check` and `vex`.
+
+On 585a105 (12-22 17Z), `>=3.12`: with `3.13,3.11` (saved 3.11) `apply`
+patches the 3.11 venv, `apply --check` passes and `vex` attests; PDM then
+says the saved interpreter does not match, reuses the 3.13 venv (the
+registry's file) and saves it, and `apply --check` exits 1. `3.11,3.13` is
+right. With `3.11` alone PDM makes a new, empty venv. The red test is in
+`entries/refactor/20261222T171113Z.pdm.patch` (a comment on #3047).

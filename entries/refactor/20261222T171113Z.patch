@@ -1,0 +1,78 @@
+From b3b2c86aea68fe7fea11f3501b9467292ee7efab Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:08:53 +0000
+Subject: [PATCH] Test a lockfile call behind a computed load
+
+A red test for Bundler 4's `lockfile "custom.lock"` call in a file
+the Gemfile loads by a path computed from its own directory
+(File.join(__dir__, ...), "#{__dir__}/...", File.expand_path(...,
+__dir__)). Bundler evaluates the call and reads custom.lock. The
+reader of the call follows literal paths only and drops the walk's
+"could not read every load" answer, so the pair's own Gemfile.lock
+is taken for the lock in use and a scan pins a lock Bundler ignores.
+
+The test asks only that the pair's lock is not assumed there. Its
+first half, the same file loaded by a literal path, passes. Fails
+on main for each of the three spellings.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/ruby_crawler.rs              | 42 +++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+index 7e12639..3bb9e01 100644
+--- a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+@@ -3710,6 +3710,48 @@ mod tests {
+         );
+     }
+ 
++    /// A `lockfile` call in a file the manifest loads runs in the same
++    /// builder however the load spells its path. Behind a path computed
++    /// from the manifest's own directory Bundler 4 still reads the lock
++    /// the call names, so the pair's own lock is not known to be the one
++    /// in use.
++    #[tokio::test]
++    async fn loaded_manifest_does_not_assume_the_pairs_lock_behind_a_computed_load() {
++        use crate::formats::gem::manifest::LoadedManifest;
++        let loaded = |load: &'static str| async move {
++            let dir = tempfile::tempdir().unwrap();
++            std::fs::write(
++                dir.path().join("Gemfile"),
++                format!("{load}\ngem \"rack\"\n"),
++            )
++            .unwrap();
++            std::fs::write(
++                dir.path().join("Gemfile.settings"),
++                "lockfile \"custom.lock\"\n",
++            )
++            .unwrap();
++            bundler_loaded_manifest_with_env(dir.path(), BundlerEnv::default()).await
++        };
++        // The same file loaded by a literal path: the call is read.
++        let m = loaded("eval_gemfile \"Gemfile.settings\"").await;
++        assert!(
++            matches!(m, LoadedManifest::UnsupportedLockfile { .. }),
++            "{m:?}"
++        );
++        for load in [
++            "eval_gemfile File.join(__dir__, \"Gemfile.settings\")",
++            "eval_gemfile \"#{__dir__}/Gemfile.settings\"",
++            "eval_gemfile File.expand_path(\"Gemfile.settings\", __dir__)",
++        ] {
++            let m = loaded(load).await;
++            assert_ne!(
++                m,
++                LoadedManifest::Default,
++                "`{load}` loads a `lockfile \"custom.lock\"` call"
++            );
++        }
++    }
++
+     /// #483: bundler's cache dir is the `cache_path` setting — the app
+     /// config value first, then `BUNDLE_CACHE_PATH`, else `vendor/cache`.
+     #[tokio::test]
+-- 
+2.43.0
+

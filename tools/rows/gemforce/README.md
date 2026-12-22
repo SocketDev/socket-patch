@@ -88,3 +88,30 @@ scan and Bundler installs under both values of the condition; `vendor
 undo needs `--patch-server-url <service-url>` to know the stand-in's pins;
 with it, hosted `rollback --offline` refuses and names `git checkout`.
 
+
+- `lockcall.sh <cli> <work-dir> <source-url> <service-url> [row ...]`
+  (`MODE=vendored`; `ROW_NOSTALE=1` removes the `Gemfile.lock` from before
+  the call): Bundler 4's `lockfile "custom.lock"` call in the `Gemfile`
+  (`in-gemfile`), in a file loaded by a literal path (`literal-load`) or by
+  a path computed from `__dir__` (`computed-load`, `interp-load`,
+  `expand-load`), and the computed load with no call (`computed-only`).
+  The scan, what it wrote, a frozen install, what the app loads.
+- `computed.sh <cli> <work-dir> <source-url> <service-url> [row ...]`: the
+  other readers of a load under the same two spellings: a direct
+  dependency declared in the loaded file (`decl-literal`,
+  `decl-computed`), and a dual boot's `Gemfile.next` (`next-literal`,
+  `next-computed`).
+
+On 585a105 (12-22 17Z), Bundler 4.0.18: the call in the `Gemfile` or behind
+a literal load is refused in both modes and nothing is written. Behind each
+of the three computed spellings the hosted and the vendored scan exit 0 with
+`applied`, write `Gemfile` and `Gemfile.lock` while Bundler reads
+`custom.lock`, and a frozen install then exits 16; the hosted rollback
+after a plain `bundle install` leaves `custom.lock` on the patch source (a
+comment on #2991). `computed-only` is clean. With no `Gemfile.lock` the
+computed rows skip with `redirect_gem_no_lockfile`; a frozen Bundler 4
+install needs that file to exist, so a project that installs frozen has
+both. `decl-computed` skips like `decl-literal`
+(`redirect_gem_declaration_not_visible`); `next-computed` gives no
+`redirect_gem_other_lock_out_of_date` (#2991 says so). The red test is in
+`entries/refactor/20261222T171113Z.patch`.
