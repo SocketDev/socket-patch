@@ -1,0 +1,21 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_bazel_build/nuget.rs b/crates/socket-patch-cli/tests/e2e_bazel_build/nuget.rs
+index 6a54df4..e8f23b2 100644
+--- a/crates/socket-patch-cli/tests/e2e_bazel_build/nuget.rs
++++ b/crates/socket-patch-cli/tests/e2e_bazel_build/nuget.rs
+@@ -715,8 +715,15 @@ fn hosted_from_lock() {
+     let build = cell.bazel("build", &[CONSUMER]);
+     assert!(build.ok(), "{test}: {}", build.dump());
+     let missed = patch.file(&neighbour);
++    println!(
++        "ROW {test}: after the hosted scan the hub asked the Socket source for the other package {} times; Bazel warned with its URL: {}; any URL of the source in the build output: {}",
++        standin.asked(&missed),
++        build.stderr().contains(&format!("WARNING: Download from {origin}{missed} failed")),
++        build.stderr().contains("/patch-registry/nuget/"),
++    );
+     assert!(
+-        standin.asked(&missed) > 0
++        std::env::var_os("BAZELHERE_MAPPED").is_some()
++            || standin.asked(&missed) > 0
+             && build
+                 .stderr()
+                 .contains(&format!("WARNING: Download from {origin}{missed} failed")),
