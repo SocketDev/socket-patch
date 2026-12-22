@@ -31,7 +31,8 @@ for spec in "$@"; do
     gem install -q --no-document bundler -v "$ROW_BUNDLER" >/dev/null 2>&1 || { echo "[$spec] bundler $ROW_BUNDLER did not install"; continue; }
     export BUNDLER_VERSION=$ROW_BUNDLER
   fi
-  printf 'source "%s"\ngem "%s", "%s"\n' "$SRC" "$GEM" "$VER" > Gemfile
+  case "$spec" in evalfile*|wrapper-only) printf 'source "%s"\ngem "wrapper", "1.0.0"\ngem "%s", "%s"\n' "$SRC" "$GEM" "$VER" > Gemfile;;
+    *) printf 'source "%s"\ngem "%s", "%s"\n' "$SRC" "$GEM" "$VER" > Gemfile;; esac
   q bundle config set --local path vendor/bundle
   BUNDLE_FORCE_RUBY_PLATFORM=true bundle lock >/dev/null 2>&1    # a ruby-only lock
   q bundle install                                               # the prebuild
@@ -39,6 +40,14 @@ for spec in "$@"; do
     none) ;;
     local) q bundle config set --local force_ruby_platform true;;
     gem) printf 'source "%s"\ngem "%s", "%s", force_ruby_platform: true\n' "$SRC" "$GEM" "$VER" > Gemfile;;
+    # The option in a file the Gemfile loads: always (evalfile), or under a
+    # condition that is false in this run (evalfile-if; the gem is then
+    # locked and loaded as `wrapper`'s dependency, without the option).
+    evalfile) printf 'source "%s"\ngem "wrapper", "1.0.0"\neval_gemfile "Gemfile.musl"\n' "$SRC" > Gemfile
+      printf 'gem "%s", "%s", force_ruby_platform: true\n' "$GEM" "$VER" > Gemfile.musl;;
+    evalfile-if) printf 'source "%s"\ngem "wrapper", "1.0.0"\nif ENV["ROW_MUSL"]\n  eval_gemfile "Gemfile.musl"\nend\n' "$SRC" > Gemfile
+      printf 'gem "%s", "%s", force_ruby_platform: true\n' "$GEM" "$VER" > Gemfile.musl;;
+    wrapper-only) printf 'source "%s"\ngem "wrapper", "1.0.0"\n' "$SRC" > Gemfile;;
   esac
   inst=$(bundle install 2>&1 | grep -i "$GEM" | tr '\n' ';' | cut -c1-120)
   git add -A >/dev/null 2>&1; git -c user.name=r -c user.email=r@example.invalid commit -qm base >/dev/null 2>&1

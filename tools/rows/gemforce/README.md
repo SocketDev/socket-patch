@@ -31,6 +31,34 @@ the option and do not apply it to such a lock (#3048).
   that ignores the option only the prebuild is ever installed, so nothing
   compiles.
 
+- `shapes.sh <cli> <work-dir> <source-url> [row ...]`: the agent rows of
+  `rows.sh` for the other ways a project states the option (#3049): a file
+  loaded with `eval_gemfile` (plainly, inside `if`, `unless`, `case`,
+  `platforms`, `install_if` or `group`, behind `cond &&`, under a modifier,
+  one load further on), `gems.rb`, a second manifest named by
+  `BUNDLE_GEMFILE`, and Ruby that does not run the line (a condition
+  continued from the line before, a brace block, a block comment,
+  `__END__`, a method or a lambda never called). `wrapper` is in every
+  manifest, so where Ruby does not run the declaration the gem still loads
+  as a dependency. The condition is `ENV["ROW_MUSL"]`, unset.
+- `condecl.sh <cli> <work-dir> <source-url> <service-url> [row ...]`
+  (`MODE=vendored` for the vendored scan): a gem declared only where a
+  condition holds, in the `Gemfile` (`in-file-if`, `in-file-modifier`) or in
+  a loaded file (`evalfile-if`, `evalfile-modifier`, `evalfile-platforms`,
+  `evalfile`), locked as `wrapper`'s dependency. The scan, what it wrote,
+  and Bundler with the condition false and true, before and after (#3049).
+- `hosted.sh` also takes `wrapper-only`, `evalfile` and `evalfile-if`.
+
+On 585a105 (12-22 13Z), Bundler 4.0.18: of 36 `shapes.sh` layouts 13 attest
+(`apply --check` exit 0, `vex` `not_affected`) while Bundler loads the
+unpatched prebuild: the eight conditional loads and the five continued
+conditions (`&&`, `&& \`, `and`, `||`, `or`); 23 are right. `condecl.sh`:
+`evalfile-if` and `evalfile-modifier` get a second declaration in both modes
+(exit 0), and `ROW_MUSL=1 bundle install` then exits 4 ("You cannot specify
+the same gem twice coming from different sources"); the in-file rows and the
+unconditional load are skipped or refused. With the reader fix of the 13Z
+patch the 13 rows withhold.
+
 On 585a105 (12-22 11Z), 21 rows on Bundler 4.0.18: `vex` attests only
 where Bundler loads the patched ruby gem, and withholds in two rows where
 it does too (`gem-in-group`, `gem-twice`). The `local` row is right on
@@ -43,4 +71,5 @@ warning, `bundle install` keeps the prebuild, `scan --vex` writes
 `not_affected`, the app loads the upstream build; the `none` row warns
 `redirect_gem_stale_install` and omits the gem.
 
-The red test is in `entries/refactor/20261222T112916Z.patch`.
+The red test for #3048 is in `entries/refactor/20261222T112916Z.patch`; the
+red tests and the reader fix for #3049 are in the 13Z patch.

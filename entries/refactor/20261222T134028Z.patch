@@ -1,0 +1,548 @@
+From 7824f6d06f34d462ede4f75408bc4f9ceca3687c Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:27:23 +0000
+Subject: [PATCH 1/2] Test a Gemfile part loaded under a condition
+
+Three red tests for #3049.
+
+A manifest a Gemfile loads with eval_gemfile inside an if, unless
+or case, inside a platforms or install_if block, inside a group
+block, behind "cond &&", or one load further on is read as if
+Bundler always loaded it. Its force_ruby_platform: true then
+counts as proof that Bundler loads the ruby gem, and vex and
+apply --check leave an unpatched precompiled build out of the
+check while Bundler loads it. A gem call that finishes a condition
+left open on the line before is read as unconditional too.
+
+The hosted scan does not read the loaded manifest. For a gem it
+declares, which the lock holds as another gem's dependency, the
+scan adds a second declaration, and Bundler refuses the Gemfile
+wherever the condition holds.
+
+Each test has a control that passes on main.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_redirect_gem_stale_install.rs   | 72 ++++++++++++++++++
+ .../src/crawlers/ruby_crawler.rs              | 75 +++++++++++++++++++
+ 2 files changed, 147 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_gem_stale_install.rs b/crates/socket-patch-cli/tests/e2e_redirect_gem_stale_install.rs
+index 801fc9c..1b7d21e 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_gem_stale_install.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_gem_stale_install.rs
+@@ -1122,6 +1122,78 @@ async fn gem_hosted_scan_never_pins_a_version_the_lock_does_not_resolve() {
+     );
+ }
+ 
++/// A gem the lock holds as another gem's dependency, declared by a manifest
++/// the `Gemfile` loads under a condition that was false when the lock was
++/// written. Where the condition holds Bundler evaluates both the loaded
++/// declaration and a line added here, and refuses the `Gemfile` ("You
++/// cannot specify the same gem twice coming from different sources"). The
++/// same declaration inside the `Gemfile` is skipped
++/// (`redirect_gem_dependency_not_locked`); one `eval_gemfile` away it has
++/// to be left alone too.
++#[tokio::test(flavor = "multi_thread")]
++async fn gem_hosted_scan_adds_no_line_beside_a_declaration_loaded_under_a_condition() {
++    let lock = format!(
++        "GEM\n  remote: https://rubygems.org/\n  specs:\n    {DEP} ({DEP_VERSION})\n    \
++         wrapper (1.0.0)\n      {DEP} (= {DEP_VERSION})\n\n\
++         PLATFORMS\n  ruby\n\nDEPENDENCIES\n  wrapper (= 1.0.0)\n\n\
++         BUNDLED WITH\n   2.6.9\n"
++    );
++    let loaded_declaration = format!("gem \"{DEP}\", \"{DEP_VERSION}\"\n");
++    for (loads, loaded, added) in [
++        // The control: the loaded manifest declares another gem, so the
++        // gem is a dependency of `wrapper` alone and gets its line.
++        (
++            "if ENV[\"MUSL\"]\n  eval_gemfile \"Gemfile.musl\"\nend\n",
++            "gem \"rake\"\n",
++            true,
++        ),
++        (
++            "if ENV[\"MUSL\"]\n  eval_gemfile \"Gemfile.musl\"\nend\n",
++            loaded_declaration.as_str(),
++            false,
++        ),
++        (
++            "eval_gemfile \"Gemfile.musl\" if ENV[\"MUSL\"]\n",
++            loaded_declaration.as_str(),
++            false,
++        ),
++    ] {
++        let server = MockServer::start().await;
++        mount_api(&server, None).await;
++        let tmp = tempfile::tempdir().unwrap();
++        let proj = tmp.path().join("proj");
++        std::fs::create_dir_all(&proj).unwrap();
++        let gemfile =
++            format!("source \"https://rubygems.org\"\ngem \"wrapper\", \"1.0.0\"\n{loads}");
++        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
++        std::fs::write(proj.join("Gemfile.musl"), loaded).unwrap();
++        std::fs::write(proj.join("Gemfile.lock"), &lock).unwrap();
++        materialize_installed_gem(&proj, "3.3.0", UPSTREAM_LIB);
++
++        let (_code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
++        let env = common::parse_json_envelope(&stdout);
++        let written = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
++        let declarations = written
++            .lines()
++            .filter(|line| line.starts_with(&format!("gem \"{DEP}\"")))
++            .count();
++        assert_eq!(
++            declarations,
++            usize::from(added),
++            "{loads}{loaded}: the Gemfile after the scan:\n{written}\n{env}\nstderr:\n{stderr}"
++        );
++        if !added {
++            assert_eq!(written, gemfile, "{loads}");
++            assert_eq!(
++                std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
++                lock,
++                "{loads}"
++            );
++            assert_eq!(hosted_pinned(&env), 0, "{loads}: {env}");
++        }
++    }
++}
++
+ /// #1125: the same shared-home copy, but the project has no lock at all
+ /// (a fresh library clone before `bundle install`). Nothing says which
+ /// version the project resolves, so hosted mode must neither rewrite the
+diff --git a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+index 7e12639..4aefb4c 100644
+--- a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+@@ -7517,6 +7517,81 @@ mod tests {
+         assert_eq!((loads.lock, loads.ruby), (None, none.to_vec()));
+     }
+ 
++    /// A `gem` call that finishes a condition the line before left open
++    /// (`cond &&`, `cond and`, `cond ||`, `cond or`) runs only when the
++    /// condition lets it. Where it does not run, the gem can still load
++    /// as another gem's dependency, and then nothing forces it.
++    #[test]
++    fn a_gem_call_that_continues_a_condition_forces_nothing_for_certain() {
++        for text in [
++            "ENV[\"MUSL\"] &&\n  gem(\"nokogiri\", force_ruby_platform: true)\n",
++            "musl? and\n  gem \"nokogiri\", force_ruby_platform: true\n",
++            "ENV[\"MUSL\"].nil? ||\n  gem(\"nokogiri\", force_ruby_platform: true)\n",
++            "glibc? or\n  gem \"nokogiri\", force_ruby_platform: true\n",
++        ] {
++            assert_ne!(
++                forced_ruby_declarations(text).forces_ruby("nokogiri"),
++                Some(true),
++                "{text}"
++            );
++        }
++    }
++
++    /// A manifest Bundler loads only under a condition, or inside a block
++    /// that can leave its gems out of a run, forces nothing for certain:
++    /// where Bundler does not make the call the gem still loads as
++    /// another gem's dependency, without the option. Real Bundler 4.0.18
++    /// loads the precompiled build in each of these layouts.
++    #[tokio::test]
++    async fn a_manifest_loaded_under_a_condition_forces_nothing_for_certain() {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path();
++        std::fs::write(
++            root.join("Gemfile.lock"),
++            "GEM\n  remote: https://rubygems.org/\n  specs:\n    ffi (1.17.2)\n    \
++             wrapper (1.0.0)\n      ffi (= 1.17.2)\n\nPLATFORMS\n  ruby\n\n\
++             DEPENDENCIES\n  wrapper\n",
++        )
++        .unwrap();
++        std::fs::write(
++            root.join("Gemfile.musl"),
++            "gem 'ffi', force_ruby_platform: true\n",
++        )
++        .unwrap();
++        std::fs::write(
++            root.join("Gemfile.mid"),
++            "if ENV['MUSL']\n  eval_gemfile 'Gemfile.musl'\nend\n",
++        )
++        .unwrap();
++        let purls = ["pkg:gem/ffi@1.17.2".to_string()];
++        let purls = &purls;
++        let ask = |gemfile: &'static str| async move {
++            std::fs::write(root.join("Gemfile"), gemfile).unwrap();
++            gems_loaded_as_ruby_gem_with_env(root, purls, None, None, false, None)
++                .await
++                .ruby
++        };
++        // The control: a call Bundler always makes.
++        assert_eq!(
++            ask("gem 'wrapper'\neval_gemfile 'Gemfile.musl'\n").await,
++            [true]
++        );
++        for gemfile in [
++            "gem 'wrapper'\nif ENV['MUSL']\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            "gem 'wrapper'\nunless ENV['MUSL'].nil?\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            "gem 'wrapper'\ncase ENV['MUSL']\nwhen '1'\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            "gem 'wrapper'\nENV['MUSL'] &&\n  eval_gemfile('Gemfile.musl')\n",
++            "gem 'wrapper'\nplatforms :jruby do\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            "gem 'wrapper'\ninstall_if -> { ENV['MUSL'] } do\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            // `bundle config set without test` leaves the group out.
++            "gem 'wrapper'\ngroup :test do\n  eval_gemfile 'Gemfile.musl'\nend\n",
++            // The condition one load further on.
++            "gem 'wrapper'\neval_gemfile 'Gemfile.mid'\n",
++        ] {
++            assert_eq!(ask(gemfile).await, [false], "{gemfile}");
++        }
++    }
++
+     #[tokio::test]
+     async fn a_specific_locked_platform_rules_out_implicit_prebuilds() {
+         let tmp = tempfile::tempdir().unwrap();
+-- 
+2.43.0
+
+
+From 9c770f5ef7bdc8d9cb3c1693cdecb92b26b3d615 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:36:38 +0000
+Subject: [PATCH 2/2] Read a conditional Gemfile load as conditional
+
+vex and apply --check leave an unpatched precompiled build of a
+gem out of the check when Bundler is certain to load the ruby gem.
+One proof is the gem's own force_ruby_platform: true. The walk
+that collects those declarations followed every literal
+eval_gemfile path and judged each loaded manifest by its own
+lines, so a manifest loaded inside an if, unless or case, inside a
+platforms or install_if block, behind "cond &&", or one load
+further on counted as always loaded. Where Bundler does not make
+the call the gem still loads as another gem's dependency, with no
+option, and Bundler loads the precompiled build the check passed
+over.
+
+The walk now asks the rule the nested-project readers use
+(EvalGemfileCall::always_made). A forcing declaration in a
+manifest Bundler may not load leaves the gem's choice unknown,
+and one in a manifest loaded inside a group block counts as a
+declaration Bundler can leave out. A manifest reached by two ways
+is judged by the surer one.
+
+A gem call on a line that finishes a condition the line before
+left open ("cond &&", "cond and", "cond ||", "cond or", then the
+call) gives no answer either. The test of the line before moves
+out of eval_gemfile_calls into one helper both readers ask.
+
+This is the first half of #3049. The hosted and vendored scans
+still add a second declaration beside one loaded under a
+condition: that test stays red.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/ruby_crawler.rs              | 117 +++++++++++++-----
+ .../src/formats/gem/declarations.rs           |   5 +-
+ .../src/formats/gem/manifest.rs               |  87 ++++++++++---
+ 3 files changed, 161 insertions(+), 48 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+index 4aefb4c..17d0b0d 100644
+--- a/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/ruby_crawler.rs
+@@ -2266,7 +2266,7 @@ async fn gemfile_lockfile_call_in(
+ ) -> Option<crate::formats::gem::manifest::GemfileLockfile> {
+     use crate::formats::gem::manifest::gemfile_lockfile;
+     let mut found: Option<crate::formats::gem::manifest::GemfileLockfile> = None;
+-    visit_gemfiles(view, manifest, |text| {
++    visit_gemfiles(view, manifest, |text, _| {
+         if let Some(call) = gemfile_lockfile(text) {
+             found = Some(match found.take() {
+                 None => call,
+@@ -2278,45 +2278,96 @@ async fn gemfile_lockfile_call_in(
+     found
+ }
+ 
+-/// Visit the readable literal includes. Return false when some part of
+-/// the manifest could not be inspected.
++/// How Bundler comes to evaluate a manifest [`visit_gemfiles`] visits.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum GemfileLoad {
++    /// Some call on every way to it is one Bundler may not make: under a
++    /// modifier, in a conditional or another block, finishing a condition
++    /// of the line before
++    /// ([`EvalGemfileCall::always_made`](crate::formats::gem::manifest::EvalGemfileCall::always_made)).
++    Conditional,
++    /// Bundler always evaluates it, and a `group` block is around a call
++    /// on the way: its gems are in that group, which a run can leave out.
++    Grouped,
++    /// Bundler always evaluates it as written: the manifest itself, or
++    /// one that only calls Bundler always makes lead to.
++    Always,
++}
++
++impl GemfileLoad {
++    /// The load of a manifest that `call`, in a manifest loaded this way
++    /// whose text is `text`, hands to `eval_gemfile`.
++    fn through(self, call: &crate::formats::gem::manifest::EvalGemfileCall, text: &str) -> Self {
++        if !call.always_made(text) {
++            GemfileLoad::Conditional
++        } else if call.in_group(text) {
++            self.min(GemfileLoad::Grouped)
++        } else {
++            self
++        }
++    }
++}
++
++/// Visit the readable literal includes, each once with its text and the
++/// surest way Bundler comes to evaluate it, in the order reached. Return
++/// false when some part of the manifest could not be inspected.
+ async fn visit_gemfiles(
+     view: &ProjectView<'_>,
+     manifest: &str,
+-    mut visit: impl FnMut(&str),
++    mut visit: impl FnMut(&str, GemfileLoad),
+ ) -> bool {
+-    use crate::formats::gem::manifest::eval_gemfile_paths;
++    use crate::formats::gem::manifest::eval_gemfile_calls;
+     use crate::utils::relpath::{is_anchored, resolve_rel};
+     const MAX_FILES: usize = 32;
+-    let mut queue = std::collections::VecDeque::from([manifest.to_string()]);
+-    let mut seen: HashSet<String> = HashSet::new();
++    // Each manifest reached, in the order reached: how Bundler comes to
++    // it, and its text once read (`None` for one that cannot be).
++    let mut reached: Vec<(String, GemfileLoad, Option<String>)> =
++        vec![(manifest.to_string(), GemfileLoad::Always, None)];
++    let mut read: HashSet<usize> = HashSet::new();
++    let mut queue = std::collections::VecDeque::from([0]);
+     let mut complete = true;
+-    while let Some(rel) = queue.pop_front() {
+-        if !seen.insert(rel.clone()) {
+-            continue;
+-        }
+-        if seen.len() > MAX_FILES {
+-            return false;
++    while let Some(at) = queue.pop_front() {
++        if read.insert(at) {
++            match view.read_bytes(&reached[at].0).await {
++                Ok(bytes) => reached[at].2 = Some(String::from_utf8_lossy(&bytes).into_owned()),
++                Err(_) => complete = false,
++            }
+         }
+-        let Ok(bytes) = view.read_bytes(&rel).await else {
+-            complete = false;
++        let (rel, load, Some(text)) = reached[at].clone() else {
+             continue;
+         };
+-        let text = String::from_utf8_lossy(&bytes);
+-        visit(&text);
+         let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+-        let (paths, literal) = eval_gemfile_paths(&text);
++        let (calls, literal) = eval_gemfile_calls(&text);
+         complete &= literal;
+-        for path in paths {
+-            if is_anchored(&path) {
+-                complete = false;
+-            } else if let Some(next) = resolve_rel(dir, &path, 0) {
+-                queue.push_back(next);
+-            } else {
+-                complete = false;
++        for call in calls {
++            let next = match resolve_rel(dir, &call.path, 0) {
++                Some(next) if !is_anchored(&call.path) => next,
++                _ => {
++                    complete = false;
++                    continue;
++                }
++            };
++            let load = load.through(&call, &text);
++            match reached.iter().position(|(rel, ..)| *rel == next) {
++                // Reached again by a surer way: what it loads is surer too.
++                Some(seen) if load > reached[seen].1 => {
++                    reached[seen].1 = load;
++                    queue.push_back(seen);
++                }
++                Some(_) => {}
++                None if reached.len() == MAX_FILES => complete = false,
++                None => {
++                    queue.push_back(reached.len());
++                    reached.push((next, load, None));
++                }
+             }
+         }
+     }
++    for (_, load, text) in &reached {
++        if let Some(text) = text {
++            visit(text, *load);
++        }
++    }
+     complete
+ }
+ 
+@@ -2721,14 +2772,24 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
+ }
+ 
+ /// The `force_ruby_platform` choices the manifest of the lock `lock`
+-/// declares, with the manifests it loads through `eval_gemfile`.
++/// declares, with the manifests it loads through `eval_gemfile`. A
++/// forcing declaration in a manifest Bundler may not load settles
++/// nothing, and one in a manifest loaded inside a `group` block is one
++/// Bundler can leave out ([`GemfileLoad`]).
+ async fn declared_ruby_platforms(view: &ProjectView<'_>, lock: &str) -> BundlerRubyPlatforms {
+     let manifest = crate::formats::gem::bundler_manifest_for(lock);
+     let mut forced = BundlerRubyPlatforms::default();
+-    let complete = visit_gemfiles(view, manifest, |text| {
++    let complete = visit_gemfiles(view, manifest, |text, load| {
+         let local = forced_ruby_declarations(text);
+         for (name, choice) in local.choices {
+-            forced.record(name, choice);
++            let forces = choice == Some(true);
++            // Where Bundler does not load the manifest, the gem can
++            // still load as another gem's dependency, with no option.
++            let conditional = forces && load == GemfileLoad::Conditional;
++            if forces && load == GemfileLoad::Grouped {
++                forced.excludable.insert(name.clone());
++            }
++            forced.record(name, if conditional { None } else { choice });
+         }
+         forced.unattributed = forced.unattributed.or(local.unattributed);
+         forced.excludable.extend(local.excludable);
+diff --git a/crates/socket-patch-core/src/formats/gem/declarations.rs b/crates/socket-patch-core/src/formats/gem/declarations.rs
+index 9dad991..38c34a7 100644
+--- a/crates/socket-patch-core/src/formats/gem/declarations.rs
++++ b/crates/socket-patch-core/src/formats/gem/declarations.rs
+@@ -229,7 +229,9 @@ fn ruby_platform_option(text: &str, args: &[Arg]) -> Option<bool> {
+ impl Declaration {
+     /// A literal false or absent option cannot force the ruby gem when
+     /// the whole declaration was read. A computed value or a conditional
+-    /// true leaves the choice unknown. Bundler evaluates source and group
++    /// true leaves the choice unknown: under a modifier, in a conditional,
++    /// or on a line that finishes a condition the line before left open
++    /// (`cond &&`, then the call). Bundler evaluates source and group
+     /// blocks when reading the Gemfile, even for groups omitted at install.
+     pub(crate) fn force_ruby_platform(&self, text: &str) -> Option<bool> {
+         if self.problem.is_some() {
+@@ -244,6 +246,7 @@ impl Declaration {
+             .map_or(text.len(), |at| self.end + at);
+         let after = super::gemfile::code_of(&text[self.end..line_end]);
+         (text[line_start..self.start].trim().is_empty()
++            && super::manifest::starts_statement(text, line_start)
+             && after.is_some_and(|code| code.trim().is_empty())
+             && block_stack(text, line_start)
+                 .iter()
+diff --git a/crates/socket-patch-core/src/formats/gem/manifest.rs b/crates/socket-patch-core/src/formats/gem/manifest.rs
+index 9f4e414..dd569d3 100644
+--- a/crates/socket-patch-core/src/formats/gem/manifest.rs
++++ b/crates/socket-patch-core/src/formats/gem/manifest.rs
+@@ -448,6 +448,71 @@ impl EvalGemfileCall {
+     }
+ }
+ 
++impl EvalGemfileCall {
++    /// Whether the call sits in a `group` block of the manifest `text` it
++    /// was read from: the gems the loaded manifest declares are in that
++    /// group, which a run can leave out.
++    pub(crate) fn in_group(&self, text: &str) -> bool {
++        super::ruby::block_stack(text, self.line_start)
++            .iter()
++            .any(|frame| frame.group)
++    }
++}
++
++/// Whether the next line of code starts a statement of its own, fed the
++/// code lines before it in order: the last one does not run on into it
++/// (`cond &&`, `cond ?`, a `\`, a trailing `,` or `=`), and no `(` or `[`
++/// of an earlier line is still open. A call on a line that fails this may
++/// be one branch of a condition, or an argument of another call.
++#[derive(Default)]
++struct StatementStart {
++    /// The code line before runs on into this one.
++    continued: bool,
++    /// The `(` and `[` earlier lines opened and have not closed.
++    open: i64,
++}
++
++impl StatementStart {
++    fn holds(&self) -> bool {
++        !self.continued && self.open == 0
++    }
++
++    /// Take in one line's `code`. A line with none changes nothing.
++    fn feed(&mut self, code: &str) {
++        self.open = (self.open + bracket_balance(code)).max(0);
++        let code = code.trim();
++        if code.is_empty() {
++            return;
++        }
++        let word = |w: &str| {
++            code.strip_suffix(w)
++                .is_some_and(|rest| rest.is_empty() || rest.ends_with(char::is_whitespace))
++        };
++        self.continued = ["&&", "||", "\\", "?", ":", "=", ",", "."]
++            .iter()
++            .any(|op| code.ends_with(op))
++            || ["and", "or", "not", "if", "unless", "then", "else"]
++                .iter()
++                .any(|w| word(w));
++    }
++}
++
++/// Whether the line of `contents` that starts at byte `line_start` starts
++/// a statement of its own ([`StatementStart`]): the test an `eval_gemfile`
++/// call has to pass to be [`EvalGemfileCall::plain`], for a reader of
++/// another call (`gem`).
++pub(crate) fn starts_statement(contents: &str, line_start: usize) -> bool {
++    let mut state = StatementStart::default();
++    for (_, line, code) in code_lines(contents) {
++        // `line` is a slice of `contents` (past a BOM, when it has one).
++        if line.as_ptr() as usize - contents.as_ptr() as usize >= line_start {
++            break;
++        }
++        state.feed(code);
++    }
++    state.holds()
++}
++
+ /// The literal paths a Gemfile hands to `eval_gemfile`, as written
+ /// (bundler reads a relative one against the evaluating file's directory).
+ /// A computed path is left out. The flag records whether every include
+@@ -461,10 +526,7 @@ pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
+ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool) {
+     let mut out = Vec::new();
+     let mut complete = !evaluates_ruby_source(contents);
+-    // The code line before runs on into this one.
+-    let mut continued = false;
+-    // The `(` and `[` earlier lines opened and have not closed.
+-    let mut open: i64 = 0;
++    let mut statement = StatementStart::default();
+     for (_, line, code) in code_lines(contents) {
+         // `line` is a slice of `contents` (past a BOM, when it has one).
+         let line_start = line.as_ptr() as usize - contents.as_ptr() as usize;
+@@ -477,27 +539,14 @@ pub(crate) fn eval_gemfile_calls(contents: &str) -> (Vec<EvalGemfileCall>, bool)
+                 out.push(EvalGemfileCall {
+                     line_start,
+                     path: value.to_string(),
+-                    plain: ends && at == lead && !continued && open == 0,
++                    plain: ends && at == lead && statement.holds(),
+                 });
+                 complete &= ends;
+             } else {
+                 complete = false;
+             }
+         }
+-        open = (open + bracket_balance(code)).max(0);
+-        let code = code.trim();
+-        if !code.is_empty() {
+-            let word = |w: &str| {
+-                code.strip_suffix(w)
+-                    .is_some_and(|rest| rest.is_empty() || rest.ends_with(char::is_whitespace))
+-            };
+-            continued = ["&&", "||", "\\", "?", ":", "=", ",", "."]
+-                .iter()
+-                .any(|op| code.ends_with(op))
+-                || ["and", "or", "not", "if", "unless", "then", "else"]
+-                    .iter()
+-                    .any(|w| word(w));
+-        }
++        statement.feed(code);
+     }
+     (out, complete)
+ }
+-- 
+2.43.0
+
