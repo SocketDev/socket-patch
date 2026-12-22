@@ -1,0 +1,104 @@
+From 73bd7d3db809a8f014b757cc437a2591bbcc6663 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:09:30 +0000
+Subject: [PATCH] Test vex over a venv the run does not read
+
+A pip project can keep its virtualenv under any name. The crawler
+reads .venv and venv, and an activated one; with none of those it
+reads the interpreter on PATH. A venv at env/, in a step that did
+not activate it, is not read.
+
+A hosted vex then takes "no copy found" for "nothing installed" and
+attests not_affected from the pin in requirements.txt, while the
+copy pip installed before the file was redirected is still the
+registry's package. With the same venv at .venv, or activated, that
+copy is omitted as not_applied. apply and scan already count such a
+venv as the project's own when they judge a record stale.
+
+One test holds the hosted requirements.txt and a venv under env/
+and under .virtualenv, each with a pyvenv.cfg. With nothing
+installed there the pin still attests, and with the venv activated
+the registry's copy is omitted as not_applied; both hold today. Not
+activated, the run must write no statement: that cell fails on the
+code as it is, for both names. No production code changes.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vex_lockfile/pip.rs             | 61 +++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vex_lockfile/pip.rs b/crates/socket-patch-cli/tests/e2e_vex_lockfile/pip.rs
+index c3ee2316..305d6737 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex_lockfile/pip.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex_lockfile/pip.rs
+@@ -234,6 +234,67 @@ fn hosted_scan_leaves_a_requirements_include_pin_on_the_registry() {
+     }
+ }
+ 
++/// What `python -m venv` leaves at a venv's root. A run that reads the
++/// interpreter on `PATH` knows the project's other venvs by it.
++const PYVENV_CFG: &[u8] =
++    b"home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.0\n";
++
++/// The lock's pin attests only while nothing is installed: a venv that
++/// still holds the registry's bytes omits the purl (`not_applied`, cell g).
++/// A venv the run does not read is an install too: one under a name other
++/// than `.venv` / `venv`, in a step that did not activate it, which `apply`
++/// and `scan` already count as the project's own. With the registry's copy
++/// there the pin writes no statement, as it writes none once the same venv
++/// is activated.
++#[test]
++fn hosted_pin_does_not_attest_over_an_unread_venv_that_holds_the_registry_copy() {
++    let wired = wired(&flavors()[0], Mode::Hosted);
++    let api = api_with(HOSTED_UUID, PURL);
++    let run = |cwd: &std::path::Path, activate: Option<&str>| {
++        let mut run = vex_run(Some(&api));
++        if let Some(venv) = activate {
++            run.envs.push(("VIRTUAL_ENV".into(), cwd.join(venv).into()));
++        }
++        let out = vex(cwd, &run);
++        // One run's document must not stand in for the next run's.
++        let _ = std::fs::remove_file(&out.output);
++        out
++    };
++    let mut attested = Vec::new();
++    for venv in ["env", ".virtualenv"] {
++        let what = format!("{} venv={venv}", wired.what());
++        let (_tmp, cwd) = fresh();
++        wired.restore(&cwd, NOTHING);
++        put(&cwd, &format!("{venv}/pyvenv.cfg"), PYVENV_CFG);
++        // Nothing installed in it yet: the pin is the evidence.
++        assert_ok_attested(&run(&cwd, None), Mode::Hosted, &format!("{what} empty"));
++        install(&cwd, venv, PRISTINE);
++        // Activated, the run reads it and the registry's bytes decide.
++        assert_omitted(
++            &run(&cwd, Some(venv)),
++            "not_applied",
++            &format!("{what} activated"),
++        );
++        // Not activated, the same bytes are still installed.
++        let out = run(&cwd, None);
++        let stated = out
++            .doc
++            .as_ref()
++            .is_some_and(|doc| !vex_e2e_common::statements_for(doc, PURL).is_empty());
++        if out.code == Some(0) || stated {
++            attested.push(format!(
++                "{venv}: exit {:?}, statement written: {stated}",
++                out.code
++            ));
++        }
++    }
++    assert!(
++        attested.is_empty(),
++        "a hosted pin attested over a venv that holds the registry's copy:\n{}",
++        attested.join("\n")
++    );
++}
++
+ /// A sibling `requirements-dev.txt` the root never includes is not read:
+ /// neither writer touches it, pip never installs it from `-r
+ /// requirements.txt`. A wired line there is not evidence, and it does not
+-- 
+2.43.0
+

@@ -38,3 +38,15 @@ gems (not run further).
 disk" and omitted from VEX as not installed; under `vendor/gems` it can be
 patched. The contract says so ("Copy classes"); a comment on #2998. A
 default gem the lock names is fetched into the path under both.
+
+- `outside.sh <work-dir> <cli> outside|outside-alone|inside`: a
+  `.bundle/config` path outside the project (refused as a write root, read
+  for verification) while the row's `GEM_HOME` holds the same `rack`
+  release; `outside-alone` leaves the gem home without it, `inside` is the
+  control (`vendor/gems`).
+
+12-22 03Z (L1131): clean. `apply` patches neither copy, names the refused
+path and `BUNDLE_PATH` as the remedy, exit 0; `apply --check` exits 1
+(`an installed copy is still unpatched`), `vex` omits as `not_applied`.
+The gem home's copy is never written. `apply --check` ends with "Run
+`socket-patch apply` to regenerate them", which does nothing there.
