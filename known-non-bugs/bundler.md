@@ -371,3 +371,5 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - An `echo "exit=$?"` after `socket-patch … | tail` prints `tail`'s status: a vendored scan that refuses a native gem exits 1 as documented; read `${PIPESTATUS[0]}` (harness, 2026-12-21).
 - With no `Gemfile.lock` and nothing installed in the project, a scan in any mode reads the running Ruby's own gem home ("Found 19 packages") and patches nothing there: no lock, so no project gem to name (2026-12-21).
 - A hosted scan prints "Commit Gemfile and Gemfile.lock" on a project whose lock is in `.gitignore`: committing the Gemfile alone works (a fresh clone resolves the patched gems from the `source:` options), so the line is only loose wording (2026-12-21).
+- With a second directory whose `Gemfile` and `Gemfile.lock` are symlinks to the root pair, a hosted scan refreshes both gem homes and both directories install and load the patched gem: the scan is fine. The faults in that layout are #3039 (vendored) and #3040 (hosted `rollback`) (2026-12-22).
+- After an agent `rollback` an untracked `.socket/` with an empty manifest stays in the project: nothing reads it as a patch (2026-12-22).
