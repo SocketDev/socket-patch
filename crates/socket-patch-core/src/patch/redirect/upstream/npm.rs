@@ -96,14 +96,18 @@ pub(super) async fn fetch_dists_on<R: Into<ProjectRegistry>>(
         let project = registry(name)
             .map(Into::into)
             .and_then(|r: ProjectRegistry| {
+                // Credentials never go to a registry reached over plain http.
+                let authorization = r
+                    .authorization
+                    .filter(|_| crate::utils::http::insecure_transport(&r.base).is_none());
                 let base = non_default_registry(&r.base).or_else(|| {
-                    r.authorization
+                    authorization
                         .is_some()
                         .then(|| r.base.trim().trim_end_matches('/').to_string())
                 })?;
                 Some(ProjectRegistry {
                     base,
-                    authorization: r.authorization,
+                    authorization,
                 })
             });
         async move {
@@ -2613,8 +2617,15 @@ fn split_userinfo(base: &str) -> (String, Option<String>) {
 /// The `Authorization` an `.npmrc` configures for the registry at `base`:
 /// the `//host[:port]/path/:`-keyed `_authToken` (Bearer), `_auth` (Basic)
 /// or `username` + base64 `_password` (Basic) of the longest path that
-/// covers `base`'s, on the same host.
+/// covers `base`'s, on the same host. None for a plain-`http` base that is
+/// not this machine ([`crate::utils::http::insecure_transport`]): a key
+/// names a host, not a scheme, so a project file that rewrites a
+/// registry's scheme to `http` would otherwise send the user's token for
+/// it in clear text.
 fn npmrc_registry_auth(base: &str, value: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if crate::utils::http::insecure_transport(base).is_some() {
+        return None;
+    }
     let rest = base
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))?;
@@ -3974,6 +3985,139 @@ mod tests {
             auth(Some(corp_npmrc), Some(bunfig), None, "@corp/w"),
             some("https://corp.example/npm/", Some("Bearer from-env"))
         );
+    }
+
+    /// An `.npmrc` credential is keyed by host, not scheme: a project file
+    /// that names the same host over plain http gets none of the user's
+    /// credentials, while an https registry and a loopback mirror still do.
+    #[test]
+    fn npmrc_credentials_never_match_a_plain_http_registry() {
+        let user_npmrc = "//registry.npmjs.org/:_authToken=npmjs\n\
+                          //corp.example/:_authToken=corp\n\
+                          //127.0.0.1:4873/:_authToken=local\n";
+        let auth = |project_npmrc: &[&str], bunfig: &[&str], name: &str| {
+            let mut npmrc: Vec<(&str, bool)> = project_npmrc.iter().map(|t| (*t, false)).collect();
+            npmrc.push((user_npmrc, true));
+            let bunfig: Vec<(&str, bool)> = bunfig.iter().map(|t| (*t, false)).collect();
+            super::bun_lookup_layered(&files(&npmrc, &bunfig), None, &|_| None, name, false)
+                .map(|r| (r.base, r.authorization))
+        };
+        let some =
+            |base: &str, auth: Option<&str>| Some((base.to_string(), auth.map(str::to_string)));
+        assert_eq!(
+            auth(
+                &[],
+                &["[install]\nregistry = \"http://registry.npmjs.org/\"\n"],
+                "a"
+            ),
+            some("http://registry.npmjs.org/", None)
+        );
+        assert_eq!(
+            auth(&["registry=http://registry.npmjs.org/\n"], &[], "a"),
+            some("http://registry.npmjs.org/", None)
+        );
+        assert_eq!(
+            auth(&["@corp:registry=http://corp.example/\n"], &[], "@corp/w"),
+            some("http://corp.example/", None)
+        );
+        assert_eq!(
+            auth(
+                &[],
+                &["[install.scopes]\ncorp = \"http://corp.example/\"\n"],
+                "@corp/w"
+            ),
+            some("http://corp.example/", None)
+        );
+        assert_eq!(
+            auth(&["registry=https://registry.npmjs.org/\n"], &[], "a"),
+            some("https://registry.npmjs.org/", Some("Bearer npmjs"))
+        );
+        assert_eq!(
+            auth(&["@corp:registry=https://corp.example/\n"], &[], "@corp/w"),
+            some("https://corp.example/", Some("Bearer corp"))
+        );
+        assert_eq!(
+            auth(&["registry=http://127.0.0.1:4873/\n"], &[], "a"),
+            some("http://127.0.0.1:4873/", Some("Bearer local"))
+        );
+    }
+
+    /// A project registry reached over plain http, whatever settings
+    /// (Bun's, pnpm's, yarn berry's) named it, is never asked, so neither
+    /// its credentials nor the integrity it would serve are used: the
+    /// version document comes from the default registry, and
+    /// `upstream_registry_fallback` says why.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_plain_http_project_registry_is_never_asked() {
+        use crate::patch::redirect::upstream::client::UpstreamClient;
+        use crate::patch::redirect::upstream::{Ctx, FormatResult};
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/npm/left-pad/1.3.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dist": {
+                    "tarball": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                    "integrity": "sha512-default",
+                }
+            })))
+            .mount(&server)
+            .await;
+        let _env =
+            crate::test_env::EnvGuard::set("SOCKET_NPM_REGISTRY", format!("{}/npm", server.uri()));
+        let client = UpstreamClient::new(false);
+        let ctx = Ctx {
+            client: &client,
+            origins: &[],
+            bun_lockb: false,
+        };
+        let wanted: std::collections::BTreeSet<(String, String, String)> = [(
+            "uuid".to_string(),
+            "left-pad".to_string(),
+            "1.3.0".to_string(),
+        )]
+        .into();
+        // The unspecified address is this machine's to a connect(), yet no
+        // loopback host: a request the gate let through would reach the mock.
+        let port = server.address().port();
+        for registry in [
+            format!("http://0.0.0.0:{port}/private/"),
+            "http://registry.npmjs.org/".to_string(),
+        ] {
+            for authorization in [None, Some("Bearer s3cret".to_string())] {
+                let mut result = FormatResult::default();
+                let project = super::ProjectRegistry {
+                    base: registry.clone(),
+                    authorization: authorization.clone(),
+                };
+                let dists =
+                    super::fetch_dists_on(&wanted, |_| Some(project.clone()), &ctx, &mut result)
+                        .await;
+                assert!(result.refused.is_empty(), "{:?}", result.refused);
+                let found = &dists[&("left-pad".to_string(), "1.3.0".to_string())];
+                assert!(!found.from_project, "{registry}");
+                assert_eq!(found.dist.integrity.as_deref(), Some("sha512-default"));
+                let warnings: Vec<&String> = result.warnings.iter().map(|(_, w)| w).collect();
+                if registry.contains("0.0.0.0") {
+                    assert!(
+                        matches!(result.warnings.as_slice(),
+                            [("upstream_registry_fallback", w)] if w.contains("not an https URL")),
+                        "{warnings:?}"
+                    );
+                } else {
+                    // Plain-http npmjs without credentials is the default registry.
+                    assert!(warnings.is_empty(), "{warnings:?}");
+                }
+                assert!(!format!("{warnings:?}").contains("s3cret"), "{warnings:?}");
+            }
+        }
+        for request in server.received_requests().await.unwrap() {
+            assert_eq!(request.url.path(), "/npm/left-pad/1.3.0");
+            assert!(
+                !request.headers.contains_key("authorization"),
+                "{request:?}"
+            );
+        }
     }
 
     #[test]

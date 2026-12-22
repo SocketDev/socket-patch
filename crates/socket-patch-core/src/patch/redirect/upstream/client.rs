@@ -396,6 +396,13 @@ impl UpstreamClient {
     /// [`Self::npm_dist_on`] sending `authorization` as the `Authorization`
     /// header: the credentials the project configures for the private
     /// registry at `base` (#992).
+    ///
+    /// `base` must be an `https` URL, or plain `http` to this machine
+    /// ([`crate::utils::http::insecure_transport`]), as for a gem registry
+    /// ([`secure_gem_registry`]): over any other `http` URL the credentials
+    /// travel in clear text, and whoever sits on the network path writes
+    /// the integrity the restored lock pins. Such a base is refused before
+    /// any request.
     pub(crate) async fn npm_dist_authorized(
         &self,
         base: &str,
@@ -429,6 +436,11 @@ impl UpstreamClient {
     ) -> Result<NpmDist, String> {
         if self.offline {
             return Err(OFFLINE.to_string());
+        }
+        if let Some(why) = crate::utils::http::insecure_transport(base) {
+            return Err(format!(
+                "no request is made: {why}; set the registry to an https URL"
+            ));
         }
         let encoded_name = name.replace('/', "%2f");
         let url = format!(
@@ -1124,6 +1136,44 @@ mod tests {
                 "the error still says where the request went, and why it failed: {err}"
             );
         }
+    }
+
+    /// An npm registry reached over plain http is refused before any
+    /// request, with or without credentials: they would travel in clear
+    /// text, and whoever sits on the network path writes the integrity the
+    /// restored lock pins. https and loopback http are asked.
+    #[tokio::test]
+    async fn an_npm_registry_over_plain_http_is_refused_before_any_request() {
+        let server = peak_server::PeakServer::start(
+            r#"{"dist":{"tarball":"http://registry.test/x.tgz"}}"#,
+            std::time::Duration::ZERO,
+        )
+        .await;
+        let port = server.base.rsplit(':').next().unwrap();
+        let client = UpstreamClient::new(false);
+        // The unspecified address is this machine's to a connect(), yet no
+        // loopback host: a request the gate let through would be counted.
+        for base in [
+            format!("http://0.0.0.0:{port}"),
+            format!("http://deploy:hunter2@0.0.0.0:{port}"),
+            "http://registry.npmjs.org".to_string(),
+        ] {
+            for authorization in [None, Some("Bearer hunter2")] {
+                let err = client
+                    .npm_dist_authorized(&base, authorization, "left-pad", "1.3.0")
+                    .await
+                    .unwrap_err();
+                assert!(err.starts_with("no request is made: "), "{err}");
+                assert!(err.contains("is not an https URL"), "{err}");
+                assert!(!err.contains("hunter2"), "{err}");
+            }
+        }
+        assert_eq!(server.requests(), 0);
+        client
+            .npm_dist_authorized(&server.base, Some("Bearer t"), "left-pad", "1.3.0")
+            .await
+            .unwrap();
+        assert_eq!(server.requests(), 1);
     }
 
     /// #1220: a client built with a cap of 1 (what a tight
