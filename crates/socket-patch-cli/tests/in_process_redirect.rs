@@ -7615,6 +7615,150 @@ async fn yarn_berry_rollback_warns_when_the_registry_cannot_be_known() {
     assert!(codes.contains(&"upstream_registry_fallback"), "{env:#}");
 }
 
+// ── plain-http project registries are never asked ───────────────────────────
+
+/// A project registry on `server`'s port that no plain-http exemption
+/// covers: the unspecified address reaches this machine on connect(), yet
+/// is no loopback host. A request the restore sent there anyway would show
+/// up on `server` under `/private/`.
+fn plain_http_registry(server: &MockServer) -> String {
+    format!("http://0.0.0.0:{}/private/", server.address().port())
+}
+
+/// The rollback in `env` restored the pin from the default registry and
+/// said why the project's plain-http registry was passed over, and
+/// `server` saw no request to that registry nor that registry's token.
+async fn assert_plain_http_registry_never_asked(server: &MockServer, env: &serde_json::Value) {
+    assert_eq!(
+        rollback_json::hosted_reverted(env),
+        serde_json::json!([PURL]),
+        "{env:#}"
+    );
+    let fallback: Vec<&str> = env["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["code"] == "upstream_registry_fallback")
+        .filter_map(|w| w["detail"].as_str())
+        .collect();
+    assert!(
+        fallback.iter().any(|w| w.contains("is not an https URL")),
+        "{env:#}"
+    );
+    assert!(!env.to_string().contains("s3cret"), "{env:#}");
+    for request in server.received_requests().await.unwrap() {
+        assert!(
+            !request.url.path().starts_with("/private/"),
+            "the plain-http registry was asked: {request:?}"
+        );
+        assert!(
+            request
+                .headers
+                .get("authorization")
+                .is_none_or(|v| !v.to_str().unwrap_or_default().contains("s3cret")),
+            "the registry's credentials were sent: {request:?}"
+        );
+    }
+}
+
+/// A `bunfig.toml` that names a plain-http registry, with a token for it,
+/// never sends that token nor reads the integrity the lock is restored to
+/// from that registry.
+#[tokio::test]
+#[serial]
+async fn bun_rollback_never_asks_a_plain_http_registry() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+    mock_view(&server).await;
+    mock_npm_registry(&server, "sha512-UPSTREAMupstream==", None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_bun_project(tmp.path(), 1);
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    std::fs::write(
+        tmp.path().join("bunfig.toml"),
+        format!(
+            "[install]\nregistry = {{ url = \"{}\", token = \"s3cret\" }}\n",
+            plain_http_registry(&server)
+        ),
+    )
+    .unwrap();
+    let (code, env) = rollback_json(tmp.path(), &server);
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_plain_http_registry_never_asked(&server, &env).await;
+}
+
+/// An `.npmrc` that names a plain-http registry, with a token keyed to its
+/// host, never has a pnpm restore ask it.
+#[tokio::test]
+#[serial]
+async fn pnpm_rollback_never_asks_a_plain_http_registry() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+    mock_view(&server).await;
+    mock_npm_registry(&server, "sha512-UPSTREAMupstream==", None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_pnpm_project(tmp.path());
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    let registry = plain_http_registry(&server);
+    std::fs::write(
+        tmp.path().join(".npmrc"),
+        format!(
+            "registry={registry}\n{}:_authToken=s3cret\n",
+            registry.trim_start_matches("http:")
+        ),
+    )
+    .unwrap();
+    let (code, env) = rollback_json(tmp.path(), &server);
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_plain_http_registry_never_asked(&server, &env).await;
+}
+
+/// A `.yarnrc.yml` that names a plain-http registry never has a yarn berry
+/// restore ask it: the archive the checksum is vouched for comes from the
+/// default registry.
+#[tokio::test]
+#[serial]
+async fn yarn_berry_rollback_never_asks_a_plain_http_registry() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
+    mock_reference_with_berry_url(&server, &hosted_url).await;
+    mock_view(&server).await;
+    let conventional = format!(
+        "{}/npm-registry/{NAME}/-/{NAME}-{VERSION}.tgz",
+        server.uri()
+    );
+    mock_npm_registry_advertising(
+        &server,
+        &vlt_hosted_common::sha512_sri(&upstream_tarball()),
+        &conventional,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_berry_project(tmp.path());
+    let env = run_redirect_subprocess_with(
+        tmp.path(),
+        &server.uri(),
+        &["--patch-server-url", &server.uri()],
+    );
+    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
+    std::fs::write(
+        tmp.path().join(".yarnrc.yml"),
+        format!(
+            "nodeLinker: node-modules\nnpmRegistryServer: \"{}\"\n",
+            plain_http_registry(&server)
+        ),
+    )
+    .unwrap();
+    let (code, env) = rollback_json_with_origin(tmp.path(), &server, &server.uri());
+    assert_eq!(code, Some(0), "rollback: {env:#}");
+    assert_plain_http_registry_never_asked(&server, &env).await;
+}
+
 // ── #1131: the restored `npm:` entry takes the registry's `bin:` back ───────
 
 /// #1131: a hosted berry pin writes the served tarball's own `bin:`
