@@ -876,6 +876,10 @@ fn verify_jar_members<R: Read + std::io::Seek>(
     Ok(())
 }
 
+/// The committed `.whl` / `.nupkg` at `whl`, read as strictly as
+/// [`read_zip_bytes_to_map_strict`]: on a case-insensitive filesystem the
+/// installer keeps one of two case-twin entries, so a patched member with
+/// a twin would verify here and may install unpatched.
 fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // The shared guarded opener: non-blocking open + regular-file check on
     // the handle, so a FIFO planted at the artifact path fails the audit
@@ -884,11 +888,12 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // reader streams from it.
     let (file, metadata) = crate::utils::fs::open_regular_file_sync(whl)
         .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-    read_zip_to_map(&file, metadata.len(), false)
+    read_zip_to_map(&file, metadata.len(), true)
 }
 
-/// [`read_wheel_to_map`] over in-memory zip bytes — the same entry and
-/// decompressed-size caps — for callers that hash and decode the SAME
+/// The bounded zip decoder over in-memory bytes — the same entry and
+/// decompressed-size caps as [`read_wheel_to_map`], without its
+/// canonical-shape gate — for callers that hash and decode the SAME
 /// buffer (a committed wheel read exactly once). Jars have their own
 /// reader ([`crate::patch::jar_members`]), which leaves this one to the
 /// fixtures and the tests.
@@ -2754,6 +2759,73 @@ mod tests {
                     .unwrap_err(),
                 "vendor_hash_mismatch",
                 "{eco}: tampered member detected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_case_twin_of_a_patched_zip_member_fails_verification() {
+        // A pypi wheel is read by `pypi_distribution`, which reports any
+        // refusal as unreadable.
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            (
+                "nuget",
+                "lib.1.0.0.nupkg",
+                "lib/Foo.dll",
+                "lib/foo.dll",
+                "vendor_artifact_non_canonical",
+            ),
+            (
+                "nuget",
+                "x-1.0.0-py3-none-any.whl",
+                "x/Foo.py",
+                "x/foo.py",
+                "vendor_artifact_non_canonical",
+            ),
+            (
+                "pypi",
+                "x-1.0.0-py3-none-any.whl",
+                "x/Foo.py",
+                "x/foo.py",
+                "vendor_artifact_unreadable",
+            ),
+        ];
+        for (eco, leaf, member, twin, refused) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let rel = format!(".socket/vendor/{eco}/{UUID}/{leaf}");
+            std::fs::create_dir_all(root.join(&rel).parent().unwrap()).unwrap();
+            let rec = record(UUID, member);
+            let ent = entry(eco, UUID, &rel);
+
+            std::fs::write(root.join(&rel), zip_of(&[(member, PATCHED)])).unwrap();
+            assert_eq!(
+                verify_vendored_patch_record(root, &ent, &rec).await,
+                Ok(()),
+                "{eco}: the patched member alone verifies"
+            );
+
+            std::fs::write(
+                root.join(&rel),
+                zip_of(&[(member, PATCHED), (twin, b"unpatched")]),
+            )
+            .unwrap();
+            assert_eq!(
+                read_wheel_to_map(&root.join(&rel)).unwrap_err(),
+                "vendor_artifact_non_canonical",
+                "{eco}: the reader refuses the twin"
+            );
+            assert_eq!(
+                verify_vendored_patch_record(root, &ent, &rec).await,
+                Err(refused.to_string()),
+                "{eco} {leaf}: a case twin fails verification"
+            );
+            assert_eq!(
+                check_vendored_artifact(root, &ent, &rec).await,
+                ArtifactHealth::Corrupt {
+                    reason: refused.to_string()
+                },
+                "{eco} {leaf}: a case twin is Corrupt"
             );
         }
     }
