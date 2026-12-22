@@ -1,0 +1,183 @@
+From ff28488fec815a274b66e4eb86e9d3ae8b4bc449 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:16:23 +0000
+Subject: [PATCH] Test vex over an install outside the project
+
+A project file can send the install outside the project: a Yarn 1
+.yarnrc with --modules-folder, pnpm's modulesDir. The crawler honors
+such a setting only inside the project, because apply writes into
+the tree it crawls, so it reads no copy there.
+
+A hosted vex then takes "no copy found" for "nothing installed" and
+attests not_affected from the lock's pin, while the copy the tool
+installed before the lock was redirected is still the registry's
+package. With the default folder, or one inside the project, the
+same copy is omitted as not_applied. Composer's vendor-dir has had
+this rule since the composer_install_unread omission.
+
+Two tests hold the hosted lock, the setting and what the tool leaves
+in the folder: Yarn 1 with a relative and an absolute folder, pnpm
+with the .npmrc and the pnpm-workspace.yaml setting. With nothing
+installed there the lock still attests; with the unpatched copy
+there, the run must not write a statement. Both fail on the code as
+it is, and the Composer test beside them passes. No production code
+changes.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vex_lockfile/pnpm.rs            | 64 +++++++++++++++++++
+ .../tests/e2e_vex_lockfile/yarn_classic.rs    | 63 ++++++++++++++++++
+ 2 files changed, 127 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vex_lockfile/pnpm.rs b/crates/socket-patch-cli/tests/e2e_vex_lockfile/pnpm.rs
+index 1da925de..20272257 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex_lockfile/pnpm.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex_lockfile/pnpm.rs
+@@ -399,6 +399,70 @@ fn hosted_every_pnpm_era_manifestless_evidence_cells() {
+     }
+ }
+ 
++/// pnpm's `modulesDir` (`modules-dir` in `.npmrc` up to pnpm 10,
++/// `modulesDir:` in `pnpm-workspace.yaml`) may put the install outside the
++/// project, where the crawler reads nothing: the setting is honored only
++/// strictly inside the project, since `apply` writes into the tree it
++/// crawls. "No copy found" then says nothing about what is installed: a
++/// tree installed before the lock was redirected is still the upstream
++/// package, and the pinned lock must not attest over it. With no install
++/// there the lock still attests. The Composer twin is
++/// `composer::g_hosted_install_outside_the_project_is_not_read_as_not_installed`
++/// (#686).
++#[test]
++fn hosted_install_in_a_modules_dir_outside_the_project_is_not_attested_from_the_lock() {
++    let bin = binary();
++    let mut attested_over_an_install = Vec::new();
++    for (version, file, setting) in [
++        ("10.33.0", ".npmrc", "modules-dir=../deps\n"),
++        ("12.4.2", "pnpm-workspace.yaml", "modulesDir: ../deps\n"),
++    ] {
++        let tmp = tempfile::tempdir().unwrap();
++        let (root, _lock) = hosted_project(tmp.path(), version, "pnpm-lock.yaml");
++        std::fs::remove_dir_all(root.join("node_modules")).unwrap();
++        let mut text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
++        text.push_str(setting);
++        std::fs::write(root.join(file), text).unwrap();
++        let api = api_with(UUID, PURL);
++
++        // Nothing is installed where pnpm would install: lockfile basis.
++        let out = run_vex(&bin, &root, &VexRun::online(&api));
++        assert_eq!(out.code, Some(0), "[{version}] not installed: {out}");
++        assert_attested(out.doc(), PURL, UUID, Marker::Redirected, VULNS);
++
++        // What pnpm leaves there (its install record and the store),
++        // installed before the lock was redirected: still the upstream
++        // bytes, and never checked.
++        let deps = tmp.path().join("deps");
++        let pkg = deps
++            .join(".pnpm")
++            .join(format!("{DEP}@{DEP_VERSION}"))
++            .join("node_modules")
++            .join(DEP);
++        std::fs::create_dir_all(&pkg).unwrap();
++        std::fs::write(
++            pkg.join("package.json"),
++            format!(r#"{{ "name": "{DEP}", "version": "{DEP_VERSION}" }}"#),
++        )
++        .unwrap();
++        std::fs::write(pkg.join("index.js"), ORIG).unwrap();
++        std::fs::write(
++            deps.join(".modules.yaml"),
++            "layoutVersion: 5\nnodeLinker: isolated\nvirtualStoreDir: .pnpm\n",
++        )
++        .unwrap();
++        let out = run_vex(&bin, &root, &VexRun::online(&api));
++        if out.code != Some(1) || out.doc.is_some() {
++            attested_over_an_install.push(format!("pnpm {version} ({file}): exit {:?}", out.code));
++        }
++    }
++    assert!(
++        attested_over_an_install.is_empty(),
++        "attested from the lock over an installed, unpatched copy that was never read: \
++         {attested_over_an_install:?}"
++    );
++}
++
+ /// Stage a manifest + blob for `vendor --offline` over the stub install.
+ fn stage_patch(root: &Path) {
+     let socket = root.join(".socket");
+diff --git a/crates/socket-patch-cli/tests/e2e_vex_lockfile/yarn_classic.rs b/crates/socket-patch-cli/tests/e2e_vex_lockfile/yarn_classic.rs
+index 6942a263..ecd271fa 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex_lockfile/yarn_classic.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex_lockfile/yarn_classic.rs
+@@ -261,6 +261,69 @@ fn vendored_pins_of_every_classic_release_and_tampered_member() {
+     }
+ }
+ 
++// ── an install the crawler does not read ─────────────────────────────
++
++/// A `.yarnrc` `--modules-folder` may put the install outside the project
++/// (an absolute path, or one climbing out), where the crawler reads
++/// nothing, since `apply` writes into the tree it crawls. "No copy found"
++/// then says nothing about what is installed: a tree installed before the
++/// lock was redirected is still the upstream package, and the pinned lock
++/// must not attest over it. With no install there the lock still attests.
++/// The Composer twin is
++/// `composer::g_hosted_install_outside_the_project_is_not_read_as_not_installed`
++/// (#686).
++#[test]
++fn hosted_install_in_a_modules_folder_outside_the_project_is_not_attested_from_the_lock() {
++    let mut attested_over_an_install = Vec::new();
++    for absolute in [true, false] {
++        let cell = if absolute { "absolute" } else { "../" };
++        let tmp = tempfile::tempdir().unwrap();
++        let cwd = tmp.path().join("app");
++        let deps = tmp.path().join("deps");
++        hosted(&cwd, "https://patch.socket.dev", Pin::Integrity);
++        let folder = if absolute {
++            deps.to_str().unwrap().replace('\\', "/")
++        } else {
++            "../deps".to_string()
++        };
++        put(
++            &cwd,
++            ".yarnrc",
++            format!("--modules-folder {folder}\n").as_bytes(),
++        );
++        let api = api();
++
++        // Nothing is installed where yarn would install: lockfile basis.
++        let out = vex(&cwd, &VexRun::online(&api));
++        attested(
++            &out,
++            PURL,
++            Marker::Redirected,
++            &format!("{cell} not installed"),
++        );
++
++        // What yarn 1 leaves in that folder (the package and its
++        // `.yarn-integrity` record), installed before the lock was
++        // redirected: still the upstream bytes, and never checked.
++        put(&deps, ".yarn-integrity", b"{}\n");
++        put(
++            &deps,
++            &format!("{NAME}/package.json"),
++            format!(r#"{{"name":"{NAME}","version":"{VERSION}"}}"#).as_bytes(),
++        );
++        put(&deps, &format!("{NAME}/index.js"), PRISTINE);
++        let out = vex(&cwd, &VexRun::online(&api));
++        if out.code != Some(1) || out.doc.is_some() {
++            attested_over_an_install.push(format!("{cell}: exit {:?}", out.code));
++        }
++    }
++    assert!(
++        attested_over_an_install.is_empty(),
++        "attested from the lock over an installed, unpatched copy that was never read: \
++         {attested_over_an_install:?}"
++    );
++}
++
+ // ── spoofing ──────────────────────────────────────────────────────────
+ 
+ /// A uuid-shaped segment on a host that is not Socket's patch server (nor
+-- 
+2.43.0
+
