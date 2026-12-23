@@ -48,3 +48,61 @@ Pipenv, Poetry and Bundler: the repository's own suites take the release
 (`SOCKET_PATCH_PIPENV_E2E_VERSIONS`, `SOCKET_PATCH_POETRY_BIN` with
 `…_POETRY_E2E_VERSION`, a wrapper directory with
 `SOCKET_PATCH_BUNDLER_E2E_VERSION`); see `../pipenvpylock/README.md`.
+
+## .NET, Gradle and Bundler past CI's pins (12-23)
+
+Which release is new, beyond npm and PyPI:
+`https://rubygems.org/api/v1/versions/bundler.json` (with dates),
+`https://services.gradle.org/versions/current`,
+`https://repo.packagist.org/p2/composer/composer.json`,
+`https://static.rust-lang.org/dist/channel-rust-stable.toml` (CI's Cargo
+matrix takes `stable`, so that one is covered), and for .NET
+`docker pull mcr.microsoft.com/dotnet/sdk:<major>.0`. `go.dev` is outside
+the network.
+
+- **.NET**: `dockerd`, `docker pull mcr.microsoft.com/dotnet/sdk:11.0`,
+  `docker create`, `docker cp <id>:/usr/share/dotnet <dir>`; then
+  `SOCKET_PATCH_DOTNET=<dir>/dotnet/dotnet SOCKET_PATCH_DOTNET_E2E_REQUIRED=1
+  SOCKET_PATCH_DOTNET_E2E_VERSION=11 cargo test -p socket-patch-cli --test
+  e2e_nuget_dotnet_build -- --ignored` (nuget.org is inside the network; the
+  four flows take 9 s). An agent row needs no API: restore a `net11.0`
+  project with `NUGET_PACKAGES=<store>`, `../stage.py . <uuid>=pkg:nuget/
+  Newtonsoft.Json@13.0.3=LICENSE.md=<store>/newtonsoft.json/13.0.3/
+  LICENSE.md=<suffix>`, then `apply --offline --json`, `vex --offline
+  --product <purl>`, `rollback --offline --json`.
+- **Gradle**: `curl -L https://services.gradle.org/distributions/
+  gradle-<v>-bin.zip` (it redirects to Gradle's distribution releases on
+  GitHub; the `.sha256` beside it is on a host outside the network, so the
+  check here is `gradle --version` against the `buildTime` of
+  `versions/current`). Then `SOCKET_PATCH_GRADLE_E2E_GRADLE=<dir>/bin/gradle
+  SOCKET_PATCH_GRADLE_E2E_VERSION=<v> SOCKET_PATCH_GRADLE_E2E_REQUIRED=1`
+  and each test binary with `--include-ignored`, from the CLI crate's
+  directory with `CARGO_MANIFEST_DIR=$PWD`. The probe reports
+  (`…_PROBE_DIR`) carry the release in their file names. Times on four
+  cores: `e2e_gradle_agent_build` 135 s, `e2e_gradle_discovery_build` 7 s,
+  `e2e_redirect_gradle_build` 19 minutes, `e2e_vendor_gradle_build` 285 s,
+  the three `gradle_multi_project` tests of `e2e_vendor_jvm_build` 91 s.
+- **Bundler**: `gem install bundler -v <v>`, a wrapper directory whose
+  `bundle` is `exec <ruby's bin>/bundle _<v>_ "$@"`, first on `PATH`.
+  `diff -ru` of two unpacked `.gem` files (`tar -xf`, then `data.tar.gz`)
+  is the changelog: the gem ships none.
+- **Bundler's cooldown** (4.1: `BUNDLE_COOLDOWN`, `--cooldown`, a
+  `cooldown:` on a `source`, `:cooldown:` in gemrc): a release younger
+  than N days is no candidate, by the `created_at:` of its compact-index
+  line; a release the lock holds is exempt. rubygems.org serves that field
+  now (`curl https://rubygems.org/info/rack | tail -1`).
+  `gem-cooldown-hook.patch` (`git apply`, never pushed) gives the stand-in
+  indexes of `e2e_redirect_gem_build` a publish time: `ROW_CREATED_AT=<time>`
+  for the upstream index, `ROW_CREATED_AT_PATCH=<time>` for the patch
+  registry's, and `ROW_COOLDOWN=<days>` sets `BUNDLE_COOLDOWN` for every
+  `bundle` the suite starts. The control: both times now and 30 days, and
+  the fixture's own first install stops on "1 version excluded by the
+  cooldown setting".
+
+On 585a105: .NET SDK 11.0.101 passes the four flows and the agent row (its
+`project.assets.json` is version 4; `packageFolders` and `libraries` keep
+their shape). Bundler 4.1.3 gives what 4.1.2 gives: 34 vendored tests
+pass, 58 hosted pass and the same five oracles fail at the same lines.
+With an upstream release dated 2020, the patch registry's dated now and a
+30-day cooldown, the hosted suite gives the same 58 and 5. Gradle 9.9.4
+passes its five suites (154 tests).

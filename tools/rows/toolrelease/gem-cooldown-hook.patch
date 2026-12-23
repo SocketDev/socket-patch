@@ -1,0 +1,35 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
+index ed83487..660aaa6 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_gem_build.rs
+@@ -227,6 +227,10 @@ fn bundle_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+     for (k, v) in envs {
+         cmd.env(k, v);
+     }
++    // ROW HOOK (not for commit).
++    if let Ok(days) = std::env::var("ROW_COOLDOWN") {
++        cmd.env("BUNDLE_COOLDOWN", days);
++    }
+     cmd.output().expect("failed to run bundle")
+ }
+ 
+@@ -385,8 +389,18 @@ async fn mount_compact_index(server: &MockServer, base: &str, gems: &[IndexGem])
+     let mut names_body = String::from("---\n");
+     for g in gems {
+         let deps = g.deps.join(",");
++        // ROW HOOK (not for commit): a publish time per release, as
++        // rubygems.org's compact index gives one.
++        let row_created = match std::env::var("ROW_CREATED_AT") {
++            Ok(_) if base.contains("patch-registry") => {
++                std::env::var("ROW_CREATED_AT_PATCH").ok()
++            }
++            Ok(up) => Some(up),
++            Err(_) => None,
++        };
++        let row_created = row_created.map_or(String::new(), |t| format!(",created_at:{t}"));
+         let info_body = format!(
+-            "---\n{} {deps}|checksum:{}\n",
++            "---\n{} {deps}|checksum:{}{row_created}\n",
+             g.version,
+             sha256_hex(&g.gem)
+         );
