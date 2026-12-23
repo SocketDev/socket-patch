@@ -109,3 +109,39 @@ the declared version; no pom has `<repositories>`. With the
 `pomPostProcess` of #3064 the pom names the upstream version, the
 consumer resolves, the library still builds on the patched jar and
 `vendor --check` exits 0.
+
+## What a library's own package packs (#3066, #2547; entry 12-23 17Z)
+
+#2673 gave a vendored or agent run a next step for a gemspec that lists
+its files with `git ls-files` (#2354). These rows ask the same of the
+other packers, and what a hosted pin leaves in the packed files.
+
+- `gembuild.sh <work-dir> <cli> <url> <hosted|vendored> <old|new>`: the
+  gem `mono` (`gemspec` in its `Gemfile`, a committed lock) with the
+  `files` list of a `bundle gem` template: `old` (Bundler 1.x to 2.1,
+  which keeps `Gemfile`) or `new` (2.2+, which rejects it). `gem build`
+  before and after the scan: the gem's files, its metadata dependency,
+  the files that name the patch URL, and `gem install` of the built gem
+  into an empty home. Needs `../wrapgem/svc.rb … rack 3.2.9 …` at `<url>`.
+- `uvsdist.sh <work-dir> <cli> <port> <vendored|hosted> [backend]`: a uv
+  library on hatchling, setuptools, `scm` (setuptools with
+  setuptools-scm), `uv_build`, poetry-core, pdm-backend or flit_core.
+  `uv build` before and after the scan: the sdist's files and its
+  `pyproject.toml`, the wheel's `Requires-Dist`, then the sdist installed
+  by name from a `--find-links` directory by uv and by pip. Needs
+  `../pypi/pyapi.py <port> <log> <six-1.16.0 wheel> six 1.16.0 six.py`.
+- npm: `pubrow.sh … npm|pnpm vendored`, then delete `files` from the
+  scanned `package.json` and `npm pack` (`pnpm pack`) again. The agent
+  form: `../stage.py` a record for `node_modules/left-pad/index.js`,
+  `apply --offline`, `npm pack`.
+
+12-23 on 585a105. Vendored: `npm pack` and `pnpm pack` without a `files`
+list pack `.socket/vendor/` (231 bytes became 5,209), and so do a
+hatchling 1.33.0 and a setuptools-scm 10.3.4 sdist (5 files became 10);
+plain setuptools, `uv_build`, poetry-core, pdm-backend and flit_core do
+not; the gem run names its gemspec. Remedies that were run: `.socket/`
+in `.npmignore`, `"files": ["*", "!.socket/"]`, `[tool.hatch.build.
+targets.sdist] exclude = [".socket/"]`, `prune .socket` in `MANIFEST.in`.
+Hosted: every uv sdist carries `[tool.uv.sources] … url` with the access
+token in `pyproject.toml`; a gem on the `old` template carries it in
+`Gemfile` and `Gemfile.lock`. No consumer install breaks in any row.

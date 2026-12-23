@@ -1,0 +1,90 @@
+From 32f44bb26196b4788573de076de23c8a1afbf375 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 17:13:43 +0000
+Subject: [PATCH] Test the packing step of a vendored npm package
+
+A red test for the packed .socket/ of a published package.
+
+A vendored run asks for a commit of .socket/vendor/. A package.json
+that is not private and has no files list makes npm pack and npm
+publish pack every committed file, the vendored tarballs included,
+into the package's own tarball. The gem form of this got a next
+step in #2673; the npm form gets none.
+
+The first test vendors left-pad in such a package and asserts that
+a third next step names package.json and .socket/. It fails on the
+two steps the run prints today. The second holds a private package
+and one with a files list to no third step, and passes.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/tests/vendor/main.rs  |  1 +
+ .../tests/vendor/vendor_npm_packed_files.rs   | 44 +++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+ create mode 100644 crates/socket-patch-cli/tests/vendor/vendor_npm_packed_files.rs
+
+diff --git a/crates/socket-patch-cli/tests/vendor/main.rs b/crates/socket-patch-cli/tests/vendor/main.rs
+index 99a67e7c..4eb88544 100644
+--- a/crates/socket-patch-cli/tests/vendor/main.rs
++++ b/crates/socket-patch-cli/tests/vendor/main.rs
+@@ -23,6 +23,7 @@ mod vendor_failure_paths;
+ mod vendor_gem_docker_layer;
+ mod vendor_gem_gemspec_files;
+ mod vendor_gem_lockfile_only_e2e;
++mod vendor_npm_packed_files;
+ mod vendor_nuget_inherited_sources;
+ mod vendor_nuget_lock_pin;
+ mod vendor_render;
+diff --git a/crates/socket-patch-cli/tests/vendor/vendor_npm_packed_files.rs b/crates/socket-patch-cli/tests/vendor/vendor_npm_packed_files.rs
+new file mode 100644
+index 00000000..669bb834
+--- /dev/null
++++ b/crates/socket-patch-cli/tests/vendor/vendor_npm_packed_files.rs
+@@ -0,0 +1,44 @@
++//! The vendored close tells a package that publishes itself, and whose
++//! `package.json` has no `files` list, that `npm pack` and `npm publish`
++//! would pack the committed `.socket/` (the gem twin: #2354).
++
++use crate::npm_fixture::{human_vendor, npm_fixture};
++
++/// Vendor the npm fixture under `package_json` and return the human
++/// stdout of the run.
++fn vendored_stdout(package_json: &str) -> String {
++    let fx = npm_fixture();
++    std::fs::write(fx.root().join("package.json"), package_json).unwrap();
++    let (code, stdout, stderr) = human_vendor(&fx, &[]);
++    assert_eq!(code, 0, "{stdout}\n{stderr}");
++    assert!(stdout.contains("Vendored 1 package"), "{stdout}\n{stderr}");
++    stdout
++}
++
++#[test]
++fn a_published_package_with_no_files_list_gets_a_next_step() {
++    let stdout = vendored_stdout(
++        r#"{"name":"fixture","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#,
++    );
++    let step = stdout
++        .lines()
++        .find(|line| line.contains("package.json") && line.contains(".socket/"))
++        .unwrap_or_else(|| {
++            panic!(
++                "package.json has no `files` list, so `npm pack` packs the committed \
++                 .socket/, and no next step says so:\n{stdout}"
++            )
++        });
++    assert!(step.trim_start().starts_with("3. "), "{stdout}");
++}
++
++#[test]
++fn a_package_that_leaves_the_directory_out_gets_no_step() {
++    for package_json in [
++        r#"{"name":"fixture","version":"1.0.0","private":true,"dependencies":{"left-pad":"1.3.0"}}"#,
++        r#"{"name":"fixture","version":"1.0.0","files":["index.js"],"dependencies":{"left-pad":"1.3.0"}}"#,
++    ] {
++        let stdout = vendored_stdout(package_json);
++        assert!(!stdout.contains("  3. "), "{package_json}\n{stdout}");
++    }
++}
+-- 
+2.43.0
+
