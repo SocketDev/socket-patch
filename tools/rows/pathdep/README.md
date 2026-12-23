@@ -40,3 +40,18 @@ By hand: a scan in `libs/lib` alone (the root's `uv sync --locked` then
 exits 1); `scan --mode hosted` over `below.sh`'s vendored tree (the root
 is left vendored on the first run); a newer patch over that tree (a
 second `pyapi.py` with `PYAPI_UUID`: both projects take it, clean).
+
+- `gemrow.sh <work-dir> <cli> <url> <hosted|vendored> <example|lib>`: the
+  layouts on Bundler. The gem `mono` (`gemspec` in its `Gemfile`,
+  `add_dependency "rack", "3.2.9"`) and a second project that takes it with
+  `gem "mono", path:`; each has its own lock. Needs
+  `../wrapgem/svc.rb … rack 3.2.9 …` at `<url>` and `BUNDLE_USER_HOME` /
+  `GEM_HOME` in a work directory. Cold frozen installs, the loaded
+  `rack.rb` and `bundle lock` in both projects before the scan, after it
+  and after the undo (`UNDOCMD=rollback` for the vendored rows:
+  `vendor --revert` covers the one directory it runs in).
+
+12-23 11Z, Bundler 4.0.18: four rows clean. Both projects load the patched
+rack after the scan, `bundle lock` changes nothing, and `rollback` from the
+root restores both byte for byte (two vendored projects holding one patch
+included: #3060's walk is PyPI's).

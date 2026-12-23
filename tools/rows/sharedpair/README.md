@@ -35,3 +35,13 @@ lose the install in `tools/x`; 9.15.9 and 10.4.1 with a pin get no file;
 11.28.5 and 12.30.1 read the directory below as its own project. A root
 `.npmrc` is not read from an npm project below (`npm config get
 allow-remote` there is `undefined`).
+
+- `berrybelow.sh <cli> <port> <work-dir> <hosted|vendored>`: `pnpmbelow.sh`
+  on Yarn berry (`BERRY_JS=<yarn.js>`, `hapi.py` with `HAPI_BERRY`): what
+  the scan changed in the root (`git status`), and
+  `yarn install --immutable` in `tools/x` and in the root, before and
+  after, each in a fresh copy with its own global folder.
+
+12-23 11Z, Yarn 4.19.0: the scan changes `package.json` and `yarn.lock`
+(and adds `.socket/` in vendored mode), no rc file; `tools/x` installs
+before and after in both modes.
