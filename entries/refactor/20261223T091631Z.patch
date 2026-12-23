@@ -1,0 +1,127 @@
+From 91649c5b937c95c91b22f4536a9c39e35d7ef7b5 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 09:16:31 +0000
+Subject: [PATCH] Test a revert beside a vendored project below
+
+A red test for #3060.
+
+Two Python projects, one in a directory below the other, can vendor
+the same patch. Each keeps its own wheel under its own .socket/vendor,
+at the same relative path. The root's revert reads every lock and
+requirements file in every subdirectory and takes the lower project's
+path for a reference to the root's wheel, so it keeps the wheel and
+the ledger entry and reports a file that is not at fault.
+
+The test wires the root's requirements.txt, gives tools/x its own
+wheel, ledger and uv.lock (then requirements.txt), and asserts that
+the root revert finishes and leaves tools/x alone. It fails on the
+kept artifact.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vendor/pypi.rs | 89 +++++++++++++++++++++
+ 1 file changed, 89 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pypi.rs b/crates/socket-patch-core/src/vendor/pypi.rs
+index 4ebe6c6..1c170da 100644
+--- a/crates/socket-patch-core/src/vendor/pypi.rs
++++ b/crates/socket-patch-core/src/vendor/pypi.rs
+@@ -9332,6 +9332,95 @@ wheels = [
+         }
+     }
+ 
++    /// A second Python project in a subdirectory that vendored the same
++    /// patch names its OWN copy: `tools/x/uv.lock` and
++    /// `tools/x/requirements.txt` resolve `.socket/vendor/pypi/<uuid>/` from
++    /// `tools/x`, where that project's wheel and ledger are. Those lines are
++    /// not a reference to the root's wheel, so the root revert finishes and
++    /// leaves the project below as it is.
++    #[tokio::test]
++    async fn revert_finishes_beside_a_vendored_project_below() {
++        use crate::vendor::pypi_requirements::wire_requirements;
++        let rel_wheel = format!(".socket/vendor/pypi/{UUID}/six-1.16.0-py2.py3-none-any.whl");
++        let cases = [
++            (
++                "tools/x/uv.lock",
++                format!(
++                    "version = 1\n\n[[package]]\nname = \"six\"\nversion = \"1.16.0\"\n\
++                     source = {{ path = \"{rel_wheel}\" }}\n"
++                ),
++            ),
++            (
++                "tools/x/requirements.txt",
++                format!("./{rel_wheel}  # socket-patch vendor: six==1.16.0\n"),
++            ),
++        ];
++        for (file, content) in cases {
++            let tmp = tempfile::tempdir().unwrap();
++            let root = tmp.path();
++            tokio::fs::write(root.join("requirements.txt"), "six==1.16.0\n")
++                .await
++                .unwrap();
++            let wiring = wire_requirements(root, "six", "1.16.0", &rel_wheel, &"0".repeat(64))
++                .await
++                .unwrap();
++            let uuid_dir = root.join(format!(".socket/vendor/pypi/{UUID}"));
++            tokio::fs::create_dir_all(&uuid_dir).await.unwrap();
++            tokio::fs::write(
++                uuid_dir.join("six-1.16.0-py2.py3-none-any.whl"),
++                b"wheel bytes",
++            )
++            .await
++            .unwrap();
++
++            // The project below, vendored on its own: its wheel, its ledger
++            // and the file that installs from that wheel.
++            let below = root.join("tools/x");
++            let below_wheel = below.join(&rel_wheel);
++            tokio::fs::create_dir_all(below_wheel.parent().unwrap())
++                .await
++                .unwrap();
++            tokio::fs::write(&below_wheel, b"wheel bytes")
++                .await
++                .unwrap();
++            tokio::fs::write(
++                below.join(".socket/vendor/state.json"),
++                format!(
++                    "{{\"version\":1,\"entries\":{{\"pkg:pypi/six@1.16.0\":{{\"ecosystem\":\"pypi\",\
++                     \"basePurl\":\"pkg:pypi/six@1.16.0\",\"uuid\":\"{UUID}\",\
++                     \"artifact\":{{\"path\":\"{rel_wheel}\",\"sha256\":\"{}\",\"size\":11}},\
++                     \"wiring\":[]}}}}}}\n",
++                    "0".repeat(64)
++                ),
++            )
++            .await
++            .unwrap();
++            tokio::fs::write(below.join("pyproject.toml"), "[project]\nname = \"x\"\n")
++                .await
++                .unwrap();
++            tokio::fs::write(root.join(file), &content).await.unwrap();
++
++            let entry = revert_entry("requirements", &rel_wheel, wiring);
++            let outcome = revert_pypi(&entry, root, false).await;
++            assert!(outcome.success, "{file}: {:?}", outcome.error);
++            assert!(
++                !outcome.kept_artifact,
++                "{file} installs from tools/x's own copy, not the root's: {:?}",
++                outcome.warnings
++            );
++            assert!(!uuid_dir.exists(), "{file}: the root artifact is reclaimed");
++            assert!(
++                below_wheel.is_file(),
++                "{file}: the project below is untouched"
++            );
++            assert_eq!(
++                tokio::fs::read_to_string(root.join(file)).await.unwrap(),
++                content,
++                "{file}: the project below is untouched"
++            );
++        }
++    }
++
+     /// #1213: a PEP 751 lock exported into a subdirectory (`uv export
+     /// --format pylock.toml -o deploy/pylock.toml`, the deploy or Docker
+     /// context shape) installs from the wheel exactly like a subdirectory
+-- 
+2.43.0
+
