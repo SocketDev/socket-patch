@@ -59,3 +59,5 @@ Moved from state/cargo.md on 2026-12-10 (runs 1–17), then one line per newly r
 - 2026-12-20: an I/O error injected with strace into hosted Cargo undo renames reports that the put-back failed too; strace counts per thread, so the put-back rename was hit as well. A method artifact, not a bug.
 - 2026-12-22: agent `apply --check` / `rollback` / `vex` run from a workspace member dir don't see the root `.socket/manifest.json` (exit 0 "No patch manifest found" / "No patches in this project"): documented, cwd is the project root and a no-manifest `apply` is a calm exit 0 (`--cwd` points at the root).
 - 2026-12-22: `vendor --revert --json` with `events: []` was a second run on an already reverted copy. A method artifact.
+- Hosted `vex --offline` right after a hosted scan exits 1 with `record_unavailable`: hosted mode keeps no local record, and online `vex` attests (2026-12-23).
+- The standalone `vendor` keeps the manifest record. Only `scan`/`get --mode vendored` migrate it to the ledger (moved from the state file 2026-12-23).
