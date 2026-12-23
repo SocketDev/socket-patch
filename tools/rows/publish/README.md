@@ -33,3 +33,36 @@ pnpm 12 does too (`pnpm-workspace.yaml`), and npm packs a Bun project's
 Go 1.27.5: agent, vendored and hosted all leave a `replace`, and
 `go install <module>@<version>` then exits 1 ("contains one or more
 replace directives"); the control installs.
+
+## Gradle and Maven (#3063, #2555; entry 12-23 13Z)
+
+- `gradle_hosted.rs`: two scratch tests for the end of
+  `crates/socket-patch-cli/tests/e2e_redirect_gradle_build.rs` (never
+  commit them). `gradle_hosted_scratch_publish` applies `maven-publish` to
+  the suite's single project under four publications (no `versionMapping`,
+  `allVariants { fromResolutionResult() }`, the Maven Publish guide's
+  block, locking alone) and prints the dependency's version in the
+  generated pom and `module.json` before and after a hosted scan.
+  `gradle_hosted_scratch_consumer` publishes the library to a file
+  repository and resolves it from a second project.
+- `gradle_vendored.rs`: the same publication after `vendor`, for the end
+  of `e2e_vendor_gradle_build.rs`.
+- Run each with `cargo test -p socket-patch-cli --test <suite> --
+  --ignored --exact <name> --nocapture` (real Gradle on `PATH`; a test
+  build 2 to 4 minutes, the hosted rows 134 s, the consumer 52 s, the
+  vendored row 32 s).
+- `central/`: a one-module library with `central-publishing-maven-plugin`
+  and no `<distributionManagement>`. `python3 stub.py 8499 <log> &`, a
+  settings file with a `central` server entry (any user and password: the
+  plugin's `centralBaseUrl` is the stub), a `src/main/java` class, then
+  `mvn -B -s <settings> -Dmaven.repo.local=<dir> deploy`. The stub answers
+  500, so the build ends in "Unable to upload bundle" after the bundle is
+  made; read `target/central-publishing/central-bundle.zip`. The control
+  is the pom without its `<build>`.
+
+12-23 on 585a105, Gradle 8.14.3: hosted mode with either `versionMapping`
+block publishes `1.10.0-socket.4d5e6f70` in the pom and the module file,
+and the consumer fails ("Could not find"); without the block, and in
+vendored mode, the publication keeps `1.10.0`. Maven 3.9.11, plugin
+0.9.0: `deploy` stages `pom.xml` as it stands and uploads it; the control
+exits 1 for the missing `<distributionManagement>`.

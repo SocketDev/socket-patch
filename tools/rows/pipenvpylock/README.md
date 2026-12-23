@@ -38,3 +38,11 @@ pin from both locks, as the compatibility document says. A hosted undo of
 the one-dependency project is refused with a `git checkout` remedy that
 works. With a second package in the lock the undo exits 0 and leaves
 `pylock.toml` modified: #3035.
+
+`hostedrow.sh <work> <cli> <port>` (entry 12-23 13Z): a plain `Pipfile`
+project locked and synced by Pipenv `$PV` (default 2026.14.4), a hosted
+scan against `../pypi/pyapi.py <port> <log> <six wheel> six 1.16.0 six.py`,
+then `pipenv sync`, `install --deploy` and `verify`, each into a new venv,
+`requirements --hash`, `rollback` and a last sync. On 585a105 every
+install exits 0 on the patched six, the lock comes back byte for byte and
+the last sync installs the upstream one.
