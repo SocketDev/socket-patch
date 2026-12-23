@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-22 · 321 runs · `main` at 585a105._
+_Updated 2026-12-23 · 322 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,13 +22,13 @@ _Updated 2026-12-22 · 321 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 508 leads, L01 to L1174 | — | in the entries | rejected (505) or already fixed (L05, L11, L12) |
+| 512 leads, L01 to L1178 | — | in the entries | rejected (509) or already fixed (L05, L11, L12) |
 | 57 leads, L04 to L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261 to #2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 102 leads, L535 to L1153 | — | in the issues | filed #2898 to #3049 (#2968: `agent/` PR #2973; #2974: #2977; #2982: #2983; #2923: in #2925; L799: fixed (#2913); L535: fixed (#2916); L800: #2900, L852: #2930, L1008: #2998, L1011: #2999, L1112: #3033, L1111: #3034, Decide; L894: in PR #2956; L845: in PR #2958) |
 | L903, L908 to L911 | — | in the entries | L903: in PR #2956; L908 to L911: in PR #2958 |
 | L796, L813, L815 to L817, L820 to L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 133 leads, L119 to L1167, L797 | — | in the entries | filed as comments, #905, #2292 to #3047; L1167: #3009; L1160: #2991; L1159, L1155: #3047; L1145: #2516; L1128: #2502; L1094: #2942; L1090: #2349; L1074: #2501; L1052: #2924; L1053: #2455; L1038: #2579; L889: #2324; L951: #2357; L967: #2759; L829: decision; L797: #2787; L855 to L857, L859, L863: #2929; L868: #2933 |
-| 92 leads, L08 to L1169 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895, L1015. L130, L131: #2419 |
+| 93 leads, L08 to L1179 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27 to L29, L32, L35, L45, L839, L895, L1015. L130, L131: #2419 |
 | other leads, L06 to L790 | — | in the issues | filed #2259 to #2881 (#2881: fixed); L22: #1910: in Next PR; L1012: #2552, L1098: #2645, L1115: #2533 again |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548, #2757, #2607, #2904, #2903.
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock; a move to another tool; a read-only, second or full disk; conditional, computed `Gemfile` loads; hostile purls and links; outside installs; fd limits; v4 locks; tool releases; unread venvs; global runs; a config, a build or a workspace above the root; a tool's env pick; Python builds; the newest rulesets and Bazel | 11-25 to 12-22 | 332b3e8 to 585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock; a move to another tool; a read-only, second or full disk; conditional, computed `Gemfile` loads; hostile purls and links; outside installs; fd limits; v4 locks; tool releases; unread venvs; global runs; a config, a build or a workspace above the root; a tool's env pick; Python builds; the newest rulesets and Bazel | 11-25 to 12-23 | 332b3e8 to 585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB: a review subagent must not build), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
@@ -47,7 +47,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - A read or write around the group commit, a dry run that writes: the tracer and hook of entry 12-14 11:57Z. A `--cwd` spelling against the absolute one: `reldrive.py`, again inside `git init`, through `..`, a link (`symcwd/`), as `.` and a bare name.
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run no CLI suite beside a pass. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` for `git log -S`. CI's clippy: no `--all-targets`.
-- Here: node, npm, pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, gcc, cargo, Python 3.11 to 3.13 (uv: 3.14, 3.14t). PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. Composer clones (its dist is refused: install a `file://` zip of `git archive` at the locked reference); after a patch, `COMPOSER_DISCARD_CHANGES=true` (#2387). `dockerd` starts Docker: its suites, .NET 6 to 10, scala-cli and `alpine` run. Bazel 9.3.2, 9.4.0: `tools/rows/bazelhere/` (no `go::`). Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner, formatters but prettier, a case-insensitive filesystem.
+- Here: node, npm, pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, gcc, cargo, Python 3.11 to 3.13 (uv: 3.14, 3.14t). PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. Composer clones (its dist is refused: install a `file://` zip of `git archive` at the locked reference); after a patch, `COMPOSER_DISCARD_CHANGES=true` (#2387). `dockerd` starts Docker: its suites, .NET 6 to 10, scala-cli and `alpine` run. Bazel 9.3.2, 9.4.0: `tools/rows/bazelhere/` (`go::`: host SDK). Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner, formatters but prettier, a case-insensitive filesystem.
 - Ask the tool what it reads, which release runs: `cargo metadata`, `uv run python`, `find_spec`, `bundle exec ruby -e`, `go list -m`, `mvn dependency:list`. An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
 - After a bump (`<tool> add pkg@other`): the tool's lock check and frozen install, the undo, both again. After `add` of the patched release: each undo (#2961; `pnpm/addsince.sh`; chains: `undox.sh`). After a tool's `add` or `remove`, a newer patch: each undo (#2965; `NEWER=1`). After a removal: again with the lock left empty (#2767). After a tool's copy step (`cargo vendor`): the undo, then a build (#2768). After a second tool writes its lock (`bun install`; `npm install` over `yarn.lock`): each undo, then its clean install, cold cache (`BUN_INSTALL_CACHE_DIR`) (#3017). After a move to another tool, or a tool upgrade that writes the lock again: a second scan, each undo, a frozen install (#3018; PyPI: #3019, #3020).
 - Pick by a "not run" or "read only" line no later entry ran, new merges (#2966); a guard or fix that names one tool, family or setting: the others (#3018, #3037), a lookup that reads nothing or answers "absent" by rule: who reads that (#3042, #3043), a fix's review follow-up that narrowed a rule: what it gave up (#3046, #3047), what a tool "always" does: its older releases (#3048), a rule one reader asks: the others (#3049), a walk's unused "incomplete" flag: its callers (#2991), a reader's "cannot read": each caller's fallback, every mode (#3009), a tool release newer than CI's pin: its hunt's issues (#2533), then its suite (#3035).

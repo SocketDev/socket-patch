@@ -1,0 +1,28 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_bazel_build/go.rs b/crates/socket-patch-cli/tests/e2e_bazel_build/go.rs
+index 8983c97..5b2eb4e 100644
+--- a/crates/socket-patch-cli/tests/e2e_bazel_build/go.rs
++++ b/crates/socket-patch-cli/tests/e2e_bazel_build/go.rs
+@@ -232,6 +232,14 @@ fn grant(standin: &StandIn, uuid: &str, socket: &Module) {
+ /// environment, so a `GOPRIVATE=patch.socket.dev` of the machine would
+ /// send that fetch past the stand-ins to the real host.
+ fn go_env(proxies: &str) -> Vec<(String, String)> {
++    // bazelhere: local hooks, not for a commit.
++    let sumdb_here =
++        std::env::var("BAZELHERE_GOSUMDB").unwrap_or_else(|_| "sum.invalid.example".to_string());
++    let proxies_here = match std::env::var("BAZELHERE_PUBLIC_PROXY") {
++        Ok(public) if !proxies.contains(&public) => format!("{proxies},{public}"),
++        _ => proxies.to_string(),
++    };
++    let proxies = proxies_here.as_str();
+     let pins = [
+         ("GOPROXY", proxies),
+         ("GOPRIVATE", ""),
+@@ -241,7 +249,7 @@ fn go_env(proxies: &str) -> Vec<(String, String)> {
+         // it holds to `go.sum`; any other `go` that asked one would fail
+         // on this name instead of asking sum.golang.org about a module of
+         // the test.
+-        ("GOSUMDB", "sum.invalid.example"),
++        ("GOSUMDB", sumdb_here.as_str()),
+         // No credential helper of the machine.
+         ("GOAUTH", "off"),
+         // Not handed on by gazelle, but read by a `go` that a rule starts

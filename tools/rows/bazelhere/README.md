@@ -52,11 +52,28 @@ Bazel 9.3.2, Linux x86_64, four cores.
 | `cargo::` (4 flows, rules_rust 0.75.0) | all pass | 180 cold; 4 flows three at a time: 145 to 300 in all |
 | `npm::` (11 flows, aspect_rules_js 3.6.0) | all pass | 11 flows three at a time: 180 in all |
 | `nuget::` (4 flows, rules_csharp 0.5.0) | all pass | 4 flows three at a time: 290 in all |
+| `go::` (4 flows, gazelle 0.54.0 and rules_go 0.65.0, the machine's Go SDK: below) | all pass | 184 one flow cold; 3 flows three at a time: 300 in all |
+| `ruby::` (4 flows, rules_ruby 1.0.0-rc2) | all pass | 4 flows three at a time: 326 in all |
+| `composer::` (5 flows, no ruleset; the machine's php and composer) | all pass | 5 flows three at a time: 50 in all |
 
-Not reachable from here: `go.dev` (the Go SDK of rules_go, so `go::`),
-`cdn.azul.com` and `mirror.bazel.build` (a remote JDK), `releases.bazel.build`
-and `bcr.bazel.build`. Not tried: `ruby::`, `composer::`, Bazel 8.8.2 and
+Not reachable from here: `go.dev` and `dl.google.com` (the Go SDK that
+rules_go downloads), `cdn.azul.com` and `mirror.bazel.build` (a remote JDK),
+`releases.bazel.build` and `bcr.bazel.build`. Not tried: Bazel 8.8.2 and
 7.7.2 (the JDK lines name the canonical repository of Bazel 8 and 9).
+
+**The Go flows** need the SDK alone from a refused host. In the working
+tree, replace `go_sdk.download(version = "1.26.0")` in
+`gazelle/bzlmod/e9/MODULE.bazel` with `go_sdk.host()`: Bazel then builds
+with the machine's Go (1.27.5 on 2026-12-23). `proxy.golang.org` and
+`sum.golang.org` are inside the network. `rc.sh on <repo> gazelle` makes
+the `.bazelrc`; `rc.sh off` and `git checkout` put the fixture back.
+
+`go-hook.patch` is the local diff of `go.rs` for a gazelle whose `go_deps`
+runs `go list -m` (0.55.0 and later). It is not for a commit:
+- `BAZELHERE_GOSUMDB=sum.golang.org` replaces the flows' stand-in name of
+  the checksum database, which that step refuses;
+- `BAZELHERE_PUBLIC_PROXY=https://proxy.golang.org` adds the public proxy
+  to a flow's proxy list that lacks it (the hosted flow's).
 
 The `cargo::`, `npm::` and `nuget::` fixtures have no `.bazelrc`; `rc.sh on`
 makes `common/.bazelrc` for each, and the flows pass with it there. Their
@@ -113,3 +130,26 @@ Nothing of harm. Bazel 9.3.2 unless said.
   words "Bazel selected rules_csharp 0.13.0, and the block was built with
   rules_csharp 0.5.0 alone", which is the contract's row.
 - Bazel 9.4.0 with the pinned rulesets: see the entry of this run.
+
+## What it found on 2026-12-23
+
+Nothing of harm. Bazel 9.3.2 unless said.
+
+- The `go::`, `ruby::` and `composer::` flows pass at their pins (rules_ruby
+  1.0.0-rc2 is the registry's newest).
+- gazelle 0.55.0 with rules_go 0.66.0 (the suite pins 0.54.0 and 0.65.0;
+  the archive of gazelle 2.0.0-beta.3 is the same files as 0.55.0's). Its
+  `go_deps` selects versions with `go list -m` in a scratch workspace,
+  takes `.mod` files with Bazel's downloader from the first `GOPROXY`
+  entry and keys a `replace` by path and version. As they are, the four
+  flows stop in their own unpatched build, before any `socket-patch`
+  command: the hosted flow's proxy list has no public proxy (`404 Not
+  Found` for a module gazelle is built from), and every flow's
+  `GOSUMDB=sum.invalid.example` is refused (`invalid GOSUMDB: malformed
+  verifier id`). With `go-hook.patch` and its two variables all four pass:
+  the hosted build takes the patch host's module and a tampered one fails
+  on `checksum mismatch`; the vendored and agent builds take the copy in
+  the checkout, also after `bazel run //:gazelle`. The real checksum
+  database was on and knows neither module of the test, so a lookup of
+  either would have failed the build.
+- The eight `maven::` flows pass on Bazel 9.4.0 at rules_jvm_external 7.2.
