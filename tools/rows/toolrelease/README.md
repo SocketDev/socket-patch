@@ -106,3 +106,30 @@ pass, 58 hosted pass and the same five oracles fail at the same lines.
 With an upstream release dated 2020, the patch registry's dated now and a
 30-day cooldown, the hosted suite gives the same 58 and 5. Gradle 9.9.4
 passes its five suites (154 tests).
+
+## Python 3.15 and Ruby 4.0 past CI's pins (12-23 05Z)
+
+CI's Python is 3.12.10 and its Ruby legs end at 3.4.
+
+- **Python 3.15**: the interpreter as above (`../freethreaded/README.md`).
+  The agent rows: `PYV=3.15 ../freethreaded/rows.sh`. The real-uv suites
+  take it by `SOCKET_PATCH_UV_E2E_PYTHON=<python3.15>` with
+  `SOCKET_PATCH_UV_E2E_BIN=<uv 0.12.17> …_VERSION=0.12.17 …_REQUIRED=1`
+  (0.13 and later fail three hosted lanes: #2533), and a `python3` link to
+  it first on `PATH` for the pip tests: `cargo test -p socket-patch-cli
+  --all-features --test e2e_vendor_pypi_build -- --include-ignored` and
+  `--test e2e_redirect_uv_build -- hosted_ --ignored`. A shim in place of
+  the uv binary that logs `$UV_PYTHON` shows which interpreter a flow ran.
+- **Ruby 4.0**: `dockerd`, `docker pull ruby:4.0` (Ruby 4.0.10, RubyGems
+  and Bundler 4.0.20, Debian 13; it has git, gcc and python3). A test
+  binary built here runs inside it: `REPO=<checkout> rubyimage.sh
+  <checkout>/target/debug/deps/e2e_vendor_gem_build-<hash>
+  --include-ignored` (the same for `e2e_redirect_gem_build`).
+  `gemagent.sh <cli> <stage.py> path|system|image` is an agent row inside
+  the image (mount the directory that holds the three read-only and hand
+  the proxy variables through, as `rubyimage.sh` does).
+
+On 585a105: Python 3.15.3 passes the 16 agent rows, the 43 tests of the
+vendored suite and the 9 hosted uv flows. Ruby 4.0.10 with Bundler 4.0.20
+passes the vendored suite (34) and the hosted suite (63, the five oracles
+of Bundler 4.1 included), and the three agent rows apply, attest and undo.

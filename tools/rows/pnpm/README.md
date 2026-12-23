@@ -87,3 +87,30 @@ each (the crawler reads pnpm's own install record).
   tarball, and `vendor --revert` exits 0 over a lock with no entry for the
   importer's version (the issue filed this run; pnpm 9.15, 10.28, 11.29;
   the undo half on pnpm 8.15, where a re-scan and a newer patch exit 1).
+
+## Settings kept in an included file (pnpm 12.15+, 12-23 05Z)
+
+`include: {./file.yaml: [setting]}` (or `"*"`) in `pnpm-workspace.yaml`
+hands a setting to another file; pnpm then allows one owner a setting
+(#3036, #3055). These start no server: run `../hapi.py <port> <log>
+core-js@3.36.0` (and `has-flag@4.0.0 ms@2.1.3` on a second port for
+`inclws.sh`), set `ROWS_HOME` and `NO_PROXY=127.0.0.1,localhost`.
+
+- `incl.sh <label> <pnpm> <port> root|included|star` (`MODE=hosted`): the
+  approval of an install script (`allowBuilds`) in the root file, in a
+  file that owns that setting, or in one that takes every setting; the
+  scan, `vendor --check`, a frozen install in a fresh copy.
+- `inclmore.sh <label> <pnpm> <port> none|remedy|patch|catalog`: no
+  approval at all, the key added by hand to the owner file after the
+  scan, a `pnpm patch` with `patchedDependencies` in an included file, a
+  `catalog:` dependency with `catalog` in one.
+- `inclws.sh <label> <pnpm> <port> root|star` (`MODE=hosted`, `BODY`): a
+  workspace whose member list sits in a file taken with `"*"`; the scan,
+  the check, a frozen install, `vex`, the undo byte for byte.
+
+On 585a105 with pnpm 12.30.1: `included` and `star` exit 0 in both modes
+and the frozen install then fails with `ERR_PNPM_IGNORED_BUILDS` (#3056;
+`root` passes). `remedy` installs. `patch` is refused with
+`user_patch_conflict`, `catalog` is refused in vendored mode as any
+catalog is and patched by `trustLockfile` in hosted mode, `inclws.sh star`
+passes every step in both modes.

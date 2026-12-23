@@ -1,0 +1,154 @@
+From accb7bf697675ff831064bf8e08946f6316642f9 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:19:58 +0000
+Subject: [PATCH] Test a pnpm build approval in an included file
+
+A red test for #3056.
+
+pnpm 12.15 and later read a setting from another file when the root
+pnpm-workspace.yaml hands it over with include. An allowBuilds entry
+kept in such a file approves a dependency's install script as one in
+the root file does. Vendoring reads the root file alone, so it adds
+no key for the vendored id and warns of nothing, and the next install
+of the committed files fails with ERR_PNPM_IGNORED_BUILDS.
+
+The test is the capstone of #1597 with the approval moved into
+pnpm-builds.yaml, on pnpm 12.30.1. The capstone takes the owner file
+as a new argument; its five rows with the approval in the root file
+pass as before.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vendor_pnpm_build.rs            | 77 ++++++++++++++++---
+ 1 file changed, 65 insertions(+), 12 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vendor_pnpm_build.rs b/crates/socket-patch-cli/tests/e2e_vendor_pnpm_build.rs
+index f503c2ff..2ae45264 100644
+--- a/crates/socket-patch-cli/tests/e2e_vendor_pnpm_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_vendor_pnpm_build.rs
+@@ -3217,11 +3217,36 @@ async fn pnpm_vendor_keeps_approved_build_scripts_running() {
+             println!("SKIP: `corepack {pm}` unavailable");
+             continue;
+         }
+-        run_build_approval_capstone(pm, approval, carried).await;
++        run_build_approval_capstone(pm, approval, carried, None).await;
+     }
+ }
+ 
+-async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
++/// #3056: pnpm 12.15+ reads a setting from another file when the root
++/// `pnpm-workspace.yaml` hands it over with `include`. An approval kept
++/// in such a file decides the build as one in the root file does, so
++/// vendoring has to carry it to the vendored key in the file that owns
++/// `allowBuilds`: otherwise every install after a successful `vendor`
++/// fails with ERR_PNPM_IGNORED_BUILDS.
++#[tokio::test(flavor = "multi_thread")]
++async fn pnpm_vendor_keeps_a_build_approval_kept_in_an_included_file() {
++    let pm = "pnpm@12.30.1";
++    if !has_corepack_pm(pm) {
++        println!("SKIP: `corepack {pm}` unavailable");
++        return;
++    }
++    run_build_approval_capstone(
++        pm,
++        "allowBuilds:\n  sp-build: true\n",
++        true,
++        Some("pnpm-builds.yaml"),
++    )
++    .await;
++}
++
++/// `owner` is the file the root `pnpm-workspace.yaml` hands `allowBuilds`
++/// to with `include` (pnpm 12.15+); `None` keeps the approval in the root
++/// file.
++async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool, owner: Option<&str>) {
+     const NAME: &str = "sp-build";
+     let original: &[u8] = b"module.exports = 'orig';\n";
+     let patched: Vec<u8> = [MARKER.as_bytes(), original].concat();
+@@ -3288,8 +3313,19 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
+         format!("registry={}/\nfetch-retries=0\n", server.uri()),
+     )
+     .unwrap();
+-    let ws_before = format!("packages:\n  - '.'\nminimumReleaseAge: 0\n{approval}");
++    let ws_before = match owner {
++        None => format!("packages:\n  - '.'\nminimumReleaseAge: 0\n{approval}"),
++        Some(file) => {
++            std::fs::write(proj.join(file), approval).unwrap();
++            format!(
++                "packages:\n  - '.'\nminimumReleaseAge: 0\ninclude:\n  ./{file}: [allowBuilds]\n"
++            )
++        }
++    };
+     std::fs::write(proj.join("pnpm-workspace.yaml"), &ws_before).unwrap();
++    // The file that holds the user's approval, and so the vendored key.
++    let approvals_file = owner.unwrap_or("pnpm-workspace.yaml");
++    let approvals_before = std::fs::read_to_string(proj.join(approvals_file)).unwrap();
+ 
+     let store = tmp.path().join("pnpm-store");
+     let install = corepack(
+@@ -3313,14 +3349,17 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
+     assert_eq!(code, 0, "{pm} vendor failed.\n{stdout}\n{stderr}");
+     let env = parse_envelope(&stdout);
+     assert_eq!(env["summary"]["applied"], 1, "{env}");
+-    let ws_after = std::fs::read_to_string(proj.join("pnpm-workspace.yaml")).unwrap();
+-    assert_eq!(
+-        ws_after.contains(&format!(
+-            "{NAME}@file:.socket/vendor/npm/{UUID}/{NAME}-1.0.0.tgz"
+-        )),
+-        carried,
+-        "{pm}: the approval is carried to the vendored key iff pnpm reads it:\n{ws_after}"
+-    );
++    let ws_after = std::fs::read_to_string(proj.join(approvals_file)).unwrap();
++    let vendored_key = format!("{NAME}@file:.socket/vendor/npm/{UUID}/{NAME}-1.0.0.tgz");
++    // With an included owner the install below is the first oracle: it is
++    // what the user sees, wherever the key ends up.
++    if owner.is_none() {
++        assert_eq!(
++            ws_after.contains(&vendored_key),
++            carried,
++            "{pm}: the approval is carried to the vendored key iff pnpm reads it:\n{ws_after}"
++        );
++    }
+     assert!(
+         !stdout.contains("vendor_pnpm_build_approval_lost"),
+         "{pm}: the installed pnpm is known, so nothing is lost:\n{stdout}"
+@@ -3329,7 +3368,10 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
+     // Fresh checkout of the committable files: empty store, no registry.
+     let fresh = tmp.path().join("fresh");
+     std::fs::create_dir_all(&fresh).unwrap();
+-    for file in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
++    for file in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]
++        .into_iter()
++        .chain(owner)
++    {
+         std::fs::copy(proj.join(file), fresh.join(file)).unwrap();
+     }
+     common::fs_tree::copy_tree(&proj.join(".socket"), &fresh.join(".socket"));
+@@ -3361,6 +3403,12 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
+         built(&fresh).exists(),
+         "{pm}: the approved postinstall still runs on the vendored copy"
+     );
++    assert_eq!(
++        ws_after.contains(&vendored_key),
++        carried,
++        "{pm}: the approval is carried to the vendored key in the file that owns it \
++         ({approvals_file}):\n{ws_after}"
++    );
+ 
+     let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert", "--json", "--cwd", cwd]);
+     assert_eq!(code, 0, "{pm} revert failed.\n{stdout}\n{stderr}");
+@@ -3369,6 +3417,11 @@ async fn run_build_approval_capstone(pm: &str, approval: &str, carried: bool) {
+         ws_before,
+         "{pm}: workspace file byte-restored"
+     );
++    assert_eq!(
++        std::fs::read_to_string(proj.join(approvals_file)).unwrap(),
++        approvals_before,
++        "{pm}: {approvals_file} byte-restored"
++    );
+     assert_eq!(
+         std::fs::read_to_string(proj.join("pnpm-lock.yaml")).unwrap(),
+         lock_before
+-- 
+2.43.0
+

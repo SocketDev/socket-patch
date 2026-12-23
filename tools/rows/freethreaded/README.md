@@ -17,3 +17,9 @@ On 585a105 (12-22 15Z), uv 0.11.32, PDM 2.29.7, Poetry 2.4.3, Pipenv 2026.14.4
 and Hatch 1.18.2 through `uvx`: all 16 rows patch the copy the tool's
 interpreter imports (`apply` exit 0, `apply --check` exit 0, `vex`
 `not_affected`). Poetry names the venv `-py3.14` for both builds.
+
+`PYV=3.15 rows.sh …` runs the same rows on another minor (12-23 05Z). uv
+0.11.32 offers 3.15 as a beta only; `uv pip install --target <dir>
+uv==0.14.0`, then `<dir>/bin/uv python install 3.15.3 3.15.3+freethreaded`
+puts both builds where `rows.sh` looks. On 585a105 all 16 rows on Python
+3.15.3 patch the copy the tool's interpreter imports.

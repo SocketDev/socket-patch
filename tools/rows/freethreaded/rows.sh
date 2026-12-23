@@ -20,8 +20,9 @@ BIN=$1; W=$(mkdir -p "$2" && cd "$2" && pwd); shift 2
 HERE=$(cd "$(dirname "$0")" && pwd); STAGE=${STAGE:-$HERE/../stage.py}
 PKG=${PKG:-itsdangerous}; VER=${VER:-2.2.0}; FILE=${FILE:-itsdangerous/encoding.py}
 UVPY=${UVPY:-$HOME/.local/share/uv/python}
-PYT=$(ls "$UVPY"/cpython-3.14.*+freethreaded-*/bin/python3.14t | tail -1)
-PYD=$(ls "$UVPY"/cpython-3.14.*/bin/python3.14 | grep -v freethreaded | tail -1)
+PYV=${PYV:-3.14}   # the Python minor: PYV=3.15 after `uv python install 3.15 3.15t` (uv 0.14 knows 3.15)
+PYT=$(ls "$UVPY"/cpython-$PYV.*+freethreaded-*/bin/python${PYV}t | tail -1)
+PYD=$(ls "$UVPY"/cpython-$PYV.*/bin/python$PYV | grep -v freethreaded | tail -1)
 REALPY=$(command -v python3); REALHOME=$HOME
 [ $# -gt 0 ] || set -- uv:d uv:t venv:d venv:t syssite:d syssite:t pdm:d pdm:t pdm582:d pdm582:t poetry:d poetry:t pipenv:d pipenv:t hatch:d hatch:t
 mkdir -p "$W/home" "$W/stub" "$W/sys/lib/python3.13/site-packages"
@@ -41,7 +42,7 @@ for spec in "$@"; do
   case "$tool" in
     uv) pyproject; t uv sync -q --python "$PY" > "$d/setup.out" 2>&1; run() { t uv run -q --frozen python -c "$q"; };;
     venv) echo "$PKG==$VER" > "$app/requirements.txt"; t "$PY" -m venv .venv > "$d/setup.out" 2>&1 && t .venv/bin/python -m pip install -q -r requirements.txt >> "$d/setup.out" 2>&1; run() { t .venv/bin/python -c "$q"; };;
-    syssite) echo "$PKG==$VER" > "$app/requirements.txt"; cp -a "$(dirname "$(dirname "$PY")")" "$d/base"; rm -f "$d"/base/lib/python3.14*/EXTERNALLY-MANAGED
+    syssite) echo "$PKG==$VER" > "$app/requirements.txt"; cp -a "$(dirname "$(dirname "$PY")")" "$d/base"; rm -f "$d"/base/lib/python$PYV*/EXTERNALLY-MANAGED
       base="$d/base/bin/$(basename "$PY")"; t "$base" -m ensurepip > "$d/setup.out" 2>&1; t "$base" -m pip install -q "$PKG==$VER" >> "$d/setup.out" 2>&1
       t "$base" -m venv --system-site-packages .venv >> "$d/setup.out" 2>&1; run() { t .venv/bin/python -c "$q"; };;
     pdm|pdm582) pyproject; [ "$tool" = pdm582 ] && t uvx -q pdm==2.29.7 config --local python.use_venv false > /dev/null 2>&1
