@@ -1,0 +1,37 @@
+# One project's files read from a second directory
+
+A bare `scan` or `rollback` runs once per project directory. These rows
+ask what happens when a second directory reads the files the first run
+writes: through links to the manifest and lock (#3057; Bundler: #3039,
+#3040), through a pip `-r` include (#3057's comment), or because the
+package manager finds a file the scan created by looking upwards (#3058).
+
+All take `<work-dir> <cli> <port>` first. The JavaScript rows need
+`hapi.py <port> <log> has-flag@4.0.0` running, the Python rows
+`pypi/pyapi.py <port> <log> <six-1.16.0 wheel> six 1.16.0 six.py`.
+
+- `jsrow.sh … <npm|pnpm|yarn1|bun> <vendored|hosted>`: the pair in the
+  root, `services/api/` holding links to both files. The scan, a frozen
+  install with a cold cache in each directory (a warm npm cache finds the
+  vendored tarball by its integrity and hides the failure), `vendor
+  --check`, `vex`, `rollback`, what it left, the installs again.
+- `pyrow.sh … <uv|pip> <vendored|hosted>`: the same for `pyproject.toml`
+  with `uv.lock`, and for `requirements.txt`; a `.venv` per directory.
+- `mirror.sh … <vendored|hosted>`: npm with the pair in `config/` and
+  the links in the root.
+- `pipinclude.sh … <vendored|hosted>`: `services/api/requirements.txt`
+  is `-r ../../requirements.txt`; installs with real pip and `uv pip`.
+- `pnpmbelow.sh … <vendored|hosted> [pnpm]`: a root pnpm project with a
+  patch and an independent pnpm project in `tools/x` with none. Rows:
+  before the scan, a hand-written root `pnpm-workspace.yaml` (the
+  control), after the scan, after `rollback`. `[pnpm]` is the binary of
+  another release (`npm i pnpm@<v>` in a directory of its own, then a
+  two-line wrapper script). `BOTH=1` gives `tools/x` the patched package
+  too.
+
+12-23 07Z: links: every tool fails the same two ways (the table in
+#3057). pnpm below: 10.5.0 to 10.34.10 by any pin and 9.15.9 with no pin
+lose the install in `tools/x`; 9.15.9 and 10.4.1 with a pin get no file;
+11.28.5 and 12.30.1 read the directory below as its own project. A root
+`.npmrc` is not read from an npm project below (`npm config get
+allow-remote` there is `undefined`).

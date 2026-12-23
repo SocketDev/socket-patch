@@ -1,0 +1,100 @@
+From 7d74d08adda256c529a75a60e5e5c521e0a3556c Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:08:47 +0000
+Subject: [PATCH] Test a rollback over a pair reached through links
+
+A red test for #3057.
+
+A second directory can reach the root's package.json and yarn.lock
+through symbolic links. The search for project directories counts it
+as a project of its own, so a bare rollback runs twice over the one
+lock: the root's run restores the pin, the linked directory's run
+finds nothing left and fails, and the rollback exits 1 although
+every file is restored.
+
+The test builds that layout from the suite's hosted yarn.lock
+fixture and asserts that the lock is restored and the exit code is
+0. It fails on the exit code.
+
+Assisted-by: Claude Code
+---
+ .../tests/in_process_rollback_hosted.rs       | 63 +++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/in_process_rollback_hosted.rs b/crates/socket-patch-cli/tests/in_process_rollback_hosted.rs
+index 9f35957..df138bc 100644
+--- a/crates/socket-patch-cli/tests/in_process_rollback_hosted.rs
++++ b/crates/socket-patch-cli/tests/in_process_rollback_hosted.rs
+@@ -1507,6 +1507,69 @@ async fn yarn_classic_hosted_pin_beside_a_git_copy_rolls_back() {
+     );
+ }
+ 
++/// A second directory that reaches the root's `package.json` and
++/// `yarn.lock` through links (a shared pair in a monorepo) holds no pin of
++/// its own: the root's rollback restores the one lock both read. Nothing
++/// is left to undo in the linked directory, so nothing failed.
++#[cfg(unix)]
++#[tokio::test]
++#[serial]
++async fn rollback_ends_zero_when_a_second_directory_links_to_the_root_pair() {
++    let server = MockServer::start().await;
++    mock_yarn_registry(&server, "left-pad", "1.2.3").await;
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    std::fs::write(
++        root.join("package.json"),
++        r#"{"name":"mono","version":"1.0.0","dependencies":{"left-pad":"1.2.3"}}"#,
++    )
++    .unwrap();
++    write_single_npm_fixture(root);
++    let linked = root.join("services/api");
++    std::fs::create_dir_all(&linked).unwrap();
++    std::os::unix::fs::symlink("../../package.json", linked.join("package.json")).unwrap();
++    std::os::unix::fs::symlink("../../yarn.lock", linked.join("yarn.lock")).unwrap();
++    // Project directories below `--cwd` are searched for only in a checkout.
++    let git = std::process::Command::new("git")
++        .args(["init", "-q"])
++        .current_dir(root)
++        .status()
++        .expect("git init");
++    assert!(git.success());
++
++    // Without `--json`: a `--json` run reports on `--cwd` alone.
++    let out = scrubbed_cli()
++        .env(
++            "SOCKET_NPM_REGISTRY",
++            format!("{}/npm-registry", server.uri()),
++        )
++        .args([
++            "rollback",
++            "--yes",
++            "--patch-server-url",
++            "https://patch.test",
++            "--cwd",
++            root.to_str().unwrap(),
++        ])
++        .output()
++        .expect("run socket-patch");
++    let said = format!(
++        "stdout:\n{}\nstderr:\n{}",
++        String::from_utf8_lossy(&out.stdout),
++        String::from_utf8_lossy(&out.stderr)
++    );
++    assert_eq!(
++        std::fs::read_to_string(root.join("yarn.lock")).unwrap(),
++        yarn_lock_content(&yarn_original_block()),
++        "the lock both directories read is restored\n{said}"
++    );
++    assert_eq!(
++        out.status.code(),
++        Some(0),
++        "the one pin was restored, so the rollback did not fail\n{said}"
++    );
++}
++
+ // ---------------------------------------------------------------------------
+ // Agent record superseded by a hosted pin (#933)
+ // ---------------------------------------------------------------------------
+-- 
+2.43.0
+
