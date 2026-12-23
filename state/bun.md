@@ -1,23 +1,23 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-22 (run 75), main `585a105`, latest release v5.2.0, newest Bun 1.5.0 (canary 1.5.0-canary.20261221.1, prints 1.5.1; lock bytes = 1.5.0).
+Last run: 2026-12-23 (run 76), main `585a105`, latest release v5.2.0, newest Bun 1.5.0 (canary 1.5.0-canary.20261222.1, prints 1.5.1; lock bytes = 1.5.0).
 
 ## Method (Linux sandbox)
 
-- `unset BUN_OPTIONS` (the sandbox exports `--smol`). Bun binaries: `npm i --no-save --ignore-scripts @oven/bun-linux-x64@<v>` in a scratch dir. On Bun ≥ 1.2, `bunfig [install] saveTextLockfile = false` writes `bun.lockb`; Bun 1.1.x writes `bun.lockb` only.
+- `unset BUN_OPTIONS` (sandbox sets `--smol`). Bun: `npm i --no-save --ignore-scripts @oven/bun-linux-x64@<v>`. On Bun ≥ 1.2, `bunfig [install] saveTextLockfile = false` writes `bun.lockb`; Bun 1.1.x writes `bun.lockb` only.
 - The real patch API is blocked (403); use the repo's wiremock harness (below). npmjs works with `NODE_EXTRA_CA_CERTS=/root/.ccr/ca-bundle.crt`. `vex` needs a root `version`, `-O <file>` with `--json`, and `--api-url <mock>` on a lock-only hosted clone.
 - The repo's real-Bun e2e suites run with `PATH=<bun dir>:$PATH SOCKET_PATCH_BUN_E2E_REQUIRED=1 SOCKET_PATCH_BUN_E2E_VERSION=<v> SOCKET_PATCH_BUN_LOCKB_REQUIRED=1 cargo test --release -p socket-patch-cli --test …`. `<v>` must equal `bun --version` (a canary prints the next version). Quote every path in cell scripts.
 - Patch mirror: 2nd port serving `/artifactory/socket-patch` tarball paths (HEAD + GET); `--patch-mirror-url`.
-- Oracle: a fresh-checkout `bun install --frozen-lockfile` with an empty `BUN_INSTALL_CACHE_DIR`, then the marker bytes in `node_modules`, the mock's request log (which host served the tarball), byte compares of the lock, and `vex -O`. Test repos need `node_modules/` in `.gitignore`.
-- A made-up package's registry must serve the packument, `/<name>/<version>` and the tarball; keep one mock process per cell (a restart changes tarball integrity). Agent-only cells: hand-write the manifest + blob, `apply --offline`. Fastest hosted mock: append a test to a full copy of `tests/mode_migration_bun.rs` (`stage_fixture` for the tgz, own project via `fx.dir`, `stage_manifest`, `mount_hosted_api`, `hosted_scan`, `bun(..)`) (build with `--test <name>`); swap in a release binary (npm `@socketsecurity/socket-patch-linux-x64-gnu`) to compare. Quicker for ad-hoc layouts: a ~70-line Python mock (batch, by-package, view, package grant, blob by git-sha256, hosted tgz, `/registry/`) with `SOCKET_PATCH_SERVER_URL` / `SOCKET_VENDOR_URL` / `SOCKET_NPM_REGISTRY` pointed at it.
+- Oracle: fresh-clone `bun install --frozen-lockfile` with an empty `BUN_INSTALL_CACHE_DIR`, marker bytes, the mock's request log, lock byte compares, `vex -O`. Test repos need `node_modules/` in `.gitignore`.
+- A made-up package's registry must serve the packument, `/<name>/<version>` and the tarball; keep one mock process per cell (a restart changes tarball integrity). Agent-only cells: hand-write the manifest + blob, `apply --offline`. Fastest hosted mock: append a test to a full copy of `tests/mode_migration_bun.rs` (`stage_fixture` for the tgz, own project via `fx.dir`, `stage_manifest`, `mount_hosted_api`, `hosted_scan`, `bun(..)`) (`--test <name>`); compare with the npm release binary. Ad-hoc layouts: a ~60-line Python mock (batch, by-package, view, grant, hosted tgz, `/registry/`) + `SOCKET_PATCH_SERVER_URL` / `SOCKET_VENDOR_URL` / `SOCKET_NPM_REGISTRY`.
 
 ## Coverage matrix
 
-Also pass (12-06 … 12-09, 1.4.5): symlinked project dir + `bun ci`; SIGKILLed scans converge; `packages/.tools` project (#1631). 12-22 (1.5.0, `585a105`): agent apply + rollback never write through Bun's cache hardlinks (single + isolated ws); isolated → hoisted linker switch keeps hosted + vendored lockb pins patched, `vex` attests.
+Also pass: symlinked dir + `bun ci`, SIGKILLed scans, `.tools` dir (1.4.5, 12-06…09); agent apply/rollback never write through cache hardlinks, isolated → hoisted switch keeps lockb pins (1.5.0, 12-22). 12-23 (1.5.0, `585a105`, text + lockb, hosted + vendored): `bun audit` / `bun audit fix` keep pins; `"latest"` dist-tag + `npm:left-pad@latest` alias; bunfig `frozenLockfile = true` ws; vendored + hosted lockb → `--save-text-lockfile` → unwind (#784 shape) pass.
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261220.1 (prints 1.5.1) 102/102 (`585a105`, 12-21); 1.5.0 102/102 (12-19); 1.4.5 (12-18); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 (11-27 … 12-04) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261222.1 (prints 1.5.1) 102/102 (`585a105`, 12-23); 20261220.1 (12-21); 1.5.0 102/102 (12-19); 1.4.5 (12-18); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 (11-27 … 12-04) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → unwind → install) | pass 1.5.0 v2 single + isolated ws + lockb (`585a105`, 12-19); 1.4.5 v2 (12-11); 1.2.23–1.3.10 v1 (12-05); 1.1.39 v0 (12-03); space + `ü` path (12-06) | pass 1.5.0 text + lockb single + ws (alias member), cold frozen clone, `vex`, `--revert` byte-exact; 1.3.9 / 1.3.10 text single (`585a105`, 12-22) | pass canary 20261221.1 text + lockb single + ws, rollback byte-exact (text); 1.3.9 / 1.3.10 text single + ws (`585a105`, 12-22); credentialed bunfig registry (12-03) |
 | `.npmrc` vs `bunfig.toml` registry conflict (Bun ≤ 1.3 takes `.npmrc`, ≥ 1.4 bunfig; 1.5.0 same as 1.4, 12-19) | n/a | v1: vendored takeover refuses the restore (documented), see #2540 comment (2026-12-12) | v2 1.4.5 pass; v1 1.3.9: unwinds refuse with a no-op remedy on a committed pin: #2540 (2026-12-12) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 ws (2026-12-08); 1.2.23 / 1.3.9 / 1.3.10 (2026-12-05); canary, space + `ü` path (2026-12-06) | pass 1.5.0 + 1.1.39 single + ws (`585a105`, 12-22) | pass canary 20261221.1 + 1.1.39 single + ws frozen clone + `vex` (12-22); rollback refusal: #2540 |
@@ -61,8 +61,8 @@ Also pass (12-06 … 12-09, 1.4.5): symlinked project dir + `bun ci`; SIGKILLed 
 5. #2335: re-test when fixed (alias trusted by real name and by alias name, hosted + vendored).
 6. Each new main SHA: repo real-Bun e2e suites, then vendored + hosted common path + `vendor --revert` byte-exact with the full mock (last full run `19f77cf`; #2803 / #2809 refactors not yet covered end to end). #2901 stale-VEX removal is generic; low priority on Bun. Patch mirror outside the suites not re-run since v5.2.0.
 7. #2647: re-test when fixed (text v1 + v2, custom registry and `bunfig.toml` naming npmjs; `bun update`, `bun add pkg@newer`; same-version fork tarball must stay drift).
-8. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites, then the full-mock common path (`vcell` shape: single + ws, text + lockb, vendored + hosted). Canary 20261221.1: bytes = 1.5.0, suites not re-run (main unchanged).
-9. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
+8. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites, then the full-mock common path (`vcell` shape: single + ws, text + lockb, vendored + hosted). Canary 20261222.1: bytes = 1.5.0, suites 102/102 (12-23).
+9. macOS / Windows (path quoting, junctions, `bun.cmd`): not probeable now; note platform differences in issues.
 
 ## Known non-bugs
 
@@ -73,4 +73,5 @@ Full list: `known-non-bugs/bun.md`. Search it with `git grep -n <term> origin/bu
 - A hosted run on a user `file:` / URL tarball of the patched `name@version` warns `redirect_bun_non_registry_entry_skipped` and doesn't attest it (#497 design). Only the patch-server-pin case under a mirror is a bug (#2279).
 - With pins on the mirror, `vex` / `rollback` run without `SOCKET_PATCH_MIRROR_URL` see no hosted pins (documented).
 - Commands run from a workspace member see no manifest (`.socket/` is at the root); `scan` there refuses `redirect_workspace_lockfile_elsewhere`.
+- A re-formatted `bun.lock` (strict JSON, minified) is refused `redirect_bun_lock_unsupported` (exit 0) / `vendor_lockfile_version_unsupported` (documented).
 - A mode-less `scan` is hosted by default on a Bun project and re-pins, so use `--mode agent` for agent cells.
