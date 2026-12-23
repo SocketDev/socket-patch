@@ -1,0 +1,129 @@
+From 45a0ed95437def019d4128bcfcbf08035e94d672 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 15:23:59 +0000
+Subject: [PATCH] Test what an sbt build publishes after a pin
+
+Two red tests for the sbt publication issue, one per mode.
+
+Both sbt modes force the Socket-only version with
+dependencyOverrides. sbt writes an overridden version into the pom
+of every project that declares the library directly, so makePom,
+publish, publishM2 and publishSigned release a pom that names
+<base>-socket.<hex8>. Only the checkout's tree or the patch server
+serves that version, and no consumer of the release can resolve it.
+Neither run says so.
+
+Each test pins a declared dependency, runs makePom with real sbt and
+asserts that the pom keeps the upstream version or that the run
+reports the publication. Both fail on the suffixed version.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/tests/e2e_sbt_build.rs   | 41 +++++++++++++++++++
+ .../tests/e2e_sbt_vendor_build.rs             | 38 +++++++++++++++++
+ 2 files changed, 79 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_sbt_build.rs b/crates/socket-patch-cli/tests/e2e_sbt_build.rs
+index 8e1a90a..f0c57b1 100644
+--- a/crates/socket-patch-cli/tests/e2e_sbt_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_sbt_build.rs
+@@ -298,6 +298,47 @@ fn sbt_hosted_pins_transitive_fail_closed() {
+         .expect_failure("fresh clone, server down", "socket-patch: cannot download");
+ }
+ 
++/// `a` declares `lib` and publishes a pom (`makePom`, which `publish`,
++/// `publishM2` and `publishSigned` upload). The override forces
++/// `<base>-socket.<hex8>` into that pom: a version only the patch server
++/// and this checkout's pin repository serve, so no consumer of the release
++/// can resolve it. Either the pom keeps the upstream version, or the run
++/// says what the build now publishes.
++#[test]
++#[ignore = "real sbt; run with --ignored (SOCKET_PATCH_SBT_E2E_*)"]
++fn sbt_hosted_published_pom_is_resolvable_or_reported() {
++    let Some(sbt) = Sbt::detect(SUITE) else {
++        return;
++    };
++    let ws = fixture(&sbt, &[], "");
++    let server = Server::start();
++    server.grant(&sbt, UUID, "lib", BASE, &patched(), &patched());
++    let json = get_hosted(&ws, &server, UUID);
++    assert_eq!(json["summary"]["applied"], 1, "{json}");
++    sbt.run(&ws, &["a/makePom"]).expect_ok("a/makePom");
++    fn poms(dir: &Path, out: &mut Vec<PathBuf>) {
++        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
++            let path = entry.path();
++            if path.is_dir() {
++                poms(&path, out);
++            } else if path.extension().is_some_and(|x| x == "pom") {
++                out.push(path);
++            }
++        }
++    }
++    let mut found = Vec::new();
++    poms(&ws.project.join("a/target"), &mut found);
++    let pom = std::fs::read_to_string(found.first().expect("a/makePom wrote a pom")).unwrap();
++    let suffixed = format!("<version>{}</version>", sv(UUID, BASE));
++    let reported = json.to_string().to_lowercase().contains("publish");
++    assert!(
++        !pom.contains(&suffixed) || reported,
++        "`a` publishes lib at a version only the patch server serves, and the run does not \
++         say so (codes: {:?}):\n{pom}",
++        all_codes(&json)
++    );
++}
++
+ #[test]
+ #[ignore = "real sbt; run with --ignored (SOCKET_PATCH_SBT_E2E_*)"]
+ fn sbt_hosted_server_tamper_fails_load() {
+diff --git a/crates/socket-patch-cli/tests/e2e_sbt_vendor_build.rs b/crates/socket-patch-cli/tests/e2e_sbt_vendor_build.rs
+index 0488caf..678a8a5 100644
+--- a/crates/socket-patch-cli/tests/e2e_sbt_vendor_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_sbt_vendor_build.rs
+@@ -360,6 +360,44 @@ fn sbt_vendor_offline_fresh_checkout() {
+     ctx.assert_resolves(&cp, LANG3, None);
+ }
+ 
++/// A library that declares the vendored GA publishes a pom (`makePom`,
++/// which `publish`, `publishM2` and `publishSigned` upload). The override
++/// forces `<base>-socket.<hex8>` into that pom: a version only this
++/// checkout's tree serves, so no consumer of the release can resolve it.
++/// Either the pom keeps the upstream version, or the run says what the
++/// build now publishes (vendored Maven: `publishes_suffixed_poms`).
++#[test]
++#[ignore = "real sbt + network (SOCKET_PATCH_SBT_E2E_*)"]
++fn sbt_vendor_published_pom_is_resolvable_or_reported() {
++    let Some(ctx) = setup(
++        "sbt_vendor_published_pom_is_resolvable_or_reported",
++        "",
++        &[],
++        &[(TEXT, TEXT_UUID)],
++    ) else {
++        return;
++    };
++    let env = ctx.ok(&["vendor"]);
++    assert_eq!(env["summary"]["applied"], 1, "{env}");
++    let out = ctx.sbt.run(&ctx.proj, &ctx.home, &[], &["makePom"]);
++    assert!(ok(&out), "sbt makePom:\n{}", dump(&out));
++    let pom = std::fs::read_dir(ctx.proj.join("target"))
++        .unwrap()
++        .flatten()
++        .map(|e| e.path())
++        .find(|p| p.extension().is_some_and(|x| x == "pom"))
++        .expect("makePom wrote a pom under target/");
++    let pom = std::fs::read_to_string(pom).unwrap();
++    let suffixed = format!("<version>{}-socket.{}</version>", TEXT.2, hex8(TEXT_UUID));
++    let reported = env.to_string().to_lowercase().contains("publish");
++    assert!(
++        !pom.contains(&suffixed) || reported,
++        "the build publishes commons-text at a version only this checkout serves, and the \
++         run does not say so (warnings: {}):\n{pom}",
++        env["warnings"]
++    );
++}
++
+ #[test]
+ #[ignore = "real sbt + network (SOCKET_PATCH_SBT_E2E_*)"]
+ fn sbt_vendor_tamper_fails_load() {
+-- 
+2.43.0
+

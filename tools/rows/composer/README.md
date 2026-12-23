@@ -32,3 +32,7 @@ is disabled" and resolves from Packagist. The hosted scan pins that lock
 and says to reinstall; the stand-in then sees no request for the archive
 (`CAPI_LOG`), and `vex` on a checkout with no `vendor/` attests. The
 control without the setting asks the stand-in once.
+
+A real install of a package here (from the register's notes, moved 12-23):
+Composer clones a package, and its dist download is refused. Install a
+`file://` zip made by `git archive` at the locked reference instead.

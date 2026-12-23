@@ -66,3 +66,46 @@ and the consumer fails ("Could not find"); without the block, and in
 vendored mode, the publication keeps `1.10.0`. Maven 3.9.11, plugin
 0.9.0: `deploy` stages `pom.xml` as it stands and uploads it; the control
 exits 1 for the missing `<distributionManagement>`.
+
+## sbt (#3064; entry 12-23 15Z)
+
+sbt runs here: the launcher from its release archive
+(`github.com/sbt/sbt/releases/download/v1.13.0/sbt-1.13.0.tgz`), Java 21,
+and Maven Central through the proxy.
+
+- `sbt/sbtwrap.sh`: what `SOCKET_PATCH_SBT_E2E_SBT` names. The suites
+  scrub `JAVA_TOOL_OPTIONS`, which carries the proxy and the trust store
+  here; the wrapper passes both to the launcher as `-D` flags.
+- `sbt/seed.sh <seed-dir> <sbtwrap.sh> sbtVersion update`: one boot of
+  sbt into a seed for `SOCKET_PATCH_SBT_E2E_SEED`. Without a seed every
+  test boots sbt from Central, and Central answered 429 to the second
+  cold boot; the seed took four attempts with a pause between them.
+- `sbt_vendored.rs`: `sbt_vendor_scratch_publish` for the end of
+  `e2e_sbt_vendor_build.rs` (never commit it). It sets `organization`,
+  `name` and `version`, then runs `makePom`, `publishM2` and
+  `publishLocal` before and after `vendor`, and resolves the published
+  library from a second build with the library's checkout moved away and
+  ivy-local emptied (ivy-local precedes `mavenLocal`, and its `ivy.xml`
+  keeps the declared version). `SCRATCH_VARIANT=transitive` patches
+  `commons-lang3`; `remedy` adds a `pomPostProcess` to `build.sbt` and
+  runs the rows again; `rollback` prints the undo's warnings and the next
+  build's classpath (#3045).
+- `sbt_hosted.rs`: `sbt_hosted_scratch_publish` for the end of
+  `e2e_sbt_build.rs`: `a/makePom`, `root/makePom`, `a/publishM2`,
+  `a/publishLocal` before and after `get --mode hosted`, then a consumer
+  in a second workspace. The publication rows clear `target/`, which holds
+  the evidence the hosted gate reads: run `sbt update` again before the
+  pin. `SCRATCH_VARIANT=rollback` as above.
+- Run each with `SOCKET_PATCH_SBT_E2E_SBT=<sbtwrap.sh>
+  SOCKET_PATCH_SBT_E2E_SEED=<seed-dir> cargo test -p socket-patch-cli
+  --test <suite> -- --ignored --exact <name> --nocapture` (a test build 1
+  to 3 minutes, each row 40 to 75 s).
+
+12-23 on 585a105, sbt 1.13.0: in both modes `makePom` and `publishM2`
+write `<base>-socket.<hex8>` for a library the project declares, and the
+consumer fails ("Error downloading … Not found"); a library reached
+through another one is not in the pom; `publishLocal`'s `ivy.xml` keeps
+the declared version; no pom has `<repositories>`. With the
+`pomPostProcess` of #3064 the pom names the upstream version, the
+consumer resolves, the library still builds on the patched jar and
+`vendor --check` exits 0.
