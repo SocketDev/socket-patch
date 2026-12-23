@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-21 (run 41), main `585a105`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.0.10, 1.1.15 and 2.5.3).
+Last run: 2026-12-23 (run 42), main `585a105`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.1.15, 1.3.2, 1.8.5 and 2.5.3).
 
-Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `585a105`, 2026-12-19), #2426, #2634 (both re-checked on `585a105`, 2026-12-21), #2997 (r40). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `585a105`, 2026-12-23), #2426, #2634 (both re-checked on `585a105`, 2026-12-21), #2997 (r40). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
@@ -10,7 +10,7 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 | Workflow | Agent | Hosted | Vendored |
 | --- | --- | --- | --- |
-| Warm venv, `installer.modern-installation = false` (1.4–1.8) | n/a | fail #2373 (still on `585a105`, 2026-12-19) | fail #2373 (still on `585a105`, 2026-12-19) |
+| Warm venv, `installer.modern-installation = false` (1.4–1.8) | n/a | fail #2373 (still on `585a105`, 2026-12-23) | fail #2373 (still on `585a105`, 2026-12-23) |
 | Agent stale record after `poetry add` upgrade (#2515), marker-forked lock, shared PATH interpreter (#2603), root manifest over projects below (#2632) | apply / `--check` pass 2.4.3 (2026-12-09), 2.5.3 (2026-12-11); #2632 shape no false stale 2.4.3 (2026-12-11); `vex` fail #2634 | n/a | n/a |
 | Agent record superseded by a lock-wired hosted patch (#2593, #2620): apply, `--check`, `list`, rollback; same-uuid record kept, other-uuid record dropped | pass 2.4.3, hand-wired url source (2026-12-09); same uuid 2.5.3 (2026-12-15) | pass 2.5.3 both shapes, 1.3.2 drop (2026-12-15) | n/a |
 | Agent-mode `.dist-info/RECORD` rewrite (#2417): apply, re-apply, rollback byte-identical, `poetry add` upgrade / `remove` / `sync --without` drop the added file, `vex` | pass 1.3.2 (pip), 1.8.5 (modern + `modern-installation = false`, CRLF), 2.5.2 (in-project, out-of-tree, `python -m venv` with `lib64` link, `installer.no-binary`), PyYAML / python-dateutil dist-info names; v5.1.0-patched env warns every run without the before-blob, repairs with it (2026-12-03) | n/a | n/a |
@@ -28,9 +28,10 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | `socket.yml` `ignorePackages` / `--package` under PEP 440 respellings (#2896) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) | pass 2.5.3 (2026-12-17) |
 | `poetry export` requirements.txt beside the pin | n/a | pass 2.5.3, `pip --require-hashes` patched, rollback (2026-12-17) | #2550 (not bughunt) |
 | Path / URL / git deps of the patched package | n/a | refused before writing (documented, r12) | refused before writing (documented) |
-| Venv discovery: in-project, default path, `virtualenvs.path` templates, `envs.toml`, `env use`, `VIRTUAL_ENV` / conda | two envs + `env use`: apply patches the activated env 2.5.3 (2026-12-19); rollback / remove after switching env fail #2997 (2.5.3, 1.8.5); `XDG_CONFIG_HOME`, `POETRY_CONFIG_DIR`, `cache-dir`, `POETRY_CACHE_DIR`, `XDG_CACHE_HOME`, `{cache-dir}` placeholder, env over local `poetry.toml`, `in-project = false` beside `.venv` pass 2.5.3 (2026-12-21) | VEX stale check, out-of-tree `virtualenvs.path` 2.5.2 pass (2026-12-07) | n/a |
-| `virtualenvs.create = false` / system-site-packages | lockless PEP 621 Poetry 2.5.2 into the PATH interpreter: scoped to 1 package, apply + rollback pass (2026-11-29, #2170); dpkg-copy lead open | pass pre-release | pass pre-release |
+| Venv discovery: in-project, default path, `virtualenvs.path` templates, `envs.toml`, `env use`, `VIRTUAL_ENV` / conda | two envs + `env use`: apply patches the activated env 2.5.3 (2026-12-19); rollback / remove after switching env fail #2997 (2.5.3, 1.8.5); `scan --prune` after a two-env upgrade drops the other env's record, #2572 (2026-12-23); `XDG_CONFIG_HOME`, `POETRY_CONFIG_DIR`, `cache-dir`, `POETRY_CACHE_DIR`, `XDG_CACHE_HOME`, `{cache-dir}` placeholder, env over local `poetry.toml`, `in-project = false` beside `.venv` pass 2.5.3 (2026-12-21) | VEX stale check, out-of-tree `virtualenvs.path` 2.5.2 pass (2026-12-07) | n/a |
+| `virtualenvs.create = false` / system-site-packages | lockless PEP 621 Poetry 2.5.2 into the PATH interpreter: scoped to 1 package, apply + rollback pass (2026-11-29, #2170); system-site venv over base dpkg six patches the base copy, by design #1419 (2026-12-23) | pass 2.5.3 `create = false` into an activated venv + system-site venv over base six (2026-12-23) | pass 2.5.3 both shapes (2026-12-23) |
 | Relock after patch (`poetry lock`, `add --lock`, cross-major relock) | n/a | 2.5.3 `lock` keeps the pin, `add` keeps it, `lock --regenerate` drops it and re-scan restores it (2026-12-13); 2.5→1.8 `lock --no-update` + rollback pass (2026-11-29) | 1.8→2.5 and 2.5→1.8 relock + `vendor --revert` pass (#1615, 2026-11-29) |
+| Dotted / underscored dist names (`backports.tarfile`, `typing_extensions`), lock 1.1 pretty name vs canonical | pass 1.1.15, 2.5.3 (2026-12-23) | pass 1.1.15, 1.3.2, 1.8.5, 2.5.3 (2026-12-23) | pass 1.1.15, 1.3.2, 1.8.5, 2.5.3 (2026-12-23) |
 | Supersede A → B, `remove` of one of two packages | pass 2.5.3 A → B incl. rollback (2026-12-17) | pass 2.5.3 A → B + `remove` toml of two + rollback six, 1.8.5 A → B (2026-12-17) | pass 2.5.3 A → B + `--revert` (2026-12-17) |
 | Global mode `-g` / cross-scope rollback | pass 2.5.3 both directions, remedy names `-g` (2026-12-19) | n/a | n/a |
 | Ownership / mode of rewritten `poetry.lock` (root run on uid-1000 tree) | pass pre-release | #1635 fixed, not re-run | lock keeps owner (2026-11-29); `.socket/` stays root-owned, so the owner's `vendor --revert` fails (documented follow-up in PR #1636) |
@@ -38,15 +39,13 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 ## Backlog
 
-1. Re-check #2373 and #2320 next (last 2026-12-19), then #2997; #2426 / #2634 after that.
-2. Hosted / vendored `virtualenvs.create = false` and system-site-packages (pre-release only). Needs the full mock (org routes incl. `patches/package` grants).
-3. #2634 follow-up: `apply --vex` beside a stale record (mock serving six 1.17.0 nothing).
-4. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs vendor artifact routes per record in the mock.
-5. `scan --prune` and the stale-patch notice with two Poetry envs (Poetry twin of #2572); needs the mock. Other #2997 neighbours are covered by the maintainer comment on #2997 (every tool's other env).
-6. Agent cells for Poetry 0.12 (expect a clean refusal or no-op) and ownership of agent-written files (pre-release only).
-7. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
-8. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
-9. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
+1. Re-check #2997, #2426 and #2634 next (#2373 / #2320 re-checked 2026-12-23).
+2. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs vendor artifact routes per record in the mock. The r42 mock (multi-package, canonical-name matching) is a good base.
+3. Hosted / vendored multi-record release (several records for one purl): untested cells in the matrix.
+4. Agent cells for Poetry 0.12 (expect a clean refusal or no-op) and ownership of agent-written files (pre-release only).
+5. Hosted / vendored on Poetry 1.0.10 with a dotted name (lock 1.0 pretty name), and Poetry 2.x `[tool.poetry.requires-plugins]` (lead r24, needs a maintainer call on scope).
+6. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
+7. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Same class as the #1419 base-copy behaviour (pip known-non-bugs); needs a maintainer call only if that changes.
 
 ## Known non-bugs
 
