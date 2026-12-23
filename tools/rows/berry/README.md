@@ -40,3 +40,34 @@ refusal, re-runs `yarn install` with the named release (`npm i y3@npm:@yarnpkg/c
 y4@npm:@yarnpkg/cli-dist@4.19.0` under `$ROWS_HOME/tools`) and scans again. A Yarn 3.8.7 project keeps
 `cacheKey: 8`. The same project installed once with Yarn 4 gets `compressionLevel: mixed` and
 `cacheKey: 10`; deleting that line and re-installing gives `10c0`, and the scan pins.
+
+## A lock key past 1024 characters (#3068)
+
+Berry spells a key longer than 1024 characters as a YAML complex key
+(`? "<descriptors>"`, a lone `:`, the body). `vex` reads it (#2052); the
+hosted and vendored writers do not.
+
+- `longkey.sh <cli> <hapi-port> <new-work-dir> <members> [hosted|vendored|agent]`
+  with `YBJS=<yarn.js>`: a workspace whose members each ask for one
+  package by another range, all resolved to one release (20 members: a
+  plain key; 60: a complex one). The scan, the lock's diff,
+  `yarn install --immutable`, `vex`, a plain install, the undo. `LONG`,
+  `LONGBASE`, `ROOTDEPS`, `RC`, `SHOW` and `CUT` are in its header.
+  Deletes nothing.
+- The patched package under the long key: the defaults (`left-pad`,
+  `>=0.0.<n>`), `hapi.py … left-pad@1.3.0`.
+- The prune: `CUT='semver@npm:^7.3.5' LONG=semver LONGBASE='^7.0.'
+  ROOTDEPS='{"bufferutil":"4.0.8"}' RC='enableScripts: false'
+  SHOW=bufferutil/index.js`, `hapi.py … bufferutil@4.0.8`.
+- An untouched long key: `ROOTDEPS='{"ms":"2.1.3"}' SHOW=ms/index.js`,
+  `hapi.py … left-pad@1.3.0 ms@2.1.3`.
+
+12-23 21Z on 585a105, Yarn 4.19.0. Under a long key: hosted skips the
+package ("no npm: lock entry resolving left-pad@1.3.0", exit 0) and
+vendored fails it (`vendor_lock_entry_not_found`, "make sure the package
+is installed and locked (`yarn install`)", exit 1). The prune: both
+modes report `applied: 1`, the key keeps `semver@npm:^7.3.5` and
+`yarn install --immutable` exits 1 (YN0028); the 20-member controls
+pass and undo byte for byte. A long key the run does not touch is
+carried through. Agent mode was not judged: `hapi.py` serves no blobs.
+The red tests: `entries/refactor/20261223T211512Z.patch`.

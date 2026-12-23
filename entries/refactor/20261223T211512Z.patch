@@ -1,0 +1,217 @@
+From c5d8a300eb769114713919c74cd58039a30bf6e1 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 21:13:31 +0000
+Subject: [PATCH] Test berry writers over a complex lock key
+
+Two red tests for a Yarn berry lock entry under a YAML complex key.
+
+Yarn berry spells a lock key longer than 1024 characters as
+`? "<descriptors>"`, a lone `:`, then the body. Discovery reads that
+form; the hosted and vendored writers do not, so an entry under such
+a key is invisible to them.
+
+The first test repeats the node-gyp prune with the descriptor only
+node-gyp reached sitting in a complex key beside sixty others. The
+pin deletes node-gyp's entry and leaves that descriptor in the key,
+which `yarn install --immutable` rejects (YN0028). The second puts
+the patched package itself under a complex key and asserts that the
+run pins it; today it reports no lock entry resolving the release.
+
+Both fail on the current code. The existing prune test beside them
+passes.
+
+Assisted-by: Claude Code
+---
+ .../tests/in_process_redirect.rs              | 176 ++++++++++++++++++
+ 1 file changed, 176 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/in_process_redirect.rs b/crates/socket-patch-cli/tests/in_process_redirect.rs
+index cbd54134..0cf51002 100644
+--- a/crates/socket-patch-cli/tests/in_process_redirect.rs
++++ b/crates/socket-patch-cli/tests/in_process_redirect.rs
+@@ -1052,6 +1052,182 @@ async fn yarn_berry_pin_drops_the_implicit_node_gyp_and_rollback_restores_it() {
+     }
+ }
+ 
++/// A berry lock entry for `name@version` keyed by sixty descriptors
++/// (`<base><n>` for 1 to 60, plus `extra`), which is past the 1024
++/// characters at which
++/// yarn's serializer spells a key as a YAML complex key (`? "<key>"`, a
++/// lone `:`, then the body), and one registry entry per descriptor that
++/// depends on it, as a workspace with sixty members' worth of ranges
++/// leaves them. Returns the entry, the dependents and the dependents' lines
++/// for the workspace entry's `dependencies:` map.
++fn complex_key_entry(
++    name: &str,
++    version: &str,
++    base: &str,
++    extra: Option<&str>,
++) -> (String, String, String) {
++    let mut ranges: Vec<String> = (1..=60).map(|n| format!("{base}{n}")).collect();
++    ranges.extend(extra.map(str::to_string));
++    let mut key: Vec<String> = ranges.iter().map(|r| format!("{name}@npm:{r}")).collect();
++    key.sort();
++    let key = key.join(", ");
++    assert!(key.len() > 1024, "yarn spells this key as a complex key");
++    let entry = format!(
++        "? \"{key}\"\n:\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n  \
++         checksum: 10c0/{}\n  languageName: node\n  linkType: hard\n",
++        "3".repeat(128)
++    );
++    let mut dependents = String::new();
++    let mut declared = String::new();
++    for n in 1..=60 {
++        dependents.push_str(&format!(
++            "\n\"user-{n:02}@npm:1.0.0\":\n  version: 1.0.0\n  \
++             resolution: \"user-{n:02}@npm:1.0.0\"\n  dependencies:\n    \
++             {name}: \"npm:{base}{n}\"\n  checksum: 10c0/dd\n  languageName: node\n  \
++             linkType: hard\n"
++        ));
++        declared.push_str(&format!("    user-{n:02}: \"npm:1.0.0\"\n"));
++    }
++    (entry, dependents, declared)
++}
++
++/// The #737 prune over a key yarn spells as a complex key. In a large
++/// workspace an entry node-gyp's subtree shares with the project (`semver`,
++/// say) is keyed by more than 1024 characters of descriptors. The pin cuts
++/// the patched package's implicit `node-gyp` edge, and the descriptor only
++/// node-gyp reached has to leave that key like any other key: yarn drops it
++/// on the next install, so `yarn install --immutable` fails YN0028 while it
++/// stays (yarn 4.19.0, a 60-member workspace and `bufferutil`).
++#[tokio::test]
++#[serial]
++async fn yarn_berry_pin_prunes_a_descriptor_out_of_a_complex_key() {
++    let server = MockServer::start().await;
++    mock_discovery(&server).await;
++    let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
++    let tarball = upstream_tarball();
++    mock_reference_with_berry_sha512(
++        &server,
++        &hosted_url,
++        &vlt_hosted_common::sha512_sri(&tarball),
++    )
++    .await;
++    mock_view(&server).await;
++    Mock::given(method("GET"))
++        .and(path(hosted_url.trim_start_matches(&server.uri())))
++        .respond_with(ResponseTemplate::new(200).set_body_bytes(tarball.clone()))
++        .mount(&server)
++        .await;
++    mock_npm_registry_scripts(
++        &server,
++        &vlt_hosted_common::sha512_sri(&tarball),
++        Some(tarball),
++        serde_json::json!({ "install": "node-gyp rebuild" }),
++    )
++    .await;
++
++    // node-gyp asks for `nopt@npm:^10.0.0`; sixty other entries ask for
++    // `^10.0.1` to `^10.0.60`, and one entry resolves them all.
++    let (nopt, users, declared) = complex_key_entry("nopt", "10.0.61", "^10.0.", Some("^10.0.0"));
++    let node_gyp = "\"node-gyp@npm:latest\":\n  version: 13.1.0\n  \
++                    resolution: \"node-gyp@npm:13.1.0\"\n  dependencies:\n    \
++                    nopt: \"npm:^10.0.0\"\n  checksum: 10c0/aa\n  languageName: node\n  \
++                    linkType: hard\n";
++    let tmp = tempfile::tempdir().unwrap();
++    write_berry_project_spelled(tmp.path(), |t| {
++        let mut t = t
++            .replace(
++                &format!("resolution: \"{NAME}@npm:{VERSION}\"\n"),
++                &format!(
++                    "resolution: \"{NAME}@npm:{VERSION}\"\n  dependencies:\n    \
++                     node-gyp: \"npm:latest\"\n"
++                ),
++            )
++            .replace(
++                "\n\"consumer@workspace:.\"",
++                &format!("\n{node_gyp}\n{nopt}\n\"consumer@workspace:.\""),
++            )
++            .replace(
++                &format!("    {NAME}: \"npm:^{VERSION}\"\n"),
++                &format!("    {NAME}: \"npm:^{VERSION}\"\n{declared}"),
++            );
++        t.push_str(&users);
++        t
++    });
++
++    let env = run_redirect_subprocess_with(
++        tmp.path(),
++        &server.uri(),
++        &["--patch-server-url", &server.uri()],
++    );
++    assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
++    let lock = std::fs::read_to_string(tmp.path().join("yarn.lock")).unwrap();
++    assert!(
++        !lock.contains("\"node-gyp@npm:latest\":"),
++        "the pin cut node-gyp's only edge: {lock}"
++    );
++    assert!(
++        !lock.contains("nopt@npm:^10.0.0,"),
++        "only node-gyp asked for nopt@npm:^10.0.0, and yarn drops a descriptor nothing \
++         asks for from the key, complex or not: {lock}"
++    );
++    assert!(
++        lock.contains("? \"nopt@npm:^10.0.1, nopt@npm:^10.0.10, ")
++            && lock.contains("nopt@npm:^10.0.60\"\n:\n  version: "),
++        "the sixty descriptors the lock still declares keep their entry: {lock}"
++    );
++}
++
++/// The patched package itself under a complex key: sixty ranges of it
++/// resolve to the patched release. The entry is in the lock, so the run
++/// pins it like an entry under a plain key; it must not report that the
++/// lock has no entry resolving the release.
++#[tokio::test]
++#[serial]
++async fn yarn_berry_pins_an_entry_under_a_complex_key() {
++    let server = MockServer::start().await;
++    mock_discovery(&server).await;
++    let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
++    mock_reference_with_berry_url(&server, &hosted_url).await;
++    mock_view(&server).await;
++    let tarball = upstream_tarball();
++    mock_npm_registry(
++        &server,
++        &vlt_hosted_common::sha512_sri(&tarball),
++        Some(tarball),
++    )
++    .await;
++
++    let (entry, users, declared) =
++        complex_key_entry(NAME, VERSION, ">=0.0.", Some(&format!("^{VERSION}")));
++    let tmp = tempfile::tempdir().unwrap();
++    write_berry_project_spelled(tmp.path(), |t| {
++        let plain = format!(
++            "\"{NAME}@npm:^{VERSION}\":\n  version: {VERSION}\n  \
++             resolution: \"{NAME}@npm:{VERSION}\"\n  checksum: 10c0/{}\n  \
++             languageName: node\n  linkType: hard\n",
++            "3".repeat(128)
++        );
++        assert!(t.contains(&plain), "the fixture's plain entry: {t}");
++        let mut t = t.replace(&plain, &entry).replace(
++            &format!("    {NAME}: \"npm:^{VERSION}\"\n"),
++            &format!("    {NAME}: \"npm:^{VERSION}\"\n{declared}"),
++        );
++        t.push_str(&users);
++        t
++    });
++
++    let env = run_redirect_subprocess_with(
++        tmp.path(),
++        &server.uri(),
++        &["--patch-server-url", &server.uri()],
++    );
++    assert_eq!(
++        vlt_hosted_common::redirected(&env),
++        1,
++        "the lock resolves {NAME}@{VERSION} under a complex key, and the run says: {env:#}"
++    );
++}
++
+ /// #632: a dependency declared through a yarn catalog (`"catalog:"`) is
+ /// matched by yarn's `resolutions` before the catalog is expanded, so the
+ /// hosted pin must also route `<name>@catalog:`; `rollback` must drop every
+-- 
+2.43.0
+

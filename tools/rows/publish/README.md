@@ -173,3 +173,22 @@ and `vendor --check`, a rescan and `vendor --revert` accept it. npm
 10.9.9, pnpm 10.28.0, Bun 1.4.5 and Yarn 4.19.0 honour the list. With no
 list all five pack the directory (Yarn 4 leaves its `.gitignore` out),
 and with the two `.npmignore` files all five pack the package's 2 files.
+
+## What `cargo package` packs (a comment on #3066; entry 12-23 21Z)
+
+- `cargopkg.sh <new-work-dir> <cli> [bin|lib]` with `REPO=<repository>`
+  and `DRIVER=<the scratch_drive test binary>` (entry 12-12 19Z): a crate
+  with `hex = "0.4"` locked at 0.4.2 while crates.io has 0.4.3, in a
+  `CARGO_HOME` of its own. Before and after a vendored run through the
+  suites' stand-in service: `cargo package --list`, the `hex` entry of the
+  packaged `Cargo.lock`, `[patch]` in the packaged manifest, a build of
+  the unpacked `.crate`, `cargo package --locked`. It never runs
+  `cargo publish` and deletes nothing: auto mode refused the first form
+  of the row, which did both.
+
+12-23 on 585a105, cargo 1.97.0: the list goes from 6 files to 8
+(`socket-patch.vendor.json` and `state.json`; the vendored crate's
+directory is left out, and the row's hand-staged record adds 3 more);
+the packaged manifest has no `[patch]`; the packaged lock names
+`hex 0.4.3` where the control names 0.4.2, and cargo says so only under
+`-v`; `cargo package --locked` exits 0 and compiles 0.4.3.
