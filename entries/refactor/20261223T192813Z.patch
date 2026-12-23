@@ -1,0 +1,122 @@
+From 9223efd97094e719acc6cd176b4c60598c590cc3 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 19:25:11 +0000
+Subject: [PATCH] Test Yarn 1 packing a package's files list
+
+A red test for a files list that Yarn 1 stops honouring.
+
+Every vendored artifact directory gets a .gitignore that starts
+with `!*`, so that a project rule such as `*.tgz` cannot keep the
+artifact out of the commit. Yarn 1's packer reads the ignore files
+below the project whatever the files list of package.json says,
+and a `!` line there keeps a file ahead of every other rule. After
+a vendored run, yarn pack and yarn publish therefore put the
+vendored tarball into a package that lists its files.
+
+The test gives the suite's gitignore fixture a files list, packs
+with the real Yarn 1 before and after `vendor`, and asserts the
+same two files both times. It fails on the six files Yarn packs
+after the run.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vendor_yarn_classic_build.rs    | 83 +++++++++++++++++++
+ 1 file changed, 83 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vendor_yarn_classic_build.rs b/crates/socket-patch-cli/tests/e2e_vendor_yarn_classic_build.rs
+index de69012b..8078d718 100644
+--- a/crates/socket-patch-cli/tests/e2e_vendor_yarn_classic_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_vendor_yarn_classic_build.rs
+@@ -992,6 +992,89 @@ fn yarn_classic_vendored_tarball_survives_a_tgz_gitignore_rule() {
+     );
+ }
+ 
++/// The regular files of the tarball `yarn pack` writes for `proj`, sorted.
++fn yarn_packed_files(proj: &Path, out: &Path) -> Vec<String> {
++    let pack = corepack(
++        proj,
++        &yarn_classic(),
++        &["pack", "--filename", out.to_str().unwrap()],
++        &[],
++    );
++    assert!(
++        pack.status.success(),
++        "yarn pack failed.\nstdout:\n{}\nstderr:\n{}",
++        String::from_utf8_lossy(&pack.stdout),
++        String::from_utf8_lossy(&pack.stderr),
++    );
++    let gz = flate2::read::GzDecoder::new(std::fs::File::open(out).unwrap());
++    let mut files: Vec<String> = tar::Archive::new(gz)
++        .entries()
++        .unwrap()
++        .map(|entry| entry.unwrap())
++        .filter(|entry| entry.header().entry_type().is_file())
++        .map(|entry| entry.path().unwrap().to_string_lossy().into_owned())
++        .collect();
++    files.sort();
++    files
++}
++
++/// A package that lists its files publishes those files and nothing else.
++/// Yarn 1's packer also reads every ignore file below the project, and a
++/// `!` line in one keeps a file whatever the `files` list says. The `!*`
++/// of `<uuid>/.gitignore`, which is there to beat a `*.tgz` rule (#831),
++/// must not put the vendored tarball into what `yarn pack` and
++/// `yarn publish` hand to the registry.
++#[test]
++fn yarn_classic_pack_keeps_the_vendored_tarball_out_of_a_files_list() {
++    let tmp = tempfile::tempdir().unwrap();
++    let Some((proj, _patched)) = gitignored_fixture(tmp.path(), "*.tgz") else {
++        return;
++    };
++    // The fixture's package is private. One that is published has a files
++    // list; the dependency and the lock stay as the fixture installed them.
++    std::fs::write(
++        proj.join("package.json"),
++        format!(
++            r#"{{"name":"yarn-classic-published","version":"1.0.0","main":"index.js","files":["index.js"],"dependencies":{{"{DEP}":"{DEP_VERSION}"}}}}"#
++        ),
++    )
++    .unwrap();
++    std::fs::write(
++        proj.join("index.js"),
++        format!("module.exports = require('{DEP}');\n"),
++    )
++    .unwrap();
++    let listed = ["package/index.js", "package/package.json"];
++    assert_eq!(
++        yarn_packed_files(&proj, &tmp.path().join("before.tgz")),
++        listed,
++        "the package packs its files list before anything is vendored"
++    );
++
++    let (code, stdout, stderr) = run_socket(
++        &proj,
++        &[
++            "vendor",
++            "--json",
++            "--offline",
++            "--cwd",
++            proj.to_str().unwrap(),
++        ],
++    );
++    assert_eq!(
++        code, 0,
++        "vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
++    );
++    let env = parse_json_envelope(&stdout);
++    assert_eq!(env["summary"]["applied"], 1, "one package vendored: {env}");
++
++    assert_eq!(
++        yarn_packed_files(&proj, &tmp.path().join("after.tgz")),
++        listed,
++        "`yarn pack` must still pack the files list alone once a patch is vendored"
++    );
++}
++
+ /// #831: a rule ignoring the vendored uuid dir itself (`vendor/`,
+ /// `.socket/`) can't be overridden from inside it. Vendoring refuses with
+ /// `vendor_artifact_gitignored` and leaves `yarn.lock` untouched, instead of
+-- 
+2.43.0
+

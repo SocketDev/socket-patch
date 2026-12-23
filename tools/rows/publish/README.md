@@ -145,3 +145,31 @@ targets.sdist] exclude = [".socket/"]`, `prune .socket` in `MANIFEST.in`.
 Hosted: every uv sdist carries `[tool.uv.sources] … url` with the access
 token in `pyproject.toml`; a gem on the `old` template carries it in
 `Gemfile` and `Gemfile.lock`. No consumer install breaks in any row.
+
+## Yarn 1 and a `files` list (#3067; entry 12-23 19Z)
+
+- `yarn1files.sh <cli> <hapi-port> <work-dir> [pub-port]`: `@acme/lib`
+  with `files: ["index.js"]`, locked by Yarn 1. `yarn pack` before and
+  after `scan --mode vendored`; again with the uuid directory's
+  `.gitignore` moved away (the cause); `yarn publish` to `pubstub.py`;
+  a root `.npmignore` and a root `.yarnignore` that name `.socket/`; an
+  `.npmignore` of `*` beside the `.gitignore`, and `vendor --check` over
+  it. Needs `../hapi.py <hapi-port> <log> left-pad@1.3.0`.
+- `pubstub.py <port> <out-dir>`: a registry that only takes a publish and
+  writes each attachment to `<out-dir>`. Start it with an out-dir outside
+  the row's work directory (the row uses `<work-dir>/pubout`).
+- The other packers: `pubrow.sh … npm|pnpm|bun|berry vendored`, then in
+  the scanned project `npm pack`, `pnpm pack`, `bun pm pack
+  --destination <dir>` and berry's `yarn pack --out <file>`, with the
+  `files` list and without it. For the two-file row, write `*` into
+  `<uuid>/.npmignore` and `.socket/vendor/.npmignore` first.
+
+12-23 on 585a105, Yarn 1.22.22: with a `files` list `yarn pack` goes
+from 2 files to 6 (the tarball, its sidecar, `.gitattributes`,
+`.gitignore`) and `yarn publish` uploads the 6; without the uuid
+`.gitignore` it packs 2; a root `.npmignore` or `.yarnignore` changes
+nothing; an `.npmignore` or `.yarnignore` in the uuid directory gives 2,
+and `vendor --check`, a rescan and `vendor --revert` accept it. npm
+10.9.9, pnpm 10.28.0, Bun 1.4.5 and Yarn 4.19.0 honour the list. With no
+list all five pack the directory (Yarn 4 leaves its `.gitignore` out),
+and with the two `.npmignore` files all five pack the package's 2 files.
