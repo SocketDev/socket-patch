@@ -19,7 +19,10 @@ and hosted mode need on a berry lock, and the upstream record
 plain http: give the project `unsafeHttpWhitelist: ["127.0.0.1"]`.
 HAPI_DEPS=<json object> is merged into the dependencies of the patched
 package.json (null drops one), which then is a patched file of the record;
-HAPI_MARKER=<line> is the line prepended to the named file."""
+HAPI_MARKER=<line> is the line prepended to the named file.
+HAPI_WITHDRAWN=<uuid>[,<uuid>] answers "withdrawn" for those patches and
+offers none for their packages: restart with it over a project that pins
+them, and a hosted scan restores the pins."""
 import base64, gzip, hashlib, io, json, subprocess, sys, tarfile, tempfile, os, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile = int(sys.argv[1]), sys.argv[2]
@@ -28,6 +31,7 @@ TOKEN = "22222222-2222-4222-8222-222222222222"
 SEED = int(os.environ.get("HAPI_SEED", "0"))
 MARKER = os.environ["HAPI_MARKER"].encode() + b"\n" if os.environ.get("HAPI_MARKER") else (b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED)
 DEPS = json.loads(os.environ.get("HAPI_DEPS", "{}"))
+WITHDRAWN = set(filter(None, os.environ.get("HAPI_WITHDRAWN", "").split(",")))
 def git_sha256(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 P = {}; UP = {}
 for i, arg in enumerate(sys.argv[3:]):
@@ -113,7 +117,7 @@ class H(BaseHTTPRequestHandler):
                     "description": "x", "license": "MIT", "tier": "free"}).encode())
         if "/patches/by-package/" in path:
             tail = path.split("/patches/by-package/", 1)[1]
-            hits = [p for p in P.values() if p["purl"] == tail or p["purl"] in tail]
+            hits = [p for p in P.values() if (p["purl"] == tail or p["purl"] in tail) and p["uuid"] not in WITHDRAWN]
             return self._send(200, json.dumps({"patches": [{"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
                 "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}} for p in hits],
                 "canAccessPaidPatches": False}).encode())
@@ -125,10 +129,10 @@ class H(BaseHTTPRequestHandler):
         if path.endswith("/patches/batch"):
             asked = [c.get("purl") for c in json.loads(body).get("components", [])]
             pk = [{"purl": p["purl"], "patches": [{"uuid": p["uuid"], "purl": p["purl"], "tier": "free", "cveIds": [], "ghsaIds": [],
-                   "severity": "high", "title": "fixture"}]} for p in P.values() if p["purl"] in asked]
+                   "severity": "high", "title": "fixture"}]} for p in P.values() if p["purl"] in asked and p["uuid"] not in WITHDRAWN]
             return self._send(200, json.dumps({"packages": pk, "canAccessPaidPatches": False}).encode())
         if path.endswith("/patches/package"):
-            res = {p["uuid"]: {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
+            res = {p["uuid"]: {"status": "withdrawn"} if p["uuid"] in WITHDRAWN else {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
                    "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": {"sha512": p["sri"]}}]
                        + ([{"kind": "yarn-berry-zip", "integrity": {"yarnBerry10c0": p["berry"]}}] if p["berry"] else []),
                    "registryOverride": None, "npmRegistryUrl": ORIGIN + p["reg"]} for p in P.values()}

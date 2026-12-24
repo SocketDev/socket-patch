@@ -1,0 +1,136 @@
+From 8e5078660687d6f9eed34ca08aa6f1bb14b7fa18 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 23:12:50 +0000
+Subject: [PATCH] Test a pnpm undo on the tree that installed
+
+A hosted pin on a legacy lock, or on a 9.0 lock that relies on
+trustLockfile, keeps the package's lock key and changes only its
+resolution. pnpm 7.33 to 10.13 judge an installed package by that
+key, so an install over a node_modules that holds the other bytes
+keeps them. The scan says so for its direction and names the clean
+reinstall. The undo says the installed tree keeps its patched bytes
+"until the next package-manager install", and on those releases the
+next install, plain or frozen, exits 0 and keeps them.
+
+One real-pnpm test, red on the code as it is with pnpm 9.15.9 and
+green with 10.28.0: scan, the clean reinstall, the rollback, then
+both installs over the same tree. It asserts that the upstream
+package is back or that a warning of the rollback names pnpm and
+the reinstall, then that the install without node_modules lands
+the upstream bytes. No production change.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_redirect_pnpm_build.rs          | 96 +++++++++++++++++++
+ 1 file changed, 96 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs
+index 3d071064..169275c1 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs
+@@ -1227,6 +1227,102 @@ async fn pnpm9_redirect_fresh_checkout_frozen_install_lands_patched_bytes() {
+     );
+ }
+ 
++/// THE UNDO ON THE MACHINE THAT INSTALLED THE PATCH, against a real pnpm.
++///
++/// A hosted pin that keeps the package's lock key (a legacy lock, and a 9.0
++/// lock on `trustLockfile`) changes only the entry's `resolution`. pnpm 7.33
++/// to 10.13 judge an installed package by its key, so an install over a
++/// `node_modules` that holds the other bytes keeps them. The scan says so
++/// for its own direction ("existing node_modules ... can still contain
++/// upstream files") and names the clean reinstall. The undo is the same
++/// change in reverse: after `rollback` the lock is the upstream one again
++/// and the tree holds the PATCHED package.
++///
++/// So after the rollback, on the tree the patched install left:
++///
++/// * the install the rollback names ("the next package-manager install")
++///   puts the upstream package back; or
++/// * a warning of the rollback names pnpm and the reinstall that does.
++///
++/// The last step is that reinstall: without `node_modules`, the same
++/// install lands the upstream bytes.
++#[tokio::test(flavor = "multi_thread")]
++#[serial_test::serial]
++#[ignore = "wall-bound real-pnpm installs (~60s); needs corepack and the npm registry"]
++async fn pnpm9_rollback_names_the_reinstall_that_restores_the_upstream_package() {
++    let pm = PNPM_SECONDARY;
++    let Some(fx) =
++        redirect_scanned_pnpm_project(pm, "pnpm9-undo", false, false, HostedDriver::Scan).await
++    else {
++        return;
++    };
++    // The reinstall the scan asks for: no `node_modules`, an empty store.
++    // That store is then the machine's: every later install uses it.
++    let index = fx.proj.join("node_modules").join(DEP).join("index.js");
++    let upstream = std::fs::read(&index).unwrap();
++    std::fs::remove_dir_all(fx.proj.join("node_modules")).unwrap();
++    let store = format!("--store-dir={}", fx.tmp.path().join("undo-store").display());
++    let clean = corepack(&fx.proj, pm, &["install", "--frozen-lockfile", &store]);
++    assert_marker_landed(&fx.proj, &fx.patched, &clean, "pnpm9-undo clean reinstall");
++
++    let unwind = unwind_env(&fx._server, &fx.lock_before).await;
++    let (code, stdout, stderr) =
++        run_socket_env(&fx.proj, &["rollback", "--yes", "--json"], &unwind);
++    assert_eq!(code, 0, "rollback failed: {stdout}\n{stderr}");
++    assert_eq!(
++        std::fs::read_to_string(fx.proj.join(&fx.lock_name)).unwrap(),
++        fx.lock_before,
++        "the rollback restores the lock"
++    );
++    let env = parse_envelope(&stdout);
++    assert!(
++        warning_codes(&env).contains(&"reinstall_required".to_string()),
++        "the rollback says the installed tree keeps the patched bytes: {env}"
++    );
++
++    // The next install, plain and frozen, over the tree that holds the patch.
++    for args in [
++        &["install", store.as_str()][..],
++        &["install", "--frozen-lockfile", &store],
++    ] {
++        let next = corepack_with_retries(&fx.proj, pm, args, true);
++        assert!(
++            next.status.success(),
++            "{args:?} after the rollback: {next:?}"
++        );
++    }
++    let kept = std::fs::read(&index).unwrap() == fx.patched;
++    let names_the_reinstall = env["warnings"].as_array().is_some_and(|warnings| {
++        warnings.iter().any(|w| {
++            let detail = w["detail"].as_str().unwrap_or_default();
++            detail.contains("pnpm") && detail.contains("node_modules")
++        })
++    });
++    assert!(
++        !kept || names_the_reinstall,
++        "the rollback exits 0 and says the installed tree keeps its patched bytes \"until \
++         the next package-manager install\"; `pnpm install` and `pnpm install \
++         --frozen-lockfile` then exit 0 and keep the patched package, and no warning names \
++         pnpm or the reinstall that replaces it: {:#}",
++        env["warnings"]
++    );
++
++    // The reinstall that does: the same install without `node_modules`.
++    std::fs::remove_dir_all(fx.proj.join("node_modules")).unwrap();
++    let again = corepack_with_retries(
++        &fx.proj,
++        pm,
++        &["install", "--frozen-lockfile", &store],
++        true,
++    );
++    assert!(again.status.success(), "the clean reinstall: {again:?}");
++    assert_eq!(
++        std::fs::read(&index).unwrap(),
++        upstream,
++        "without node_modules the install lands the upstream package"
++    );
++}
++
+ /// pnpm@11 ZERO-TOUCH leg: pnpm 11's lockfile supply-chain policy verifies
+ /// each resolution's tarball URL against registry metadata and would reject
+ /// the rewritten lock, but the scan auto-writes `trustLockfile: true` into
+-- 
+2.43.0
+
