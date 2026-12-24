@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-24 · 338 runs · `main` at 585a105._
+_Updated 2026-12-24 · 339 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-24 · 338 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 537 leads, L01 to L1253 | — | in the entries | rejected (533) or already fixed (4) |
+| 542 leads, L01 to L1263 | — | in the entries | rejected (538) or already fixed (4) |
 | 57 leads, L04 to L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261 to #2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 130 leads, L535 to L1258 | — | in the issues | filed #2898 to #3075 (#2968: `agent/` PR #2973; #2974: #2977; #2982: #2983) |
 | L845, L894, L903, L908 to L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
