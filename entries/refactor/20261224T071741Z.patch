@@ -1,0 +1,154 @@
+From ddf77c15a59d8e1e02a2069bbb8bcef16be393eb Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:15:47 +0000
+Subject: [PATCH] Test a pom inheriting vendored wiring from outside
+
+A red test for vendored Maven and a pom that inherits a wired pom
+without being a module of the reactor.
+
+The pin (or a rewritten managed version) and the file repository
+go into a pom that other poms inherit through <parent>. The
+repository's URL names ${maven.multiModuleProjectDirectory}, the
+directory Maven's launcher takes as the project root: the nearest
+one at or above the pom it is started on that holds a .mvn
+directory, else that pom's own. The planner reads the module list
+and the parents above it, never the poms that inherit from it.
+
+An inheritor outside the module list is built on its own. When its
+launcher root is not the vendored root (it keeps a .mvn of its own,
+or it lies beside the vendored root), it inherits the suffixed
+version and a repository URL under its own directory, where no
+tree is. The run reports the patch applied, vendor --check passes,
+and a build of the inheritor that passed before fails to resolve
+the dependency.
+
+The test vendors a reactor root with such an inheritor in two
+places and asks that the run does not report the patch applied. It
+fails on the current code: both rows are wired and written. The
+two controls pass: no inheritor outside the reactor, and one below
+the root that Maven starts under the root's .mvn.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/maven_repo.rs                  | 105 ++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/maven_repo.rs b/crates/socket-patch-core/src/vendor/maven_repo.rs
+index db08a23..bae4f21 100644
+--- a/crates/socket-patch-core/src/vendor/maven_repo.rs
++++ b/crates/socket-patch-core/src/vendor/maven_repo.rs
+@@ -5598,6 +5598,111 @@ mod tests {
+         assert!(jvm_gate_preflight(root, PURL).await.is_ok());
+     }
+ 
++    /// The pin and the file repository go into a pom that other poms inherit
++    /// through `<parent>`. The repository's URL names
++    /// `${maven.multiModuleProjectDirectory}`: the directory Maven's launcher
++    /// takes as the project root, the nearest one at or above the pom it is
++    /// started on that holds a `.mvn` directory, else that pom's own. A pom
++    /// that inherits a wired pom without being a module of the reactor is
++    /// built on its own. When its launcher root is not the vendored root (it
++    /// keeps a `.mvn` of its own, or it lies beside the vendored root and
++    /// not below it), it inherits the suffixed version together with a
++    /// repository URL under its own directory, where no tree is, and the
++    /// root's `.mvn/maven.config` is not read: a build that passed before
++    /// the run cannot resolve the dependency. Such a run must not report
++    /// the patch applied; an inheritor Maven starts under the root's `.mvn`
++    /// builds the patched jar and stays wired.
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn a_pom_that_inherits_the_wiring_from_outside_the_reactor_is_not_left_broken() {
++        // (label, the inheritor's pom, its <relativePath>, a file beside it, wired)
++        let rows: [(&str, Option<&str>, &str, Option<&str>, bool); 4] = [
++            (
++                "the control: every inheritor is a module",
++                None,
++                "",
++                None,
++                true,
++            ),
++            (
++                "an inheritor below the root, started under the root's .mvn",
++                Some("build/it/pom.xml"),
++                "",
++                None,
++                true,
++            ),
++            (
++                "an inheritor below the root with a .mvn of its own",
++                Some("build/it/pom.xml"),
++                "",
++                Some("build/it/.mvn/jvm.config"),
++                false,
++            ),
++            (
++                "an inheritor beside the root",
++                Some("svc/pom.xml"),
++                "<relativePath>../build/pom.xml</relativePath>",
++                None,
++                false,
++            ),
++        ];
++        let mut got = Vec::new();
++        for (label, inheritor, relative_path, extra, _) in rows {
++            let (dir, blobs, installed, record) = fixture(None, true, true).await;
++            let top = dir.path();
++            std::fs::create_dir_all(top.join(".git")).unwrap();
++            let root = top.join("build");
++            let leaf = |artifact: &str| {
++                format!(
++                    "<project><modelVersion>4.0.0</modelVersion><parent>\
++                     <groupId>com.example</groupId><artifactId>parent</artifactId>\
++                     <version>1.0</version>{}</parent><artifactId>{artifact}</artifactId>\
++                     <dependencies><dependency><groupId>org.apache.commons</groupId>\
++                     <artifactId>commons-text</artifactId></dependency></dependencies>\
++                     </project>\n",
++                    if artifact == "app" { "" } else { relative_path }
++                )
++            };
++            std::fs::create_dir_all(root.join("app")).unwrap();
++            std::fs::write(
++                root.join("pom.xml"),
++                "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
++                 <artifactId>parent</artifactId><version>1.0</version>\
++                 <packaging>pom</packaging><modules><module>app</module></modules>\
++                 <dependencyManagement><dependencies><dependency>\
++                 <groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId>\
++                 <version>1.10.0</version></dependency></dependencies></dependencyManagement>\
++                 </project>\n",
++            )
++            .unwrap();
++            std::fs::write(root.join("app/pom.xml"), leaf("app")).unwrap();
++            if let Some(inheritor) = inheritor {
++                let path = top.join(inheritor);
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(path, leaf("inheritor")).unwrap();
++            }
++            if let Some(extra) = extra {
++                let path = top.join(extra);
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(path, "-Xmx1g\n").unwrap();
++            }
++            let before = crate::vendor::test_support::tree_snapshot(top);
++            let outcome = run_vendor(&root, &blobs, &installed, &record, false).await;
++            let after = crate::vendor::test_support::tree_snapshot(top);
++            let wrote = after.iter().any(|(k, v)| before.get(k) != Some(v));
++            let wired = match outcome {
++                VendorOutcome::Done { result, .. } => result.success,
++                VendorOutcome::Refused { .. } => false,
++            };
++            got.push((label, wired, wrote));
++        }
++        let want: Vec<(&str, bool, bool)> = rows
++            .iter()
++            .map(|(label, .., wired)| (*label, *wired, *wired))
++            .collect();
++        assert_eq!(got, want);
++    }
++
+     /// #428: vendoring from a project of a Gradle build rooted above it
+     /// (a literal or relocated include, includes that cannot be read, or a
+     /// project with no settings of its own) refuses with `not_build_root`
+-- 
+2.43.0
+
