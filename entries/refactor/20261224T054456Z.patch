@@ -1,0 +1,212 @@
+From 14477a62469aad1b66f2fe679d2b866e97d6cada Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 05:32:54 +0000
+Subject: [PATCH 1/2] Test vendor in a module of a refused reactor
+
+A Maven module is refused not_build_root when the reactor above it
+lists it. This test puts the same module under a reactor the planner
+refuses at its root (a module with a .mvn of its own, a module
+outside the root, a root pom in Latin-1) and asks for the same
+refusal with nothing written. It fails here: the module is vendored
+as a project of its own, and Maven started at the reactor root can
+no longer resolve the patched version.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/maven_repo.rs                  | 124 ++++++++++++++++++
+ 1 file changed, 124 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/maven_repo.rs b/crates/socket-patch-core/src/vendor/maven_repo.rs
+index db08a23..395ce66 100644
+--- a/crates/socket-patch-core/src/vendor/maven_repo.rs
++++ b/crates/socket-patch-core/src/vendor/maven_repo.rs
+@@ -5598,6 +5598,130 @@ mod tests {
+         assert!(jvm_gate_preflight(root, PURL).await.is_ok());
+     }
+ 
++    /// A module stays a module when the reactor above it cannot be
++    /// planned. The reactor's own refusal (a module with a `.mvn` of its
++    /// own, a module outside the root) is not "no reactor lists this pom":
++    /// Maven started at that root still builds the module.
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn a_module_of_a_reactor_that_cannot_be_planned_is_not_a_build_root() {
++        let rows: [(&str, &str, Option<&str>, &str); 5] = [
++            ("the control", "<module>app</module>", None, ""),
++            (
++                "a sibling module with a .mvn of its own",
++                "<module>app</module><module>lib</module>",
++                Some("lib/.mvn/jvm.config"),
++                "nested_mvn_dir",
++            ),
++            (
++                "the module's own .mvn",
++                "<module>app</module>",
++                Some("app/.mvn/jvm.config"),
++                "nested_mvn_dir",
++            ),
++            (
++                "a sibling module outside the reactor root",
++                "<module>app</module><module>../shared</module>",
++                None,
++                "module_outside_root",
++            ),
++            // Maven reads the encoding a pom declares; the planner reads
++            // UTF-8 only.
++            (
++                "a reactor root pom in Latin-1",
++                "<module>app</module>",
++                None,
++                "build_file_unreadable",
++            ),
++        ];
++        let mut got = Vec::new();
++        for (label, modules, extra, reactor_reason) in rows {
++            let (dir, blobs, installed, record) = fixture(None, true, true).await;
++            let top = dir.path();
++            std::fs::create_dir_all(top.join(".git")).unwrap();
++            let root = top.join("build");
++            let leaf = |artifact: &str, deps: &str| {
++                format!(
++                    "<project><modelVersion>4.0.0</modelVersion><parent>\
++                     <groupId>com.example</groupId><artifactId>parent</artifactId>\
++                     <version>1.0</version></parent><artifactId>{artifact}</artifactId>\
++                     {deps}</project>\n"
++                )
++            };
++            std::fs::create_dir_all(root.join("app")).unwrap();
++            std::fs::create_dir_all(root.join("lib")).unwrap();
++            std::fs::create_dir_all(top.join("shared")).unwrap();
++            std::fs::write(
++                root.join("pom.xml"),
++                format!(
++                    "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
++                     <artifactId>parent</artifactId><version>1.0</version>\
++                     <packaging>pom</packaging><modules>{modules}</modules></project>\n"
++                ),
++            )
++            .unwrap();
++            std::fs::write(
++                root.join("app/pom.xml"),
++                leaf(
++                    "app",
++                    "<dependencies><dependency><groupId>org.apache.commons</groupId>\
++                     <artifactId>commons-text</artifactId><version>1.10.0</version>\
++                     </dependency></dependencies>",
++                ),
++            )
++            .unwrap();
++            std::fs::write(root.join("lib/pom.xml"), leaf("lib", "")).unwrap();
++            std::fs::write(
++                top.join("shared/pom.xml"),
++                leaf("shared", "").replace(
++                    "</parent>",
++                    "<relativePath>../build/pom.xml</relativePath></parent>",
++                ),
++            )
++            .unwrap();
++            if let Some(extra) = extra {
++                let path = root.join(extra);
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(path, "-Xmx1g\n").unwrap();
++            }
++            if reactor_reason == "build_file_unreadable" {
++                let utf8 = std::fs::read_to_string(root.join("pom.xml")).unwrap();
++                let mut latin1 = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n".to_vec();
++                let (head, tail) = utf8.split_once("<packaging>").unwrap();
++                latin1.extend_from_slice(head.as_bytes());
++                latin1.extend_from_slice(b"<name>Caf\xe9</name><packaging>");
++                latin1.extend_from_slice(tail.as_bytes());
++                std::fs::write(root.join("pom.xml"), latin1).unwrap();
++            }
++            let before = crate::vendor::test_support::tree_snapshot(top);
++            // The reactor root's own answer.
++            let at_root = match run_vendor(&root, &blobs, &installed, &record, true).await {
++                VendorOutcome::Refused { detail, .. } => detail,
++                VendorOutcome::Done { .. } => "planned".to_string(),
++            };
++            assert!(at_root.contains(reactor_reason), "{label}: {at_root}");
++            let module = root.join("app");
++            let outcome = run_vendor(&module, &blobs, &installed, &record, false).await;
++            let after = crate::vendor::test_support::tree_snapshot(top);
++            let written = after
++                .iter()
++                .filter(|(k, v)| before.get(*k) != Some(*v))
++                .count();
++            let answer = match outcome {
++                VendorOutcome::Refused { detail, .. } => {
++                    detail.split(": ").nth(1).unwrap_or_default().to_string()
++                }
++                VendorOutcome::Done { result, .. } => format!("applied: {}", result.success),
++            };
++            got.push((label, answer, written));
++        }
++        let want: Vec<(&str, String, usize)> = rows
++            .iter()
++            .map(|(label, ..)| (*label, "not_build_root".to_string(), 0))
++            .collect();
++        assert_eq!(got, want);
++    }
++
+     /// #428: vendoring from a project of a Gradle build rooted above it
+     /// (a literal or relocated include, includes that cannot be read, or a
+     /// project with no settings of its own) refuses with `not_build_root`
+-- 
+2.43.0
+
+
+From c93b5287455b2e030560ca357959802efb6e8b9d Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 05:32:54 +0000
+Subject: [PATCH 2/2] Refuse vendor in a module of a refused reactor
+
+The not_build_root guard asked the reactor planner whether a pom
+above the project lists it, and took a planner refusal as "no
+reactor". So below a reactor the planner refuses at its root (a
+module with a .mvn of its own, a module outside the root, a root
+pom that is not UTF-8), vendor run in a module wired that module as
+a project of its own: exit 0, applied, vendor --check passing, and
+a Maven started at the reactor root failing to resolve the patched
+version, which it looks for under its own root.
+
+The guard now reads the reactor the way wiring is found, leaving
+out what cannot be read, so a listed module is refused with the
+reactor root to run from, and nothing is written. A root pom that
+is there and cannot be read owns what is below it, as Gradle
+settings that cannot be decoded already do. The root's own run
+still names what keeps the reactor from being vendored.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/jvm/maven_reactor.rs                | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+index fa0abb8..257ae7a 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+@@ -1221,9 +1221,19 @@ fn degraded(reason: &str, detail: impl std::fmt::Display) -> JvmWarning {
+     }
+ }
+ 
+-/// Whether an ancestor reactor owns the requested pom. Used to reject partial vendoring.
++/// Whether an ancestor reactor owns the requested pom. Used to reject
++/// partial vendoring. A reactor the planner refuses (a module with a
++/// `.mvn` of its own, a module it cannot reach or read) still builds the
++/// modules it lists, so it is read the way wiring is found: what cannot
++/// be read is left out. A root pom that is there and cannot be read
++/// (Maven reads the encoding it declares) may list the module, so it
++/// owns it: unreadable is never "absent".
+ pub fn contains_module(read: ReadFn<'_>, list: ListFn<'_>, rel: &str) -> bool {
+-    Reactor::discover(read, list).is_ok_and(|r| r.reactor.iter().any(|p| p == rel))
++    let mut unread = Vec::new();
++    match Reactor::discover_with(read, list, true, Some(&mut unread)) {
++        Ok(reactor) => reactor.reactor.iter().any(|p| p == rel),
++        Err(_) => read("pom.xml").is_some(),
++    }
+ }
+ 
+ pub(crate) type Gav = (String, String, String);
+-- 
+2.43.0
+
