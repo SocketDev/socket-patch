@@ -1,0 +1,342 @@
+diff --git a/crates/socket-patch-cli/src/commands/scan/hosted.rs b/crates/socket-patch-cli/src/commands/scan/hosted.rs
+index 6162e03..5fddcfa 100644
+--- a/crates/socket-patch-cli/src/commands/scan/hosted.rs
++++ b/crates/socket-patch-cli/src/commands/scan/hosted.rs
+@@ -1895,7 +1895,7 @@ async fn run_redirect_selected_untracked(
+                 }) =>
+             {
+                 if let Some(gate) = rollout.as_mut() {
+-                    gate.stage.incomplete = true;
++                    gate.stage.incomplete = !socket_patch_core::rollout::mutant(28);
+                     gate.stage.reference_failed = Some(e.to_string());
+                 }
+                 std::collections::HashMap::new()
+@@ -2617,7 +2617,11 @@ async fn run_redirect_selected_untracked(
+         gate.stage.plan(&gate.rows, |row| {
+             unknown || eligible.contains(&(row.writer.purl.clone(), row.writer.uuid.clone()))
+         });
+-        let deferred = gate.stage.deferred_keys();
++        let deferred = if socket_patch_core::rollout::mutant(23) {
++            std::collections::HashSet::new()
++        } else {
++            gate.stage.deferred_keys()
++        };
+         skipped.extend(gate.stage.deferred_skips());
+         let before = candidates.len();
+         engine::drop_deferred(&mut candidates, |c| {
+diff --git a/crates/socket-patch-cli/src/commands/scan/mod.rs b/crates/socket-patch-cli/src/commands/scan/mod.rs
+index 7c268bd..8aa93e0 100644
+--- a/crates/socket-patch-cli/src/commands/scan/mod.rs
++++ b/crates/socket-patch-cli/src/commands/scan/mod.rs
+@@ -3786,7 +3786,8 @@ async fn scan_project(
+     }
+     // A package the lookup missed could have been NEW, like one in a
+     // failed batch.
+-    let lookup_incomplete = batch_error_count > 0 || !unanswered.is_empty();
++    let lookup_incomplete =
++        batch_error_count > 0 || (!unanswered.is_empty() && !socket_patch_core::rollout::mutant(29));
+ 
+     // The lookup's outcome is the run's result line on stdout below (what
+     // was patched, or "No patches available for installed packages."), so
+@@ -4091,7 +4092,12 @@ async fn scan_project(
+                 &vendor_owned_purls,
+                 &lockfile_only.purls,
+             );
+-            let selected = plan_kept_rows(&mut stage, rows, kept);
++            let selected = if socket_patch_core::rollout::mutant(16) {
++                plan_kept_rows(&mut stage, rows, kept.clone());
++                kept
++            } else {
++                plan_kept_rows(&mut stage, rows, kept)
++            };
+             for event in vendored_records {
+                 env.record(event);
+             }
+@@ -4531,11 +4537,18 @@ async fn scan_project(
+         let refused = preview.refused_purls();
+         vendor_preview = Some(preview);
+         stage.plan(&rows, |r| !refused.contains(&r.writer.purl));
+-        let deferred = stage.deferred_keys();
++        let deferred = if socket_patch_core::rollout::mutant(22) {
++            HashSet::new()
++        } else {
++            stage.deferred_keys()
++        };
+         selected
+             .into_iter()
+             .filter(|p| !deferred.contains(&(p.purl.clone(), p.uuid.clone())))
+             .collect()
++    } else if socket_patch_core::rollout::mutant(20) {
++        plan_kept_rows(&mut stage, rows, selected.clone());
++        selected
+     } else {
+         plan_kept_rows(&mut stage, rows, selected)
+     };
+diff --git a/crates/socket-patch-cli/src/commands/scan/vendor_flow.rs b/crates/socket-patch-cli/src/commands/scan/vendor_flow.rs
+index c76bafb..80f1020 100644
+--- a/crates/socket-patch-cli/src/commands/scan/vendor_flow.rs
++++ b/crates/socket-patch-cli/src/commands/scan/vendor_flow.rs
+@@ -969,7 +969,11 @@ async fn run_vendor_json_path(
+     let mut preview = preview_vendor(&args.common, &writers).await;
+     let refused = preview.refused_purls();
+     stage.plan(&rows, |r| !refused.contains(&r.writer.purl));
+-    let deferred = stage.deferred_keys();
++    let deferred = if socket_patch_core::rollout::mutant(21) {
++        std::collections::HashSet::new()
++    } else {
++        stage.deferred_keys()
++    };
+     let selected: Vec<PatchSearchResult> = writers
+         .into_iter()
+         .filter(|p| !deferred.contains(&(p.purl.clone(), p.uuid.clone())))
+diff --git a/crates/socket-patch-core/src/hosted/memory/mod.rs b/crates/socket-patch-core/src/hosted/memory/mod.rs
+index fda5db3..a8bdc84 100644
+--- a/crates/socket-patch-core/src/hosted/memory/mod.rs
++++ b/crates/socket-patch-core/src/hosted/memory/mod.rs
+@@ -1019,11 +1019,12 @@ async fn engine(
+     );
+     // A root whose every lookup failed hides packages that could have been
+     // NEW: a capped run then admits none anywhere (§5.2).
+-    stage.incomplete |= states.iter().any(|s| {
+-        s.error
+-            .as_ref()
+-            .is_some_and(|e| e.code == "patch_lookup_failed")
+-    });
++    stage.incomplete |= !crate::rollout::mutant(31)
++        && states.iter().any(|s| {
++            s.error
++                .as_ref()
++                .is_some_and(|e| e.code == "patch_lookup_failed")
++        });
+     let roots_by_path: Vec<String> = states.iter().map(|s| s.root.clone()).collect();
+     // The package references read to settle the patches of platform-locked
+     // gems, by uuid.
+@@ -1037,7 +1038,8 @@ async fn engine(
+             continue;
+         };
+         let recorded = memory_recorded(project, &state.root, &roots_by_path).await;
+-        stage.incomplete |= lookup_incomplete(&recorded, &state.failed_details, batch_failed);
++        stage.incomplete |= !crate::rollout::mutant(32)
++            && lookup_incomplete(&recorded, &state.failed_details, batch_failed);
+         // A gem the Bundler lock names as platform builds has one patch per
+         // build: the patches of platform gems it does not name leave the
+         // selection, and its builds take the patches of one fix
+@@ -1132,7 +1134,7 @@ async fn engine(
+             .find_map(|(_, uuid)| failed_refs.get(uuid))
+         {
+             if stage.capped() && state.rows.iter().all(|r| r.candidate.recorded.is_new()) {
+-                stage.incomplete = true;
++                stage.incomplete = !crate::rollout::mutant(33);
+                 stage.reference_failed = Some(error.clone());
+                 unknown_roots.insert(state.root.clone());
+                 state.selected.clear();
+diff --git a/crates/socket-patch-core/src/rollout.rs b/crates/socket-patch-core/src/rollout.rs
+index 0e06b6f..6a5020a 100644
+--- a/crates/socket-patch-core/src/rollout.rs
++++ b/crates/socket-patch-core/src/rollout.rs
+@@ -13,6 +13,17 @@
+ 
+ pub mod stage;
+ 
++#[doc(hidden)]
++pub fn mutant(n: u32) -> bool {
++    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *M.get_or_init(|| {
++        std::fs::read_to_string(option_env!("SPMUT_FILE").unwrap_or("/nonexistent"))
++            .ok()
++            .and_then(|s| s.trim().parse().ok())
++            .unwrap_or(0)
++    }) == n
++}
++
+ use std::cmp::{Ordering, Reverse};
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+@@ -110,7 +121,7 @@ pub fn resolve_max_new(
+     file: Option<u32>,
+     cap: Option<u32>,
+ ) -> MaxNew {
+-    let chosen = if let Some(value) = flag {
++    let chosen = if let Some(value) = flag.filter(|_| !(mutant(6) && env.is_some())) {
+         MaxNew {
+             value,
+             source: MaxNewSource::Flag,
+@@ -128,7 +139,7 @@ pub fn resolve_max_new(
+     } else {
+         MaxNew::UNLIMITED
+     };
+-    match cap {
++    match cap.filter(|_| !mutant(7)) {
+         Some(cap) if chosen.value.is_none_or(|v| v > cap) => MaxNew {
+             value: Some(cap),
+             source: MaxNewSource::Cap,
+@@ -149,8 +160,8 @@ type RolloutKey<'a> = (bool, u8, Reverse<usize>, &'a str, &'a str, &'a str);
+ fn rollout_key(c: &Candidate) -> RolloutKey<'_> {
+     (
+         !c.in_flight,
+-        c.severity_order,
+-        Reverse(c.advisory_count),
++        if mutant(4) { 0 } else { c.severity_order },
++        Reverse(if mutant(5) { 0 } else { c.advisory_count }),
+         c.ecosystem,
+         c.base_purl.as_str(),
+         c.uuid.as_str(),
+@@ -198,7 +209,7 @@ pub fn plan_rollout(
+     already_admitted: &BTreeSet<String>,
+ ) -> RolloutPlan {
+     let mut counts = RolloutCounts::default();
+-    let mut remaining = max_new.value;
++    let mut remaining = max_new.value.map(|v| if mutant(3) { v + 1 } else { v });
+     let mut admitted_base_purls = already_admitted.clone();
+ 
+     let mut new_rows: Vec<&Candidate> = candidates
+@@ -210,13 +221,13 @@ pub fn plan_rollout(
+     let mut decisions: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
+     let mut rank = 0u32;
+     for row in &new_rows {
+-        if decisions.contains_key(row.base_purl.as_str()) {
++        if !mutant(24) && decisions.contains_key(row.base_purl.as_str()) {
+             continue;
+         }
+         rank += 1;
+-        let admit = if incomplete && max_new.value.is_some() {
++        let admit = if incomplete && max_new.value.is_some() && !mutant(1) {
+             false
+-        } else if already_admitted.contains(&row.base_purl) {
++        } else if already_admitted.contains(&row.base_purl) && !mutant(2) {
+             true
+         } else {
+             match remaining.as_mut() {
+@@ -254,7 +265,9 @@ pub fn plan_rollout(
+             }
+             Recorded::Superseded { .. } => {
+                 counts.upgrade += 1;
+-                admitted.push(row.clone());
++                if !(mutant(8) && max_new.value == Some(0)) {
++                    admitted.push(row.clone());
++                }
+             }
+             Recorded::Same | Recorded::Kept { .. } => {
+                 counts.already += 1;
+diff --git a/crates/socket-patch-core/src/rollout/stage.rs b/crates/socket-patch-core/src/rollout/stage.rs
+index 1727a07..96b745a 100644
+--- a/crates/socket-patch-core/src/rollout/stage.rs
++++ b/crates/socket-patch-core/src/rollout/stage.rs
+@@ -16,7 +16,7 @@ pub use crate::policy::Offers;
+ use crate::utils::purl_key::PurlKey;
+ use crate::vex::UnlockedPin;
+ 
+-use super::{plan_rollout, severity_label, Candidate, MaxNew, MaxNewSource, Recorded, RolloutPlan};
++use super::{mutant, plan_rollout, severity_label, Candidate, MaxNew, MaxNewSource, Recorded, RolloutPlan};
+ 
+ /// The env binding of `scan --max-new-patches`.
+ pub const MAX_NEW_PATCHES_ENV: &str = "SOCKET_MAX_NEW_PATCHES";
+@@ -178,6 +178,9 @@ impl RecordedIndex {
+     /// so without them a re-scan would read the pin it wrote as NEW and
+     /// spend a `--max-new-patches` slot on it every run.
+     pub fn with_unlocked_pins(mut self, pins: impl IntoIterator<Item = UnlockedPin>) -> Self {
++        if mutant(14) {
++            return self;
++        }
+         self.unlocked.extend(pins.into_iter().map(|pin| {
+             let uuid = vec![pin.uuid.clone()];
+             (pin, uuid)
+@@ -192,7 +195,7 @@ impl RecordedIndex {
+         self.exact
+             .get(purl)
+             .or_else(|| self.qualified.get(&PurlKey::qualified(purl)))
+-            .or_else(|| self.by_base.get(&PurlKey::new(purl)))
++            .or_else(|| self.by_base.get(&PurlKey::new(purl)).filter(|_| !mutant(19)))
+             .or_else(|| self.unlocked_uuid(purl))
+             .map_or(&[], Vec::as_slice)
+     }
+@@ -206,7 +209,8 @@ impl RecordedIndex {
+ 
+     /// Whether any patch is recorded for `purl`'s base purl.
+     pub fn records_package(&self, purl: &str) -> bool {
+-        self.by_base.contains_key(&PurlKey::new(purl)) || self.unlocked_uuid(purl).is_some()
++        !mutant(25)
++            && (self.by_base.contains_key(&PurlKey::new(purl)) || self.unlocked_uuid(purl).is_some())
+     }
+ }
+ 
+@@ -279,7 +283,7 @@ pub fn classify_with(
+                 let withheld = !offers.withheld.is_empty()
+                     && offers.withheld.contains(&(purl.clone(), old.clone()));
+                 let keeps = |prior: &PatchSearchResult| {
+-                    !withheld && !search_result_supersedes(selected, prior)
++                    !mutant(18) && !withheld && !search_result_supersedes(selected, prior)
+                 };
+                 match offered.iter().find(|p| p.uuid == old) {
+                     Some(prior) if keeps(prior) => (Recorded::Kept { uuid: old }, prior.clone()),
+@@ -324,10 +328,11 @@ pub fn lookup_incomplete(
+     failed_details: &[String],
+     batch_failed: bool,
+ ) -> bool {
+-    batch_failed
+-        || failed_details
+-            .iter()
+-            .any(|purl| !recorded.records_package(purl))
++    (batch_failed && !mutant(9))
++        || (!mutant(10)
++            && failed_details
++                .iter()
++                .any(|purl| !recorded.records_package(purl)))
+ }
+ 
+ /// Re-classify NEW rows against the pins discovery finds
+@@ -365,6 +370,9 @@ pub fn mark_pinned(
+     pins: &[crate::patch::redirect::upstream::HostedPin],
+     gem_fixes: &HashMap<String, String>,
+ ) {
++    if mutant(11) {
++        return;
++    }
+     let pairs: Vec<(String, String)> = pins
+         .iter()
+         .map(|p| (p.purl.clone(), p.uuid.to_ascii_lowercase()))
+@@ -448,14 +456,15 @@ impl Stage {
+ 
+     /// Whether any NEW row can be admitted at all.
+     pub fn may_admit_new(&self) -> bool {
+-        !(self.capped() && self.incomplete) && self.budget.value != Some(0)
++        mutant(15) || !(self.capped() && self.incomplete) && self.budget.value != Some(0)
+     }
+ 
+     /// Whether a NEW row of `purl` could be admitted: budget left, or its
+     /// package already admitted by an earlier directory.
+     pub fn may_admit(&self, purl: &str) -> bool {
+-        !(self.capped() && self.incomplete)
+-            && (self.budget.value != Some(0)
++        mutant(15)
++            || !(self.capped() && self.incomplete)
++                && (self.budget.value != Some(0)
+                 || self
+                     .already_admitted
+                     .contains(&PurlKey::new(purl).into_string()))
+@@ -477,7 +486,7 @@ impl Stage {
+             self.incomplete,
+             &self.already_admitted,
+         );
+-        if let Some(carry) = &self.carry {
++        if let Some(carry) = self.carry.as_ref().filter(|_| !mutant(12)) {
+             let mut c = carry.lock();
+             c.remaining = plan.remaining;
+             c.admitted = plan.admitted_base_purls.clone();
+@@ -507,7 +516,7 @@ impl Stage {
+             ));
+         }
+         let deferred = self.plan.as_ref().map_or(0, |p| p.counts.deferred);
+-        if self.capped() && self.incomplete && deferred > 0 {
++        if self.capped() && self.incomplete && deferred > 0 && !mutant(13) {
+             out.push((
+                 ROLLOUT_INCOMPLETE_LOOKUP,
+                 format!(
+@@ -534,6 +543,7 @@ impl Stage {
+     pub fn deferred_skips(&self) -> Vec<crate::hosted::engine::SkippedPatch> {
+         self.plan
+             .iter()
++            .filter(|_| !mutant(17))
+             .flat_map(|p| &p.deferred)
+             .map(|(c, rank)| crate::hosted::engine::SkippedPatch {
+                 purl: c.purl.clone(),

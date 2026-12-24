@@ -34,3 +34,35 @@ alone and warns `projects_not_scanned`. In agent mode a top-ranked patch
 whose file does not match fails the run (exit 1 every time) and is
 recorded, so the next run admits the next package: the queue is not held
 (a refused vendored package does hold its slot: #3030, #2554).
+
+## Over incomplete data, and moves through agent mode (entry 12-24 13Z)
+
+- `failproxy.py <port> <upstream port> <rules file> <log>`: a loopback proxy
+  in front of `hapi_agent.py` (or `../hapi.py`) that answers chosen lookups
+  with a 500. The rules file is read on every request: `batch <text>`,
+  `bypkg <text>`, `package`, `view <text>`. Point `--api-url` at the proxy
+  and `--patch-server-url` at the upstream.
+- `capfail.py <cli> <base> <work> <proxy port> <upstream port> <rules>
+  [mode ...]`: one directory, the capped scan while the batch (with
+  `--batch-size 1`) or the by-package lookup of the top-ranked package
+  fails, then with the failure lifted; per mode and output form.
+- `capfaildirs.py <cli> <base> <work> <proxy port> <upstream port> <rules>`:
+  the root and `svc/`, a bare capped scan while the lookup fails.
+  `LAYOUT=root-fails` (default: the root holds the failing package) or
+  `svc-fails`; `FAIL=bypkg` or `batch`; `MODES="hosted vendored"`.
+- `capmove_agent.py <cli> <base> <work> <api port>`: `capmove.py` for the
+  moves that start or end in agent mode.
+
+12-24 13Z, 585a105. One directory: nothing new is admitted in any mode or
+form, exit 0, the warning in the plain and `--json` forms (the hosted plain
+form prints it without its code); the next run admits the top package.
+Capped moves between agent mode and the other two move all three packages
+in the first run (a move to agent mode from vendored leaves them vendored:
+agent mode does not touch a vendored package). Two directories,
+`root-fails`: the root admits nothing and `svc/` spends the slot (#3077);
+`svc-fails`: the root spends it first, as the contract's directory order
+says. With the fix of #3077 `root-fails` admits nothing in either.
+
+A stand-in that names every package in every batch answer gives each
+directory the failed lookup and hides #3077: answer a batch with the
+packages it asks about (`hapi_agent.py` does).

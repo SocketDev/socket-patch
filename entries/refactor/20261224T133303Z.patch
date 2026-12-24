@@ -1,0 +1,661 @@
+From 8b23c34b3f818cd956afc4e6662ae1dab44aff0a Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:31:07 +0000
+Subject: [PATCH 1/2] Test the rollout cap in every output form
+
+A mutation run over the cap (`scan --max-new-patches`) left five of
+thirty mutants alive. Agent and vendored mode plan a scan run without
+`--json` in a branch of their own, and every capped test of those two
+modes passes `--json`: with that branch's deferral removed, a plain
+scan patches every package, prints "1 of 3 new patches applied", and
+the whole suite passes. The in-memory engine's two inputs of an
+incomplete lookup had no test either, and a failed batch under a cap
+was only tested as a pure function.
+
+Four tests, green on main, each red under its mutant:
+
+- the capped scan in agent, vendored and hosted mode, plain, with
+  `--silent` and with `--json`, two runs each: the same packages land;
+- a failed batch under a cap, in agent and hosted mode: nothing new,
+  and the warning;
+- in memory: a failed detail lookup under a cap, and a root none of
+  whose lookups answered beside a root that is complete.
+
+`BatchAsked` answers a batch with the packages it names; the suite's
+own batch mock names all nine whatever is asked.
+
+Assisted-by: Claude Code
+---
+ .../tests/hosted_memory_rollout.rs            |  68 +++++++
+ .../tests/scan_rollout_e2e.rs                 | 176 +++++++++++++++++-
+ 2 files changed, 236 insertions(+), 8 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_rollout.rs b/crates/socket-patch-cli/tests/hosted_memory_rollout.rs
+index 9396c20..1a268b9 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_rollout.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_rollout.rs
+@@ -761,6 +761,74 @@ async fn memory_defers_new_rows_when_the_reference_lookup_fails_under_a_cap() {
+     );
+ }
+ 
++/// A failed detail lookup hides how a package ranks: under a cap the
++/// engine admits nothing new, as the disk scan does, and says why.
++#[tokio::test]
++async fn memory_admits_nothing_new_when_a_detail_lookup_fails_under_a_cap() {
++    let server = MockServer::start().await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.*mem-e(%40|@)1\\.0\\.0$"
++        )))
++        .respond_with(ResponseTemplate::new(500))
++        .with_priority(1)
++        .mount(&server)
++        .await;
++    mount(&server).await;
++    let mut files = BTreeMap::new();
++    let names: Vec<&str> = PACKAGES.iter().map(|(n, _)| *n).collect();
++    lock(&mut files, "", &names);
++    let mem = memory(&server, &files, options(Some(2))).await;
++    let project = &mem.projects[0];
++    assert!(project.error.is_none(), "{:?}", project.error);
++    assert_eq!(project.deferred.len(), 4);
++    assert!(mem.changed_files.is_empty());
++    let codes: Vec<&str> = mem.warnings.iter().map(|w| w.code.as_str()).collect();
++    assert!(codes.contains(&"rollout_incomplete_lookup"), "{codes:?}");
++    // Uncapped, the answered packages go on.
++    let mem = memory(&server, &files, options(None)).await;
++    let next = apply(&files, &mem);
++    assert_eq!(
++        pinned(&next, "package-lock.json"),
++        ["mem-b", "mem-c", "mem-d", "mem-a"]
++    );
++}
++
++/// A root none of whose lookups answered hides every package it holds:
++/// under a cap no other root admits a new patch either.
++#[tokio::test]
++async fn memory_admits_nothing_new_anywhere_when_a_root_cannot_be_looked_up() {
++    let server = MockServer::start().await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.*mem-e(%40|@)1\\.0\\.0$"
++        )))
++        .respond_with(ResponseTemplate::new(500))
++        .with_priority(1)
++        .mount(&server)
++        .await;
++    mount(&server).await;
++    let mut files = BTreeMap::new();
++    lock(&mut files, "a", &["mem-e"]);
++    lock(&mut files, "b", &["mem-c", "mem-d"]);
++    let mem = memory(&server, &files, options(Some(1))).await;
++    let by_root = |root: &str| mem.projects.iter().find(|p| p.root == root).unwrap();
++    assert_eq!(
++        by_root("a").error.as_ref().map(|e| e.code.as_str()),
++        Some("patch_lookup_failed")
++    );
++    assert!(by_root("b").error.is_none(), "{:?}", by_root("b").error);
++    assert_eq!(by_root("b").deferred.len(), 2);
++    assert!(
++        mem.changed_files.is_empty(),
++        "{:?}",
++        mem.changed_files
++            .iter()
++            .map(|f| &f.path)
++            .collect::<Vec<_>>()
++    );
++}
++
+ #[tokio::test]
+ async fn memory_in_flight_patches_go_first_and_the_server_cap_tightens() {
+     let server = MockServer::start().await;
+diff --git a/crates/socket-patch-cli/tests/scan_rollout_e2e.rs b/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
+index 33060bc..454333a 100644
+--- a/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
++++ b/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
+@@ -314,6 +314,82 @@ fn names(list: &[&str]) -> Vec<String> {
+     list.iter().map(|s| s.to_string()).collect()
+ }
+ 
++/// What vendored mode downloads for every package, beside [`mount_api`].
++async fn mount_vendor_views(mock: &MockServer) {
++    for (name, severities) in PACKAGES {
++        let view = json!({
++            "uuid": uuid(name), "purl": purl(name), "publishedAt": "2026-01-01T00:00:00Z",
++            "files": { "package/index.js": { "beforeHash": git_sha256(&before(name)), "afterHash": git_sha256(&after(name)), "blobContent": b64(&after(name)) } },
++            "vulnerabilities": vulns(name, severities), "description": name, "license": "MIT", "tier": "free"
++        });
++        prebuilt_common::mount_view(mock, &view, None).await;
++    }
++}
++
++/// The packages a run of `mode` has patched in `root`, in rollout order:
++/// the manifest's records, the vendor ledger's entries or the lockfile's
++/// hosted pins.
++fn landed(mode: &str, root: &Path) -> Vec<String> {
++    let read = |rel: &str| -> Value {
++        std::fs::read(root.join(rel))
++            .ok()
++            .map(|b| serde_json::from_slice(&b).unwrap())
++            .unwrap_or(json!({}))
++    };
++    let (doc, key) = match mode {
++        "agent" => (read(".socket/manifest.json"), "patches"),
++        "vendored" => (read(".socket/vendor/state.json"), "entries"),
++        _ => return pinned(root),
++    };
++    ORDER
++        .iter()
++        .filter(|n| doc[key].get(purl(n)).is_some())
++        .map(|n| n.to_string())
++        .collect()
++}
++
++/// The batch answer for the packages a request names ([`mount_api`]'s
++/// names all nine whatever is asked), or a 500 when it names `fail`.
++struct BatchAsked {
++    fail: Option<&'static str>,
++}
++
++impl wiremock::Respond for BatchAsked {
++    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
++        let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
++        let asked: Vec<&str> = body["components"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter_map(|c| c["purl"].as_str())
++            .collect();
++        if self
++            .fail
++            .is_some_and(|name| asked.contains(&purl(name).as_str()))
++        {
++            return ResponseTemplate::new(500);
++        }
++        let packages: Vec<Value> = PACKAGES
++            .iter()
++            .filter(|(name, _)| asked.contains(&purl(name).as_str()))
++            .map(|(name, sevs)| {
++                json!({
++                    "purl": purl(name),
++                    "patches": [{
++                        "uuid": uuid(name), "purl": purl(name), "tier": "free",
++                        "cveIds": [],
++                        "ghsaIds": (0..sevs.len()).map(|i| format!("GHSA-{name}-{i}")).collect::<Vec<_>>(),
++                        "severity": sevs.first().copied(),
++                        "title": name,
++                    }]
++                })
++            })
++            .collect();
++        ResponseTemplate::new(200)
++            .set_body_json(json!({ "packages": packages, "canAccessPaidPatches": false }))
++    }
++}
++
+ fn deferred_names(v: &Value) -> Vec<String> {
+     v["rollout"]["deferred"]
+         .as_array()
+@@ -685,14 +761,7 @@ async fn agent_cap_rolls_forward_and_upgrades_ignore_the_cap() {
+ async fn vendored_cap_rolls_forward_three_per_run() {
+     let mock = MockServer::start().await;
+     mount_api(&mock, |_| Grant::Granted).await;
+-    for (name, severities) in PACKAGES {
+-        let view = json!({
+-            "uuid": uuid(name), "purl": purl(name), "publishedAt": "2026-01-01T00:00:00Z",
+-            "files": { "package/index.js": { "beforeHash": git_sha256(&before(name)), "afterHash": git_sha256(&after(name)), "blobContent": b64(&after(name)) } },
+-            "vulnerabilities": vulns(name, severities), "description": name, "license": "MIT", "tier": "free"
+-        });
+-        prebuilt_common::mount_view(&mock, &view, None).await;
+-    }
++    mount_vendor_views(&mock).await;
+     let tmp = tempfile::tempdir().unwrap();
+     let names9: Vec<&str> = PACKAGES.iter().map(|(n, _)| *n).collect();
+     write_project(tmp.path(), &names9);
+@@ -784,6 +853,97 @@ async fn project_directories_share_one_budget_in_sorted_order() {
+     );
+ }
+ 
++/// What a capped run lands does not depend on how it reports. Agent and
++/// vendored mode plan the plain form in a branch of their own, so each
++/// form is run: the plain and `--silent` ones defer what `--json` defers.
++#[tokio::test]
++async fn the_cap_holds_in_every_output_form() {
++    let names9: Vec<&str> = PACKAGES.iter().map(|(n, _)| *n).collect();
++    for mode in ["agent", "vendored", "hosted"] {
++        for form in [&[][..], &["--silent"], &["--json"]] {
++            let mock = MockServer::start().await;
++            mount_api(&mock, |_| Grant::Granted).await;
++            if mode == "vendored" {
++                mount_vendor_views(&mock).await;
++            }
++            let tmp = tempfile::tempdir().unwrap();
++            write_project(tmp.path(), &names9);
++            let mut args = vec!["--mode", mode, "--max-new-patches", "3"];
++            if mode == "hosted" {
++                args.extend(["--patch-server-url", HOST]);
++            }
++            args.extend_from_slice(form);
++            for run_no in 1..=2 {
++                let (code, stdout, stderr) = run(tmp.path(), &mock, &args);
++                assert_eq!(code, 0, "{mode} {form:?}: stdout={stdout}\nstderr={stderr}");
++                assert_eq!(
++                    landed(mode, tmp.path()),
++                    names(&ORDER[..3 * run_no]),
++                    "{mode} {form:?}, run {run_no}: stdout={stdout}\nstderr={stderr}"
++                );
++                if mode == "agent" {
++                    for name in &ORDER[3 * run_no..] {
++                        assert_eq!(
++                            std::fs::read(
++                                tmp.path().join("node_modules").join(name).join("index.js")
++                            )
++                            .unwrap(),
++                            before(name),
++                            "{form:?}, run {run_no}: a deferred package is not touched"
++                        );
++                    }
++                }
++            }
++        }
++    }
++}
++
++/// A failed batch hides packages that could have been NEW, as a failed
++/// detail lookup does: a capped run admits nothing new and says why.
++#[tokio::test]
++async fn a_failed_batch_admits_nothing_new_under_a_cap() {
++    let mock = MockServer::start().await;
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(BatchAsked {
++            fail: Some("roll-e"),
++        })
++        .with_priority(1)
++        .mount(&mock)
++        .await;
++    mount_api(&mock, |_| Grant::Granted).await;
++    let names9: Vec<&str> = PACKAGES.iter().map(|(n, _)| *n).collect();
++    for mode in ["agent", "hosted"] {
++        let tmp = tempfile::tempdir().unwrap();
++        write_project(tmp.path(), &names9);
++        let mut args = vec![
++            "--mode",
++            mode,
++            "--max-new-patches",
++            "3",
++            "--batch-size",
++            "1",
++        ];
++        if mode == "hosted" {
++            args.extend(["--patch-server-url", HOST]);
++        }
++        let v = run_json(tmp.path(), &mock, &args);
++        assert_eq!(counts(&v), (0, 8, 0, 0), "{mode}: {v}");
++        assert_eq!(landed(mode, tmp.path()), names(&[]), "{mode}: {v}");
++        let codes: Vec<&str> = v["warnings"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|w| w["code"].as_str().unwrap())
++            .collect();
++        assert!(
++            codes.contains(&"rollout_incomplete_lookup"),
++            "{mode}: {codes:?}"
++        );
++        assert!(codes.contains(&"api_batch_failed"), "{mode}: {codes:?}");
++    }
++}
++
+ #[tokio::test]
+ async fn a_malformed_env_cap_is_a_usage_error_unless_the_flag_overrides_it() {
+     let mock = MockServer::start().await;
+-- 
+2.43.0
+
+
+From 7e5cd422aea6bfc1db6187ce871c4d86cc073db8 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 13:31:07 +0000
+Subject: [PATCH 2/2] Hold a capped budget after a failed lookup
+
+Under a cap, a directory whose patch lookup failed for a package that
+could get its first patch admits nothing new: the missing package
+must not let lower-ranked ones take its slot. A scan of several
+directories shares one budget, and the flag stayed with the directory.
+So the next directory spent the slot the first one left, in the same
+run that warned "no new patches were added this run ... and none can
+take the missing package's place".
+
+The invocation now remembers it. `Stage::mark_incomplete` is the one
+way to set the flag (the field is private), and under a cap it writes
+the shared carry, which the stage of every later directory starts
+from. A directory visited before the failure keeps what it admitted,
+an uncapped run carries nothing, and the in-memory engine, which
+plans all roots at once, is unchanged.
+
+The red test: `a/` holds the most severe package and its lookup
+fails, `b/` holds two others, cap 1. On main `b/` pins one of them.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  2 +-
+ .../src/commands/scan/hosted.rs               |  2 +-
+ .../socket-patch-cli/src/commands/scan/mod.rs |  4 +-
+ .../src/commands/scan/rollout.rs              |  2 +-
+ .../tests/scan_rollout_e2e.rs                 | 63 ++++++++++++++++++
+ .../src/hosted/memory/mod.rs                  | 14 ++--
+ crates/socket-patch-core/src/rollout/stage.rs | 64 +++++++++++++++++--
+ 7 files changed, 135 insertions(+), 16 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f589..5101ebc 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -825,7 +825,7 @@ Supersession is judged on the by-package records the selection itself uses, so a
+ 
+ **Budget scope.** Disk: one budget per invocation. The project directories a hosted or vendored scan's PATHs name are visited in sorted order; each spends what is left in rank order, and a base purl admitted in an earlier directory is admitted free in a later one. `scan --json` takes one directory, so a CI job per directory gets N per directory. In memory: one budget across every project root (roots are collected, planned once, then applied). The two therefore rank a multi-root repo differently, by design.
+ 
+-**Incomplete data.** With a finite cap, a failed batch query, or a failed detail query for a package with no recorded patch, admits no NEW row that run (they are all deferred) and adds warning `rollout_incomplete_lookup`: a missing package must not let lower-ranked ones take its slot. ALREADY and UPGRADE rows proceed as usual. A failed hosted reference lookup that could only affect NEW rows of a capped run is warning `rollout_reference_failed` (the rows are deferred) instead of a run failure.
++**Incomplete data.** With a finite cap, a failed batch query, or a failed detail query for a package with no recorded patch, admits no NEW row that run (they are all deferred) and adds warning `rollout_incomplete_lookup`: a missing package must not let lower-ranked ones take its slot. With several project directories the directories visited after it admit no NEW row either (they share the budget, and the directory that could not rank its packages could not say what it would have spent); a directory visited before it keeps what it admitted. ALREADY and UPGRADE rows proceed as usual. A failed hosted reference lookup that could only affect NEW rows of a capped run is warning `rollout_reference_failed` (the rows are deferred) instead of a run failure.
+ 
+ **Convergence.** The limit is stateless: run k lands the top N, run k+1 finds them recorded and lands the next N, so M waiting patches take at most ceil(M/N) *committed* runs. A newly published or re-scored more severe patch moves ahead of the queue (intended: most critical first), and low-severity patches can wait while more severe ones keep arriving. A CI job that does not commit the scan's changes never advances: there a cap means "only the top N, every run" — commit the changes (or use a PR bot), or set no cap in such jobs. A write failure after admission still spends its slot (no backfill within a run). Known limits: a dependency that moves to a new version is NEW again (its hosted pin stays with the old lock entry); a qualifier twin that lands on a later run joins its package as ALREADY / UPGRADE, uncapped.
+ 
+diff --git a/crates/socket-patch-cli/src/commands/scan/hosted.rs b/crates/socket-patch-cli/src/commands/scan/hosted.rs
+index 6162e03..872057f 100644
+--- a/crates/socket-patch-cli/src/commands/scan/hosted.rs
++++ b/crates/socket-patch-cli/src/commands/scan/hosted.rs
+@@ -1895,7 +1895,7 @@ async fn run_redirect_selected_untracked(
+                 }) =>
+             {
+                 if let Some(gate) = rollout.as_mut() {
+-                    gate.stage.incomplete = true;
++                    gate.stage.mark_incomplete();
+                     gate.stage.reference_failed = Some(e.to_string());
+                 }
+                 std::collections::HashMap::new()
+diff --git a/crates/socket-patch-cli/src/commands/scan/mod.rs b/crates/socket-patch-cli/src/commands/scan/mod.rs
+index 7c268bd..23b0372 100644
+--- a/crates/socket-patch-cli/src/commands/scan/mod.rs
++++ b/crates/socket-patch-cli/src/commands/scan/mod.rs
+@@ -775,7 +775,9 @@ fn classified_rows(
+         .iter()
+         .map(|(purl, _)| purl.clone())
+         .collect();
+-    stage.incomplete = rollout::lookup_incomplete(&recorded.index, &failed, batch_failed);
++    if rollout::lookup_incomplete(&recorded.index, &failed, batch_failed) {
++        stage.mark_incomplete();
++    }
+     let rows = rollout::classify_with(
+         &discovered.offers,
+         &recorded.index,
+diff --git a/crates/socket-patch-cli/src/commands/scan/rollout.rs b/crates/socket-patch-cli/src/commands/scan/rollout.rs
+index 6b0ed4f..653852b 100644
+--- a/crates/socket-patch-cli/src/commands/scan/rollout.rs
++++ b/crates/socket-patch-cli/src/commands/scan/rollout.rs
+@@ -155,7 +155,7 @@ pub(crate) fn human(stage: &Stage, dry_run: bool) -> (Option<String>, Vec<String
+         format!("{deferred} deferred")
+     };
+     let first = match configured.value {
+-        _ if stage.incomplete && stage.capped() => format!(
++        _ if stage.incomplete() && stage.capped() => format!(
+             "{deferred}: a patch lookup failed, so no new patch was added this run; run scan \
+              again once the patch API answers."
+         ),
+diff --git a/crates/socket-patch-cli/tests/scan_rollout_e2e.rs b/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
+index 454333a..25feaef 100644
+--- a/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
++++ b/crates/socket-patch-cli/tests/scan_rollout_e2e.rs
+@@ -944,6 +944,69 @@ async fn a_failed_batch_admits_nothing_new_under_a_cap() {
+     }
+ }
+ 
++/// One invocation has one budget, and incomplete data admits no NEW row:
++/// `a/` cannot rank its packages (the lookup of its most severe one
++/// fails), so it spends nothing, and `b/` must not spend the slot `a/`
++/// would have taken. With the lookup answered, `a/` takes it.
++#[tokio::test]
++async fn a_failed_detail_lookup_in_one_directory_admits_nothing_new_in_the_next() {
++    // Each directory is told about its own packages only, so `b/` has no
++    // failed lookup of its own.
++    async fn mount_asked_batch(mock: &MockServer) {
++        Mock::given(method("POST"))
++            .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++            .respond_with(BatchAsked { fail: None })
++            .with_priority(1)
++            .mount(mock)
++            .await;
++    }
++    let mock = MockServer::start().await;
++    mount_asked_batch(&mock).await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.*roll-e(%40|@)1\\.0\\.0$"
++        )))
++        .respond_with(ResponseTemplate::new(500))
++        .with_priority(1)
++        .mount(&mock)
++        .await;
++    mount_api(&mock, |_| Grant::Granted).await;
++    let args = [
++        "--mode",
++        "hosted",
++        "--max-new-patches",
++        "1",
++        "--patch-server-url",
++        HOST,
++        "a",
++        "b",
++    ];
++    let tmp = tempfile::tempdir().unwrap();
++    write_project(&tmp.path().join("a"), &["roll-e", "roll-c"]);
++    write_project(&tmp.path().join("b"), &["roll-c", "roll-h"]);
++    let (code, stdout, stderr) = run(tmp.path(), &mock, &args);
++    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
++    assert_eq!(pinned(&tmp.path().join("a")), names(&[]), "{stdout}");
++    assert_eq!(
++        pinned(&tmp.path().join("b")),
++        names(&[]),
++        "b/ spent the slot a/ could not rank its packages for: stdout={stdout}\nstderr={stderr}"
++    );
++
++    // The lookup answers again: the slot is roll-e's.
++    mock.reset().await;
++    mount_asked_batch(&mock).await;
++    mount_api(&mock, |_| Grant::Granted).await;
++    let (code, stdout, stderr) = run(tmp.path(), &mock, &args);
++    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
++    assert_eq!(
++        pinned(&tmp.path().join("a")),
++        names(&["roll-e"]),
++        "{stdout}"
++    );
++    assert_eq!(pinned(&tmp.path().join("b")), names(&[]), "{stdout}");
++}
++
+ #[tokio::test]
+ async fn a_malformed_env_cap_is_a_usage_error_unless_the_flag_overrides_it() {
+     let mock = MockServer::start().await;
+diff --git a/crates/socket-patch-core/src/hosted/memory/mod.rs b/crates/socket-patch-core/src/hosted/memory/mod.rs
+index fda5db3..97a162c 100644
+--- a/crates/socket-patch-core/src/hosted/memory/mod.rs
++++ b/crates/socket-patch-core/src/hosted/memory/mod.rs
+@@ -1019,11 +1019,13 @@ async fn engine(
+     );
+     // A root whose every lookup failed hides packages that could have been
+     // NEW: a capped run then admits none anywhere (§5.2).
+-    stage.incomplete |= states.iter().any(|s| {
++    if states.iter().any(|s| {
+         s.error
+             .as_ref()
+             .is_some_and(|e| e.code == "patch_lookup_failed")
+-    });
++    }) {
++        stage.mark_incomplete();
++    }
+     let roots_by_path: Vec<String> = states.iter().map(|s| s.root.clone()).collect();
+     // The package references read to settle the patches of platform-locked
+     // gems, by uuid.
+@@ -1037,7 +1039,9 @@ async fn engine(
+             continue;
+         };
+         let recorded = memory_recorded(project, &state.root, &roots_by_path).await;
+-        stage.incomplete |= lookup_incomplete(&recorded, &state.failed_details, batch_failed);
++        if lookup_incomplete(&recorded, &state.failed_details, batch_failed) {
++            stage.mark_incomplete();
++        }
+         // A gem the Bundler lock names as platform builds has one patch per
+         // build: the patches of platform gems it does not name leave the
+         // selection, and its builds take the patches of one fix
+@@ -1132,13 +1136,13 @@ async fn engine(
+             .find_map(|(_, uuid)| failed_refs.get(uuid))
+         {
+             if stage.capped() && state.rows.iter().all(|r| r.candidate.recorded.is_new()) {
+-                stage.incomplete = true;
++                stage.mark_incomplete();
+                 stage.reference_failed = Some(error.clone());
+                 unknown_roots.insert(state.root.clone());
+                 state.selected.clear();
+                 continue;
+             }
+-            stage.incomplete = true;
++            stage.mark_incomplete();
+             state.fail(
+                 "reference_lookup_failed",
+                 format!("failed to resolve patch references: {error}"),
+diff --git a/crates/socket-patch-core/src/rollout/stage.rs b/crates/socket-patch-core/src/rollout/stage.rs
+index 1727a07..c39bfdc 100644
+--- a/crates/socket-patch-core/src/rollout/stage.rs
++++ b/crates/socket-patch-core/src/rollout/stage.rs
+@@ -22,13 +22,18 @@ use super::{plan_rollout, severity_label, Candidate, MaxNew, MaxNewSource, Recor
+ pub const MAX_NEW_PATCHES_ENV: &str = "SOCKET_MAX_NEW_PATCHES";
+ 
+ /// What one invocation's project directories share: the cap as configured,
+-/// the budget left, and the base purls already admitted (admitted free in
+-/// later directories).
++/// the budget left, the base purls already admitted (admitted free in
++/// later directories), and whether a capped directory's lookup was
++/// incomplete.
+ #[derive(Debug)]
+ pub struct Carry {
+     pub configured: MaxNew,
+     pub remaining: Option<u32>,
+     pub admitted: BTreeSet<String>,
++    /// A directory of this capped invocation could not rank its packages
++    /// ([`Stage::mark_incomplete`]), so it could not say what it would
++    /// have spent: no later directory admits a NEW row either.
++    pub incomplete: bool,
+     /// The directory the project paths are relative to.
+     pub root: PathBuf,
+ }
+@@ -42,6 +47,7 @@ impl RolloutCarry {
+             configured,
+             remaining: configured.value,
+             admitted: BTreeSet::new(),
++            incomplete: false,
+             root,
+         })))
+     }
+@@ -399,8 +405,10 @@ pub struct Stage {
+     /// The budget this directory may spend (the carried remainder).
+     pub budget: MaxNew,
+     pub already_admitted: BTreeSet<String>,
+-    /// A lookup failed for a package that could have been NEW.
+-    pub incomplete: bool,
++    /// A lookup failed for a package that could have been NEW, in this
++    /// directory or, under a cap, in an earlier one of the invocation.
++    /// Set through [`Self::mark_incomplete`].
++    incomplete: bool,
+     pub project: String,
+     pub carry: Option<RolloutCarry>,
+     /// Set by [`Self::plan`].
+@@ -413,7 +421,7 @@ impl Stage {
+     /// The stage for one scan of `cwd`: a fresh budget, or the invocation's
+     /// shared one.
+     pub fn new(configured: MaxNew, carry: Option<RolloutCarry>, cwd: &Path) -> Self {
+-        let (budget, already_admitted, project) = match &carry {
++        let (budget, already_admitted, incomplete, project) = match &carry {
+             Some(c) => {
+                 let c = c.lock();
+                 (
+@@ -422,19 +430,20 @@ impl Stage {
+                         source: c.configured.source,
+                     },
+                     c.admitted.clone(),
++                    c.incomplete,
+                     crate::policy::repo_relative(
+                         &c.root,
+                         &std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+                     ),
+                 )
+             }
+-            None => (configured, BTreeSet::new(), String::new()),
++            None => (configured, BTreeSet::new(), false, String::new()),
+         };
+         Stage {
+             configured,
+             budget,
+             already_admitted,
+-            incomplete: false,
++            incomplete,
+             project,
+             carry,
+             plan: None,
+@@ -446,6 +455,21 @@ impl Stage {
+         self.configured.value.is_some()
+     }
+ 
++    pub fn incomplete(&self) -> bool {
++        self.incomplete
++    }
++
++    /// Note that a lookup failed for a package that could have been NEW.
++    /// A capped invocation remembers it for the directories after this
++    /// one: a missing package must not let lower-ranked ones take its
++    /// slot, in this directory or in a later one.
++    pub fn mark_incomplete(&mut self) {
++        self.incomplete = true;
++        if let Some(carry) = self.carry.as_ref().filter(|_| self.capped()) {
++            carry.lock().incomplete = true;
++        }
++    }
++
+     /// Whether any NEW row can be admitted at all.
+     pub fn may_admit_new(&self) -> bool {
+         !(self.capped() && self.incomplete) && self.budget.value != Some(0)
+@@ -1146,6 +1170,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_capped_directory_that_could_not_rank_holds_the_budget_for_the_next() {
++        let capped = MaxNew {
++            value: Some(1),
++            source: MaxNewSource::Flag,
++        };
++        let carry = RolloutCarry::new(capped, "/repo".into());
++        let mut first = Stage::new(capped, Some(carry.clone()), Path::new("/repo/a"));
++        first.mark_incomplete();
++        let results = vec![offer("pkg:npm/b@1", "ub", "", &["high"])];
++        let offers = offers_from_results(&results, true);
++        let mut second = Stage::new(capped, Some(carry.clone()), Path::new("/repo/b"));
++        assert!(!second.may_admit_new());
++        let plan = second.plan(&classify(&offers, &RecordedIndex::default(), "b"), |_| true);
++        assert_eq!((plan.counts.new, plan.counts.deferred), (0, 1));
++        assert_eq!(carry.lock().remaining, Some(1));
++
++        // Without a cap there is no slot to hold.
++        let carry = RolloutCarry::new(MaxNew::UNLIMITED, "/repo".into());
++        let mut first = Stage::new(MaxNew::UNLIMITED, Some(carry.clone()), Path::new("/repo/a"));
++        first.mark_incomplete();
++        let second = Stage::new(MaxNew::UNLIMITED, Some(carry), Path::new("/repo/b"));
++        assert!(!second.incomplete());
++        assert!(second.may_admit_new());
++    }
++
+     #[test]
+     fn incomplete_lookups_warn_only_when_they_deferred_something() {
+         let results = vec![offer("pkg:npm/a@1", "ua", "", &["critical"])];
+-- 
+2.43.0
+
