@@ -1,0 +1,159 @@
+From 9123e31c86e55ded17d4e1276a64e1cfe3315efb Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:10:06 +0000
+Subject: [PATCH] Test project search over an ignored member lock
+
+Two red tests for what counts as a project in a checkout.
+
+npm, Bun, vlt and Yarn 1 install a workspace member from the lock at
+the workspace root and never read a lock inside the member. The
+hosted and vendored refusals already say so for a run started in the
+member. The search below a workspace root still takes such a member
+for a project of its own.
+
+On disk, a bare scan from the root patches the workspace, then scans
+the member, refuses it and exits 1 on every run. The unit test builds
+one workspace per tool with the same lock at the root and in the
+member. It first asks the refusals' own rule that the member's lock
+is ignored, which holds, and then asks the search for the root alone.
+
+In memory, the engine pins the member's lock and writes an .npmrc
+beside it, two files npm never reads. The engine test hands it an
+npm workspace with the fixture lock at the root and in the member
+and asks for one project and no write below the member.
+
+Both fail on the current code. The Cargo and pnpm tests beside them
+pass.
+
+Assisted-by: Claude Code
+---
+ .../tests/hosted_memory_engine.rs             | 45 +++++++++++++++
+ .../src/hosted/memory/roots.rs                | 56 +++++++++++++++++++
+ 2 files changed, 101 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_engine.rs b/crates/socket-patch-cli/tests/hosted_memory_engine.rs
+index f464e67..43bfb57 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_engine.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_engine.rs
+@@ -1834,6 +1834,51 @@ async fn pnpm_9_pin_gets_no_root_only_workspace_in_memory() {
+     }
+ }
+ 
++/// npm installs a workspace member from the root's lock and never reads a
++/// `package-lock.json` inside the member, which is why a disk run from the
++/// member is refused (`redirect_workspace_lockfile_elsewhere`). The engine
++/// holds the root manifest that lists the member, so the member's lock
++/// makes no project of its own and nothing below the member is rewritten.
++#[tokio::test]
++async fn an_npm_workspace_member_lock_npm_never_reads_is_no_project_in_memory() {
++    let server = npm_server().await;
++    let mut files = npm_files();
++    files.insert(
++        "package.json".into(),
++        br#"{"name":"consumer","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"left-pad":"1.3.0"}}"#
++            .to_vec(),
++    );
++    files.extend(prefixed("packages/a", &npm_files()));
++    files.insert(
++        "packages/a/package.json".into(),
++        br#"{"name":"a","version":"1.0.0","dependencies":{"left-pad":"1.3.0"}}"#.to_vec(),
++    );
++    let output = run_engine(&server, build_input(&files, &[], options(false))).await;
++    assert!(
++        output.projects.iter().all(|p| p.error.is_none()),
++        "{:?}",
++        output.projects
++    );
++    let roots: Vec<&str> = output.projects.iter().map(|p| p.root.as_str()).collect();
++    let paths: Vec<&str> = output
++        .changed_files
++        .iter()
++        .map(|f| f.path.as_str())
++        .collect();
++    assert!(paths.contains(&"package-lock.json"), "{paths:?}");
++    assert_eq!(
++        (
++            roots,
++            paths
++                .iter()
++                .filter(|p| p.starts_with("packages/a/"))
++                .collect::<Vec<_>>()
++        ),
++        (vec![""], vec![]),
++        "npm never reads the member's lock: only the workspace root is a project"
++    );
++}
++
+ /// #492 in memory: the lock of a `sharedWorkspaceLockfile: false` pnpm
+ /// workspace member is demoted into the workspace root, which pins it and
+ /// trusts it in its own pnpm-workspace.yaml (the only one pnpm reads),
+diff --git a/crates/socket-patch-core/src/hosted/memory/roots.rs b/crates/socket-patch-core/src/hosted/memory/roots.rs
+index b0c8404..2142ebc 100644
+--- a/crates/socket-patch-core/src/hosted/memory/roots.rs
++++ b/crates/socket-patch-core/src/hosted/memory/roots.rs
+@@ -662,6 +662,62 @@ mod tests {
+         assert!(!found.governs_members);
+     }
+ 
++    /// npm, Bun, vlt and Yarn 1 install a workspace member from the root's
++    /// lock and never read a lock inside the member. The hosted and
++    /// vendored refusals already say so (`member_stray_lock`,
++    /// `member_unread_lock`), so a run from the workspace root, which reads
++    /// the lock that installs the member, has nothing to scan in it.
++    #[tokio::test]
++    async fn roots_below_leaves_a_member_lock_its_tool_ignores_to_the_workspace_root() {
++        use crate::hosted::governing_root::{member_stray_lock, member_unread_lock};
++        let mut found_roots = Vec::new();
++        for (tool, lock, text) in [
++            ("npm", "package-lock.json", "{}"),
++            ("Bun", "bun.lock", "{}"),
++            ("vlt", "vlt-lock.json", "{}"),
++            ("Yarn 1", "yarn.lock", "# yarn lockfile v1\n"),
++        ] {
++            let tmp = tempfile::tempdir().unwrap();
++            let root = tmp.path();
++            let write = |rel: &str, text: &str| {
++                let path = root.join(rel);
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(path, text).unwrap();
++            };
++            write(
++                "package.json",
++                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
++            );
++            if tool == "vlt" {
++                write("vlt.json", r#"{"workspaces":"packages/*"}"#);
++            }
++            write(lock, text);
++            write("packages/a/package.json", r#"{"name":"a"}"#);
++            write(&format!("packages/a/{lock}"), text);
++
++            let member = root.join("packages/a");
++            let ignored = match member_stray_lock(&member).await {
++                Some(stray) => Some(stray),
++                None => member_unread_lock(&member).await,
++            }
++            .unwrap_or_else(|| panic!("{tool}: the refusals call the member's {lock} ignored"));
++            assert_eq!(ignored.ignored, [lock], "{tool}");
++
++            found_roots.push((tool, roots_below(root, None, |_| true).await.roots));
++        }
++        let only_the_root = vec![String::new()];
++        assert_eq!(
++            found_roots,
++            [
++                ("npm", only_the_root.clone()),
++                ("Bun", only_the_root.clone()),
++                ("vlt", only_the_root.clone()),
++                ("Yarn 1", only_the_root),
++            ],
++            "the tool never reads the member's lock: the root's run covers the member"
++        );
++    }
++
+     fn roots(paths: &[&str]) -> Vec<String> {
+         detect_roots(paths.iter().copied(), None).0
+     }
+-- 
+2.43.0
+
