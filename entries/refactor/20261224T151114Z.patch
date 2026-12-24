@@ -1,0 +1,233 @@
+From 8e46c0de94d5b474640fdac1f4e98d3024b3adda Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 15:08:43 +0000
+Subject: [PATCH] Test Composer hints over composer/installers
+
+A hosted or vendored Composer run names the directory to remove
+before `composer install` as <vendor-dir>/<vendor>/<name>. For a
+package composer/installers puts elsewhere (a WordPress plugin, a
+Drupal module) that directory does not exist, so the step removes
+nothing, `composer install` reports "Nothing to install", and the
+installed copy stays as it was. The vendor-dir half of this was
+fixed before; the revert's note still spells `vendor/` under a
+relocated vendor directory as well.
+
+Three tests, red on the code as it is: the hosted next step over a
+lock entry with no `source`, the vendored Composer 1 step, and the
+revert's note under `config.vendor-dir` and composer/installers.
+No production change.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_composer_vendor_dir_hints.rs    | 90 ++++++++++++++++++-
+ .../tests/in_process_redirect.rs              | 87 ++++++++++++++++++
+ 2 files changed, 175 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_composer_vendor_dir_hints.rs b/crates/socket-patch-cli/tests/e2e_composer_vendor_dir_hints.rs
+index be3ac2c2..c77b5f39 100644
+--- a/crates/socket-patch-cli/tests/e2e_composer_vendor_dir_hints.rs
++++ b/crates/socket-patch-cli/tests/e2e_composer_vendor_dir_hints.rs
+@@ -95,10 +95,14 @@ fn write_project(root: &Path, vendor_dir: Option<&str>) {
+ 
+ /// Run `vendor --offline` in human mode; returns (exit code, stdout).
+ fn vendor(root: &Path) -> (i32, String, String) {
++    vendor_with(root, &["vendor", "--offline"])
++}
++
++/// Run a `vendor` form in human mode; returns (exit code, stdout, stderr).
++fn vendor_with(root: &Path, args: &[&str]) -> (i32, String, String) {
+     let mut cmd = common::hermetic::binary_command();
+     cmd.env_remove("COMPOSER_VENDOR_DIR");
+-    let args = ["vendor", "--offline"];
+-    let _fixture = prebuilt_common::prepare_command(&mut cmd, root, &args, &[]);
++    let _fixture = prebuilt_common::prepare_command(&mut cmd, root, args, &[]);
+     let out = cmd
+         .args(["--cwd", root.to_str().unwrap()])
+         .output()
+@@ -146,3 +150,85 @@ fn vendored_reinstall_hint_keeps_the_default_vendor_dir() {
+     );
+     assert!(stdout.contains("remove vendor/psr/log first"), "{stdout}");
+ }
++
++/// composer/installers puts a `wordpress-plugin` outside the vendor
++/// directory, and Composer 2 records where as the entry's `install-path`.
++/// The "remove <dir> first" hint must name that directory: the one under
++/// `vendor/` does not exist.
++#[test]
++fn vendored_reinstall_hint_names_a_composer_installers_directory() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    write_project(root, None);
++    std::fs::write(
++        root.join("vendor/composer/installed.json"),
++        r#"{ "packages": [ { "name": "psr/log", "version": "3.0.2", "version_normalized": "3.0.2.0",
++  "type": "wordpress-plugin", "install-path": "../../web/app/plugins/log" } ] }
++"#,
++    )
++    .unwrap();
++    std::fs::create_dir_all(root.join("web/app/plugins")).unwrap();
++    std::fs::rename(
++        root.join("vendor/psr/log"),
++        root.join("web/app/plugins/log"),
++    )
++    .unwrap();
++    std::fs::remove_dir(root.join("vendor/psr")).unwrap();
++    let (code, stdout, stderr) = vendor(root);
++    assert_eq!(
++        code, 0,
++        "vendor failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
++    );
++    assert!(
++        !stdout.contains("vendor/psr/log"),
++        "the hint names a directory that does not exist:\n{stdout}"
++    );
++    assert!(
++        stdout.contains("remove web/app/plugins/log first"),
++        "the Composer 1 hint must name the installed dir web/app/plugins/log:\n{stdout}"
++    );
++}
++
++/// The revert's note about the installed copy names the directory Composer
++/// installed into, like the hints of the run that vendored it.
++#[test]
++fn revert_note_names_the_directory_the_package_is_installed_in() {
++    for (vendor_dir, relocated, installed_at) in [
++        (None, false, "vendor/psr/log"),
++        (Some("lib"), false, "lib/psr/log"),
++        (None, true, "web/app/plugins/log"),
++    ] {
++        let tmp = tempfile::tempdir().unwrap();
++        let root = tmp.path();
++        write_project(root, vendor_dir);
++        if relocated {
++            std::fs::write(
++                root.join("vendor/composer/installed.json"),
++                r#"{ "packages": [ { "name": "psr/log", "version": "3.0.2", "version_normalized": "3.0.2.0",
++  "type": "wordpress-plugin", "install-path": "../../web/app/plugins/log" } ] }
++"#,
++            )
++            .unwrap();
++            std::fs::create_dir_all(root.join("web/app/plugins")).unwrap();
++            std::fs::rename(root.join("vendor/psr/log"), root.join(installed_at)).unwrap();
++            std::fs::remove_dir(root.join("vendor/psr")).unwrap();
++        }
++        let (code, stdout, stderr) = vendor(root);
++        assert_eq!(
++            code, 0,
++            "vendor failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
++        );
++        let (code, stdout, stderr) = vendor_with(root, &["vendor", "--revert", "--offline"]);
++        assert_eq!(
++            code, 0,
++            "revert failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
++        );
++        let said = format!("{stdout}{stderr}");
++        assert!(
++            said.contains(&format!(
++                "the installed {installed_at} copy keeps the patched bytes"
++            )),
++            "the note must name {installed_at}:\n{said}"
++        );
++    }
++}
+diff --git a/crates/socket-patch-cli/tests/in_process_redirect.rs b/crates/socket-patch-cli/tests/in_process_redirect.rs
+index cbd54134..e3f4d0c5 100644
+--- a/crates/socket-patch-cli/tests/in_process_redirect.rs
++++ b/crates/socket-patch-cli/tests/in_process_redirect.rs
+@@ -5171,6 +5171,93 @@ async fn composer_redirect_is_confirmed_and_recorded() {
+     vlt_hosted_common::assert_no_ledger(tmp.path());
+ }
+ 
++/// `scan --mode hosted` run by a person over [`write_composer_project`],
++/// with the package installed at `installed_at` (relative to the project
++/// root): its stdout.
++fn composer_hosted_next_steps(root: &Path, api_url: &str, installed_at: &str) -> String {
++    let depth = std::path::Path::new("vendor/composer").components().count();
++    let install_path = format!("{}{installed_at}", "../".repeat(depth));
++    std::fs::write(
++        root.join("vendor/composer/installed.json"),
++        format!(
++            r#"{{ "packages": [ {{ "name": "monolog/monolog", "version": "2.0.0",
++  "version_normalized": "2.0.0.0", "type": "wordpress-plugin",
++  "install-path": "{install_path}" }} ] }}
++"#
++        ),
++    )
++    .unwrap();
++    std::fs::remove_dir_all(root.join("vendor/monolog")).unwrap();
++    std::fs::create_dir_all(root.join(installed_at)).unwrap();
++    let out = scrubbed_cli()
++        .args([
++            "scan",
++            "--mode=hosted",
++            "--yes",
++            "--cwd",
++            root.to_str().unwrap(),
++            "--api-url",
++            api_url,
++            "--org",
++            ORG,
++            "--api-token",
++            "fake",
++        ])
++        .output()
++        .expect("run socket-patch");
++    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
++    assert_eq!(
++        out.status.code(),
++        Some(0),
++        "scan --mode hosted must succeed; stdout=\n{stdout}\nstderr=\n{}",
++        String::from_utf8_lossy(&out.stderr),
++    );
++    stdout
++}
++
++/// The lock entry of [`write_composer_project`] has no `source`, so the
++/// pin changes nothing Composer 2 compares and the next step names the
++/// directory to remove before `composer install`. It must be the
++/// directory the package is installed in: composer/installers puts a
++/// `wordpress-plugin` at `web/app/plugins/<name>` (Composer 2 records it
++/// as the entry's `install-path`), and a next step that names
++/// `vendor/monolog/monolog` there sends the user to remove a directory
++/// that does not exist. `composer install` then reports "Nothing to
++/// install" and the installed copy stays as it was (the composer/installers
++/// case of #658).
++#[tokio::test]
++#[serial]
++async fn composer_hosted_next_step_names_the_directory_the_package_is_installed_in() {
++    let server = MockServer::start().await;
++    mock_composer_api(&server).await;
++
++    // The control: a package under `vendor/`.
++    let tmp = tempfile::tempdir().unwrap();
++    write_composer_project(tmp.path());
++    let stdout = composer_hosted_next_steps(tmp.path(), &server.uri(), "vendor/monolog/monolog");
++    assert!(
++        stdout.contains("first remove vendor/monolog/monolog "),
++        "the control names the vendor directory:\n{stdout}"
++    );
++
++    // The same package where composer/installers put it.
++    let tmp = tempfile::tempdir().unwrap();
++    write_composer_project(tmp.path());
++    let stdout = composer_hosted_next_steps(tmp.path(), &server.uri(), "web/app/plugins/monolog");
++    assert!(
++        !tmp.path().join("vendor/monolog/monolog").exists(),
++        "the fixture has no copy under vendor/"
++    );
++    assert!(
++        !stdout.contains("vendor/monolog/monolog"),
++        "the next step names a directory that does not exist:\n{stdout}"
++    );
++    assert!(
++        stdout.contains("first remove web/app/plugins/monolog "),
++        "the next step must name the directory the package is installed in:\n{stdout}"
++    );
++}
++
+ /// Mount the full cargo hosted-mock set (discovery + reference + view) for
+ /// one patch over `purl`. Eight positional fixture knobs beat a one-off
+ /// params struct for a test-local mock helper.
+-- 
+2.43.0
+
