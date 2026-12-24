@@ -1,0 +1,162 @@
+From 4ed14a59b0acd7f14299ea88822b7ff4412ef6ca Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 17:19:35 +0000
+Subject: [PATCH] Test a hosted Maven pin under the Enforcer
+
+A hosted scan rewrites the declaration of a patched artifact to the
+suffixed version and writes no <dependencyManagement> pin beside it.
+Where another dependency of the module reaches the artifact too, that
+path still names the base version, so a build that enforces
+dependency convergence passes before the scan and fails after it.
+A vendored run writes both and the build keeps passing.
+
+One real-Maven test, red on the code as it is: a single pom, a
+${property} version and a reactor module each run `mvn validate`
+with the dependencyConvergence rule before the scan, after it and
+after the rollback. No production change.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_redirect_maven_build.rs         | 128 ++++++++++++++++++
+ 1 file changed, 128 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+index 00724b7a..8ba9f6e4 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+@@ -2165,4 +2165,132 @@ mod mediation {
+         );
+         b.assert_only_the_victim_is_patched("behind the excluding mirror", &before, &after);
+     }
++
++    /// The maven-enforcer-plugin the convergence test configures.
++    const ENFORCER_CONVERGENCE: &str = "  <build>\n    <plugins>\n      <plugin>\n        \
++        <groupId>org.apache.maven.plugins</groupId>\n        \
++        <artifactId>maven-enforcer-plugin</artifactId>\n        <version>3.5.0</version>\n        \
++        <executions>\n          <execution>\n            <id>enforce</id>\n            \
++        <goals><goal>enforce</goal></goals>\n            \
++        <configuration><rules><dependencyConvergence/></rules></configuration>\n          \
++        </execution>\n        </executions>\n      </plugin>\n    </plugins>\n  </build>\n";
++
++    /// Maven Enforcer's `dependencyConvergence` fails a build in which two
++    /// paths reach one artifact at two versions. A project that declares
++    /// the patched artifact and also reaches it through another
++    /// dependency, both at the base version, converges, and it must still
++    /// converge once a hosted scan has pinned it: every path has to name
++    /// the patched version, as every path does after a vendored run, which
++    /// writes the `<dependencyManagement>` pin beside the declaration it
++    /// rewrites.
++    ///
++    /// For a single pom, a `${property}` version and a reactor module:
++    /// `mvn validate` passes before the scan and after it, and a rollback
++    /// restores every byte.
++    #[test]
++    #[ignore = "real Maven + Maven Central (enforcer plugin); run with --ignored"]
++    fn maven_hosted_keeps_a_converging_build_converging() {
++        let Some(mvn) = Mvn::detect(SUITE) else {
++            return;
++        };
++        let b = Bench::new();
++        // The victim, declared, and an artifact that depends on it at the
++        // same version.
++        let declarations = |version: &str| {
++            [
++                fixture::dependency(fixture::VICTIM, version, ""),
++                fixture::dependency("lib-base", "1.0", ""),
++            ]
++            .concat()
++        };
++        let single = |version: &str, properties: &str| {
++            let pom = fixture::project_pom(Shape::Selected, &b.server);
++            let head = &pom[..pom.find("  <dependencies>").unwrap()];
++            format!(
++                "{head}{properties}  <dependencies>\n{}  </dependencies>\n\
++                 {ENFORCER_CONVERGENCE}</project>\n",
++                declarations(version)
++            )
++        };
++        let goal = format!("{DEPENDENCY_PLUGIN}:copy-dependencies");
++        for name in ["single", "property", "reactor"] {
++            let proj = b.root.join(format!("converging-{name}"));
++            std::fs::create_dir_all(&proj).unwrap();
++            match name {
++                "single" => {
++                    std::fs::write(proj.join("pom.xml"), single(fixture::BASE, "")).unwrap();
++                }
++                "property" => {
++                    let properties = format!(
++                        "  <properties>\n    <victim.version>{}</victim.version>\n  \
++                         </properties>\n",
++                        fixture::BASE
++                    );
++                    std::fs::write(
++                        proj.join("pom.xml"),
++                        single("${victim.version}", &properties),
++                    )
++                    .unwrap();
++                }
++                _ => {
++                    let root = fixture::reactor_root_pom(&["m"], &b.server).replace(
++                        "</project>\n",
++                        &format!("{ENFORCER_CONVERGENCE}</project>\n"),
++                    );
++                    std::fs::write(proj.join("pom.xml"), root).unwrap();
++                    let module = fixture::module_pom("m", "lib-base", "1.0");
++                    let head = &module[..module.find("  <dependencies>").unwrap()];
++                    std::fs::create_dir_all(proj.join("m")).unwrap();
++                    std::fs::write(
++                        proj.join("m").join("pom.xml"),
++                        format!(
++                            "{head}  <dependencies>\n{}  </dependencies>\n</project>\n",
++                            declarations(fixture::BASE)
++                        ),
++                    )
++                    .unwrap();
++                }
++            }
++            let pristine = fixture::snapshot(&proj);
++
++            // Resolve what the scan reads the selection from, and the
++            // Enforcer plugin; the build converges.
++            let before =
++                with_central_fallback(SUITE, "the converging build", &b.plain, |s, extra| {
++                    let mut args = vec![goal.as_str(), "validate"];
++                    args.extend_from_slice(extra);
++                    mvn.run(&proj, &b.m2, s, &args)
++                });
++            if !ok(&before) && is_resolution_failure(&before) {
++                skip(
++                    SUITE,
++                    &format!("{name}: the build does not resolve:\n{}", dump(&before)),
++                );
++                return;
++            }
++            assert!(ok(&before), "{name}: before the scan:\n{}", dump(&before));
++            let _ = std::fs::remove_dir_all(proj.join("target"));
++            let _ = std::fs::remove_dir_all(proj.join("m").join("target"));
++
++            let (code, env, stderr) = b.scan(&proj);
++            assert_eq!(code, Some(0), "{name}: {env}\n{stderr}");
++            assert_eq!(env["summary"]["applied"], 1, "{name}: {env}");
++
++            let after = mvn.run(&proj, &b.m2, &b.mirrored, &["validate"]);
++            assert!(
++                ok(&after),
++                "{name}: the build converged before the hosted scan and does not after it \
++                 (Maven {}):\n{}",
++                mvn.version,
++                dump(&after)
++            );
++
++            b.rollback(&proj);
++            assert_eq!(
++                fixture::snapshot(&proj),
++                pristine,
++                "{name}: a rollback restores every byte"
++            );
++        }
++    }
+ }
+-- 
+2.43.0
+
