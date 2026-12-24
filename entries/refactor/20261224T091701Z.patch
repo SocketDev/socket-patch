@@ -1,0 +1,209 @@
+From 8e4bbdc9e6559b2a2d873bb9ae19ea7d254d2c6d Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 09:14:13 +0000
+Subject: [PATCH] Test a hosted scan with no patch in human mode
+
+A hosted scan that finds no patch to take still has two writes to
+make: it respells the `.mvn/maven.config` line releases up to 5.1.0
+wrote, which stops Maven 3.9.2 to 3.9.8 from starting with `-f` from
+outside the project, and it takes out what is left of a pnpm registry
+route no lock uses. Both happen under `--json` only. For a person, and
+under `--silent`, the scan prints its line and returns before the
+hosted rewrite, on both exits: no patch on offer, and every offer on a
+paid plan the organization does not have.
+
+Two tests, red on main:
+
+- beside the two tests of the Maven heal, which run with `--json`:
+  the same project scanned in each output mode over each exit. The
+  line is respelled in two of the six runs.
+- in the registry cleanup suite: a project whose routed dependencies
+  were upgraded past their patches, scanned the same six ways. The
+  created workspace file and the locks' records go in two of the six,
+  and a person is never told.
+
+Assisted-by: Claude Code
+---
+ .../tests/in_process_pnpm_registry_cleanup.rs | 87 +++++++++++++++++++
+ .../socket-patch-cli/tests/in_process_scan.rs | 67 ++++++++++++++
+ 2 files changed, 154 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/in_process_pnpm_registry_cleanup.rs b/crates/socket-patch-cli/tests/in_process_pnpm_registry_cleanup.rs
+index 69aeed33..4429d11d 100644
+--- a/crates/socket-patch-cli/tests/in_process_pnpm_registry_cleanup.rs
++++ b/crates/socket-patch-cli/tests/in_process_pnpm_registry_cleanup.rs
+@@ -755,6 +755,93 @@ async fn scan_leaves_nothing_of_the_route_once_no_patch_is_hosted() {
+     assert!(!root.join(".socket").exists(), "no residue");
+ }
+ 
++/// The patch API of an organization on the free plan, for which every
++/// patch on offer is on a paid plan: the search lists one for `purl`, and
++/// nothing the run could select.
++async fn mock_paid_offers_only(server: &MockServer, purl: &str) {
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
++            "packages": [{
++                "purl": purl,
++                "patches": [{
++                    "uuid": "cccccccc-cccc-4ccc-8ccc-cccccccccccc", "purl": purl, "tier": "paid",
++                    "cveIds": [], "ghsaIds": [], "severity": "high",
++                    "title": "registry cleanup fixture"
++                }]
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(server)
++        .await;
++}
++
++/// (1) What a hosted scan writes does not depend on how it reports. A scan
++/// that finds no patch to take, because none is on offer or because every
++/// offer is on a paid plan the organization does not have, still takes out
++/// what is left of a route no lock uses (#2328): with `--json`, for a
++/// person, and under `--silent`. A person is told in the contract's lines.
++#[tokio::test]
++async fn a_scan_with_no_patch_to_take_tidies_the_route_in_every_output_mode() {
++    let upgraded = || {
++        vec![
++            Dep::plain("gone-pkg", "2.1.0"),
++            Dep::plain("kept-pkg", "1.0.1"),
++        ]
++    };
++    let workspace = created(&[&KEPT, &GONE]);
++    let lock_text = lock(&both_recorded(), &upgraded());
++    let mut left = Vec::new();
++    for offers in ["none", "paid only"] {
++        let server = MockServer::start().await;
++        match offers {
++            "none" => mock_api(&server, &[], &[]).await,
++            _ => mock_paid_offers_only(&server, "pkg:npm/kept-pkg@1.0.1").await,
++        }
++        for output in [&["--json"][..], &[], &["--silent"]] {
++            let tmp = tempfile::tempdir().unwrap();
++            let root = tmp.path();
++            write_project(root, &upgraded(), Some(&workspace), &lock_text);
++            let mut args = vec!["--mode", "hosted"];
++            args.extend_from_slice(output);
++            let out = scan_command(root, &server, &args)
++                .output()
++                .expect("run socket-patch");
++            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
++            assert_eq!(out.status.code(), Some(0), "{offers} {output:?}: {stdout}");
++            let said =
++                stdout.contains("Removed 6 pnpm registry entries that no lockfile uses any more:");
++            left.push((
++                format!("offers: {offers}; scan --mode hosted {}", output.join(" ")),
++                read(root, "pnpm-workspace.yaml").is_none(),
++                read(root, "pnpm-lock.yaml").unwrap() == lock(&[], &upgraded()),
++                said,
++            ));
++        }
++    }
++    // (the run, the created workspace file is gone, the lock's records are
++    // gone, a person was told)
++    let cleaned = |offers: &str, output: &str, said: bool| {
++        (
++            format!("offers: {offers}; scan --mode hosted {output}"),
++            true,
++            true,
++            said,
++        )
++    };
++    assert_eq!(
++        left,
++        [
++            cleaned("none", "--json", false),
++            cleaned("none", "", true),
++            cleaned("none", "--silent", false),
++            cleaned("paid only", "--json", false),
++            cleaned("paid only", "", true),
++            cleaned("paid only", "--silent", false),
++        ]
++    );
++}
++
+ // ── scan --prune ─────────────────────────────────────────────────────────
+ 
+ /// (2, 5f, 5g) `--prune` in hosted mode: the hosted scan has already taken
+diff --git a/crates/socket-patch-cli/tests/in_process_scan.rs b/crates/socket-patch-cli/tests/in_process_scan.rs
+index c96c1091..8bfca614 100644
+--- a/crates/socket-patch-cli/tests/in_process_scan.rs
++++ b/crates/socket-patch-cli/tests/in_process_scan.rs
+@@ -2151,6 +2151,73 @@ async fn scan_hosted_with_nothing_to_redirect_heals_the_maven_filter_line() {
+     );
+ }
+ 
++/// The heal is the run's, not the envelope's (#2328): a scan a person runs
++/// that finds no patch to redirect respells the line as the `--json` scan
++/// does, and so does one under `--silent`. Both ways of finding none: no
++/// patch on offer, and every offer on a paid plan the organization does
++/// not have.
++#[tokio::test]
++#[serial]
++async fn scan_hosted_with_nothing_to_redirect_heals_the_maven_config_in_every_output_mode() {
++    use socket_patch_cli::commands::scan::ScanMode;
++    let _no_jvm_caches = NoJvmCaches::new();
++    let m2 = tempfile::tempdir().unwrap();
++    std::env::set_var("MAVEN_REPO_LOCAL", m2.path());
++    let earlier = maven_config_of_an_earlier_release();
++    let healed = earlier.replace(
++        "${session.rootDirectory}",
++        "${maven.multiModuleProjectDirectory}",
++    );
++    let mut left = Vec::new();
++    for offers in ["none", "paid only"] {
++        let server = MockServer::start().await;
++        match offers {
++            "none" => mock_batch_empty(&server).await,
++            _ => {
++                Mock::given(method("POST"))
++                    .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++                        "packages": [{
++                            "purl": PURL,
++                            "patches": [{
++                                "uuid": UUID, "purl": PURL, "tier": "paid",
++                                "cveIds": [], "ghsaIds": [], "severity": "high",
++                                "title": "paid fixture"
++                            }]
++                        }],
++                        "canAccessPaidPatches": false,
++                    })))
++                    .mount(&server)
++                    .await;
++            }
++        }
++        for (json, silent) in [(true, false), (false, false), (false, true)] {
++            let tmp = tempfile::tempdir().unwrap();
++            project_with_a_stale_maven_config(tmp.path());
++            let mut args = default_args(tmp.path());
++            args.common.api_url = Some(server.uri());
++            args.common.json = json;
++            args.common.silent = silent;
++            args.mode = Some(ScanMode::Hosted);
++            assert_eq!(run_scrubbed(args).await, 0, "{offers}, json: {json}");
++            let config = std::fs::read_to_string(tmp.path().join(".mvn/maven.config")).unwrap();
++            left.push((offers, json, silent, config == healed));
++        }
++    }
++    // (the offers, --json, --silent, the line was respelled)
++    assert_eq!(
++        left,
++        [
++            ("none", true, false, true),
++            ("none", false, false, true),
++            ("none", false, true, true),
++            ("paid only", true, false, true),
++            ("paid only", false, false, true),
++            ("paid only", false, true, true),
++        ]
++    );
++}
++
+ /// The heal is never a reason to fail a run that has nothing else to do:
+ /// while another run holds the write lock the line is left for the next
+ /// scan, and the scan still exits 0.
+-- 
+2.43.0
+
