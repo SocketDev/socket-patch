@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-22 (run 59), main `585a105` (unchanged since run 57), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #3012, #2967 (fix PR #2970 still open), #2910, #2511, #2341.
+Last run: 2026-12-24 (run 60), main `585a105` (unchanged since run 57), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #3012, #2967 (fix PR #2970 still open), #2910, #2511, #2341.
 
 ## Coverage matrix
 
@@ -23,7 +23,7 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | `get <name>` / `list` / `remove <name>` | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) |
 | git dep (alone / member git copy beside registry) | pass, skips `redirect_yarn_classic_git_skipped` 1.22.22 (2026-11-28); standalone vex remedy: #2341 | pass (git-only refuses `vendor_lock_entry_not_rewritable`) 1.22.22 (2026-11-28) | pass 1.22.22 (2026-11-28) |
 | Merge flows (patch branch × `yarn add` branch, both orders; range-change conflict resolved by yarn's lock auto-merge) | pass 1.22.22 (2026-12-02) | pass 1.22.22 (2026-12-02) | n/a |
-| Global (`-g`) | refused `global_scope_unsupported` 1.22.22 (2026-11-28) | refused (documented) | pass 1.22.22 (2026-11-28); `~/.yarnrc global-folder` pass, project/parent-rc `global-folder` not read by design (CONTRACT "Where discovery probes run") 1.22.22 (2026-12-22) |
+| Global (`-g`) | refused `global_scope_unsupported` 1.22.22 (2026-11-28) | refused (documented) | pass 1.0.2 root / non-root default + `~/.yarnrc --global-folder` (2026-12-24), 1.22.22 (2026-11-28); `~/.yarnrc global-folder` pass, project/parent-rc `global-folder` not read by design (CONTRACT "Where discovery probes run") 1.22.22 (2026-12-22) |
 | `file:` copies (dir, tarball) beside registry | pass 1.22.22 (2026-11-28); standalone vex remedy: #2341 | pass 1.22.22 (2026-11-28) | n/a |
 | Interrupted runs (SIGKILL 20–500 ms; agent `apply` 2–80 ms + `repair`) | pass 1.22.22 (2026-11-28) | pass 1.22.22 (2026-11-28) | pass 1.22.22 (2026-12-02; apply finishes before a 2 ms kill) |
 | `sha1-` integrity / `resolved` without `#sha1` / `yarn upgrade` after pin | pass 1.22.22 (2026-11-28; rollback writes canonical sha512 / #sha1) | pass 1.22.22 (2026-11-28; upgrade drop caught by `vendor --check`) | n/a |
@@ -42,9 +42,10 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | Scoped hosted URL vs `.npmrc` scoped / always-auth tokens | pass 1.0.2 / 1.7.0 / 1.22.22: no registry token sent to the patch host (2026-12-12) | n/a | n/a |
 | Two / three patched packages: one grant `forbidden`; partial `rollback <name>` (+ CRLF+BOM lock) | pass 1.22.22 / 1.7.0 (2026-12-14) | pass 1.22.22 / 1.7.0 / 1.10.1 (2026-12-14) | pass forbidden-grant 1.22.22 (2026-12-14) |
 | #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass ws (pkg only in member) + CRLF 1.22.22 / 1.7.0 / 1.0.2 (2026-12-22; record dropped with `hosted_manifest_record_dropped`, CRLF kept, vex refuses stale A bytes before reinstall); single 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
-| #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass 1.22.22 / 1.10.1 / 1.7.0 / 1.0.2, same lock bytes both ways (2026-12-16) | n/a | n/a |
+| #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass CRLF ws (pkg in member), plain + dep-adding (locked by a sibling member / unlocked) 1.22.22 (2026-12-24); 1.22.22 / 1.10.1 / 1.7.0 / 1.0.2, same lock bytes both ways (2026-12-16); unlocked-dep remedy `yarn add` fails in a ws root: #2735 | n/a | n/a |
 | Dependency-changing patch: adds (locked / unlocked), removes, changes a range; then rollback / `remove` | scan pass 1.22.22 (2026-12-16); rollback / remove keep the patched sub-map: fail #2910 (1.22.22, 1.7.0, v5.1.0 too) | untested (needs vendor-service mock) | n/a |
 | Two patches of one release offered at once (older + newer uuid); re-scan after the newer is published; newer `forbidden` | pass 1.22.22 / 1.7.0: pins newest, re-scan repins A→B, fresh frozen + vex + rollback; forbidden newer keeps A (2026-12-20) | untested (needs vendor-service mock) | pass 1.22.22: newest applied, re-scan updates A→B (2026-12-20) |
+| Workspace member linked from outside the project, mirror above the link target | not a bug: `cd member` never reads the root lock, `--cwd member` reads spelled parents (1.22.22, 2026-12-24) | n/a | n/a |
 | Parent-`.yarnrc` `--modules-folder` under a symlinked `--cwd` | n/a | n/a | fail #3012 (1.22.22 / 1.7.0, v5.2.0 too, 2026-12-20): scan skips `package_not_installed`, rollback drops the record and leaves patched bytes, vex refuses |
 | macOS / Windows | probes off; last results in history (run 31 / 18) | same | same |
 
@@ -52,14 +53,14 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 
 1. #2967 / PR #2970 follow-up: once merged, re-run the symlinked `--cwd` mirror cell (link to the project, and to a directory between project and rc), plus a workspace member linked from inside the repo.
 2. #3012 follow-up: when fixed, re-run scan / apply / rollback / vex via `--cwd link` with a parent-rc modules folder (`--modules-folder` and `--install.modules-folder`), and check the `yarn --cwd link` layout (node_modules) still works.
-3. Remaining symlinked lookup: the member-mirror lookup (`resolve_member_yarn_mirror`) with a workspace member reached through a link. (Agent `-g` global folder: done run 59, probes run from HOME by design.)
-4. #2910 follow-up: when fixed, re-run the dep-removing / range-changing rollback and `remove` cells on 1.22.22 and 1.7.0. Also the vendored revert of the same patches (needs a vendor-service mock: `SOCKET_VENDOR_URL`).
-5. #2910 sibling check: npm `package-lock.json` / pnpm hosted rollback of a dependency-changing patch. Hand it over to npm / pnpm if it reproduces.
+3. #2910 follow-up: when fixed, re-run the dep-removing / range-changing / dep-adding rollback and `remove` cells on 1.22.22 and 1.7.0. Also the vendored revert of the same patches (needs a vendor-service mock: `SOCKET_VENDOR_URL`).
+4. #2910 sibling check: npm `package-lock.json` / pnpm hosted rollback of a dependency-changing patch. Hand it over to npm / pnpm if it reproduces.
+5. #2735 follow-up: when fixed, check the unlocked-dep remedy works when followed in a workspace root on 1.22.22 / 1.7.0 / 1.0.2 (`-W` vs `--dev`).
 6. Vendored two-patch cell (older + newer uuid, re-scan V→V) once a vendor-service mock exists (see `tests/prebuilt_common`).
 7. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
 8. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
-9. Agent `-g` with yarn 1.0.2 (no `yarn global dir`; `yarn_1_0_default_global_folder`) and `~/.yarnrc` `--global-folder` spelling.
-10. #2627 reference path with a workspace + CRLF lock and a dependency-changing patch (compare with the download path).
+9. Corepack-managed yarn 1.22.22 (`packageManager: yarn@1.22.22` + `corepack enable`) on the common path, all three modes; and `yarn-path` pointing at a corepack shim.
+10. Agent `-g` with yarn 1.7.0 / 1.10.1 and a `prefix` / `--prefix` in `~/.yarnrc` (bin link location).
 
 ## Known non-bugs
 
