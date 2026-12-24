@@ -1,0 +1,159 @@
+From c5452417720df3e68e2a6d77b93843afcdbf85f6 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 21:16:14 +0000
+Subject: [PATCH] Test a NuGet undo on the machine that restored
+
+A hosted or vendored NuGet patch keeps the upstream id and version,
+and NuGet restores a package that is already in its global packages
+folder without asking any source. The scan warns when that folder
+holds the upstream copy and names the directory to delete. The undo
+says nothing of the other direction: on the machine that restored
+the patch the folder holds the patched copy, and once the lock has
+the upstream contentHash back every restore fails NU1403.
+
+One real-dotnet test, red on the code as it is: a hosted and a
+vendored project each scan, restore the patched package, roll back
+and restore again. It asserts the NU1403, then that a warning of the
+rollback names the directory, then that deleting it lets a locked
+restore install the upstream package. No production change.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_nuget_dotnet_build.rs           | 124 ++++++++++++++++++
+ 1 file changed, 124 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+index d6e3b2f9..50e8e185 100644
+--- a/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_nuget_dotnet_build.rs
+@@ -1216,3 +1216,127 @@ fn nuget_vendored_solution_member_and_named_locks_restore() {
+         );
+     }
+ }
++
++// ── the undo on the machine that restored the patch ───────────────────
++
++/// The undo direction of #352. A machine that restored a hosted or
++/// vendored patch holds the PATCHED package in NuGet's global packages
++/// folder, under the upstream id and version, and NuGet restores a package
++/// that is already there without asking any source. Once an undo puts the
++/// upstream `contentHash` back into the lock, every `dotnet restore` on
++/// that machine fails NU1403 against that copy until the directory is
++/// deleted. The scan names the directory when the folder holds the
++/// upstream copy; the undo has to name it when the folder holds the
++/// patched one.
++#[test]
++#[ignore = "real .NET SDK + nuget.org: run with --ignored (CI e2e matrix pins each SDK major)"]
++fn nuget_undo_names_the_patched_copy_in_the_global_packages_folder() {
++    let sb = Sandbox::new();
++    let Some(dn) = Dotnet::probe("undo", &sb) else {
++        return;
++    };
++    let sdk = dn.version.clone();
++    for (mode, uuid) in [("hosted", HOSTED_UUID), ("vendored", VENDORED_UUID)] {
++        let project = sb.dir(&format!("undo-{mode}"));
++        let store = sb.dir(&format!("store-undo-{mode}"));
++        let registry = restore_fixture(&dn, &sb, &project, &store);
++        let pristine = std::fs::read(pkg_dir(&store).join(FILE_KEY)).unwrap();
++        let mut patched = pristine.clone();
++        patched.extend_from_slice(MARKER);
++        let upstream = std::fs::read(pkg_dir(&store).join(NUPKG_NAME)).unwrap();
++        let nupkg = patched_nupkg(&upstream, &patched);
++        let backend = Backend::start(uuid, &pristine, &patched, Some(&nupkg));
++        let uri = backend.uri();
++        let api = [
++            "--api-url",
++            &uri,
++            "--org",
++            ORG,
++            "--api-token",
++            "fake-token",
++            "--patch-server-url",
++            &uri,
++        ];
++
++        let mut scan = vec!["scan", "--mode", mode, "--json", "--yes"];
++        scan.extend(api);
++        if mode == "vendored" {
++            scan.extend(["--vendor-source", "service"]);
++        }
++        let (code, env, stderr) = socket_patch(&project, &store, &scan);
++        assert_eq!(
++            code,
++            Some(0),
++            "SDK {sdk} scan --mode {mode}: {env:#}\n{stderr}"
++        );
++        assert_eq!(env["summary"]["applied"], 1, "{env:#}");
++        // The remedy the scan names for the upstream copy (#352), then the
++        // restore that installs the patched package on this machine.
++        let installed = pkg_dir(&store);
++        std::fs::remove_dir_all(&installed).unwrap();
++        if mode == "hosted" && dn.major >= 9 {
++            allow_http_source(&project.join("nuget.config"), uuid);
++        }
++        dn.restore_ok(&sb, &project, &store, &[], "restore of the patched package");
++        assert_eq!(
++            std::fs::read(installed.join(FILE_KEY)).unwrap(),
++            patched,
++            "SDK {sdk} {mode}: this machine restored the PATCHED {FILE_KEY}"
++        );
++
++        let mut undo = vec!["rollback", "--json", "--yes"];
++        undo.extend(api);
++        let (code, env, stderr) = socket_patch(&project, &store, &undo);
++        assert_eq!(
++            code,
++            Some(0),
++            "SDK {sdk} {mode} rollback: {env:#}\n{stderr}"
++        );
++        assert_eq!(
++            (
++                std::fs::read_to_string(project.join("nuget.config")).unwrap(),
++                std::fs::read_to_string(project.join("packages.lock.json")).unwrap(),
++            ),
++            registry,
++            "SDK {sdk} {mode}: the rollback restores the config and the lock"
++        );
++
++        // What the undo leaves on this machine: the patched copy, which
++        // NuGet takes for the package and checks against the upstream hash.
++        let out = dn.restore(&sb, &project, &store, &[]);
++        let text = String::from_utf8_lossy(&out.stdout);
++        assert!(
++            !out.status.success() && text.contains("NU1403"),
++            "SDK {sdk} {mode}: expected the restore after the rollback to fail NU1403 on the \
++             patched copy in the global packages folder\n{text}"
++        );
++        let expected = installed.display().to_string();
++        assert!(
++            env["warnings"]
++                .as_array()
++                .into_iter()
++                .flatten()
++                .any(|warning| warning["detail"]
++                    .as_str()
++                    .is_some_and(|detail| detail.contains(&expected))),
++            "SDK {sdk} {mode}: the rollback exits 0 and the next `dotnet restore` fails NU1403, \
++             and no warning names the directory to delete ({expected}):\n{:#}",
++            env["warnings"]
++        );
++
++        // The step that works: delete that directory, restore.
++        std::fs::remove_dir_all(&installed).unwrap();
++        dn.restore_ok(
++            &sb,
++            &project,
++            &store,
++            &["--locked-mode"],
++            "restore after the copy is deleted",
++        );
++        assert_eq!(
++            std::fs::read(installed.join(FILE_KEY)).unwrap(),
++            pristine,
++            "SDK {sdk} {mode}: the restore installs the upstream {FILE_KEY}"
++        );
++    }
++}
+-- 
+2.43.0
+
