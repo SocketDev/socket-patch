@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Pipenv bug-hunt routine (label pm:pipenv).
 
-Last run: 2026-12-24 ~19:30Z, main `585a105` (release v5.2.0), newest Pipenv 2026.15.0 (2026-12-24: `pipenv audit --locked`, pylock conversion keeps `archive.hashes` + `tool.pipenv.hashes`; 2026.14.5 on 2026-12-23: marker fixes). Linux only. The pre-compaction history is in the branch history (state/pipenv.md before 2026-11-26).
+Last run: 2026-12-24 ~18:55Z, main `585a105` (release v5.2.0), newest Pipenv 2026.15.0 (2026-12-24: `pipenv audit --locked`, pylock conversion keeps `archive.hashes` + `tool.pipenv.hashes`; 2026.14.5 on 2026-12-23: marker fixes). Linux only. The pre-compaction history is in the branch history (state/pipenv.md before 2026-11-26).
 
 ## Coverage matrix
 
