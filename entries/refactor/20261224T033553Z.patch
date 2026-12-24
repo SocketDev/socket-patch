@@ -1,0 +1,142 @@
+From 5795931926fde99376d52c23f14b07033414fd72 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 03:23:35 +0000
+Subject: [PATCH 1/2] Test the refusal of a module with its own .mvn
+
+A red test for the vendored Maven guard on a module that is a Maven
+root of its own.
+
+Vendored wiring names the committed repository through
+${maven.multiModuleProjectDirectory} and keeps its two settings in
+the root's .mvn/maven.config. Maven's launcher takes the nearest
+directory that holds a .mvn directory for both, whatever is in it.
+A module with one moves the repository's URL and drops the root's
+settings for a Maven started there, so the planner refuses such a
+reactor (nested_mvn_dir).
+
+The guard asks for four files: maven.config, extensions.xml,
+jvm.config and wrapper/maven-wrapper.properties. A module .mvn that
+holds anything else (a settings.xml a CI job passes with -s, a
+develocity.xml, a placeholder) is planned and written. The run
+reports the patch applied and vendor --check passes, and a build
+started in that module can no longer resolve the patched version.
+
+The test hands the planner such a module with each of four other
+files and asks for the refusal. It fails on the current code with
+"planned 10 writes". The test for the four listed files passes.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/jvm/maven_reactor.rs           | 29 +++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+index fa0abb8..41791c1 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+@@ -7517,6 +7517,35 @@ mod tests {
+         run(&fs(files)).expect_err("refused")
+     }
+ 
++    /// Maven's launcher (`mvn`, `mvnw`) takes the nearest directory that
++    /// holds a `.mvn` DIRECTORY as `${maven.multiModuleProjectDirectory}`,
++    /// whatever is in it. A module with one moves the fallback repository's
++    /// URL and drops the root's `.mvn/maven.config` for a Maven started
++    /// there, so the suffixed version resolves nowhere.
++    #[test]
++    fn a_module_with_a_mvn_directory_is_refused_whatever_it_holds() {
++        let root = ROOT.replace("    <module>b</module>\n", "");
++        let a = module("a", &dep("1.10.0"));
++        for f in [
++            ".gitkeep",
++            "settings.xml",
++            "develocity.xml",
++            "wrapper/maven-wrapper.jar",
++        ] {
++            let nested = format!("a/.mvn/{f}");
++            let files = fs(&[("pom.xml", &root), ("a/pom.xml", &a), (&nested, "")]);
++            assert!(
++                lister(&files)("a").contains(&".mvn/".to_string()),
++                "the listing a fix can ask shows the directory"
++            );
++            let reason = match run(&files) {
++                Err(r) => refusal_reason(&r).to_string(),
++                Ok(plan) => format!("planned {} writes", plan.writes.len()),
++            };
++            assert_eq!(reason, "nested_mvn_dir", "{f}");
++        }
++    }
++
+     #[test]
+     fn refusals() {
+         let with = |m: &str| ROOT.replace("<module>b</module>", &format!("<module>{m}</module>"));
+-- 
+2.43.0
+
+
+From 57c9e2810d9e2fc91d88c5634efccdf349efc989 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 03:23:35 +0000
+Subject: [PATCH 2/2] Refuse a module .mvn directory by its presence
+
+A vendored Maven run now refuses a reactor whose module holds a .mvn
+directory, whatever the directory contains. Before, only four files
+in it counted, and a module .mvn with any other content was wired:
+the run reported the patch applied, vendor --check passed, and a
+Maven started in that module (cd module, or -f module/pom.xml)
+failed to resolve the patched version, because the launcher takes
+that directory as the project root.
+
+The reason code is unchanged (nested_mvn_dir). The message names the
+directory when none of the four files is there.
+
+The planner asks the directory listing its callers already pass. A
+caller with no listing keeps the four-file rule.
+
+Not covered: hosted mode. Its warning that the Trusted Checksums pin
+is not enforced in such a module
+(redirect_maven_trusted_checksums_unenforced) is fed by a reader that
+fetches the same four files and lists nothing else, so it still
+passes over a module .mvn with other content. That reader has to ask
+for the directory.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/jvm/maven_reactor.rs               | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+index 41791c1..5ba5986 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/maven_reactor.rs
+@@ -2380,16 +2380,23 @@ impl Reactor {
+                         continue;
+                     }
+                 };
+-                let nested = NESTED_MVN_FILES.iter().find(|f| {
++                // Maven's launcher asks for the directory, whatever it
++                // holds; the file list is for a caller with no listing.
++                let nested = match NESTED_MVN_FILES.iter().find(|f| {
+                     !pom.dir.is_empty() && read(&format!("{}/.mvn/{f}", pom.dir)).is_some()
+-                });
++                }) {
++                    Some(f) => Some(format!(".mvn/{f}")),
++                    None => (!pom.dir.is_empty()
++                        && list(&pom.dir).iter().any(|entry| entry == ".mvn/"))
++                    .then(|| ".mvn directory".to_string()),
++                };
+                 if nested.is_some() && hosted {
+                     nested_mvn.push(pom.dir.clone());
+-                } else if let Some(f) = nested {
++                } else if let Some(what) = nested {
+                     return Err(shape_refusal(
+                         "nested_mvn_dir",
+                         format!(
+-                            "module {} has its own .mvn/{f}; remove or merge {}/.mvn",
++                            "module {} has its own {what}; remove or merge {}/.mvn",
+                             pom.dir, pom.dir
+                         ),
+                     ));
+-- 
+2.43.0
+
