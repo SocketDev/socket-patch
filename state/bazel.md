@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bazel workspaces bug-hunt routine (label pm:bazel).
 
-Last run: 2026-12-24, main `585a105` (unchanged since 18 Dec), release v5.2.0, newest Bazel pin 9.3.2 (newer: backlog 6).
+Last run: 2026-12-25, main `585a105` (unchanged since 18 Dec), release v5.2.0, newest Bazel pin 9.3.2 (newer: backlog 6). Paused: 20 open `bughunt` issues with `pm:bazel`, and main has not moved, so nothing was hunted or re-tested; the eight nightly `bazel-*.yml` runs of 25 Dec are green.
 
 ## Coverage matrix
 
