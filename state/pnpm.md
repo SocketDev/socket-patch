@@ -2,7 +2,7 @@
 
 Last run: 2026-12-25 (run 79), main `585a105` (unchanged), release v5.2.0, newest pnpm 12.30.1 (`latest`), 13.0.0-alpha.0; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 latest per major. Rush 5.182.1.
 
-Method: vendored = uncommitted `#[ignore]` test (`tests/zz_probe_server.rs`) starting `prebuilt_common::Server::project(PROBE_ROOT)`, URI to `../uri`, waits for `../stop`; then `vendor` with `SOCKET_VENDOR_URL` over a hand-staged `.socket/` (`--vendor-source build` was removed); pnpm via `npm i pnpm@X`. Agent = real npmjs packages + staged `.socket/` + `apply --offline`. Hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (corepack pnpm 12 fails against the mock registry), or a probe reusing `mount_route_registry` / `mount_route_patch_server`. Override oracle: add `left-pad@1.3.0: npm:left-pad@1.2.0` override (pkg.json <11, ws file 11+), `--lockfile-only`, see if 1.2.0 is locked. v5.2.0 binary: release asset (octet-stream), run via `SOCKET_PATCH_PNPM_E2E_SOCKET_BIN`. pnpm 7/8 vendored locks are path-bound (`vendor_pnpm_legacy_absolute_specifier`): frozen-test them in place. Release focus: cells last tested before 2026-11-11 count as untested.
+Method: vendored = uncommitted `#[ignore]` test (`tests/zz_probe_server.rs`) starting `prebuilt_common::Server::project(PROBE_ROOT)`, URI to `../uri`, waits for `../stop`; then `vendor` with `SOCKET_VENDOR_URL` over a hand-staged `.socket/`; pnpm via `npm i pnpm@X`. Agent = real npmjs packages + staged `.socket/` + `apply --offline`. Hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (corepack pnpm 12 fails against the mock registry), or a probe reusing `mount_route_registry` / `mount_route_patch_server`. Override oracle: add `left-pad@1.3.0: npm:left-pad@1.2.0` override (pkg.json <11, ws file 11+), `--lockfile-only`, see if 1.2.0 is locked. v5.2.0 binary: release asset (octet-stream), run via `SOCKET_PATCH_PNPM_E2E_SOCKET_BIN`. pnpm 7/8 vendored locks are path-bound (`vendor_pnpm_legacy_absolute_specifier`): frozen-test them in place. Release focus: cells last tested before 2026-11-11 count as untested.
 
 ## Coverage matrix
 
@@ -52,5 +52,4 @@ Full list: `known-non-bugs/pnpm.md` (search it with `git grep`). Most likely to 
 - pnpm 9.15.9 frozen install in the same checkout after a hosted pin says "Already up to date" and keeps upstream bytes (documented "Reinstall after redirecting").
 - `pnpm install --fix-lockfile` / `dedupe` / `--resolution-only` drop trustLockfile-path hosted pins on 11/12 (upstream re-resolution); the registry route keeps them.
 - Vendored refuses a user override that references the patched package (`vendor_override_conflict`).
-- Agent `apply` skips a package pnpm `patchedDependencies` already patches (`user_patch_conflict`, remedy `--allow-patch-conflicts`).
-- Vendored refuses `npm:` aliases, scoped and unscoped (#957, covered by `e2e_vendor_pnpm_build`).
+- Agent `apply` skips a `patchedDependencies` package (`user_patch_conflict`, `--allow-patch-conflicts`).
