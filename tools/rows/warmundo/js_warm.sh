@@ -3,9 +3,10 @@
 # The same question as pnpm_warm.sh for the other npm-family tools: the scan,
 # an install over the same node_modules, the undo, installs over it again.
 S=${ROWS_HOME:?}; label=$1; tool=$2; mode=$3; undo=${4:-rollback}; PORT=${PORT:-8471}
-w=$S/js/$label-$tool-$mode-$undo; rm -rf $w; mkdir -p $w/proj $w/cache; cd $w/proj
+w=$S/js/$label-$tool-$mode-$undo${BUNLINKER:+-$BUNLINKER}; rm -rf $w; mkdir -p $w/proj $w/cache; cd $w/proj
 export SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1 CI=1
 SP="$S/sp-main"; API="--api-url http://127.0.0.1:$PORT --api-token tok --org o --patch-server-url http://127.0.0.1:$PORT"
+[ -n "$BUNLINKER" ] && printf "[install]\nlinker = \"%s\"\n" "$BUNLINKER" > bunfig.toml
 cat > package.json <<'J'
 {"name":"app","version":"1.0.0","private":true,"dependencies":{"chalk":"4.1.2","ms":"^2.1.3"}}
 J

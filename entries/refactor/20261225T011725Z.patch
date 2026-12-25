@@ -1,0 +1,141 @@
+From 900d5499e01394ca85deeed99168abd00b6075ef Mon Sep 17 00:00:00 2001
+From: socket-patch refactor routine <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 01:14:31 +0000
+Subject: [PATCH] Red test: a pylock.toml unwind names no reinstall
+
+After a hosted or vendored unwind of a pin in a PEP 751 lock, the
+installers that read pylock.toml keep the patched build: uv pip sync
+and uv pip install -r report "Checked" (uv 0.11.32, 0.14.0), and
+pip install -r reports "Requirement already satisfied" (pip
+26.2.2). rollback prints only the generic note, and remove and
+vendor --revert say nothing. uv.lock, pdm.lock, Pipfile.lock and a
+requirements file get the pypi_reinstall_required advisory.
+
+The test fails on main at the hosted rollback. No production change.
+
+Assisted-by: Claude Code
+---
+ .../tests/mode_migration_pypi.rs              | 107 ++++++++++++++++++
+ 1 file changed, 107 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/mode_migration_pypi.rs b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+index 0a012bc6..9b34ab56 100644
+--- a/crates/socket-patch-cli/tests/mode_migration_pypi.rs
++++ b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+@@ -4748,6 +4748,113 @@ async fn pypi_unwinds_name_the_reinstall_a_plain_sync_skips() {
+     );
+ }
+ 
++/// One PEP 751 lock as `uv export --format pylock.toml` writes it, locking
++/// six and a sibling registry package; returns its wiring files.
++fn stage_pylock(root: &Path) -> &'static [&'static str] {
++    let lock = format!(
++        "lock-version = \"1.0\"\ncreated-by = \"uv\"\nrequires-python = \">=3.9\"\n\n\
++         [[packages]]\nname = \"idna\"\nversion = \"3.7\"\nindex = \"https://pypi.org/simple\"\n\
++         wheels = [{{ url = \"https://files.pythonhosted.org/packages/e5/3e/idna-3.7-py3-none-any.whl\", upload-time = 2024-04-11T03:34:41Z, size = 66836, hashes = {{ sha256 = \"{}\" }} }}]\n\n\
++         [[packages]]\nname = \"six\"\nversion = \"1.16.0\"\nindex = \"https://pypi.org/simple\"\n\
++         sdist = {{ url = \"https://files.pythonhosted.org/packages/71/39/171f1c67cd00715f190ba0b100d606d440a28c93c7714febeca8b79af85e/six-1.16.0.tar.gz\", upload-time = 2021-05-05T14:18:18Z, size = 34041, hashes = {{ sha256 = \"{SDIST_SHA}\" }} }}\n\
++         wheels = [{{ url = \"https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl\", upload-time = 2021-05-05T14:18:17Z, size = 11053, hashes = {{ sha256 = \"{WHEEL_SHA}\" }} }}]\n",
++        "b".repeat(64)
++    );
++    std::fs::write(root.join("pylock.toml"), lock).unwrap();
++    &["pylock.toml"]
++}
++
++/// #477 and #1953 for a PEP 751 lock. The installers that read
++/// `pylock.toml` keep an installed release whose version the restored lock
++/// still pins: `uv pip sync pylock.toml` and `uv pip install -r pylock.toml`
++/// report "Checked" (uv 0.11.32, 0.14.0) and `pip install -r pylock.toml`
++/// reports "Requirement already satisfied" (pip 26.2.2), so after an unwind
++/// the patched build stays installed, its `direct_url.json` still naming
++/// the patch server or the deleted `.socket/vendor/` wheel. Every unwind
++/// must name the lock and a reinstall, and rollback's generic note must
++/// defer to it, as for `uv.lock`, `pdm.lock`, `Pipfile.lock` and a
++/// requirements file.
++#[tokio::test]
++async fn pylock_unwinds_name_the_reinstall_a_plain_sync_skips() {
++    let server = MockServer::start().await;
++    mount_hosted_api(&server, true).await;
++    mount_pypi_json(&server).await;
++    let uri = server.uri();
++    let pypi = format!("{uri}/pypi");
++    let env_vars = [("SOCKET_PYPI_JSON_API", pypi.as_str())];
++    let names_the_reinstall = |env: &Value, code: &str| {
++        let advisories = |list: &Value, key: &str, detail: &str| {
++            list.as_array().is_some_and(|items| {
++                items.iter().any(|item| {
++                    item[key] == code
++                        && item[detail]
++                            .as_str()
++                            .is_some_and(|d| d.contains("six") && d.contains("pylock.toml"))
++                })
++            })
++        };
++        advisories(&env["warnings"], "code", "detail")
++            || advisories(&env["events"], "errorCode", "reason")
++    };
++    let rollback_note_defers = |env: &Value| {
++        env["warnings"].as_array().is_some_and(|ws| {
++            ws.iter().any(|w| {
++                w["code"] == "reinstall_required"
++                    && w["detail"]
++                        .as_str()
++                        .is_some_and(|d| d.contains("pypi_reinstall_required"))
++            })
++        })
++    };
++    // Hosted pins.
++    for unwind in [vec!["rollback", "--yes"], vec!["remove", PURL, "--yes"]] {
++        let (_tmp, root) = project();
++        stage_pylock(&root);
++        let pristine = std::fs::read_to_string(root.join("pylock.toml")).unwrap();
++        let (code, env) = hosted_scan(&root, &server);
++        assert_eq!(code, 0, "hosted scan: {env:#}");
++        assert_eq!(hosted_pinned(&env), 1, "{env:#}");
++        let mut args = unwind.clone();
++        args.extend(["--patch-server-url", uri.as_str()]);
++        let (code, env) = run_cli(&root, &args, &env_vars);
++        assert_eq!(code, 0, "hosted {unwind:?}: {env:#}");
++        assert_eq!(
++            std::fs::read_to_string(root.join("pylock.toml")).unwrap(),
++            pristine,
++            "hosted {unwind:?} restores the lock: {env:#}"
++        );
++        assert!(
++            names_the_reinstall(&env, "redirect_pypi_reinstall_required"),
++            "hosted {unwind:?} restores pylock.toml to the registry entry of the version \
++             still installed and names no reinstall: {:#}",
++            env["warnings"]
++        );
++        if unwind[0] == "rollback" {
++            assert!(rollback_note_defers(&env), "{env:#}");
++        }
++    }
++    // Vendored entries.
++    for unwind in [
++        vec!["rollback", "--yes"],
++        vec!["remove", PURL, "--yes"],
++        vec!["vendor", "--revert"],
++    ] {
++        let (_tmp, root) = project();
++        let files = stage_pylock(&root);
++        vendor_project(&root, files);
++        let (code, env) = run_cli(&root, &unwind, &[]);
++        assert_eq!(code, 0, "vendored {unwind:?}: {env:#}");
++        assert!(
++            names_the_reinstall(&env, "vendor_pypi_reinstall_required"),
++            "vendored {unwind:?} restores pylock.toml to the registry entry of the version \
++             still installed and names no reinstall: {env:#}"
++        );
++        if unwind[0] == "rollback" {
++            assert!(rollback_note_defers(&env), "{env:#}");
++        }
++    }
++}
++
+ // ── #479: a Hatch-derived pylock.toml ────────────────────────────────────
+ 
+ /// The pylock `hatch lock` writes for a locked environment (uv locker),
+-- 
+2.43.0
+
