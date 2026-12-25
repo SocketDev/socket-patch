@@ -1,0 +1,146 @@
+From d7f96bcc10a51acf22e60a080b493639b8404a4b Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:10:23 +0000
+Subject: [PATCH] Red test: a Hatch unwind names no remedy
+
+After a hosted or vendored unwind of a Hatch pin, every hatch run
+keeps the patched build in an environment that installed it: Hatch
+syncs the restored name==version requirement with pip install or
+uv pip install, which keep a same-version release, and records the
+environment as synced (Hatch 1.9.7 and 1.18.2). rollback prints
+only the generic note, and remove and vendor --revert say nothing.
+The scan warns for its own direction (#335); uv.lock, pdm.lock,
+Pipfile.lock and a requirements file get the
+pypi_reinstall_required advisory on the unwind.
+
+The test fails on main at the hosted rollback. No production
+change.
+
+Assisted-by: Claude Code
+---
+ .../tests/mode_migration_pypi.rs              | 109 ++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/mode_migration_pypi.rs b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+index 0a012bc6..108faa5c 100644
+--- a/crates/socket-patch-cli/tests/mode_migration_pypi.rs
++++ b/crates/socket-patch-cli/tests/mode_migration_pypi.rs
+@@ -2056,6 +2056,115 @@ async fn hatch_vendored_to_hosted() {
+     assert_vendored_to_hosted(&root, files).await;
+ }
+ 
++/// #477 and #1953 for Hatch, the unwind direction of #335. Hatch syncs a
++/// changed dependency with `pip install` (or `uv pip install`), which keeps
++/// an installed release whose version the restored `name==version`
++/// requirement still names, and then records the environment as synced. So
++/// after an unwind every `hatch run` keeps the patched build (Hatch 1.9.7
++/// and 1.18.2, the pip and the uv installer), its `direct_url.json` still
++/// naming the patch server or the deleted `.socket/vendor/` wheel, until
++/// the environment is recreated (`hatch env remove <env>`, `hatch env
++/// prune`). Every unwind must name the package and that remedy, and
++/// rollback's generic note must defer to it, as for `uv.lock`, `pdm.lock`,
++/// `Pipfile.lock` and a requirements file.
++#[tokio::test]
++async fn hatch_unwinds_name_the_environment_hatch_keeps() {
++    let server = MockServer::start().await;
++    mount_hosted_api(&server, true).await;
++    mount_pypi_json(&server).await;
++    let uri = server.uri();
++    let pypi = format!("{uri}/pypi");
++    let env_vars = [("SOCKET_PYPI_JSON_API", pypi.as_str())];
++    let names_the_remedy = |env: &Value, code: &str| {
++        let advisories = |list: &Value, key: &str, detail: &str| {
++            list.as_array().is_some_and(|items| {
++                items.iter().any(|item| {
++                    item[key] == code
++                        && item[detail]
++                            .as_str()
++                            .is_some_and(|d| d.contains("six") && d.contains("hatch env"))
++                })
++            })
++        };
++        advisories(&env["warnings"], "code", "detail")
++            || advisories(&env["events"], "errorCode", "reason")
++    };
++    let rollback_note_defers = |env: &Value| {
++        env["warnings"].as_array().is_some_and(|ws| {
++            ws.iter().any(|w| {
++                w["code"] == "reinstall_required"
++                    && w["detail"]
++                        .as_str()
++                        .is_some_and(|d| d.contains("pypi_reinstall_required"))
++            })
++        })
++    };
++    // Hosted pins.
++    for unwind in [vec!["rollback", "--yes"], vec!["remove", PURL, "--yes"]] {
++        let (_tmp, root) = project();
++        stage_hatch(&root);
++        // A Hatch project has no lock: the scan finds six in the activated
++        // environment.
++        let venv = root.join(".venv");
++        let site = venv.join(if cfg!(windows) {
++            "Lib/site-packages"
++        } else {
++            "lib/python3.11/site-packages"
++        });
++        let dist_info = site.join("six-1.16.0.dist-info");
++        std::fs::create_dir_all(&dist_info).unwrap();
++        std::fs::write(
++            dist_info.join("METADATA"),
++            "Metadata-Version: 2.1\nName: six\nVersion: 1.16.0\n",
++        )
++        .unwrap();
++        std::fs::write(site.join("six.py"), ORIG).unwrap();
++        let pristine = std::fs::read_to_string(root.join("pyproject.toml")).unwrap();
++        let activated = [("VIRTUAL_ENV", venv.to_str().unwrap())];
++        let (code, env) = run_cli(&root, &hosted_scan_args(&uri), &activated);
++        assert_eq!(code, 0, "hosted scan: {env:#}");
++        assert_eq!(hosted_pinned(&env), 1, "{env:#}");
++        let mut args = unwind.clone();
++        args.extend(["--patch-server-url", uri.as_str()]);
++        let (code, env) = run_cli(&root, &args, &env_vars);
++        assert_eq!(code, 0, "hosted {unwind:?}: {env:#}");
++        assert_eq!(
++            std::fs::read_to_string(root.join("pyproject.toml")).unwrap(),
++            pristine,
++            "hosted {unwind:?} restores pyproject.toml: {env:#}"
++        );
++        assert!(
++            names_the_remedy(&env, "redirect_pypi_reinstall_required"),
++            "hosted {unwind:?} restores the requirement to the version a Hatch environment \
++             still holds and names no remedy: {:#}",
++            env["warnings"]
++        );
++        if unwind[0] == "rollback" {
++            assert!(rollback_note_defers(&env), "{env:#}");
++        }
++    }
++    // Vendored entries.
++    for unwind in [
++        vec!["rollback", "--yes"],
++        vec!["remove", PURL, "--yes"],
++        vec!["vendor", "--revert"],
++    ] {
++        let (_tmp, root) = project();
++        let files = stage_hatch(&root);
++        vendor_project(&root, files);
++        let (code, env) = run_cli(&root, &unwind, &[]);
++        assert_eq!(code, 0, "vendored {unwind:?}: {env:#}");
++        assert!(
++            names_the_remedy(&env, "vendor_pypi_reinstall_required"),
++            "vendored {unwind:?} restores the requirement to the version a Hatch environment \
++             still holds and names no remedy: {env:#}"
++        );
++        if unwind[0] == "rollback" {
++            assert!(rollback_note_defers(&env), "{env:#}");
++        }
++    }
++}
++
+ /// Stages one flavor's project files; returns its wiring files.
+ type StageFn = fn(&Path) -> &'static [&'static str];
+ 
+-- 
+2.43.0
+
