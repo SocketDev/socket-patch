@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-24, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-25, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
-Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
+Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
 
 ## Coverage matrix
 
@@ -24,7 +24,7 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | Stale skip (#2515), workspace member nested at another version (`npm ci -w b` / `-w a` / `--include-workspace-root`), 12.2.3 | pass (2026-12-10) | n/a | n/a |
 | Workspaces: member dir (unhoisted copy), root cycle on a nested member copy | agent pass (2026-11-27) | member refused, root pass (2026-11-27) | member `redirect_workspace_lockfile_elsewhere`, root pass (2026-11-27) |
 | Dual lock (shrinkwrap + package-lock), 10.9.9 / 12.2.3 | pass 12.2.3 (2026-12-16, rollback both exact) | pass (2026-12-16, both locks byte-exact) | pass (2026-12-16) |
-| Dual lock one-sided drift (npm 10 updates only the shrinkwrap; npm 12 only package-lock) | npm 12 installed pass (12-16); **lockfile-only fail #2895** (stale verdict, prune drops a live record) | npm 10 fail-closed pass (11-27); **npm 12 fail #2895** (remedy loops) | scan: npm 10 fail-closed (11-27), **npm 12 #2895**; version move then `list`/`rollback`/`remove` exit 1 for good, remedies no-op: **fail #3073** (npm 10.9.9 / 11.21.3 / 12.2.3, v5.2.0 too, 2026-12-24) |
+| Dual lock one-sided drift (npm 10 updates only the shrinkwrap; npm 12 only package-lock) | npm 12 installed pass (12-16); **lockfile-only fail #2895** (stale verdict, prune drops a live record) | npm 10 fail-closed pass (11-27); **npm 12 fail #2895** (remedy loops); vendored then npm 10/11 version move: **fail #3089** (10.9.9 / 11.21.3, v5.2.0 too, 2026-12-25) | scan: npm 10 fail-closed (11-27), **npm 12 #2895**; version move then `list`/`rollback`/`remove` exit 1 for good, remedies no-op: **fail #3073** (npm 10.9.9 / 11.21.3 / 12.2.3, v5.2.0 too, 2026-12-24) |
 | npm 12 `allow-remote=root` / `allowScripts` (#1595) / `allow-file` (#969) | n/a | `allowScripts` pass (12-06; pinned approval warned, documented); `allow-file` pass (2026-12-07) | `allow-remote=root` warned, EALLOWREMOTE documented (2026-11-27/12-06); `allowScripts` pass 12.2.3 (2026-12-06) |
 | `overrides` (flat, `$ref`; nested `{parent: {dep}}`; alias / URL target #1965 before 11-11), fresh `npm ci` and `npm install` | n/a | pass 12.2.3 (2026-11-27; nested 2026-12-15) | pass 12.2.3 (2026-11-27; nested 2026-12-15) |
 | Aliases + scoped (`lp@npm:left-pad`, `@tootallnate/once`), 12.2.3; two nested copies under an aliased and a plain parent + root alias (8.19.4 v2 incl. legacy mirror; npm 6 v1 hosted) | pass (2026-11-26; nested 2026-12-15) | pass (same) | pass (same; npm 6 cold EINTEGRITY documented) |
@@ -67,7 +67,7 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 
 1. Re-check open issues when main moves (next re-triage oldest-first: #2275, #2304; main unchanged since their 12-18 re-check).
 2. Verify the live API's purl case for a mixed-case npm name (`JSONStream`): with a lowercased purl in the answer every mode fails. Only file if the live service sends it.
-3. Vendored dual lock after an npm 10/11 version move (sibling of #3073): `vendor --revert` / `rollback` / `remove` remedies.
+3. Dual lock + workspaces: npm 10 `npm install -w <member> <dep>@<other>` after a vendored / hosted scan (does #3089 / #3073 hold per member?).
 4. `npm audit signatures` over pins (blocked: sandbox can't reach sigstore TUF).
 5. VEX products (#2243): Grype / Trivy `%40scope` match (blocked: no download).
 6. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
