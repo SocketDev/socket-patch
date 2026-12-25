@@ -34,3 +34,38 @@ get the advisory. A script lock is clean: uv rebuilds its environment. On
 both uv releases a plain `uv sync` after the undo of a `uv.lock` pin
 replaces the patched build, although the advisory says it does not.
 The red test: `entries/refactor/20261225T011725Z.patch`.
+
+## 12-25 05Z: the lock's other names and writers (#3087's comment)
+
+- `pylock_warm.sh` takes `LOCK=pylock.dev.toml` (a named lock) and
+  `COMPILE=1` (the lock from `uv pip compile --python-version 3.12
+  --format pylock.toml`). Both give the rows above.
+- `twolocks.sh <label> <hosted|vendored> [rollback|revert|remove]`: one
+  project with `pylock.toml` and `pylock.dev.toml` (the second with a
+  dependency group), both locking six. A new environment from each lock
+  before the scan, after it and after the undo, `list`, `vex`, a second
+  scan. Clean: both locks pinned, both back byte for byte.
+- `pdm_warm.sh <label> <hosted|vendored> [rollback|revert|remove]`: a PDM
+  project with `pdm config -l lock.format pylock`, so `pdm lock` writes
+  `pylock.toml` (`created-by = "pdm"`) and `pdm install` reads it. `PDM`
+  is the binary (`UV_TOOL_DIR=<dir> UV_TOOL_BIN_DIR=<dir>/bin uv tool
+  install pdm==2.29.7`). `FORMAT=pdm` locks the same project as
+  `pdm.lock` (the control); `UVREMEDY=1` runs `uv pip sync
+  --reinstall-package six` before `pdm sync --reinstall`.
+
+PDM's HTTP client sends a plain-http loopback request through the
+sandbox's proxy, which answers 405, so `pdm install` of a hosted pin
+fails here with "Some package operations failed" (`pdm install -v` names
+the 405). The script runs the installs that take the wheel from the
+stand-in without the proxy variables, after a proxied attempt has fetched
+what PyPI serves. That is the sandbox's matter, not the product's.
+
+On 585a105 with PDM 2.29.7: PDM installs the hosted and the vendored pin
+of its pylock. After every undo `pdm install` and `pdm sync` report
+"nothing to do" and keep the patched six; no `pypi_reinstall_required`
+warning is raised, where the `pdm.lock` control gets it with `pdm sync
+--reinstall`. That command restores the upstream build, and so does uv's.
+The hosted undo returns the lock equal as TOML and respaced in the two
+restored values; `pdm lock` writes the original bytes back. `lock.format`
+exists from PDM 2.25.0, which does not start here (a dependency of its
+own).
