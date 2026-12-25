@@ -54,7 +54,7 @@ Linux only. Versions are yarn releases; date is the last pass; linker node-modul
 6. Re-run the repo berry e2e suites on the next yarn release (`SOCKET_PATCH_YARN_BERRY_VERSION=<new> SOCKET_PATCH_YARN_E2E_REQUIRED=1`, plus `SOCKET_PATCH_YARN_BERRY_EOL=crlf`).
 7. Zero-install `--immutable-cache` YN0056: a known-non-bugs docs gap; don't file it.
 
-Harness tips: (run 63) a generic mock (`name`/`ver` files, uuids A paid / B free, a `phase` file switches offers and statuses, blob route from the tgz) works for any single-file npm package. (run 62) a ~60-line Python mock + a fixture script (patched tgz, sha512, bootstrap 10c0, registry upstream doc) rebuild in ~10 min; run the mocks with Bash `run_in_background`. A scoped package needs a second mock (leaf `<unscoped>-<ver>.tgz`). Plain `vendor` after a mock hosted pin is the vendored setup. If `cargo` says the toolchain lacks it, `rustup toolchain uninstall 1.93.1` and reinstall (run 62). Auto mode blocks `git checkout .`/`git clean` even in scratch repos: rebuild fixtures from a script instead.
+Harness tips: (run 63) a generic mock (`name`/`ver` files, uuids A paid / B free, a `phase` file switches offers and statuses, blob route from the tgz) works for any single-file npm package. (run 62) a ~60-line Python mock + a fixture script (patched tgz, sha512, bootstrap 10c0, registry upstream doc) rebuild in ~10 min; run the mocks with Bash `run_in_background`. A scoped package needs a second mock (leaf `<unscoped>-<ver>.tgz`). Plain `vendor` after a mock hosted pin is the vendored setup. If `cargo` says the toolchain lacks it, `rustup toolchain uninstall 1.93.1` and reinstall (run 62). Rebuild fixtures from a script (auto mode blocks `git clean`).
 
 ## Known non-bugs
 
