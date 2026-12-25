@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-23 (run 42), main `585a105`, latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.1.15, 1.3.2, 1.8.5 and 2.5.3).
+Last run: 2026-12-25 (run 43), main `585a105` (unchanged since run 40), latest release v5.2.0, newest Poetry 2.5.3 (this run used 1.8.5 and 2.5.3, plus the v5.2.0 binary for comparison).
 
 Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373 (both re-checked on `585a105`, 2026-12-23), #2426, #2634 (both re-checked on `585a105`, 2026-12-21), #2997 (r40). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
@@ -18,7 +18,7 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | Paths with space / unicode / `#`; out-of-tree env names (case, dots, >42 chars), symlinked cwd, relative `virtualenvs.path` | pass 2.5.2 (2026-12-05) | pass 2.5.2 (2026-12-07) | pass 2.5.2 (2026-12-05) |
 | Credential redaction (#2445): credentialed `[package.source]` URL in refusals / warnings / `--json` | n/a | pass 2.5.2 (2026-12-05) | pass 2.5.2 (2026-12-05) |
 | Compiled wheel with macOS + manylinux + sdist records, every #2688 id spelling: apply, `--check`, rollback, `sync`, `vex` | pass 2.4.3 (2026-12-11; v5.2.0 applied the sdist record over the wheel's), single manylinux record markupsafe 2.5.3 (2026-12-19); `vex` fail #2426 (`hash_mismatch` for the other platform's record) | platform wheel refused before writing, documented, markupsafe 2.5.3 (2026-12-19) | pass markupsafe 2.5.3 incl. `vendor_platform_locked` warning, `--revert` (2026-12-19) |
-| PyPI release with several records (wheel + sdist, platform wheels; #2409): apply, `apply --check`, rollback, `vex` | apply / check / rollback pass 1.3.2, 1.8.5, 2.5.2 incl. `installer.no-binary` local build (2026-12-01); `vex` fail #2426 | untested | untested (`own_wheel_record`) |
+| PyPI release with several records (wheel + sdist, platform wheels; #2409): apply, `apply --check`, rollback, `vex` | apply / check / rollback pass 1.3.2, 1.8.5, 2.5.2 incl. `installer.no-binary` local build (2026-12-01); `vex` fail #2426 | wheel + sdist records: wheel pinned whatever the uuid order, install, `vex`, rollback byte-identical pass 2.5.3 (installed, lock-only, `installer.no-binary`), 1.8.5 (2026-12-25); sibling reported `redirect_unconfirmed` + `redirect_poetry_lock_unsupported` and re-scan `updates[]` nag: #2370 (commented); sdist-only record pins + builds the patched sdist, pass 2.5.3 (2026-12-25) | wheel + sdist: own wheel record only, fresh clone, `--check`, `vex`, `--revert` pass 2.5.3 incl. `installer.no-binary` (2026-12-25); lock-only checkout refused `vendor_variant_ambiguous` (documented), `get <uuid> --mode vendored` remedy works; sdist-only record pass incl. git clone (2026-12-25) |
 | Mode switch hosted → vendored → hosted, agent → hosted, fresh install after each, rollback (#2838 one ledger entry) | agent → hosted pass 2.5.3 (2026-12-15) | pass 2.5.3 agent+hosted → vendored → hosted (2026-12-15) | pass 2.5.3 (2026-12-15) |
 | Lock formats 1.0 / 1.1 / 2.0 / 2.1, CRLF / mixed EOL, hand-edited units; 2.5.3 over a 1.8.5 lock 2.0 | 1.0 (Poetry 1.0.10) / 1.1 (1.1.15) common path + stale record after `add` pass (2026-12-21) | 1.0 (Poetry 1.0.10, pip 24) / 1.1 / 2.0 / 2.1 pass (2026-11-29); full CRLF 2.5.3 rollback byte-identical, 2.5.3 over 1.8.5 lock 2.0 incl. relock to 2.1 (2026-12-15) | 1.0 / 1.1 / 2.1 pass (2026-11-29); full CRLF 2.5.3, 2.5.3 over 1.8.5 lock 2.0 (2026-12-15) |
 | PEP 440 respelled release (certifi 2015.04.28 locked as 2015.4.28, #2913 / #2972) | pass 2.5.3 wheel + `installer.no-binary` sdist (2026-12-19) | refused, #2972 (not bughunt) | refused, #2972 (not bughunt) |
@@ -39,11 +39,11 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 ## Backlog
 
-1. Re-check #2997, #2426 and #2634 next (#2373 / #2320 re-checked 2026-12-23).
-2. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs vendor artifact routes per record in the mock. The r42 mock (multi-package, canonical-name matching) is a good base.
-3. Hosted / vendored multi-record release (several records for one purl): untested cells in the matrix.
-4. Agent cells for Poetry 0.12 (expect a clean refusal or no-op) and ownership of agent-written files (pre-release only).
-5. Hosted / vendored on Poetry 1.0.10 with a dotted name (lock 1.0 pretty name), and Poetry 2.x `[tool.poetry.requires-plugins]` (lead r24, needs a maintainer call on scope).
+1. Re-check #2997, #2426 and #2634 when `main` moves (#2373 / #2320 re-checked 2026-12-23 on `585a105`; main hasn't moved since).
+2. Hosted / vendored on Poetry 1.0.10 and 1.1.15 (lock 1.0 / 1.1, `[metadata.files]`) with the wheel + sdist two-record release (the r43 mock in the entry handles it; it needs CPython 3.9 for 1.1.15).
+3. Agent cells for Poetry 0.12 (expect a clean refusal or no-op) and ownership of agent-written files (pre-release only).
+4. Hosted / vendored on Poetry 1.0.10 with a dotted name (lock 1.0 pretty name), and Poetry 2.x `[tool.poetry.requires-plugins]` (lead r24, needs a maintainer call on scope).
+5. Lead (r43): the `vendor_variant_ambiguous` message says only "select one release variant". The working remedy (`get <uuid> --mode vendored`, or install first) isn't named. It isn't Poetry-specific (pip, gem), so it's friction to raise in a shared issue if a sibling hasn't already.
 6. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
 7. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Same class as the #1419 base-copy behaviour (pip known-non-bugs); needs a maintainer call only if that changes.
 
