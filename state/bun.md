@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-24 (run 77), main `585a105`, latest release v5.2.0, newest Bun 1.5.0 (canary 1.5.0-canary.20261223.1, prints 1.5.1; lock bytes = 1.5.0).
+Last run: 2026-12-25 (run 78), main `585a105`, latest release v5.2.0, newest Bun 1.5.0 (canary 1.5.0-canary.20261224.1, prints 1.5.1; lock bytes = 1.5.0).
 
 ## Method (Linux sandbox)
 
@@ -17,7 +17,7 @@ Also pass: symlinked dir + `bun ci`, SIGKILLed scans, `.tools` dir (1.4.5, 12-06
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261223.1 (prints 1.5.1) 102/102 (`585a105`, 12-24); 20261222.1 (12-23); 1.5.0 102/102 (12-19); 1.4.5 (12-18); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 (11-27 … 12-04) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 102 tests) | pass canary 20261224.1 (prints 1.5.1) 102/102 (`585a105`, 12-25); 20261223.1 (12-24); 20261222.1 (12-23); 1.5.0 102/102 (12-19); 1.4.5 (12-18); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 (11-27 … 12-04) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → unwind → install) | pass 1.5.0 v2 single + isolated ws + lockb (`585a105`, 12-19); 1.4.5 v2 (12-11); 1.2.23–1.3.10 v1 (12-05); 1.1.39 v0 (12-03); space + `ü` path (12-06) | pass 1.5.0 text + lockb single + ws (alias member), cold frozen clone, `vex`, `--revert` byte-exact; 1.3.9 / 1.3.10 text single (`585a105`, 12-22) | pass canary 20261221.1 text + lockb single + ws, rollback byte-exact (text); 1.3.9 / 1.3.10 text single + ws (`585a105`, 12-22); credentialed bunfig registry (12-03) |
 | `.npmrc` vs `bunfig.toml` registry conflict (Bun ≤ 1.3 takes `.npmrc`, ≥ 1.4 bunfig; 1.5.0 same as 1.4, 12-19) | n/a | v1: vendored takeover refuses the restore (documented), see #2540 comment (2026-12-12) | v2 1.4.5 pass; v1 1.3.9: unwinds refuse with a no-op remedy on a committed pin: #2540 (2026-12-12) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.4.5 (`19f77cf`, 2026-12-11); 1.1.39 ws (2026-12-08); 1.2.23 / 1.3.9 / 1.3.10 (2026-12-05); canary, space + `ü` path (2026-12-06) | pass 1.5.0 + 1.1.39 single + ws (`585a105`, 12-22) | pass canary 20261221.1 + 1.1.39 single + ws frozen clone + `vex` (12-22); rollback refusal: #2540 |
@@ -61,7 +61,7 @@ Also pass: symlinked dir + `bun ci`, SIGKILLed scans, `.tools` dir (1.4.5, 12-06
 5. #2335: re-test when fixed (alias trusted by real name and by alias name, hosted + vendored).
 6. Each new main SHA: repo real-Bun e2e suites, then vendored + hosted common path + `vendor --revert` byte-exact with the full mock (last full run `19f77cf`; #2803 / #2809 refactors not yet covered end to end). #2901 stale-VEX removal is generic; low priority on Bun. Patch mirror outside the suites not re-run since v5.2.0.
 7. #2647: re-test when fixed (text v1 + v2, custom registry and `bunfig.toml` naming npmjs; `bun update`, `bun add pkg@newer`; same-version fork tarball must stay drift).
-8. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites, then the full-mock common path (`vcell` shape: single + ws, text + lockb, vendored + hosted). Canary 20261223.1: bytes = 1.5.0, suites 102/102 (12-24).
+8. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites, then the full-mock common path (`vcell` shape: single + ws, text + lockb, vendored + hosted). Canary 20261224.1: bytes = 1.5.0, suites 102/102 (12-25).
 9. macOS / Windows (path quoting, junctions, `bun.cmd`): not probeable now; note platform differences in issues.
 
 ## Known non-bugs
