@@ -1,0 +1,8 @@
+[package]
+name = "b64diff"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+old = { package = "base64", version = "=0.22.1" }
+new = { package = "base64", version = "=0.23.1" }

@@ -1,0 +1,11 @@
+[package]
+name = "walkdiff"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+walkdir2 = { package = "walkdir", version = "=2.5.1" }
+walkdir3 = { package = "walkdir", version = "=3.1.1" }
+
+[profile.release]
+debug = false
