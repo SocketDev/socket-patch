@@ -1,0 +1,75 @@
+From a581269b2bd57335189767eb8c9b7062dfc61210 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 21:20:57 +0000
+Subject: [PATCH] Test that the catalog reader reads what Yarn reads
+
+A red test for the two readers of .yarnrc.yml: the settings reader
+takes a file with a repeated key or a scalar the YAML core schema
+refuses, as Yarn does; the catalog and packageExtensions reader
+returns nothing for it.
+
+Assisted-by: Claude Code
+---
+ .../src/formats/yarn/berry_rc_deps.rs         | 46 +++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/formats/yarn/berry_rc_deps.rs b/crates/socket-patch-core/src/formats/yarn/berry_rc_deps.rs
+index 3716be4b..e01d77d5 100644
+--- a/crates/socket-patch-core/src/formats/yarn/berry_rc_deps.rs
++++ b/crates/socket-patch-core/src/formats/yarn/berry_rc_deps.rs
+@@ -358,6 +358,52 @@ mod tests {
+         }
+     }
+ 
++    /// Yarn reads `.yarnrc.yml` with the failsafe schema, the last
++    /// occurrence of a key winning (as `formats::yarn::rc` reads it): a
++    /// file Yarn runs on gives its catalogs and its extensions.
++    #[test]
++    fn an_rc_file_yarn_reads_gives_its_catalogs_and_extensions() {
++        let mut failed = Vec::new();
++        for (what, lines) in [
++            ("the control", ""),
++            (
++                "a repeated setting",
++                "enableTelemetry: false\nenableTelemetry: false\n",
++            ),
++            (
++                "a repeated nested key",
++                "npmScopes:\n  org:\n    npmAlwaysAuth: true\n    npmAlwaysAuth: false\n",
++            ),
++            (
++                "a repeated catalog entry",
++                "catalogs:\n  legacy:\n    ms: 2.0.0\n    ms: 2.1.2\n",
++            ),
++            ("a value that spells infinity", "initScope: .inf\n"),
++            ("a value that spells a float out of range", "initScope: 1e999\n"),
++            (
++                "a key that spells null",
++                "npmScopes:\n  null:\n    npmAlwaysAuth: true\n",
++            ),
++        ] {
++            let rc = format!(
++                "nodeLinker: node-modules\n{lines}catalog:\n  left-pad: 1.3.0\n\
++                 packageExtensions:\n  \"host@*\":\n    dependencies:\n      ms: ^2.1.0\n"
++            );
++            let setting = crate::formats::yarn::rc::raw_setting(&rc, "nodeLinker");
++            let catalog = BerryCatalogs::parse(Some(&rc)).expand("left-pad@catalog:");
++            let extension = rc_declared(&[], &["\"host@npm:1.0.0\":\n  version: 1.0.0"], Some(&rc));
++            if setting.as_deref() != Some("node-modules")
++                || catalog.as_deref() != Some("left-pad@npm:1.3.0")
++                || extension != ["ms@npm:^2.1.0"]
++            {
++                failed.push(format!(
++                    "{what}: nodeLinker {setting:?}, left-pad@catalog: {catalog:?}, extensions {extension:?}"
++                ));
++            }
++        }
++        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
++    }
++
+     #[test]
+     fn an_unreadable_rc_declares_nothing() {
+         for rc in [
+-- 
+2.43.0
+
