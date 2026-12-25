@@ -1,0 +1,353 @@
+From 518efff665b1f416192b452a9e5d5b3a63e8d878 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:45:52 +0000
+Subject: [PATCH 1/2] Red test: where a pnpm lock's overrides go
+
+Three writers add the first top-level overrides section to a pnpm
+9.0 lock: the hosted registry route, vendored mode under Rush and
+plain vendored mode. pnpm writes the section after settings and
+catalogs, ahead of packageExtensionsChecksum, pnpmfileChecksum and
+patchedDependencies (pnpm 9.15.9, 10.28.0, 11.29.1 and 12.30.1).
+
+The test hands one lock with all three keys to each writer. The
+first two follow pnpm's order. Plain vendored mode puts the section
+right before importers, after the three keys, so pnpm moves it the
+next time it writes the lock.
+
+The test fails on main at the plain vendored writer. No production
+change.
+
+Assisted-by: Claude Code
+---
+ .../src/vendor/pnpm_lock/rush.rs              | 99 +++++++++++++++++++
+ 1 file changed, 99 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+index a01a090c..e1204a17 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+@@ -3314,4 +3314,103 @@ mod tests {
+             assert!(!is_project_manifest(no), "{no}");
+         }
+     }
++
++    /// One rule, three writers: where a first top-level `overrides:`
++    /// section goes in a pnpm 9.0 lock. pnpm writes it after `settings`
++    /// and `catalogs`, ahead of `packageExtensionsChecksum`,
++    /// `pnpmfileChecksum` and `patchedDependencies` (pnpm 10.28.0, a
++    /// project with `packageExtensions`, a `.pnpmfile.cjs` and a `pnpm
++    /// patch` of another package, once it has an override). The hosted
++    /// registry route, vendored mode under Rush and plain vendored mode
++    /// each add the section to the same lock.
++    #[test]
++    fn a_first_overrides_section_goes_where_pnpm_writes_it() {
++        use crate::formats::pnpm::named_registries::{HostedOverride, Owned};
++        use crate::formats::pnpm::registry_alias::OverrideLock;
++
++        const LOCK: &str = "\
++lockfileVersion: '9.0'
++
++settings:
++  autoInstallPeers: true
++  excludeLinksFromLockfile: false
++
++packageExtensionsChecksum: sha256-AqhoOv8zxJ2oQYI5O+WOVynCMJQxHWElVLk6Gr626V4=
++
++pnpmfileChecksum: sha256-yXbHd7H0ao04ULyvFQagnNerrUyTrWsoxunBKaEnptE=
++
++patchedDependencies:
++  is-number@7.0.0:
++    hash: ed3cb36b3b798cfb13ec230d94750e1181a1a568b5cf1f967ecb9449f927fde2
++    path: patches/is-number@7.0.0.patch
++
++importers:
++
++  .:
++    dependencies:
++      ms:
++        specifier: 2.1.3
++        version: 2.1.3
++
++packages:
++
++  ms@2.1.3:
++    resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
++
++snapshots:
++
++  ms@2.1.3: {}
++";
++        /// The top-level keys of a lock, in file order.
++        fn keys(lines: &[String]) -> Vec<String> {
++            lines
++                .iter()
++                .filter(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
++                .map(|l| l.split(':').next().unwrap_or_default().to_string())
++                .collect()
++        }
++        let pnpm = [
++            "lockfileVersion",
++            "settings",
++            "overrides",
++            "packageExtensionsChecksum",
++            "pnpmfileChecksum",
++            "patchedDependencies",
++            "importers",
++            "packages",
++            "snapshots",
++        ];
++        let lines = || -> Vec<String> { LOCK.lines().map(String::from).collect() };
++
++        let owned = Owned::of(None, &|_| true);
++        let mut hosted = OverrideLock::parse(LOCK, &owned).unwrap();
++        hosted.set_overrides(&[HostedOverride {
++            name: "ms".into(),
++            version: "2.1.3".into(),
++            alias: "socket-a0000000".into(),
++        }]);
++        let hosted: Vec<String> = hosted.render().unwrap().lines().map(String::from).collect();
++        assert_eq!(keys(&hosted), pnpm, "the hosted registry route");
++
++        let mut rush = lines();
++        assert!(edit_overrides(
++            &mut rush,
++            &["debug@4.3.4>ms@2.1.3".to_string()],
++            "file:x.tgz",
++            true,
++            &mut Vec::new()
++        ));
++        assert_eq!(keys(&rush), pnpm, "vendored mode under Rush");
++
++        let mut plain = lines();
++        assert!(super::super::edit_lock_overrides(
++            &mut plain,
++            &super::super::PnpmOverrides::single("ms@2.1.3"),
++            "file:x.tgz",
++            &mut Vec::new(),
++            super::super::PnpmDialect::Modern,
++        )
++        .unwrap());
++        assert_eq!(keys(&plain), pnpm, "plain vendored mode");
++    }
+ }
+-- 
+2.43.0
+
+
+From 742769d22dfccf83c823d8bdaa7f71427cdd1089 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:46:05 +0000
+Subject: [PATCH 2/2] Write a pnpm lock's overrides where pnpm does
+
+A vendored scan added the first overrides section of a pnpm 9.0
+lock right before importers. pnpm writes it earlier, ahead of
+packageExtensionsChecksum, pnpmfileChecksum and
+patchedDependencies, so in a project with a .pnpmfile.cjs,
+packageExtensions or a pnpm patch of another package the next
+pnpm command that wrote the lock moved the section: install
+--lockfile-only, --fix-lockfile, dedupe, update and add, and on
+pnpm 9 a plain install. The patch stayed installed; the lock was
+not the one pnpm writes.
+
+The place of the section is now one function,
+formats::pnpm::lines::overrides_anchor, with the keys pnpm 9 and
+later write ahead of it. Plain vendored mode, vendored mode under
+Rush and the hosted registry route call it; the vendored module's
+copy of the function and the hosted route's list of the keys after
+the section are gone. The pnpm 7 and 8 writer calls the same
+function with its own leading keys. A byte-order mark on the first
+line no longer hides lockfileVersion from the function.
+
+With real pnpm 9.15.9, 10.28.0, 11.29.1 and 12.30.1 the scan's
+lock now survives those commands byte for byte, and the hosted
+route writes the same lock as before.
+
+Assisted-by: Claude Code
+---
+ .../src/formats/pnpm/lines.rs                 | 27 +++++++++++++++
+ .../src/formats/pnpm/registry_alias.rs        | 26 ++-------------
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 33 +++++--------------
+ .../src/vendor/pnpm_lock/rush.rs              |  9 ++---
+ 4 files changed, 41 insertions(+), 54 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/formats/pnpm/lines.rs b/crates/socket-patch-core/src/formats/pnpm/lines.rs
+index 1ec2fa5a..e87f754e 100644
+--- a/crates/socket-patch-core/src/formats/pnpm/lines.rs
++++ b/crates/socket-patch-core/src/formats/pnpm/lines.rs
+@@ -8,6 +8,33 @@ pub(crate) fn split_lines(text: &str) -> Vec<String> {
+     text.split('\n').map(str::to_string).collect()
+ }
+ 
++/// The top-level keys pnpm 9 and later write ahead of `overrides:`, in
++/// its order. The section comes before `packageExtensionsChecksum`,
++/// `pnpmfileChecksum`, `patchedDependencies` and `importers` (pnpm
++/// 10.28.0, for a project that has each of them).
++pub(crate) const KEYS_BEFORE_OVERRIDES: [&str; 3] = ["lockfileVersion", "settings", "catalogs"];
++
++/// Where a first top-level `overrides:` section goes in a lock that has
++/// none: past the `leading` sections, including comments between their
++/// fields. A heading comment stays with the next section.
++pub(crate) fn overrides_anchor(lines: &[impl AsRef<str>], leading: &[&str]) -> usize {
++    let mut heading = None;
++    for (i, line) in lines.iter().map(AsRef::as_ref).enumerate() {
++        let line = crate::formats::text::strip_bom(line);
++        if line.is_empty() {
++            continue;
++        }
++        if line.starts_with('#') {
++            heading.get_or_insert(i);
++        } else if line.starts_with(' ') || leading.contains(&line.split(':').next().unwrap_or("")) {
++            heading = None;
++        } else {
++            return heading.unwrap_or(i);
++        }
++    }
++    heading.unwrap_or(lines.len())
++}
++
+ /// `(header_idx, end_idx)` of a top-level `name:` section; `end` is the
+ /// first following column-0 line (exclusive), ignoring blank lines.
+ /// A column-0 comment can separate entries in any section. A trailing comment
+diff --git a/crates/socket-patch-core/src/formats/pnpm/registry_alias.rs b/crates/socket-patch-core/src/formats/pnpm/registry_alias.rs
+index 75180fd5..e045e9a1 100644
+--- a/crates/socket-patch-core/src/formats/pnpm/registry_alias.rs
++++ b/crates/socket-patch-core/src/formats/pnpm/registry_alias.rs
+@@ -45,8 +45,8 @@ use std::cell::LazyCell;
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+ use super::lines::{
+-    indent_of, next_block_ref, parse_key_line, section_bounds, split_project_document,
+-    unquote_value, yaml_key, yaml_value,
++    indent_of, next_block_ref, overrides_anchor, parse_key_line, section_bounds,
++    split_project_document, unquote_value, yaml_key, yaml_value, KEYS_BEFORE_OVERRIDES,
+ };
+ use super::named_registries::{HostedOverride, Owned, ALIAS_KEY_PREFIX, ALIAS_PREFIX};
+ use super::v13::graph::{self, Direction, Graph, Move};
+@@ -54,18 +54,6 @@ use super::version::override_applies;
+ use super::{lock_version_major, strip_pnpm_peer_suffix};
+ use crate::utils::line_endings::LineEndings;
+ 
+-/// The top-level keys pnpm writes after `overrides:`, in its order: a new
+-/// `overrides:` section goes before the first one present.
+-const KEYS_AFTER_OVERRIDES: [&str; 7] = [
+-    "packageExtensionsChecksum",
+-    "pnpmfileChecksum",
+-    "untrackedPnpmfileReadPackageHook",
+-    "patchedDependencies",
+-    "importers",
+-    "packages",
+-    "snapshots",
+-];
+-
+ /// One hosted pin to write in the override shape.
+ #[derive(Debug, Clone, Copy)]
+ pub(crate) struct AliasPin<'a> {
+@@ -1026,15 +1014,7 @@ impl<'src> OverrideLock<'src> {
+             if wanted.is_empty() {
+                 return;
+             }
+-            let at = self
+-                .lines
+-                .iter()
+-                .position(|line| {
+-                    KEYS_AFTER_OVERRIDES
+-                        .iter()
+-                        .any(|key| line.strip_prefix(key).is_some_and(|r| r.starts_with(':')))
+-                })
+-                .unwrap_or(self.lines.len());
++            let at = overrides_anchor(&self.lines, &KEYS_BEFORE_OVERRIDES);
+             let mut section = vec!["overrides:".into()];
+             section.extend(wanted.iter().map(|(key, value)| entry(key, value)));
+             section.push("".into());
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..17cf6e90 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -81,8 +81,9 @@ use super::state::{self, PnpmMeta, VendorEntry, VendorState, WiringAction, Wirin
+ use super::{RevertOpts, RevertOutcome, VendorOutcome, VendorWarning};
+ use crate::constants::npm_family::{PNPM_LOCK, PNPM_SHRINKWRAP_LEGACY};
+ use crate::formats::pnpm::lines::{
+-    block_headers, indent_of, next_block, parse_key_line, section_bounds, section_end, split_lines,
+-    split_project_document, unquote_value, yaml_key, yaml_key_like, yaml_value, YamlBlock,
++    block_headers, indent_of, next_block, overrides_anchor, parse_key_line, section_bounds,
++    section_end, split_lines, split_project_document, unquote_value, yaml_key, yaml_key_like,
++    yaml_value, YamlBlock, KEYS_BEFORE_OVERRIDES,
+ };
+ use crate::formats::pnpm::plan::{governing_pnpm_lock, match_key, KeyMatch, Target};
+ use crate::formats::pnpm::sniff_lock_grammar;
+@@ -3403,25 +3404,6 @@ pub(super) fn edit_legacy_overrides(
+     )
+ }
+ 
+-/// Pass the leading sections, including comments between their fields.
+-/// A heading comment stays with the next section.
+-fn overrides_anchor(lines: &[String], leading: &[&str]) -> usize {
+-    let mut heading = None;
+-    for (i, line) in lines.iter().enumerate() {
+-        if line.is_empty() {
+-            continue;
+-        }
+-        if line.starts_with('#') {
+-            heading.get_or_insert(i);
+-        } else if line.starts_with(' ') || leading.contains(&line.split(':').next().unwrap_or("")) {
+-            heading = None;
+-        } else {
+-            return heading.unwrap_or(i);
+-        }
+-    }
+-    heading.unwrap_or(lines.len())
+-}
+-
+ fn edit_lock_overrides<L: EditLines>(
+     lines: &mut L,
+     plan: &PnpmOverrides,
+@@ -3440,14 +3422,15 @@ fn edit_lock_overrides<L: EditLines>(
+             overrides_record,
+         ));
+     }
+-    // pnpm 9 inserts before importers; pnpm 7/8 uses ROOT_KEYS_ORDER,
+-    // before the flat root dependency sections. Keep the captured ordering.
++    // pnpm's root key order. pnpm 9 and later: after `settings` and
++    // `catalogs`, ahead of the checksums, `patchedDependencies` and
++    // `importers`. pnpm 7/8: before the flat root dependency sections.
+     let anchor = match dialect {
+         PnpmDialect::Modern => {
+             lines
+                 .bounds("importers")
+-                .ok_or("no importers: section to anchor on")?
+-                .0
++                .ok_or("no importers: section to anchor on")?;
++            overrides_anchor(lines.read(), &KEYS_BEFORE_OVERRIDES)
+         }
+         PnpmDialect::Legacy => overrides_anchor(
+             lines.read(),
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+index e1204a17..82a9b565 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock/rush.rs
+@@ -44,7 +44,8 @@ use serde_json::Value;
+ 
+ use crate::constants::npm_family::{PNPM_LOCK, RUSH_COMMON_LOCK_REL, RUSH_SUBSPACES_DIR};
+ use crate::formats::pnpm::lines::{
+-    next_block, parse_key_line, section_bounds, split_lines, unquote_value, yaml_key,
++    next_block, overrides_anchor, parse_key_line, section_bounds, split_lines, unquote_value,
++    yaml_key, KEYS_BEFORE_OVERRIDES,
+ };
+ use crate::formats::pnpm::{sniff_lock_grammar, vendored_npm_uuids, PnpmLockGrammar};
+ use crate::manifest::schema::PatchRecord;
+@@ -836,11 +837,7 @@ fn edit_overrides(
+                 lines.insert(at, entry);
+             }
+             None => {
+-                // pnpm's root key order: after `settings` / `catalogs`,
+-                // ahead of the checksums, `patchedDependencies` and
+-                // `importers`.
+-                let at =
+-                    super::overrides_anchor(lines, &["lockfileVersion", "settings", "catalogs"]);
++                let at = overrides_anchor(lines, &KEYS_BEFORE_OVERRIDES);
+                 lines.splice(at..at, ["overrides:".to_string(), entry, String::new()]);
+             }
+         }
+-- 
+2.43.0
+
