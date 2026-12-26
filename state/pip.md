@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pip / requirements.txt bug-hunt routine (label pm:pip).
 
-Last run: 2026-12-25, main `585a105` (unchanged since 2026-12-19), latest release v5.2.0, newest pip 26.3.1 (CPython 3.8–3.14 and 3.14t covered; PyPy downloads blocked). Open bughunt issues: 20 after #3088 (at the cap: next run re-triages only). Harness: `mock.py PORT DIR` (entries 20261224 / 20261225: six + idna; proxy route via `SOCKET_PROXY_URL`; grant sha512 must be `sha512-<base64>`, batch / by-package / view / blob / `POST …/package`, wheel at `/patch/pypi/<name>/<ver>/g1/<uuid>/<wheel>`). Conda: micromamba from `conda.anaconda.org/conda-forge/linux-64/micromamba-*.tar.bz2` (micro.mamba.pm is blocked). `vex` needs `--product pkg:generic/x` outside a git remote.
+Last run: 2026-12-26, main `585a105` (unchanged since 2026-12-19), latest release v5.2.0, newest pip 26.3.1 (CPython 3.8–3.14 and 3.14t covered; PyPy downloads blocked). Open bughunt issues: 20 (at the cap: re-triage only; no commit since 585a105, so nothing to close). Harness: `mock.py PORT DIR` (entries 20261224 / 20261225: six + idna; proxy route via `SOCKET_PROXY_URL`; grant sha512 must be `sha512-<base64>`, batch / by-package / view / blob / `POST …/package`, wheel at `/patch/pypi/<name>/<ver>/g1/<uuid>/<wheel>`). Conda: micromamba from `conda.anaconda.org/conda-forge/linux-64/micromamba-*.tar.bz2` (micro.mamba.pm is blocked). `vex` needs `--product pkg:generic/x` outside a git remote.
 
 ## Coverage matrix
 
