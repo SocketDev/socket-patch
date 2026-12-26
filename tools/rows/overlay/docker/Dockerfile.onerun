@@ -1,0 +1,9 @@
+# The control: the gems and the patch step in one RUN (one layer).
+FROM ruby:3.3-trixie
+WORKDIR /app
+ENV SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1 SOCKET_NO_UPDATE_CHECK=1 NO_COLOR=1
+COPY socket-patch /usr/local/bin/socket-patch
+COPY stage.py /stage.py
+COPY Gemfile Gemfile.lock ./
+COPY vendor/cache vendor/cache
+RUN bundle install --local && G=$(ls -d $GEM_HOME/gems/bcrypt-3.1.20) && python3 /stage.py /app "eeeeeeee-0000-4000-8000-0000000000b1=pkg:gem/bcrypt@3.1.20=package/ext/mri/bcrypt_ext.c=$G/ext/mri/bcrypt_ext.c=\nconst char socket_patched_marker[] = \"SOCKET_PATCHED_STR\";\n" && { socket-patch apply --offline; echo "apply exit: $?"; echo "the .so under lib/ holds the patch: $(strings $GEM_HOME/gems/bcrypt-3.1.20/lib/bcrypt_ext.so | grep -c SOCKET_PATCHED_STR)"; socket-patch apply --check; echo "apply --check exit: $?"; }
