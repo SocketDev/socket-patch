@@ -1,0 +1,364 @@
+From 6a45d59c2ec43715ed28ee956698d0d65036d4bf Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 07:12:36 +0000
+Subject: [PATCH 1/2] Add a red test for remove's partial restore
+
+remove <name> selects every version of a package. When one version
+cannot be restored, the rollback restores the others first, and the
+envelope then names no event: the test finds the 1.0.0 copy back at
+its original bytes and events empty. It fails on main.
+
+Assisted-by: Claude Code
+---
+ .../tests/remove/remove_failure_paths.rs      | 120 ++++++++++++++++++
+ 1 file changed, 120 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs b/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
+index 48741bb0..d3d78c83 100644
+--- a/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
+@@ -1426,3 +1426,123 @@ fn remove_reverts_a_vlt_vendored_entry() {
+         .join(format!(".socket/vendor/npm/{}", vlt_hosted_common::UUID))
+         .exists());
+ }
++
++// ---------------------------------------------------------------------------
++// 16. A target that matches several records, one of which cannot be restored
++// ---------------------------------------------------------------------------
++
++/// `remove <name>` selects every version of a package. When one version's
++/// file holds neither side of its patch, the in-place rollback restores the
++/// other versions before it reports the failure, and `remove` keeps every
++/// record (it fails closed). The envelope has to say what the run did to
++/// the tree: a `rolledBack` event for each copy it restored and a `failed`
++/// event for the one it could not, as `rollback <name>` reports the same
++/// state (#2942).
++#[test]
++fn remove_reports_the_copies_it_rolled_back_when_another_version_fails() {
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let root = tmp.path();
++    let restorable = "pkg:npm/__covgap_partial__@1.0.0";
++    let edited = "pkg:npm/__covgap_partial__@2.0.0";
++    let socket = root.join(".socket");
++    let blobs = socket.join("blobs");
++    std::fs::create_dir_all(&blobs).unwrap();
++    std::fs::write(
++        root.join("package.json"),
++        r#"{ "name": "covgap-partial-root", "version": "0.0.0" }"#,
++    )
++    .unwrap();
++
++    let mut patches = serde_json::Map::new();
++    let mut files = Vec::new();
++    for (purl, uuid, dir, version) in [
++        (
++            restorable,
++            "16161616-1616-4161-8161-161616161601",
++            "node_modules/__covgap_partial__",
++            "1.0.0",
++        ),
++        (
++            edited,
++            "16161616-1616-4161-8161-161616161602",
++            "node_modules/host/node_modules/__covgap_partial__",
++            "2.0.0",
++        ),
++    ] {
++        let original = format!("original {version}\n").into_bytes();
++        let patched = format!("patched {version}\n").into_bytes();
++        let before = crate::common::git_sha256(&original);
++        let after = crate::common::git_sha256(&patched);
++        std::fs::write(blobs.join(&before), &original).unwrap();
++        std::fs::write(blobs.join(&after), &patched).unwrap();
++        patches.insert(
++            purl.to_string(),
++            serde_json::json!({
++                "uuid": uuid,
++                "exportedAt": "2024-01-01T00:00:00Z",
++                "files": { "package/a.js": { "beforeHash": before, "afterHash": after } },
++                "vulnerabilities": {},
++                "description": "covgap partial remove patch",
++                "license": "MIT",
++                "tier": "free"
++            }),
++        );
++        let pkg_dir = root.join(dir);
++        std::fs::create_dir_all(&pkg_dir).unwrap();
++        std::fs::write(
++            pkg_dir.join("package.json"),
++            format!(r#"{{ "name": "__covgap_partial__", "version": "{version}" }}"#),
++        )
++        .unwrap();
++        std::fs::write(pkg_dir.join("a.js"), &patched).unwrap();
++        files.push((pkg_dir.join("a.js"), original, patched));
++    }
++    std::fs::write(
++        root.join("node_modules/host/package.json"),
++        r#"{ "name": "host", "version": "1.0.0" }"#,
++    )
++    .unwrap();
++    std::fs::write(
++        socket.join("manifest.json"),
++        serde_json::to_vec_pretty(&serde_json::json!({ "patches": patches })).unwrap(),
++    )
++    .unwrap();
++    let manifest_before = read_bytes(&socket.join("manifest.json"));
++
++    // The 2.0.0 copy is edited after the patch: it holds neither side.
++    let (edited_file, _, edited_patched) = &files[1];
++    let mut neither = edited_patched.clone();
++    neither.extend_from_slice(b"// a local edit\n");
++    std::fs::write(edited_file, &neither).unwrap();
++
++    let (code, stdout, stderr) = run_remove(
++        root,
++        &["__covgap_partial__", "--json", "--yes", "--offline"],
++        &[],
++    );
++    assert_eq!(code, 1, "stdout=\n{stdout}\nstderr=\n{stderr}");
++    let v = parse_json_envelope(&stdout);
++
++    // What the run did: the 1.0.0 copy is back at its original bytes, the
++    // edited copy is untouched, and every record is kept.
++    let (restored_file, restored_original, _) = &files[0];
++    assert_eq!(
++        &read_bytes(restored_file),
++        restored_original,
++        "the restorable version was rolled back on disk"
++    );
++    assert_eq!(read_bytes(edited_file), neither);
++    assert_eq!(read_bytes(&socket.join("manifest.json")), manifest_before);
++
++    // What the run says it did.
++    assert_eq!(
++        event_purls(&v, "rolledBack"),
++        vec![restorable.to_string()],
++        "the envelope names no copy the run restored: {v:#}"
++    );
++    assert_eq!(
++        event_purls(&v, "failed"),
++        vec![edited.to_string()],
++        "the envelope names no copy the run failed on: {v:#}"
++    );
++}
+-- 
+2.43.0
+
+
+From 463f8a9b4d75c12b5b9a726e65301011b95ff4f8 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 07:17:32 +0000
+Subject: [PATCH 2/2] Report what remove did before its rollback failed
+
+remove <name> selects every version of a package. When one version
+could not be restored, the others already were, every record was
+kept, and the envelope held no event: a script was told nothing
+happened while the installed files of the other versions had been
+rewritten. The plain output named only the failure.
+
+The failed-rollback branch now reports as rollback does: a failed
+event for each copy it could not restore, with the blocking file's
+code, and a rolledBack event for each copy it restored first. The
+message says how many packages are unpatched and still recorded,
+and that apply patches them again. The plain output prints the
+Rolled back line above the errors. Status, error code, exit code
+and the manifest are unchanged.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   2 +-
+ .../socket-patch-cli/src/commands/remove.rs   | 109 +++++++++++++++---
+ .../socket-patch-cli/src/commands/rollback.rs |   2 +-
+ 3 files changed, 95 insertions(+), 18 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..4bf8d666 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -3486,7 +3486,7 @@ outcome for a selected record, rather than inferring a write from exit 0.
+ | `repair_failed`       | repair                           | No longer a `--json` `error.code`: its one source, an invalid `--download-mode`, went with that flag in v5.0. It remains the telemetry `error_code` of a repair with failed events and no top-level error (see [Telemetry](#telemetry)); never a manifest load failure. |
+ | `remove_failed`       | remove                           | Could not write the modified manifest. |
+ | `not_found`           | remove                           | `status: "notFound"`: no manifest entry, vendor-ledger entry or hosted pin matches the identifier (exit 1). Never with the vendor ledger unreadable: that is `vendor_state_unreadable`. |
+-| `rollback_failed` / `vendor_revert_failed` / `hosted_revert_failed` | remove | The in-place rollback, the vendored revert or the hosted upstream restore failed before the manifest was touched (exit 1). |
++| `rollback_failed` / `vendor_revert_failed` / `hosted_revert_failed` | remove | The in-place rollback, the vendored revert or the hosted upstream restore failed before the manifest was touched (exit 1). A failed in-place rollback reports what it did, as `rollback` does: a `failed` event for each copy it could not restore (`details.filesVerified`, the blocking file's `errorCode`) and a `rolledBack` event for each copy it restored first, which a target that matches several records can leave. Every record is kept, so those packages are unpatched and still recorded: the message says how many, and that `socket-patch apply` patches them again (human: `Rolled back N packages` above the errors). |
+ | `unsupported_ecosystem` / `invalid_purl` | remove | The identifier matches a manifest record this CLI cannot roll back (no crawler for its purl type, or a key that is not a purl); refused before any mutation (exit 1). `--skip-rollback` removes the record without restoring files. |
+ | `vendor_state_retained` / `hosted_state_retained` | remove | `--skip-rollback` targeting only vendored / only hosted state: refused (exit 1). |
+ | `vendor_revert_kept`  | remove                           | Every matching vendored entry was drift-kept; nothing removed (`status: "partialFailure"`, exit 1). |
+diff --git a/crates/socket-patch-cli/src/commands/remove.rs b/crates/socket-patch-cli/src/commands/remove.rs
+index b5961547..7e552ec2 100644
+--- a/crates/socket-patch-cli/src/commands/remove.rs
++++ b/crates/socket-patch-cli/src/commands/remove.rs
+@@ -31,6 +31,7 @@ use crate::json_envelope::{
+ };
+ use crate::ui::short_uuid;
+ use crate::ui::{plural, sweep_failure};
++use socket_patch_core::patch::rollback::RollbackResult;
+ 
+ /// Vendor-ledger entries matching a remove target
+ /// ([`socket_patch_core::ledgers::Ledgers::matching`]), sorted by key for
+@@ -113,10 +114,27 @@ fn emit_error_envelope_with(
+     code: &str,
+     message: String,
+     warnings: Vec<crate::json_envelope::RunWarning>,
++) {
++    emit_error_envelope_after(json, dry_run, code, message, Vec::new(), warnings);
++}
++
++/// [`emit_error_envelope_with`] for a run that fails after it did
++/// something: `events` are what it did before the failure (recorded, so
++/// the summary counts them).
++fn emit_error_envelope_after(
++    json: bool,
++    dry_run: bool,
++    code: &str,
++    message: String,
++    events: Vec<PatchEvent>,
++    warnings: Vec<crate::json_envelope::RunWarning>,
+ ) {
+     if json {
+         let mut env = Envelope::new(Command::Remove);
+         env.dry_run = dry_run;
++        for event in events {
++            env.record(event);
++        }
+         env.mark_error(EnvelopeError::new(code, message));
+         env.warnings = warnings;
+         crate::ui::print_json(&env.to_value());
+@@ -125,6 +143,43 @@ fn emit_error_envelope_with(
+     }
+ }
+ 
++/// The `rolledBack` event of one installed copy the in-place rollback
++/// restored: its files, and the copy's install path in `details.path`.
++fn rolled_back_event(result: &RollbackResult) -> PatchEvent {
++    PatchEvent::new(PatchAction::RolledBack, result.package_key.clone())
++        .with_files(
++            result
++                .files_rolled_back
++                .iter()
++                .map(|path| PatchEventFile {
++                    path: path.clone(),
++                    verified: true,
++                    applied_via: None,
++                })
++                .collect(),
++        )
++        .with_details(serde_json::json!({ "path": result.package_path }))
++}
++
++/// The error of a `remove` whose in-place rollback failed. A target that
++/// matches several records restores the others before one fails, and
++/// every record is kept: `restored` (packages) says so, with the way back.
++fn rollback_failed_message(restored: usize) -> String {
++    let mut message = "Rollback failed during patch removal. Use --skip-rollback to remove from \
++                       manifest without restoring files."
++        .to_string();
++    if restored > 0 {
++        message.push_str(&format!(
++            " {} rolled back before the failure and {} still recorded: `socket-patch apply` \
++             patches {} again.",
++            plural(restored, "package was", "packages were"),
++            if restored == 1 { "is" } else { "are" },
++            if restored == 1 { "it" } else { "them" },
++        ));
++    }
++    message
++}
++
+ /// The listing header above the patches a `remove` targets.
+ fn format_remove_header(
+     identifier: &str,
+@@ -1018,6 +1073,17 @@ pub async fn run(args: RemoveArgs) -> i32 {
+                         &telemetry,
+                     )
+                     .await;
++                    // What the run did before it failed, as `rollback`
++                    // reports the same state: a target that matches
++                    // several records restores the others first, and
++                    // every record is kept.
++                    let restored =
++                        super::rollback::tally_rollback_results(&outcome.results).rolled_back;
++                    if loud {
++                        for line in format_rollback_counts(args.common.dry_run, restored, 0) {
++                            println!("{line}");
++                        }
++                    }
+                     // The nested rollback reports per-package failures
+                     // inline only under --silent; say why here otherwise.
+                     if loud {
+@@ -1031,11 +1097,35 @@ pub async fn run(args: RemoveArgs) -> i32 {
+                             );
+                         }
+                     }
+-                    emit_error_envelope(
++                    let events = outcome
++                        .results
++                        .iter()
++                        .filter_map(|r| {
++                            if !r.success {
++                                Some(super::rollback::agent_result_event(
++                                    r,
++                                    manifest.patches.get(&r.package_key),
++                                    args.common.dry_run,
++                                ))
++                            } else if !r.files_rolled_back.is_empty() {
++                                Some(rolled_back_event(r))
++                            } else {
++                                None
++                            }
++                        })
++                        .collect();
++                    emit_error_envelope_after(
+                         args.common.json,
+                         args.common.dry_run,
+                         "rollback_failed",
+-                        "Rollback failed during patch removal. Use --skip-rollback to remove from manifest without restoring files.".to_string(),
++                        rollback_failed_message(restored),
++                        events,
++                        rollback_warnings
++                            .iter()
++                            .map(|(code, detail)| {
++                                crate::json_envelope::RunWarning::new(code, detail)
++                            })
++                            .collect(),
+                     );
+                     return 1;
+                 }
+@@ -1053,20 +1143,7 @@ pub async fn run(args: RemoveArgs) -> i32 {
+                     .results
+                     .iter()
+                     .filter(|r| r.success && !r.files_rolled_back.is_empty())
+-                    .map(|r| {
+-                        PatchEvent::new(PatchAction::RolledBack, r.package_key.clone())
+-                            .with_files(
+-                                r.files_rolled_back
+-                                    .iter()
+-                                    .map(|path| PatchEventFile {
+-                                        path: path.clone(),
+-                                        verified: true,
+-                                        applied_via: None,
+-                                    })
+-                                    .collect(),
+-                            )
+-                            .with_details(serde_json::json!({ "path": r.package_path }))
+-                    })
++                    .map(rolled_back_event)
+                     .collect();
+                 print_run_warnings(&args.common, &rollback_warnings);
+                 // A restored package's PyPI `RECORD` warning (it could
+diff --git a/crates/socket-patch-cli/src/commands/rollback.rs b/crates/socket-patch-cli/src/commands/rollback.rs
+index ad64cd4c..6e2cc473 100644
+--- a/crates/socket-patch-cli/src/commands/rollback.rs
++++ b/crates/socket-patch-cli/src/commands/rollback.rs
+@@ -966,7 +966,7 @@ fn rollback_failure_code(result: &RollbackResult) -> &'static str {
+ /// installed there (the JRuby build of a gem, see
+ /// `gem_ext::rollback_files`), so `apply` wrote nothing of the patch and
+ /// there is nothing to restore. That is not a record with no files.
+-fn agent_result_event(
++pub(crate) fn agent_result_event(
+     result: &RollbackResult,
+     record: Option<&PatchRecord>,
+     dry_run: bool,
+-- 
+2.43.0
+
