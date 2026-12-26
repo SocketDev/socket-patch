@@ -1,0 +1,166 @@
+From 2829b3ddecc720465baf2f676a65d376977d1c18 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:09:58 +0000
+Subject: [PATCH 1/2] Add red tests for rollback's per-copy order
+
+Two identical runs of rollback --json list the per-copy events in two
+orders, and the plain Failed to roll back block does the same. Both
+tests fail on main.
+
+Assisted-by: Claude Code
+---
+ .../tests/rollback/rollback_render.rs         | 101 ++++++++++++++++++
+ 1 file changed, 101 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/rollback/rollback_render.rs b/crates/socket-patch-cli/tests/rollback/rollback_render.rs
+index 60208e2a..b41213da 100644
+--- a/crates/socket-patch-cli/tests/rollback/rollback_render.rs
++++ b/crates/socket-patch-cli/tests/rollback/rollback_render.rs
+@@ -1359,3 +1359,104 @@ mod interactive {
+         assert!(!output.contains("Tell Socket"), "a bare rollback: {output}");
+     }
+ }
++
++// ───────────────── the order of the per-copy outcomes ─────────────────
++
++/// Eight installed packages with one manifest record each, written to the
++/// manifest in reverse purl order. `installed` gives each package's
++/// `index.js` bytes from its (before, after) pair.
++fn eight_package_fixture(
++    installed: impl Fn(&[u8], &[u8]) -> Vec<u8>,
++) -> (tempfile::TempDir, Vec<String>) {
++    let names = [
++        "order-aa", "order-bb", "order-cc", "order-dd", "order-ee", "order-ff", "order-gg",
++        "order-hh",
++    ];
++    let tmp = tempfile::tempdir().expect("tempdir");
++    write_root_package_json(tmp.path());
++    let mut entries = Vec::new();
++    let mut blobs = Vec::new();
++    for (i, name) in names.iter().enumerate() {
++        let before = format!("{name} original\n").into_bytes();
++        let after = format!("{name} patched\n").into_bytes();
++        install_npm_pkg(
++            tmp.path(),
++            "node_modules",
++            name,
++            "1.0.0",
++            &installed(&before, &after),
++        );
++        entries.push(manifest_entry(
++            &format!("pkg:npm/{name}@1.0.0"),
++            &format!("0000000{i}-0000-4000-8000-000000000000"),
++            &git_sha256(&before),
++            &git_sha256(&after),
++        ));
++        blobs.push(before);
++        blobs.push(after);
++    }
++    entries.reverse();
++    let socket = write_socket_manifest(tmp.path(), &entries);
++    for blob in &blobs {
++        common::write_blob(&socket, &git_sha256(blob), blob);
++    }
++    let purls = names
++        .iter()
++        .map(|name| format!("pkg:npm/{name}@1.0.0"))
++        .collect();
++    (tmp, purls)
++}
++
++/// `rollback --json` lists the per-copy outcomes in purl order, as `apply`,
++/// `list`, `scan`, `get` and `vex` list theirs and as its own manifest
++/// events and plain `Rolled back` block are listed. The targets come out of
++/// a `HashMap`, so without a sort two runs over one tree print two orders
++/// (eight packages: one chance in 40,320 of purl order by accident).
++#[test]
++fn json_lists_the_per_copy_events_in_purl_order() {
++    let (tmp, purls) = eight_package_fixture(|_, after| after.to_vec());
++
++    let per_copy = |args: &[&str], action: &str| -> Vec<String> {
++        let (code, stdout, stderr) = run(tmp.path(), args);
++        assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
++        let v: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON envelope");
++        v["events"]
++            .as_array()
++            .expect("events")
++            .iter()
++            .filter(|e| e["action"] == action && e["details"]["manifest"] != true)
++            .map(|e| e["purl"].as_str().expect("purl").to_string())
++            .collect()
++    };
++
++    let dry = ["rollback", "--dry-run", "--offline", "--json"];
++    assert_eq!(per_copy(&dry, "verified"), purls, "the dry run's previews");
++    assert_eq!(
++        per_copy(&dry, "verified"),
++        purls,
++        "the same on a second run"
++    );
++    assert_eq!(
++        per_copy(&["rollback", "--offline", "--json"], "rolledBack"),
++        purls,
++        "the restores"
++    );
++}
++
++/// The plain `Failed to roll back:` block names its packages in purl order
++/// on every run, as the `Rolled back` block above it does.
++#[test]
++fn human_failed_block_lists_packages_in_purl_order() {
++    let (tmp, purls) = eight_package_fixture(|_, _| b"edited by hand\n".to_vec());
++
++    let (code, stdout, stderr) = run(tmp.path(), &["rollback", "--offline"]);
++    assert_eq!(code, 1, "stdout=\n{stdout}\nstderr=\n{stderr}");
++    let failed: Vec<&str> = stdout
++        .lines()
++        .skip_while(|line| !line.contains("Failed to roll back:"))
++        .skip(1)
++        .take_while(|line| line.trim_start().starts_with("pkg:"))
++        .map(|line| line.trim_start().split(": ").next().expect("purl"))
++        .collect();
++    assert_eq!(failed, purls, "stdout=\n{stdout}");
++}
+-- 
+2.43.0
+
+
+From 8a2646a55a99e70d1a3f2f0c5ae51524e9d00b56 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 05:15:37 +0000
+Subject: [PATCH 2/2] List rollback's per-copy outcomes in purl order
+
+rollback collected its targets from HashMaps, so two runs over one
+tree listed the per-copy events of --json, and the packages of the
+plain Failed to roll back block, in two orders. apply, list, scan,
+get and vex list theirs in purl order, as do rollback's own manifest
+events and its Rolled back block.
+
+Sort the targets by purl before the restore loop. The sort is stable,
+so the copies of one package keep their discovery order and the same
+copy leads the store fan-out as before.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/src/commands/rollback.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crates/socket-patch-cli/src/commands/rollback.rs b/crates/socket-patch-cli/src/commands/rollback.rs
+index ad64cd4c..2229cad2 100644
+--- a/crates/socket-patch-cli/src/commands/rollback.rs
++++ b/crates/socket-patch-cli/src/commands/rollback.rs
+@@ -3777,6 +3777,11 @@ pub(crate) async fn rollback_patches_inner(
+     let (maven_targets, maven_narrowed) =
+         maven_rollback_targets(&maven_groups, &filtered_manifest).await;
+     rollback_targets.extend(maven_targets);
++    // PURL order, as `apply` patches them: the targets come out of
++    // `HashMap`s, and their order is the order of the per-copy events and
++    // of the `Failed to roll back` block. The sort is stable, so the copies
++    // of one package keep their discovery order.
++    rollback_targets.sort_by(|a, b| a.purl.cmp(&b.purl));
+     narrowed_out.extend(maven_narrowed);
+     narrowed_out.sort();
+     narrowed_out.dedup();
+-- 
+2.43.0
+
