@@ -1,0 +1,105 @@
+From 9088b45ff54664d3f56b8bc9ab86588c81c8e04a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 03:14:25 +0000
+Subject: [PATCH] Test apply over an unlinked pnpm store entry
+
+A red test for the two rules about a pnpm store entry that no link
+leads into. The check of the live install (vex, apply --check) leaves
+such an entry out when it holds other bytes than the linked one;
+apply fails the package over it, after patching the copy the
+importer links.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/npm_crawler.rs               | 75 +++++++++++++++++++
+ 1 file changed, 75 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/npm_crawler.rs b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+index 3589532d..5f96b94f 100644
+--- a/crates/socket-patch-core/src/crawlers/npm_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/npm_crawler.rs
+@@ -9701,6 +9701,81 @@ mod tests {
+         );
+     }
+ 
++    /// A project that drops its own `pnpm patch` of a package (real pnpm
++    /// 10.28.0 and 12.30.1): the importer links the plain entry again, and
++    /// the `_patch_hash=` entry stays in the store with the project's bytes
++    /// and nothing linking to it. It is no installed copy for `vex` and
++    /// `apply --check`; `apply` patches the copy the importer links and
++    /// must not fail the package over the leftover.
++    #[tokio::test]
++    async fn test_apply_does_not_fail_over_an_unlinked_pnpm_entry_that_holds_other_bytes() {
++        use crate::hash::git_sha256::compute_git_sha256_from_bytes;
++        use crate::manifest::schema::PatchFileInfo;
++        use crate::patch::apply::{apply_package_patch, MismatchPolicy, PatchSources};
++
++        const PATCHED: &[u8] = b"// minimist@1.2.2\n// patched\n";
++        let (_tmp, _, root) = pnpm_project_dir();
++        let (nm, store) = pnpm_install(&root, &[]);
++        let linked = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
++        let leftover_entry =
++            "minimist@1.2.2_patch_hash=c9a846095272ab584d4a644ce8b0cf696dca36a421668d42817065d577f57b31";
++        let leftover = pnpm_entry(&store, leftover_entry, "minimist", "1.2.2");
++        rel_link(
++            ".pnpm/minimist@1.2.2/node_modules/minimist",
++            &nm.join("minimist"),
++        );
++        let original = std::fs::read(linked.join("index.js")).unwrap();
++        let leftover_bytes = std::fs::read(leftover.join("index.js")).unwrap();
++        assert_ne!(original, leftover_bytes);
++
++        // The rule of `vex` and `apply --check`: the leftover is no
++        // installed copy.
++        assert_eq!(
++            live_copies(&root, &[&nm.join("minimist"), &linked, &leftover]).await,
++            vec![nm.join("minimist"), linked.clone()]
++        );
++
++        let blobs = root.join(".socket/blobs");
++        std::fs::create_dir_all(&blobs).unwrap();
++        let before_hash = compute_git_sha256_from_bytes(&original);
++        let after_hash = compute_git_sha256_from_bytes(PATCHED);
++        std::fs::write(blobs.join(&before_hash), &original).unwrap();
++        std::fs::write(blobs.join(&after_hash), PATCHED).unwrap();
++        let files = HashMap::from([(
++            "package/index.js".to_string(),
++            PatchFileInfo {
++                before_hash,
++                after_hash,
++                mode: None,
++            },
++        )]);
++        let result = apply_package_patch(
++            crate::utils::repo_root::ReadScope::Workspace,
++            "pkg:npm/minimist@1.2.2",
++            &nm.join("minimist"),
++            &files,
++            &PatchSources::blobs_only(&blobs),
++            false,
++            MismatchPolicy::SocketContent,
++        )
++        .await;
++        assert_eq!(
++            std::fs::read(linked.join("index.js")).unwrap(),
++            PATCHED,
++            "the copy the importer links is patched"
++        );
++        assert_eq!(
++            std::fs::read(leftover.join("index.js")).unwrap(),
++            leftover_bytes,
++            "the leftover keeps the bytes the project gave it"
++        );
++        assert!(
++            result.success,
++            "apply fails a package whose every installed copy it patched: {:?}",
++            result.error
++        );
++    }
++
+     /// #2353: a vendored scan re-keys the package to its `file:` tarball on
+     /// every pnpm, so the in-place install links the importer to
+     /// `minimist@file+.socket+vendor+npm+<uuid>+minimist-1.2.2.tgz` and
+-- 
+2.43.0
+
