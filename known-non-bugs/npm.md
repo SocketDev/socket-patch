@@ -179,3 +179,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - socket.yml `ignorePaths`/`includePaths` in agent mode: a copy under a skipped nested project is still patched when an included project shares the version (`policy_shared_copy`, documented) (2026-12-22).
 - `apply --offline` names `scan --prune` (which refuses offline) for a stale patch: tracked as #2590, not a new bug (2026-12-23).
 - Hosted `rollback` with no `--patch-server-url` says "No patches in this project" over a mock-host pin: mock artifact, the real patch host is recognized (2026-12-23).
+- 2026-12-26: hosted `list` / `report` show no patches when the pin host isn't the configured patch server (a mock run without `--patch-server-url`). Pins are recognized by host; pass the flag.
