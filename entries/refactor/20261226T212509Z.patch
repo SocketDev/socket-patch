@@ -1,0 +1,175 @@
+From 09996580f3c6a812d996bda04971bc3d8569babb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:25:09 +0000
+Subject: [PATCH] Fail a staged write whose close reports an error
+
+A filesystem that sends the bytes to a server (NFS, sshfs) accepts
+every write and reports a full disk, a quota or a lost connection
+only when the descriptor is synced or closed. A stage that was not
+fsynced through its own descriptor was closed by dropping it, which
+discards that report, and was then renamed over its target empty or
+cut short: a vendored scan exited 0 with a truncated package-lock.json
+and no journal, and `vex --output` exited 0 over an empty document.
+
+The stage is now closed explicitly and a failed close fails the write
+before the rename, like a failed write does: the stage is removed and
+the target keeps its bytes. An interrupted close counts as closed.
+Nothing changes where close cannot fail, and no fsync is added.
+
+A `stage_close` failpoint stands in for the server's refusal in the
+new CLI test, which fails without the fix (the run exits 0).
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/tests/e2e_vex.rs | 73 ++++++++++++++++++++++++
+ crates/socket-patch-core/src/utils/fs.rs | 43 +++++++++++++-
+ 2 files changed, 114 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vex.rs b/crates/socket-patch-cli/tests/e2e_vex.rs
+index 5cd3538..5c62ec0 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex.rs
+@@ -2085,6 +2085,79 @@ fn failed_output_write_leaves_no_partial_document() {
+     assert!(names.is_empty(), "stage litter {names:?}");
+ }
+ 
++/// A filesystem that sends the bytes to a server (NFS, sshfs) accepts every
++/// `write` and reports the full disk, the quota or the lost connection only
++/// when the descriptor closes. The stage's close is therefore the last step
++/// of the write: when it fails (the `stage_close` failpoint stands in for
++/// the server's refusal), the run fails with `write_failed`, the stage is
++/// not renamed over `--output`, and the path holds no file, as after any
++/// other failed write. With the close's result dropped, the run exited 0
++/// and left an empty document where a complete one had been.
++#[test]
++fn output_write_refused_at_close_fails_the_run() {
++    let tmp = tempfile::tempdir().unwrap();
++    let cwd = tmp.path();
++    let vex_path = cwd.join("out.vex.json");
++    let run = |failpoint: Option<&str>| {
++        let mut cmd = cli();
++        cmd.args([
++            "vex",
++            "--cwd",
++            cwd.to_str().unwrap(),
++            "--no-verify",
++            "--json",
++            "--output",
++            vex_path.to_str().unwrap(),
++            "--product",
++            "pkg:npm/app@1.0.0",
++        ]);
++        if let Some(point) = failpoint {
++            cmd.env("SOCKET_PATCH_FAILPOINT", point);
++        }
++        cmd.output().expect("invoke vex")
++    };
++
++    let mut manifest = PatchManifest::new();
++    manifest.patches.insert(
++        "pkg:npm/x@1.0.0".to_string(),
++        make_record(
++            "11111111-1111-4111-8111-111111111111",
++            "package/index.js",
++            "a".repeat(64).as_str(),
++            "b".repeat(64).as_str(),
++            "GHSA-zzzz",
++            &["CVE-9999"],
++        ),
++    );
++    write_manifest(cwd, &manifest);
++    assert!(run(None).status.success());
++    let first: Value = serde_json::from_slice(&std::fs::read(&vex_path).unwrap()).unwrap();
++    assert_eq!(first["statements"].as_array().unwrap().len(), 1);
++
++    let out = run(Some("stage_close~fail"));
++    assert!(
++        !out.status.success(),
++        "a write the close refused must fail the run; stdout={}",
++        String::from_utf8_lossy(&out.stdout)
++    );
++    let env: Value = serde_json::from_slice(&out.stdout).expect("envelope JSON");
++    assert_eq!(env["error"]["code"], "write_failed", "{env}");
++
++    match std::fs::read(&vex_path) {
++        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
++        Ok(bytes) => panic!(
++            "a write refused at close left {} bytes at --output",
++            bytes.len()
++        ),
++    }
++    let names: Vec<String> = std::fs::read_dir(cwd)
++        .unwrap()
++        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
++        .filter(|n| n.starts_with(".socket-stage-"))
++        .collect();
++    assert!(names.is_empty(), "stage litter {names:?}");
++}
++
+ /// Pipe the VEX text through `vexctl` if it's on `PATH`. CI installs
+ /// vexctl before the test step so the validation actually runs there;
+ /// local devs without Go see a skip message instead of a failure.
+diff --git a/crates/socket-patch-core/src/utils/fs.rs b/crates/socket-patch-core/src/utils/fs.rs
+index ae1d909..5c07ce3 100644
+--- a/crates/socket-patch-core/src/utils/fs.rs
++++ b/crates/socket-patch-core/src/utils/fs.rs
+@@ -1026,8 +1026,11 @@ pub(crate) fn stage_blocking_as(
+         Ok(())
+     })();
+     // Closed before the rename (Windows refuses to rename an open file) and
+-    // before the error arm's unlink.
+-    drop(file);
++    // before the error arm's unlink. The close is the last step of the
++    // write: a filesystem that sends the bytes to a server (NFS, sshfs)
++    // reports a full disk, a quota or a lost connection only when the
++    // descriptor closes, unless the stage was fsynced through it first.
++    let written = written.and(close_reporting(file));
+     if let Err(e) = written {
+         let _ = std::fs::remove_file(&stage);
+         return Err(e);
+@@ -1041,6 +1044,42 @@ pub(crate) fn stage_blocking_as(
+     })
+ }
+ 
++/// Close `file` and return what the close reported, which dropping it
++/// discards: on a filesystem that writes behind (NFS, sshfs), `write` only
++/// queues the bytes, and a write the server refused is reported by the
++/// `fsync` or the `close` of that descriptor, once. A stage closed without
++/// either would be renamed over its target empty or cut short.
++fn close_reporting(file: std::fs::File) -> std::io::Result<()> {
++    #[cfg(unix)]
++    let closed = {
++        use std::os::unix::io::IntoRawFd;
++        let fd = file.into_raw_fd();
++        // SAFETY: `fd` was the file's own descriptor until the line above,
++        // so it is open and nothing else closes it.
++        if unsafe { libc::close(fd) } == 0 {
++            Ok(())
++        } else {
++            let e = std::io::Error::last_os_error();
++            // An interrupted close has still released the descriptor (never
++            // retried: the number may already be another thread's), and
++            // says nothing about the bytes.
++            if e.kind() == std::io::ErrorKind::Interrupted {
++                Ok(())
++            } else {
++                Err(e)
++            }
++        }
++    };
++    #[cfg(not(unix))]
++    let closed = {
++        // Off Unix every stage was fsynced through this handle already.
++        drop(file);
++        Ok(())
++    };
++    crate::utils::failpoint::hit_or_error("stage_close")?;
++    closed
++}
++
+ /// Whether the open `file` already carries the permission bits `perms`.
+ fn has_mode(file: &std::fs::File, perms: &std::fs::Permissions) -> bool {
+     let Ok(now) = file.metadata() else {
+-- 
+2.43.0
+
