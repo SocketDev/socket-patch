@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-26 · 363 runs · `main` at 585a105._
+_Updated 2026-12-26 · 364 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,12 +22,12 @@ _Updated 2026-12-26 · 363 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 604 leads, L01–L1377 | — | in the entries | rejected (600) or already fixed (4) |
+| 608 leads, L01–L1382 | — | in the entries | rejected (604) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 161 leads, L535–L1358 | — | in the issues | filed #2898–#3098 (`agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
 | L796, L813, L815–L817, L820–L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
-| 171 leads, L119–L1376, L797 | — | in the entries | filed as comments, #905, #2292–#3098; L829: decision; L797: #2787 |
+| 172 leads, L119–L1381, L797 | — | in the entries | filed as comments, #905, #2292–#3098; L829: decision; L797: #2787 |
 | 102 leads, L08–L1373 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015. L130, L131: #2419 |
 | other leads, L06–L790 | — | in the issues | filed #2259–#2881 (#2881: fixed); L22: #1910: in Next PR |
 
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; a path check over a pin; a project's own checksums; the undo where it was installed; a planted tool; a second project; VEX against its schema; .NET project names, directories, sources; merges old against new; rc readers; unlinked store entries; a command twice; a remove over several | 11-25–12-26 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; a path check over a pin; a project's own checksums; the undo where it was installed; a planted tool; a second project; VEX against its schema; .NET project names, directories, sources; merges old against new; a command twice; a remove over several; a case-folding disk | 11-25–12-26 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; none in a subagent), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
@@ -47,7 +47,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - A read or write around the group commit, a dry run that writes: the tracer and hook of entry 12-14 11:57Z. A `--cwd` spelling against the absolute one: `reldrive.py` (`git init`, `..`, a link, `.`, a bare name).
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run no CLI suite beside a pass. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` for `git log -S`.
-- Here: pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, Python 3.11–3.13. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd` starts Docker: its suites, .NET 6–11, scala-cli, `alpine`, `ruby:4.0` run. Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner (vexctl: `go install`), formatters but prettier, a case-insensitive disk.
+- Here: pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, Python 3.11–3.13. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd` starts Docker: its suites, .NET 6–11, scala-cli, `alpine`, `ruby:4.0` run. Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner (vexctl: `go install`), formatters but prettier. A case-folding mount: `casefold/`.
 - Ask the tool what it reads, which release runs: `cargo metadata`, `uv run python`, `find_spec`, `bundle exec ruby -e`, `go list -m`, `mvn dependency:list`. An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
 - After a bump (`<tool> add pkg@other`): the tool's lock check and frozen install, the undo, both again. After `add` of the patched release: each undo (#2961; `pnpm/addsince.sh`; chains: `undox.sh`). After a tool's `add` or `remove`, a newer patch: each undo (#2965; `NEWER=1`). Undo rows: first the scan's clean reinstall; read a pnpm tree by `require.resolve`, not `find` (#3085). After a second tool writes its lock: each undo, then its clean install, cold cache (`BUN_INSTALL_CACHE_DIR`) (#3017). After a move to another tool, or a tool upgrade that writes the lock again: a second scan, each undo, a frozen install (#3018; PyPI: #3019, #3020).
 - Pick by a "not run" or "read only" line no later entry ran (#3090), new merges (#2966), one no entry names: its libraries (#2885) or CLI (`pairdiff/`), old against new; a guard, fix or issue that names one tool, family or setting: the others (#3018, #3037, #3045, #3069), a fix's review follow-up that narrowed a rule: what it gave up (#3046, #3047), what a tool "always" does: its older releases (#3048), a rule one reader asks: the others (#3049, #3068), a walk's unused "incomplete" flag: its callers (#2991), a lookup that reads nothing, answers "absent" by rule or cannot read: each caller's fallback, every mode (#3009, #3042, #3043, #3072), a new issue's "no code reads X": X's other readers (#3056), a project's write: who else reads it (#3057, #3058, #3067), a new issue's layout: each tool whose manifest a scan writes (#3061), a check that reads below the root (#3060), a scan's write or pin in what the project publishes (#3062, #3064), a tool release past CI's pin: its hunt's issues (#2533), its suite (#3035), a "wording only" line that is a remedy (#3079), a "not needed" write: its readers (#3080), a merge by presence: the defaults (#3082), a guard or warning on the scan: the undo, where it installed (#3084, #3085), an undo advisory: each file its tools install, each tool it exempts (#3087), a setting no row names: its lock keys (#3092), the tool's own rule for a list we keep or skip by (#3093, #3095), a "should be harmless" (#3094), a file's second reader: what the tool takes (#3096), a check-only rule: the write and the undo; a "seen and left": its contract sentence (#3097), the code's own rule (#3098).
