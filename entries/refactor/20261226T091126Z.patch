@@ -1,0 +1,184 @@
+From 5c6723e395e7a8fd6a1e1d54477e6cf2432da100 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 09:08:39 +0000
+Subject: [PATCH] Add red tests for remove's other partial undos
+
+remove <name> selects every version of a package. The vendored
+revert stops at the first entry it cannot undo, after it reverted
+the ones before it, and the hosted restore puts back every pin it
+can before it fails the run on one it cannot. In both cases the
+--json envelope holds no event, while the plain output and
+rollback name what was undone.
+
+Two tests in remove_failure_paths.rs: two vendored entries of one
+package, the second with a flavor this build cannot revert, and
+two hosted pins of one package, one the registry stand-in does
+not serve. Each passes its checks of what the run did and fails
+on what the envelope says it did.
+
+Assisted-by: Claude Code
+---
+ .../tests/remove/remove_failure_paths.rs      | 150 ++++++++++++++++++
+ 1 file changed, 150 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs b/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
+index 48741bb0..0ed69284 100644
+--- a/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/remove/remove_failure_paths.rs
+@@ -1426,3 +1426,153 @@ fn remove_reverts_a_vlt_vendored_entry() {
+         .join(format!(".socket/vendor/npm/{}", vlt_hosted_common::UUID))
+         .exists());
+ }
++
++// ---------------------------------------------------------------------------
++// 16. A target that matches several vendored entries or hosted pins, one of
++//     which cannot be undone
++// ---------------------------------------------------------------------------
++
++/// `remove <name>` selects every version of a package. The vendored revert
++/// undoes the matching entries one by one and stops at the first that
++/// fails: the entries before it are reverted (wiring restored, artifact
++/// deleted, ledger entry dropped) and the manifest is kept. The envelope
++/// has to say what the run did: a `removed` / `vendor_reverted` event for
++/// each entry it reverted, as the same run prints `Reverted vendoring for
++/// <purl>` without `--json` and as `rollback <name>` reports the same
++/// state (#2942).
++#[test]
++fn remove_reports_the_vendoring_it_reverted_when_another_version_fails() {
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let root = tmp.path();
++    let (reverted, reverted_uuid) = (
++        "pkg:npm/__covgap_vpartial__@1.0.0",
++        "16161616-1616-4161-8161-161616161611",
++    );
++    let (refused, refused_uuid) = (
++        "pkg:npm/__covgap_vpartial__@2.0.0",
++        "16161616-1616-4161-8161-161616161612",
++    );
++    let socket = write_two_entry_manifest(root, reverted, reverted_uuid, refused, refused_uuid);
++    let manifest_before = read_bytes(&socket.join("manifest.json"));
++    let vendor = socket.join("vendor");
++    for uuid in [reverted_uuid, refused_uuid] {
++        let dir = vendor.join("npm").join(uuid);
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(dir.join("package.tgz"), b"tgz").unwrap();
++    }
++    // The 2.0.0 entry carries a flavor this build has no backend for: its
++    // revert fails closed.
++    let ledger_path = vendor.join("state.json");
++    std::fs::write(
++        &ledger_path,
++        serde_json::to_vec_pretty(&serde_json::json!({
++            "version": 1,
++            "entries": {
++                reverted: {
++                    "ecosystem": "npm",
++                    "basePurl": reverted,
++                    "uuid": reverted_uuid,
++                    "artifact": { "path": format!(".socket/vendor/npm/{reverted_uuid}/package.tgz") },
++                    "wiring": []
++                },
++                refused: {
++                    "ecosystem": "npm",
++                    "basePurl": refused,
++                    "uuid": refused_uuid,
++                    "flavor": "no-such-flavor",
++                    "artifact": { "path": format!(".socket/vendor/npm/{refused_uuid}/package.tgz") },
++                    "wiring": []
++                }
++            }
++        }))
++        .unwrap(),
++    )
++    .unwrap();
++
++    let (code, stdout, stderr) = run_remove(
++        root,
++        &["__covgap_vpartial__", "--json", "--yes", "--offline"],
++        &[],
++    );
++    assert_eq!(code, 1, "stdout=\n{stdout}\nstderr=\n{stderr}");
++    let v = parse_json_envelope(&stdout);
++    assert_eq!(v["error"]["code"], "vendor_revert_failed", "envelope={v}");
++
++    // What the run did: the 1.0.0 entry and its artifact are gone, the
++    // 2.0.0 entry and its artifact are kept, and so is every record.
++    let ledger: serde_json::Value = serde_json::from_slice(&read_bytes(&ledger_path)).unwrap();
++    let entries: Vec<&String> = ledger["entries"].as_object().unwrap().keys().collect();
++    assert_eq!(entries, [refused], "the 1.0.0 entry was reverted");
++    assert!(!vendor.join("npm").join(reverted_uuid).exists());
++    assert!(vendor
++        .join("npm")
++        .join(refused_uuid)
++        .join("package.tgz")
++        .exists());
++    assert_eq!(read_bytes(&socket.join("manifest.json")), manifest_before);
++
++    // What the run says it did.
++    assert!(
++        has_event(&v, "removed", "vendor_reverted", reverted),
++        "the envelope names no entry the run reverted: {v:#}"
++    );
++    assert!(
++        has_event(&v, "failed", "vendor_revert_failed", refused),
++        "the envelope names no entry the run failed on: {v:#}"
++    );
++}
++
++/// The hosted twin: `remove <name>` over two hosted pins of one package.
++/// The upstream restore puts back every pin it can resolve and fails the
++/// run on one it cannot, so the lockfile is left with one pin restored.
++/// The envelope has to name it: a `removed` / `hosted_reverted` event, as
++/// the same run prints `Restored <purl> to its upstream registry entry`
++/// without `--json` and as `rollback <name>` reports the same state
++/// (#2942).
++#[test]
++fn remove_reports_the_hosted_pin_it_restored_when_another_version_fails() {
++    let tmp = tempfile::tempdir().expect("tempdir");
++    let root = tmp.path();
++    // The registry stand-in serves left-pad@1.3.0 only: the 1.2.0 pin
++    // cannot be resolved.
++    let refused_resolved = "https://patch.socket.dev/patch/npm/left-pad/1.2.0/\
++                            16161616-1616-4161-8161-161616161621/left-pad-1.2.0.tgz";
++    let mut lock: serde_json::Value = serde_json::from_str(&redirected_lock_text()).unwrap();
++    lock["packages"]["node_modules/host/node_modules/left-pad"] = serde_json::json!({
++        "name": "left-pad",
++        "version": "1.2.0",
++        "resolved": refused_resolved,
++        "integrity": "sha512-PATCHED120=="
++    });
++    let lock_path = root.join("package-lock.json");
++    std::fs::write(
++        &lock_path,
++        format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()),
++    )
++    .unwrap();
++    let registry = NpmRegistry::start(true);
++
++    let (code, stdout, stderr) =
++        run_remove_online(root, &["left-pad", "--json", "--yes"], &registry);
++    assert_eq!(code, 1, "stdout=\n{stdout}\nstderr=\n{stderr}");
++    let v = parse_json_envelope(&stdout);
++    assert_eq!(v["error"]["code"], "hosted_revert_failed", "envelope={v}");
++
++    // What the run did: the 1.3.0 pin is back on the registry entry, the
++    // 1.2.0 pin is still the hosted one.
++    let after: serde_json::Value = serde_json::from_slice(&read_bytes(&lock_path)).unwrap();
++    assert_eq!(
++        after["packages"]["node_modules/left-pad"]["resolved"],
++        ORIG_RESOLVED
++    );
++    assert_eq!(
++        after["packages"]["node_modules/host/node_modules/left-pad"]["resolved"],
++        refused_resolved
++    );
++
++    // What the run says it did.
++    assert!(
++        has_event(&v, "removed", "hosted_reverted", NPM_PURL),
++        "the envelope names no pin the run restored: {v:#}"
++    );
++}
+-- 
+2.43.0
+
