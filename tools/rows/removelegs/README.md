@@ -43,3 +43,23 @@ artifact, ledger entry and record kept), in `remove`, `rollback` and `vendor --r
 again, once the cause is gone, finishes (the vendored lock is then the pre-vendor lock byte
 for byte). On a committed hosted lock the printed `git checkout -- package-lock.json` puts
 every pin back (#2540).
+
+Mixed trees (hand-made, seconds; entry 12-26 11Z):
+
+- `mkmixed.sh <dir>`: an npm project with one installed package (`apkg` 1.0.0) and nothing
+  else. Stage its record with `../stage.py <dir> <uuid>=pkg:npm/apkg@1.0.0=package/index.js=<dir>/node_modules/apkg/index.js='\n// patched\n'`,
+  run `apply --offline --yes`, and delete the first blob `stage.py` prints for the gate rows.
+- `addlegs.sh <dir> [vendored] [hosted]`: adds a vendored entry (`vpartial` 1.0.0, empty
+  wiring, with its manifest record) and/or a lock with one hosted pin (`left-pad` 1.3.0).
+  The pin restores against `reg.py <port> left-pad@1.3.0`.
+- `mstate.sh <dir>`: one line on such a tree (records, ledger entries, artifacts, hosted pins,
+  the agent file, blobs).
+- Ledger-only: `mkvend.sh <dir>`, then delete `<dir>/.socket/manifest.json` (what
+  `scan --mode vendored` leaves).
+
+12-26 11Z on 585a105. `rollback` whose before-blob gate aborts (offline, or the blob download
+fails) still runs its vendored and hosted legs and reports each (`rolledBack`, or
+`hosted_restore_refused` offline); it keeps every manifest record, as the contract says, and
+the same command finishes once the blob is back. `remove` and `rollback` over an agent record
+beside a hosted pin report what they did. The ledger-only `remove` has the manifest path's
+empty envelope (#2942).
