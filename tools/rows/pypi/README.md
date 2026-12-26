@@ -13,6 +13,9 @@ and uv write `2015.4.28` into their locks (#2972; Pipenv: #2971).
   with the record's purl (a lock-only checkout asks for the lock's).
   `PYAPI_UUID=<uuid>` serves the patch under another uuid: restarted with
   it and another `PYAPI_MARKER`, the stand-in holds a newer patch.
+  `PYAPI_REF=1` (or `PYAPI_REF_FILE=<path>`, read on every request) states
+  the wheel's `METADATA` header block in the grant (`pypiWheelMetadata`):
+  rows in `../refmeta/`. A wheel that lists `RECORD` before the member works.
 - `rows.sh <work-dir> <cli>`: builds five projects with the real tools
   (Poetry, PDM, uv, a `pylock.toml` from `uv export`, a `requirements.txt`
   pinning `certifi==2015.4.28`), installs each, and runs `scan --mode

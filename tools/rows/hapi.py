@@ -22,7 +22,14 @@ package.json (null drops one), which then is a patched file of the record;
 HAPI_MARKER=<line> is the line prepended to the named file.
 HAPI_WITHDRAWN=<uuid>[,<uuid>] answers "withdrawn" for those patches and
 offers none for their packages: restart with it over a project that pins
-them, and a hosted scan restores the pins."""
+them, and a hosted scan restores the pins. HAPI_REF=1 states each served
+tarball's own package.json text (`npmPackageJson`) and its sha1 in the
+grant, so a Yarn pin needs no download (#2627); HAPI_REF=nosha1 states the
+text alone (a classic pin then downloads). HAPI_REF_FILE=<path> reads that
+switch from a file on every request, so one running server answers both
+ways for the same tarballs. Other values state something else in place of
+the text, each with no sha1: `text:<any text>`, `bom` (the text behind a
+byte order mark), `big` (the text and 4 MiB of blanks), `number` (7)."""
 import base64, gzip, hashlib, io, json, subprocess, sys, tarfile, tempfile, os, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile = int(sys.argv[1]), sys.argv[2]
@@ -32,6 +39,15 @@ SEED = int(os.environ.get("HAPI_SEED", "0"))
 MARKER = os.environ["HAPI_MARKER"].encode() + b"\n" if os.environ.get("HAPI_MARKER") else (b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED)
 DEPS = json.loads(os.environ.get("HAPI_DEPS", "{}"))
 WITHDRAWN = set(filter(None, os.environ.get("HAPI_WITHDRAWN", "").split(",")))
+REF_FILE = os.environ.get("HAPI_REF_FILE")
+def ref(): return open(REF_FILE).read().strip() if REF_FILE and os.path.exists(REF_FILE) else os.environ.get("HAPI_REF", "")
+def stated(p):
+    r = ref()
+    if r.startswith("text:"): return r[5:]
+    if r == "bom": return "\ufeff" + p["pj_text"]
+    if r == "big": return p["pj_text"] + " " * (4 * 1024 * 1024 + 1)
+    if r == "number": return 7
+    return p["pj_text"]
 def git_sha256(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 P = {}; UP = {}
 for i, arg in enumerate(sys.argv[3:]):
@@ -43,7 +59,7 @@ for i, arg in enumerate(sys.argv[3:]):
     out = subprocess.run(["npm", "pack", spec, "--silent", "--pack-destination", d], capture_output=True, text=True)
     tgz = os.path.join(d, os.listdir(d)[0])
     src = tarfile.open(tgz, "r:gz")
-    buf = io.BytesIO(); manifest = None; before = after = None; pj_before = pj_after = None
+    buf = io.BytesIO(); manifest = None; before = after = None; pj_before = pj_after = None; pj_text = None
     with tarfile.open(fileobj=buf, mode="w:gz") as dst:
         for m in src.getmembers():
             data = src.extractfile(m).read() if m.isfile() else None
@@ -57,6 +73,7 @@ for i, arg in enumerate(sys.argv[3:]):
                     if deps: manifest["dependencies"] = deps
                     else: manifest.pop("dependencies", None)
                     pj_before = git_sha256(data); data = (json.dumps(manifest, indent=2) + "\n").encode(); pj_after = git_sha256(data); m.size = len(data)
+                pj_text = data
             if m.name == "package/" + member:
                 before = git_sha256(data); data = MARKER + data; after = git_sha256(data); m.size = len(data)
             dst.addfile(m, io.BytesIO(data) if data is not None else None)
@@ -91,7 +108,8 @@ for i, arg in enumerate(sys.argv[3:]):
         up_sri = "sha512-" + base64.b64encode(hashlib.sha512(open(tgz, "rb").read()).digest()).decode()
         UP[uuid] = {"name": name, "version": version, "integrity": up_sri, "yarnBerry10c0": up_berry}
     P[uuid] = dict(name=name, version=version, purl=f"pkg:npm/{name}@{version}", uuid=uuid, tgz=patched, sri=sri, berry=berry,
-                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after, pj=(pj_before, pj_after))
+                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after, pj=(pj_before, pj_after),
+                   pj_text=pj_text.decode("utf-8", "surrogateescape").encode("utf-8", "replace").decode() if pj_text is not None else None, sha1=hashlib.sha1(patched).hexdigest())
     print(uuid, spec, sri[:24], flush=True)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -133,9 +151,9 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"packages": pk, "canAccessPaidPatches": False}).encode())
         if path.endswith("/patches/package"):
             res = {p["uuid"]: {"status": "withdrawn"} if p["uuid"] in WITHDRAWN else {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
-                   "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": {"sha512": p["sri"]}}]
+                   "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": dict({"sha512": p["sri"]}, **({"sha1": p["sha1"]} if ref() == "1" else {}))}]
                        + ([{"kind": "yarn-berry-zip", "integrity": {"yarnBerry10c0": p["berry"]}}] if p["berry"] else []),
-                   "registryOverride": None, "npmRegistryUrl": ORIGIN + p["reg"]} for p in P.values()}
+                   "registryOverride": None, "npmRegistryUrl": ORIGIN + p["reg"], **({"npmPackageJson": stated(p)} if ref() else {})} for p in P.values()}
             return self._send(200, json.dumps({"results": res}).encode())
         self._send(404, b'{"error":"not found"}')
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
