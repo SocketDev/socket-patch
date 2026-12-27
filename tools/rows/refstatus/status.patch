@@ -1,0 +1,11 @@
+--- hapi.py
++++ hapi_s.py
+@@ -150,7 +150,7 @@
+                    "severity": "high", "title": "fixture"}]} for p in P.values() if p["purl"] in asked and p["uuid"] not in WITHDRAWN]
+             return self._send(200, json.dumps({"packages": pk, "canAccessPaidPatches": False}).encode())
+         if path.endswith("/patches/package"):
+-            res = {p["uuid"]: {"status": "withdrawn"} if p["uuid"] in WITHDRAWN else {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
++            res = {p["uuid"]: {"status": os.environ["HAPI_STATUS"]} if os.environ.get("HAPI_STATUS") else {"status": "withdrawn"} if p["uuid"] in WITHDRAWN else {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
+                    "artifacts": [{"kind": "tarball", "url": ORIGIN + p["tarball"], "integrity": dict({"sha512": p["sri"]}, **({"sha1": p["sha1"]} if ref() == "1" else {}))}]
+                        + ([{"kind": "yarn-berry-zip", "integrity": {"yarnBerry10c0": p["berry"]}}] if p["berry"] else []),
+                    "registryOverride": None, "npmRegistryUrl": ORIGIN + p["reg"], **({"npmPackageJson": stated(p)} if ref() else {})} for p in P.values()}

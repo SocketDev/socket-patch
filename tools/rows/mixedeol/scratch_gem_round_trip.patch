@@ -1,0 +1,47 @@
+diff --git a/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs b/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
+index 320e29c..05fec23 100644
+--- a/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
++++ b/crates/socket-patch-core/src/patch/redirect/upstream/gem.rs
+@@ -4269,4 +4269,42 @@ mod tests {
+             assert!(!lock.contains(IDX), "checkout {checkout}: {lock}");
+         }
+     }
++
++    #[test]
++    fn scratch_mixed_eol_round_trip() {
++        use crate::patch::redirect::rewrite_registry_redirect;
++        let client = super::super::UpstreamClient::new(true);
++        let ctx = ctx_with(&client);
++        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n      \
++                    rails (>= 7)\n    rails (7.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma\n\n\
++                    BUNDLED WITH\n   2.5.23\n";
++        let direct_lock = lock.replace("DEPENDENCIES\n  puma\n", "DEPENDENCIES\n  puma\n  rails (= 7.0.0)\n");
++        let cases: Vec<(&str, String, String, Decl)> = vec![
++            ("transitive lf-major", "source \"https://rubygems.org\"\r\n\ngem \"puma\"\n# tail\n".into(), lock.into(), Decl::Transitive),
++            ("transitive crlf-major", "source \"https://rubygems.org\"\r\n\r\ngem \"puma\"\r\n# tail\n".into(), lock.into(), Decl::Transitive),
++            ("transitive tie", "source \"https://rubygems.org\"\r\ngem \"puma\"\n".into(), lock.into(), Decl::Transitive),
++            ("transitive no-final", "source \"https://rubygems.org\"\r\n\ngem \"puma\"".into(), lock.into(), Decl::Transitive),
++            ("transitive last-crlf", "source \"https://rubygems.org\"\n\ngem \"puma\"\r\n".into(), lock.into(), Decl::Transitive),
++            ("direct lf-major", "source \"https://rubygems.org\"\r\n\ngem \"puma\"\ngem \"rails\", \"7.0.0\"\n".into(), direct_lock.clone(), Decl::Direct(", \"7.0.0\"".into())),
++            ("direct crlf-line", "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rails\", \"7.0.0\"\r\n# tail\n".into(), direct_lock.clone(), Decl::Direct(", \"7.0.0\"".into())),
++        ];
++        for (name, original, lock, decl) in cases {
++            let files = BTreeMap::from([
++                ("Gemfile".to_string(), original.clone()),
++                ("Gemfile.lock".to_string(), lock.to_string()),
++            ]);
++            let out = rewrite_registry_redirect(&files, &[rails_override()]);
++            let written = out.files.get("Gemfile").cloned().unwrap_or_else(|| original.clone());
++            let codes: Vec<_> = out.warnings.iter().map(|w| w.code.clone()).collect();
++            eprintln!("ROW {name}\n  original {original:?}\n  written  {written:?}\n  warnings {codes:?}");
++            if written == original { eprintln!("  (not rewritten)"); continue; }
++            match find_wiring(&written, &gem(), "Gemfile", &ctx) {
++                Ok(Some(wired)) => {
++                    let back = unwire_manifest(&written, &wired, &gem(), &decl);
++                    eprintln!("  restored {back:?}\n  identical: {}", back == original);
++                }
++                other => eprintln!("  wiring not found: {:?}", other.map(|w| w.is_some())),
++            }
++        }
++    }
+ }

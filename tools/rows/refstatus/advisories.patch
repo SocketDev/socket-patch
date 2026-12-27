@@ -1,0 +1,29 @@
+--- hapi.py
++++ hapi_v.py
+@@ -131,13 +131,13 @@
+             if path.endswith("/patches/view/" + p["uuid"]):
+                 return self._send(200, json.dumps({"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
+                     "files": dict([("package/" + p["member"], {"beforeHash": p["before"], "afterHash": p["after"]})] + ([("package/package.json", {"beforeHash": p["pj"][0], "afterHash": p["pj"][1]})] if p["pj"][0] else [])),
+-                    "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": [], "summary": "s", "severity": "high", "description": "d"}},
++                    "vulnerabilities": {"GHSA-aaaa-bbbb-cccc": {"cves": ["CVE-2026-0002","CVE-2026-0001"], "summary": "s1", "severity": "moderate", "description": "d"}, "GHSA-dddd-eeee-ffff": {"cves": ["CVE-2026-0001"], "summary": "s2", "severity": "Critical", "description": "d"}, "GHSA-gggg-hhhh-iiii": {"cves": [], "summary": "s3", "severity": "weird", "description": "d"}},
+                     "description": "x", "license": "MIT", "tier": "free"}).encode())
+         if "/patches/by-package/" in path:
+             tail = path.split("/patches/by-package/", 1)[1]
+             hits = [p for p in P.values() if (p["purl"] == tail or p["purl"] in tail) and p["uuid"] not in WITHDRAWN]
+             return self._send(200, json.dumps({"patches": [{"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
+-                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}} for p in hits],
++                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {"GHSA-aaaa-bbbb-cccc": {"cves": ["CVE-2026-0002","CVE-2026-0001"], "summary": "s1", "severity": "moderate", "description": "d"}, "GHSA-dddd-eeee-ffff": {"cves": ["CVE-2026-0001"], "summary": "s2", "severity": "Critical", "description": "d"}, "GHSA-gggg-hhhh-iiii": {"cves": [], "summary": "s3", "severity": "weird", "description": "d"}}} for p in hits],
+                 "canAccessPaidPatches": False}).encode())
+         self._send(404, b'{"error":"not found"}')
+     def do_POST(self):
+@@ -146,8 +146,8 @@
+         self._log(f"POST {path} {body[:300].decode(errors='replace')}")
+         if path.endswith("/patches/batch"):
+             asked = [c.get("purl") for c in json.loads(body).get("components", [])]
+-            pk = [{"purl": p["purl"], "patches": [{"uuid": p["uuid"], "purl": p["purl"], "tier": "free", "cveIds": [], "ghsaIds": [],
+-                   "severity": "high", "title": "fixture"}]} for p in P.values() if p["purl"] in asked and p["uuid"] not in WITHDRAWN]
++            pk = [{"purl": p["purl"], "patches": [{"uuid": p["uuid"], "purl": p["purl"], "tier": "free", "cveIds": ["CVE-2026-0002","CVE-2026-0001","CVE-2026-0001"], "ghsaIds": ["GHSA-aaaa-bbbb-cccc","GHSA-dddd-eeee-ffff","GHSA-gggg-hhhh-iiii"],
++                   "severity": "moderate", "title": "fixture"}]} for p in P.values() if p["purl"] in asked and p["uuid"] not in WITHDRAWN]
+             return self._send(200, json.dumps({"packages": pk, "canAccessPaidPatches": False}).encode())
+         if path.endswith("/patches/package"):
+             res = {p["uuid"]: {"status": "withdrawn"} if p["uuid"] in WITHDRAWN else {"status": "granted", "url": ORIGIN + p["tarball"], "purl": p["purl"],
