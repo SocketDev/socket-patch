@@ -1,0 +1,151 @@
+From 8ca46d7a89ac106e30aa85d079b8fed706b609ab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:15:35 +0000
+Subject: [PATCH 1/2] Add a red test for the cargo vendor refusal
+
+A vendored scan or get over a cargo vendor project refuses the crate
+with already_vendored_in_tree and names apply as the way on. The test
+runs the named command and expects the copy cargo builds to hold the
+patch. On main it fails: the vendored run keeps no manifest record,
+so apply reports noManifest, exits 0 and patches nothing.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/tests/scan_vendor_e2e.rs | 73 +++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/scan_vendor_e2e.rs b/crates/socket-patch-cli/tests/scan_vendor_e2e.rs
+index 843d2683..2e660512 100644
+--- a/crates/socket-patch-cli/tests/scan_vendor_e2e.rs
++++ b/crates/socket-patch-cli/tests/scan_vendor_e2e.rs
+@@ -4263,6 +4263,79 @@ snapshots:
+         );
+     }
+ 
++    /// The way on a refusal names must patch the crate in the run that
++    /// prints it. A `cargo vendor` project is refused
++    /// (`already_vendored_in_tree`), and a vendored scan keeps no manifest
++    /// record. REGRESSION: the refusal named `apply`, which then finds no
++    /// manifest, patches nothing and exits 0. It now names the agent-mode
++    /// command that records the patch and patches the copy cargo builds,
++    /// as the hosted refusal for the same project does.
++    #[tokio::test]
++    async fn cargo_vendor_tree_refusal_names_a_command_that_patches_the_copy() {
++        const CFG_IF: &str = "pkg:cargo/cfg-if@1.0.4";
++        let mock = MockServer::start().await;
++        mount_patch_api(&mock, &[(CFG_IF, UUID_Y)], "package/src/lib.rs").await;
++        let uri = mock.uri();
++        let registry = format!("{uri}/registry");
++        for refused_by in [
++            vec!["scan", "--mode", "vendored"],
++            vec!["get", CFG_IF, "--mode", "vendored"],
++        ] {
++            let tmp = tempfile::tempdir().unwrap();
++            let (root, home) = write_cargo_scope_fixture(tmp.path());
++            // What `cargo vendor` leaves: the crate under `vendor/`, and
++            // crates.io replaced by that directory.
++            let copy = root.join("vendor/cfg-if");
++            std::fs::create_dir_all(copy.join("src")).unwrap();
++            std::fs::write(copy.join("src/lib.rs"), BEFORE).unwrap();
++            std::fs::write(
++                copy.join("Cargo.toml"),
++                "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n",
++            )
++            .unwrap();
++            std::fs::write(
++                copy.join(".cargo-checksum.json"),
++                format!(r#"{{"files":{{}},"package":"{}"}}"#, "9".repeat(64)),
++            )
++            .unwrap();
++            std::fs::create_dir_all(root.join(".cargo")).unwrap();
++            std::fs::write(
++                root.join(".cargo/config.toml"),
++                "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
++                 [source.vendored-sources]\ndirectory = \"vendor\"\n",
++            )
++            .unwrap();
++            let env = [
++                ("CARGO_HOME", home.as_str()),
++                ("SOCKET_CRATES_REGISTRY", registry.as_str()),
++            ];
++            let v = run_json(&root, &api_argv(&uri, &refused_by), &env);
++            let refusal = record_for(&v, CFG_IF);
++            assert_eq!(refusal["errorCode"], "already_vendored_in_tree", "{v}");
++            assert!(!root.join(".socket").exists(), "no record is kept: {v}");
++            // The command the refusal names, run as a person would type it.
++            let detail = refusal["error"].as_str().expect("the refusal's detail");
++            let command = detail
++                .split('`')
++                .skip(1)
++                .step_by(2)
++                .map(|quoted| quoted.strip_prefix("socket-patch ").unwrap_or(quoted))
++                .find(|quoted| {
++                    ["apply", "get", "scan"].contains(&quoted.split(' ').next().unwrap_or(""))
++                })
++                .unwrap_or_else(|| panic!("the refusal names no command: {detail}"));
++            let argv: Vec<&str> = command.split(' ').collect();
++            let (code, stdout, stderr) = run_cli_env(&root, &api_argv(&uri, &argv), &env);
++            assert_eq!(
++                String::from_utf8_lossy(&std::fs::read(copy.join("src/lib.rs")).unwrap()),
++                String::from_utf8_lossy(AFTER),
++                "{refused_by:?} named `{command}`, which exits {code} and leaves the copy \
++                 cargo builds unpatched\nstdout={stdout}\nstderr={stderr}"
++            );
++            assert_eq!(code, 0, "`{command}`: {stdout}\n{stderr}");
++        }
++    }
++
+     /// #1197: pnpm 7–11 keep a removed package's `.pnpm/<name>@<version>`
+     /// entry for up to 7 days (pnpm 12 an upgraded-away one until `pnpm
+     /// prune`). Nothing links to it and neither lock has it, so the
+-- 
+2.43.0
+
+From f4a207fcf143f90c2590dd7288838c755717c158 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 15:27:46 +0000
+Subject: [PATCH 2/2] Name agent mode in the cargo vendor refusal
+
+Vendored mode refuses a crate a cargo vendor tree provides
+(already_vendored_in_tree) and named apply as the way on. A vendored
+scan or get keeps no manifest record, so apply found no manifest,
+exited 0 and patched nothing.
+
+The refusal now names the command that records the patch and patches
+the copy cargo builds: socket-patch get <purl> --mode agent. The
+hosted refusal for the same project already sends the user to agent
+mode.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vendor/cargo.rs | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vendor/cargo.rs b/crates/socket-patch-core/src/vendor/cargo.rs
+index 459d6ea0..b70972ff 100644
+--- a/crates/socket-patch-core/src/vendor/cargo.rs
++++ b/crates/socket-patch-core/src/vendor/cargo.rs
+@@ -475,13 +475,18 @@ async fn cargo_prelude(
+     };
+ 
+     // ── pre-flight refusals (read-only) ───────────────────────────────────
+-    // (a) A real `cargo vendor` tree already provides this crate.
++    // (a) A real `cargo vendor` tree already provides this crate. The way
++    // on is agent mode, named by the command that records the patch: a
++    // vendored `scan` or `get` keeps no manifest record, so `apply` there
++    // finds nothing to apply.
+     if is_vendored(project_root, name, version).await {
+         return Err(refused(
+             "already_vendored_in_tree",
+             format!(
+                 "{name}@{version} is provided by the project's `vendor/` tree \
+-                 (cargo vendor); patch it in place with `apply` instead"
++                 (cargo vendor), which cargo builds it from; use agent mode, which patches \
++                 that copy in place: `socket-patch get {} --mode agent`",
++                strip_purl_qualifiers(purl)
+             ),
+         ));
+     }
+-- 
+2.43.0
+
