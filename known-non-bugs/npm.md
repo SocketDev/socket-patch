@@ -180,3 +180,5 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - `apply --offline` names `scan --prune` (which refuses offline) for a stale patch: tracked as #2590, not a new bug (2026-12-23).
 - Hosted `rollback` with no `--patch-server-url` says "No patches in this project" over a mock-host pin: mock artifact, the real patch host is recognized (2026-12-23).
 - 2026-12-26: hosted `list` / `report` show no patches when the pin host isn't the configured patch server (a mock run without `--patch-server-url`). Pins are recognized by host; pass the flag.
+- `show lp` / `report lp` / `rollback lp` for an aliased dep (`"lp": "npm:left-pad@1.3.0"`) say no package matches: targets use the real package name, which scan prints; consistent across commands (2026-12-27).
+- After `npm i -g` moves a globally patched package to another version, `apply -g` exits 1 `package_not_installed`: a global run has no project to call the record stale (stale_patch.rs doc); `scan -g --mode agent` warns and exits 0, `rollback -g` drops the record (2026-12-27).

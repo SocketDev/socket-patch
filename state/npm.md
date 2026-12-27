@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-26, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-27, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
 
 Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341 shared `vex` wording, #2423, #2562, #2676 non-bughunt). Every `#N` below is closed unless marked open.
 
@@ -13,7 +13,9 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 | Common-path cycle, npm 12.2.3 / Node 22 | pass (2026-12-17, `7b4cb80`) | pass (2026-12-17) | pass (2026-12-17) |
 | Common-path cycle, npm 10.9.9; 10.9.11 on Node 22.23.5, 18.20.8 and 20.20.2 | pass (10.9.11 2026-12-14; Node 20 12-15) | pass (10.9.11 Node 22 2026-12-17) | pass (10.9.11 Node 22 2026-12-17) |
 | `omit-lockfile-registry-resolved=true` + `npm install` (8.19.4 / 10.9.9 / 11.21.3 / 12.2.3) | n/a | **fail #2562** (open; #2331 closed as its duplicate 2026-12-15) | warned (#1871, documented); remedy it names is #2331 |
-| Common-path cycle, npm 11.21.3 (Node 22; Node 24.24.0) | pass (2026-12-16; Node 24 12-14) | pass (same) | pass (same) |
+| Common-path cycle, npm 11.21.3 (Node 22; Node 24.24.0; Node 26.15.1 + alias to scoped) | pass (2026-12-16; Node 24 12-14; Node 26 12-27) | pass (same) | pass (same) |
+| Global agent (`scan -g` report, `--mode agent`, `vex -g`, `rollback -g`; `--mode hosted` refused), npm 12.2.3 / 10.9.11; global version move 1.3.0 → 1.2.0 | pass (2026-12-27; after the move `apply -g` exits 1 `package_not_installed`, by design) | n/a | refused as documented (2026-12-27) |
+| `.npmrc` `registry=` mirror (12.2.3 / 10.9.11); `replace-registry-host=always` (12.2.3); `min-release-age=7` with `npm ci` / `npm install` / `install <new dep>` (12.2.3) | n/a | min-release-age pass (2026-12-27) | pass; mirror rollback URL is #2367; `always` warned (2026-12-27) |
 | Common-path cycle, npm 7.24.2 (v2 lock) | pass (2026-12-16) | pass (2026-12-16) | pass (2026-12-16; alias warns `redirect_npm_legacy_alias_client`, 11-27) |
 | Common-path cycle, npm 9.9.4 (v3 lock) | pass (2026-12-18, `585a105`) | pass (2026-12-18) | pass (2026-12-18) |
 | Common-path cycle, npm 8.19.4 (v2 lock) | pass (2026-12-16) | pass (2026-12-16) | pass (2026-12-16) |
@@ -71,8 +73,9 @@ Linux unless noted. Every cell is a real npm install against a local mock of the
 3. `npm audit signatures` over pins (blocked: sandbox can't reach sigstore TUF).
 4. VEX products (#2243): Grype / Trivy `%40scope` match (blocked: no download).
 5. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
-6. `report` / `show` for an aliased dep in hosted mode when the pin's tarball name differs.
-7. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
+6. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
+7. npm 12.2.3 on Node 26 (only npm 11.21.3 tested there); `before=<date>` beside `min-release-age` across sources.
+8. Hosted scan interrupted between the lock and `.npmrc` writes (npm 12 `EALLOWREMOTE` on the next `npm ci`?), then a re-scan.
 
 Mock tip: a ~120-line Python `http.server` mock of the org API (shapes in `api/types.rs`; blobs base64, git-sha256 keys; answer HEAD; scoped purls arrive as `%40scope`): POST `patches/batch`, `by-package`, `by-cve`, `view/<uuid>`, `blob/<hash>`, POST `patches/package` granting `{status:granted,url,npmRegistryUrl,npmPackageJson,artifacts:[{kind:tarball,integrity:{sha512}}]}`; tarball = `npm pack` orig + marker, gzip `mtime=0`, at `/patch/npm/<n>/<v>/tok/<uuid>/`. Pass `--api-url URL --api-token t --org o --patch-server-url URL` on EVERY command (without the last, hosted `list`/`report` see no pins). Override `NPM_CONFIG_USERCONFIG`. Release binary: `npm install @socketsecurity/socket-patch@<ver>`.
 
@@ -87,4 +90,5 @@ Full list: `known-non-bugs/npm.md` (search it with `git grep`). Most likely to b
 - A dir carrying a signed CACHEDIR.TAG is pruned from the crawl (documented).
 - Agent mode: `npm ci` reinstalls upstream bytes; `apply` re-patches. Not a bug.
 - npm ignores upper-case `.npmrc` keys (`ALLOW-REMOTE=none`), so hosted scan appending `allow-remote=all` beside one is correct.
+- `show` / `report` / `rollback` name a package by its real name (`left-pad`), not its npm alias key (`lp`); every command agrees.
 - `vex` / `list` / `scan` / `apply` from a workspace member dir see nothing when the lock and `.socket/` are at the root (cwd-scoped).
