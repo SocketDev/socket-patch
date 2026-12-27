@@ -1,0 +1,141 @@
+From 483c1cd49dfea218da18ff5c5a9b19c734322b6d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 03:14:17 +0000
+Subject: [PATCH] Send no Referer after a followed redirect
+
+Every HTTP client followed redirects with reqwest's default Referer,
+which names the URL that redirected, path and query included, to the
+host the redirect leads to. For a patch URL that is the grant token;
+for a private registry it is a token in the path or a signed query
+value. The one client builder turns the header off, so the patch
+service, registry, API, update and telemetry clients send none. The
+mirror checker had this setting of its own; it now comes from the
+builder.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/api/client.rs | 11 ++--
+ crates/socket-patch-core/src/utils/http.rs | 68 +++++++++++++++++++++-
+ 2 files changed, 71 insertions(+), 8 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/api/client.rs b/crates/socket-patch-core/src/api/client.rs
+index 21b5cc0c..1a54a5f6 100644
+--- a/crates/socket-patch-core/src/api/client.rs
++++ b/crates/socket-patch-core/src/api/client.rs
+@@ -2148,7 +2148,6 @@ impl ApiClient {
+         let client = crate::utils::http::client_builder()
+             .default_headers(headers)
+             .redirect(reqwest::redirect::Policy::none())
+-            .referer(false)
+             .build()
+             .map_err(|_| "the HTTP client could not be built".to_string())?;
+         Ok(MirrorProber {
+@@ -2340,12 +2339,10 @@ impl MirrorProber {
+     /// Ask the mirror whether it serves `url`, a mirrored artifact URL,
+     /// with one `HEAD`. The request carries no Socket credential.
+     ///
+-    /// Redirects are not followed: the mirrored URL holds the grant token,
+-    /// which a followed redirect would hand to the next host as a
+-    /// `Referer`, and a gateway that redirects to a login page answering
+-    /// 200 would otherwise read as a mirror that serves the patch. No
+-    /// retry: this is a check before anything is written, and a mirror
+-    /// that cannot answer one request is not one to pin installs to.
++    /// Redirects are not followed: a gateway that redirects to a login
++    /// page answering 200 would otherwise read as a mirror that serves the
++    /// patch. No retry: this is a check before anything is written, and a
++    /// mirror that cannot answer one request is not one to pin installs to.
+     pub async fn probe(&self, url: &str) -> MirrorProbe {
+         if !(url.starts_with("https://") || url.starts_with("http://")) {
+             return MirrorProbe::Refused("it is not an http(s) URL".to_string());
+diff --git a/crates/socket-patch-core/src/utils/http.rs b/crates/socket-patch-core/src/utils/http.rs
+index 2479703e..542e5b9a 100644
+--- a/crates/socket-patch-core/src/utils/http.rs
++++ b/crates/socket-patch-core/src/utils/http.rs
+@@ -23,10 +23,19 @@ use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureSc
+ /// headers, timeouts and redirect policy. A text ratchet test
+ /// (`no_client_is_built_outside_client_builder`) fails if production code
+ /// builds a client any other way.
++///
++/// No client sends a `Referer`. reqwest's default names the URL that
++/// redirected, path and query included, to the host a followed redirect
++/// leads to, and the URLs asked for here hold credentials there: the grant
++/// token of a patch URL, the token a private registry takes as a path
++/// level, a signed query value ([`crate::utils::redact`]). pip, uv and
++/// curl send none either.
+ pub fn client_builder() -> reqwest::ClientBuilder {
+     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+     let config = CONFIG.get_or_init(|| tls_config(Box::new(load_configured_roots)));
+-    reqwest::Client::builder().tls_backend_preconfigured(config.clone())
++    reqwest::Client::builder()
++        .referer(false)
++        .tls_backend_preconfigured(config.clone())
+ }
+ 
+ type RootLoader = Box<dyn Fn() -> Vec<CertificateDer<'static>> + Send + Sync>;
+@@ -828,6 +837,63 @@ mod tests {
+         assert_eq!(resp.status(), 200, "the usable root still verifies");
+     }
+ 
++    /// A followed redirect hands the next host nothing of the URL that
++    /// redirected. reqwest's default sends that URL whole as `Referer`
++    /// (userinfo aside), and two of the three things
++    /// [`crate::utils::redact`] counts as credentials are in it: the grant
++    /// token of a patch URL and a secret query value. The answer's host is
++    /// another origin here (another port), as object storage or a CDN
++    /// behind a patch server or a registry is.
++    #[tokio::test]
++    async fn a_followed_redirect_sends_no_referer() {
++        use wiremock::matchers::{method, path};
++        use wiremock::{Mock, MockServer, ResponseTemplate};
++        let storage = MockServer::start().await;
++        Mock::given(method("GET"))
++            .and(path("/object/x-1.0.0.tgz"))
++            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"bytes".to_vec()))
++            .mount(&storage)
++            .await;
++        let service = MockServer::start().await;
++        Mock::given(method("GET"))
++            .respond_with(
++                ResponseTemplate::new(302)
++                    .insert_header("location", format!("{}/object/x-1.0.0.tgz", storage.uri())),
++            )
++            .mount(&service)
++            .await;
++        let granted = format!(
++            "{}/patch/npm/x/1.0.0/GRANTTOKEN/11111111-1111-4111-8111-111111111111/x-1.0.0.tgz?sig=QUERYSECRET",
++            service.uri()
++        );
++        let resp = client_builder()
++            .no_proxy()
++            .build()
++            .unwrap()
++            .get(&granted)
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"bytes");
++        let received = storage.received_requests().await.unwrap();
++        assert_eq!(received.len(), 1);
++        let sent: Vec<String> = received[0]
++            .headers
++            .iter()
++            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap_or("<binary>")))
++            .collect();
++        assert!(
++            !received[0].headers.contains_key("referer"),
++            "the redirect's host was sent the URL that redirected: {sent:?}"
++        );
++        assert!(
++            !sent
++                .iter()
++                .any(|h| h.contains("GRANTTOKEN") || h.contains("QUERYSECRET")),
++            "{sent:?}"
++        );
++    }
++
+     /// reqwest refuses a rustls config from a different rustls build at
+     /// `build()`, so this fails if the shared config stops matching.
+     #[test]
+-- 
+2.43.0
+
