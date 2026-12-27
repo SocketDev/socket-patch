@@ -1,0 +1,145 @@
+From af219449b3b925a6e7bd42baab1e1658c7546083 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:20:15 +0000
+Subject: [PATCH] Add red tests for the Maven scan scope
+
+Two tests that fail on main. The project scope of the Maven local
+repository leaves out the version a build resolves when a pom
+property is redefined by a -D of .mvn/maven.config or by a profile,
+and leaves out what a parent above the scanned module declares
+unless the parent pom was installed.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/maven_scope.rs               | 115 ++++++++++++++++++
+ 1 file changed, 115 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/maven_scope.rs b/crates/socket-patch-core/src/crawlers/maven_scope.rs
+index 6ee8a658..441f977d 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_scope.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_scope.rs
+@@ -1179,6 +1179,121 @@ mod tests {
+         assert!(!scope.admits("org.example", "other", "1"));
+     }
+ 
++    /// The scope is a superset of what the build resolves, so it holds the
++    /// version Maven builds with when a pom property is redefined by a
++    /// `-D` user property of `.mvn/maven.config` or by a profile's
++    /// `<properties>`. The selection model, which hosted and vendored
++    /// mode ask, reads both: the two readers are given the same project.
++    #[test]
++    fn a_redefined_version_property_keeps_the_built_version_in_scope() {
++        use crate::crawlers::maven_selection::{MavenSelection, Verdict};
++        let project = |profiles: &str| {
++            pom(
++                "com.example",
++                "app",
++                "1",
++                &format!(
++                    "<properties><lib.version>1.0</lib.version></properties>{}{profiles}",
++                    deps(&[dep("org.example", "lib", Some("${lib.version}"), "")])
++                ),
++            )
++        };
++        let profile = |activation: &str| {
++            format!(
++                "<profiles><profile><id>new</id>{activation}<properties>\
++                 <lib.version>2.0</lib.version></properties></profile></profiles>"
++            )
++        };
++        let rows = [
++            (
++                "-Dlib.version=2.0 in .mvn/maven.config",
++                project(""),
++                Some("-Dlib.version=2.0\n"),
++            ),
++            (
++                "a profile active by default",
++                project(&profile(
++                    "<activation><activeByDefault>true</activeByDefault></activation>",
++                )),
++                None,
++            ),
++            (
++                "a profile named by -P in .mvn/maven.config",
++                project(&profile("")),
++                Some("-Pnew\n"),
++            ),
++        ];
++        let mut failed = Vec::new();
++        for (name, pom_text, config) in rows {
++            let dir = tempfile::tempdir().unwrap();
++            let (cwd, repo) = (dir.path().join("p"), dir.path().join("m2"));
++            write(&cwd, "pom.xml", &pom_text);
++            if let Some(config) = config {
++                write(&cwd, ".mvn/maven.config", config);
++            }
++            cache(&repo, "org.example", "lib", "1.0", "");
++            cache(&repo, "org.example", "lib", "2.0", "");
++            let selection = MavenSelection::of(&cwd, &repo);
++            let selected = selection.verdict("pom.xml", "org.example", "lib", "1.0");
++            let scope = project_scope(&cwd, &repo).unwrap();
++            let (old, new) = (
++                scope.admits("org.example", "lib", "1.0"),
++                scope.admits("org.example", "lib", "2.0"),
++            );
++            eprintln!(
++                "{name}:\n  selection, asked about 1.0: {selected:?}\n  \
++                 scope admits 1.0: {old}, 2.0: {new}"
++            );
++            assert_ne!(selected, Verdict::Selected, "{name}");
++            if !new {
++                failed.push(name);
++            }
++        }
++        assert!(
++            failed.is_empty(),
++            "the scope leaves out the version the build resolves: {failed:?}"
++        );
++    }
++
++    /// A module scanned from its own directory inherits what its parent
++    /// declares, as Maven builds it there (the default `relativePath`),
++    /// whether or not an earlier `mvn install` copied the parent pom into
++    /// the local repository.
++    #[test]
++    fn a_module_directory_keeps_what_the_parent_above_it_declares_in_scope() {
++        let dir = tempfile::tempdir().unwrap();
++        let (root, repo) = (dir.path().join("p"), dir.path().join("m2"));
++        std::fs::create_dir_all(root.join(".git")).unwrap();
++        write(
++            &root,
++            "pom.xml",
++            &pom(
++                "com.example",
++                "root",
++                "1",
++                &format!(
++                    "<packaging>pom</packaging><modules><module>svc</module></modules>{}",
++                    deps(&[dep("org.example", "lib", Some("1.0"), "")])
++                ),
++            ),
++        );
++        write(
++            &root,
++            "svc/pom.xml",
++            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
++             <artifactId>root</artifactId><version>1</version></parent>\
++             <artifactId>svc</artifactId></project>",
++        );
++        cache(&repo, "org.example", "lib", "1.0", "");
++        let at_root = project_scope(&root, &repo).unwrap();
++        assert!(at_root.admits("org.example", "lib", "1.0"));
++        let in_module = project_scope(&root.join("svc"), &repo).unwrap();
++        assert!(
++            in_module.admits("org.example", "lib", "1.0"),
++            "the module inherits org.example:lib:1.0 from ../pom.xml, and its scope leaves it out"
++        );
++    }
++
+     #[test]
+     fn a_hosted_pin_keeps_its_base_release_in_scope() {
+         let dir = tempfile::tempdir().unwrap();
+-- 
+2.43.0
+

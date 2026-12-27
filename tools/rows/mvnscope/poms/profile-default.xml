@@ -1,0 +1,15 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId><artifactId>app</artifactId><version>1.0.0</version>
+  <properties><io.version>2.11.0</io.version></properties>
+  <dependencies>
+    <dependency><groupId>commons-io</groupId><artifactId>commons-io</artifactId><version>${io.version}</version></dependency>
+  </dependencies>
+  <profiles>
+    <profile>
+      <id>new</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties><io.version>2.15.1</io.version></properties>
+    </profile>
+  </profiles>
+</project>

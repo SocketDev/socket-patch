@@ -1,0 +1,4 @@
+<settings>
+  <profiles><profile><id>ci</id><properties><io.version>2.15.1</io.version></properties></profile></profiles>
+  <activeProfiles><activeProfile>ci</activeProfile></activeProfiles>
+</settings>
