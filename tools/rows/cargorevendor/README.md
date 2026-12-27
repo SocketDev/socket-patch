@@ -45,3 +45,29 @@ upper-case one, so the app prints `AB` built from the patched crate and
 
 Run by hand that day: `remove <purl>` in the first project (the source
 file and the row restored, `ab`; the file's bytes were not compared).
+
+## 12-27 23Z: the config shapes, the undo, a git crate (L1462 to L1465)
+
+- `vendorpaths.sh <cli> <new work dir> <shape>`: the tree named another
+  way. `third_party` (its own path), `home` (an absolute path in
+  `$CARGO_HOME/config.toml` alone), `legacy` (`.cargo/config`), `both`
+  (`.cargo/config` beside a `config.toml` with no replacement: cargo
+  reads the legacy one). All four patch the tree copy, leave the
+  registry copy alone, print `AB`, pass the check, attest and roll
+  back.
+- `revendor_undo.sh <cli> <new work dir>`: after `cargo vendor` wrote
+  the published bytes back, `rollback`, `rollback --preserve-state`,
+  `remove <purl>`, `rollback --dry-run` and `rollback --json`. Each
+  says "already original", leaves `vendor/` byte for byte as cargo
+  wrote it (`diff -r`), and keeps or drops the record as asked.
+- `vendorgit.sh <cli> <new work dir> <same|changed>` (`MIXED=1` adds a
+  crates.io crate): `hex` 0.4.3 from a local git fork, vendored. On
+  `main` 585a105 the fork is taken for the crates.io crate: #3114.
+  The remedy rows of that issue were run by hand in its project
+  (`cargo build`, the scan again, `scan --mode vendored`, `cargo
+  vendor` and `apply`), with `../cargovendor/cargoapi.py` started
+  again on the published `src/lib.rs`.
+
+Start a stand-in API as `python3 cargoapi.py … & APIPID=$!` on a line
+of its own: after `a && b && python3 … &` the whole list runs in the
+background and the variables set in it are lost.

@@ -1,0 +1,632 @@
+From 6027df9d8cfd2dfc0c95e175b3de51a6688e9d95 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 23:35:53 +0000
+Subject: [PATCH 1/2] Test a git crate in a cargo vendor tree
+
+cargo vendor copies a git dependency into the directory source
+beside the crates.io crates. Agent mode takes it for the
+crates.io crate of its name and version: apply rewrites a fork
+that has the published bytes and fails on one that has its own,
+and vex attests it. Both tests fail on main.
+
+Assisted-by: Claude Code
+---
+ .../tests/apply/cargo_lock_source.rs          | 61 ++++++++++++++++++-
+ .../tests/common/cargo_lock_source.rs         | 34 +++++++++++
+ crates/socket-patch-cli/tests/e2e_vex.rs      | 52 ++++++++++++++++
+ 3 files changed, 146 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-cli/tests/apply/cargo_lock_source.rs b/crates/socket-patch-cli/tests/apply/cargo_lock_source.rs
+index 9ec2c628..ba9b9fea 100644
+--- a/crates/socket-patch-cli/tests/apply/cargo_lock_source.rs
++++ b/crates/socket-patch-cli/tests/apply/cargo_lock_source.rs
+@@ -13,7 +13,7 @@ use serde_json::{json, Value};
+ 
+ use super::apply_fixture::{one_file, patch_record, stage_blob, write_manifest};
+ use crate::cargo_lock_source_fixture::{
+-    stage_registry_copy, write_project, Shape, AFTER, BEFORE, PURL,
++    stage_registry_copy, vendor_git_dependency, write_project, Shape, AFTER, BEFORE, PURL,
+ };
+ use crate::common::envelope::event_for;
+ use crate::common::{git_sha256, parse_json_envelope, run_with_env};
+@@ -110,3 +110,62 @@ fn allowed_patch_conflict_still_leaves_the_unused_registry_copy() {
+         assert_eq!(ev["errorCode"], "package_not_installed", "{shape:?}: {ev}");
+     }
+ }
++
++/// A `cargo vendor` tree holds the project's git dependencies beside its
++/// crates.io ones. A crate the lock takes from git is not the crates.io
++/// crate the patch was made for, wherever cargo keeps its files, so the
++/// rule of the registry cache holds in the directory source too: it is
++/// reported as `package_not_installed` and its files are left alone,
++/// whether the fork still has the published bytes or has its own.
++#[test]
++fn git_dependency_in_a_cargo_vendor_tree_is_not_patched() {
++    const FORK: &[u8] = b"pub fn upstream() -> u32 { 1 }\npub fn the_forks_own() {}\n";
++    let mut wrong = Vec::new();
++    for (label, vendored) in [
++        ("the published bytes", BEFORE),
++        ("the fork's own bytes", FORK),
++    ] {
++        let tmp = tempfile::tempdir().unwrap();
++        let project = tmp.path().join("app");
++        std::fs::create_dir_all(&project).unwrap();
++        write_project(&project, Shape::GitDependency);
++        let lib = vendor_git_dependency(&project, vendored);
++        write_manifest(
++            &project,
++            json!({ PURL: patch_record(
++                "50650650-0000-4000-8000-000000000506",
++                one_file("package/src/lib.rs", BEFORE, AFTER),
++            )}),
++        );
++        stage_blob(&project, &git_sha256(AFTER), AFTER);
++        let cargo_home = tmp.path().join("cargo-home");
++        std::fs::create_dir_all(&cargo_home).unwrap();
++
++        let (code, stdout, stderr) = run_with_env(
++            &project,
++            &["apply", "--offline", "--json"],
++            &[("CARGO_HOME", cargo_home.to_str().unwrap())],
++        );
++        let v = parse_json_envelope(&stdout);
++        assert!(!v.is_null(), "{label}: no envelope\n{stdout}\n{stderr}");
++        let ev = event_for(&v, PURL);
++        let untouched = std::fs::read(&lib).unwrap() == vendored;
++        if !(untouched
++            && ev["action"] == "skipped"
++            && ev["errorCode"] == "package_not_installed"
++            && code == 1)
++        {
++            wrong.push(format!(
++                "a fork with {label}: exit {code}, action {}, errorCode {}, the vendored file {}",
++                ev["action"],
++                ev["errorCode"],
++                if untouched { "untouched" } else { "REWRITTEN" },
++            ));
++        }
++    }
++    assert!(
++        wrong.is_empty(),
++        "a git dependency in the vendor tree was taken for the crates.io crate:\n  {}",
++        wrong.join("\n  ")
++    );
++}
+diff --git a/crates/socket-patch-cli/tests/common/cargo_lock_source.rs b/crates/socket-patch-cli/tests/common/cargo_lock_source.rs
+index 0b900010..8c0273be 100644
+--- a/crates/socket-patch-cli/tests/common/cargo_lock_source.rs
++++ b/crates/socket-patch-cli/tests/common/cargo_lock_source.rs
+@@ -113,3 +113,37 @@ pub fn write_project(root: &Path, shape: Shape) {
+     std::fs::create_dir_all(root.join("src")).unwrap();
+     std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+ }
++
++/// What `cargo vendor` leaves for a project whose `cfg-if 1.0.4` is a git
++/// dependency: the crate under `vendor/cfg-if` holding `lib`, with the
++/// checksum file cargo writes for a git package (`"package": null`), and
++/// the config it prints, which sends crates.io and the git source to the
++/// directory. Returns the vendored `src/lib.rs`.
++pub fn vendor_git_dependency(project: &Path, lib: &[u8]) -> PathBuf {
++    use sha2::{Digest, Sha256};
++    let dir = project.join("vendor/cfg-if");
++    std::fs::create_dir_all(dir.join("src")).unwrap();
++    let manifest = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n";
++    std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
++    std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
++    let sum = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
++    std::fs::write(
++        dir.join(".cargo-checksum.json"),
++        serde_json::json!({
++            "files": { "Cargo.toml": sum(manifest.as_bytes()), "src/lib.rs": sum(lib) },
++            "package": null
++        })
++        .to_string(),
++    )
++    .unwrap();
++    std::fs::create_dir_all(project.join(".cargo")).unwrap();
++    std::fs::write(
++        project.join(".cargo/config.toml"),
++        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
++         [source.\"git+file:///srv/git/cfg-if\"]\ngit = \"file:///srv/git/cfg-if\"\n\
++         replace-with = \"vendored-sources\"\n\n\
++         [source.vendored-sources]\ndirectory = \"vendor\"\n",
++    )
++    .unwrap();
++    dir.join("src/lib.rs")
++}
+diff --git a/crates/socket-patch-cli/tests/e2e_vex.rs b/crates/socket-patch-cli/tests/e2e_vex.rs
+index 5cd35386..28992678 100644
+--- a/crates/socket-patch-cli/tests/e2e_vex.rs
++++ b/crates/socket-patch-cli/tests/e2e_vex.rs
+@@ -2220,3 +2220,55 @@ fn verify_mode_does_not_attest_cargo_crate_overridden_away_from_registry() {
+         );
+     }
+ }
++
++/// `cargo vendor` copies a git dependency into the directory source. The
++/// copy there is the repository's crate under the upstream name and
++/// version, so its patched bytes attest nothing for the crates.io purl.
++#[test]
++fn verify_mode_does_not_attest_a_git_dependency_in_a_cargo_vendor_tree() {
++    use cargo_lock_source::{vendor_git_dependency, write_project, Shape, AFTER, BEFORE, PURL};
++    let tmp = tempfile::tempdir().unwrap();
++    let project = tmp.path().join("app");
++    std::fs::create_dir_all(&project).unwrap();
++    write_project(&project, Shape::GitDependency);
++    vendor_git_dependency(&project, AFTER);
++    let cargo_home = tmp.path().join("cargo-home");
++    std::fs::create_dir_all(&cargo_home).unwrap();
++
++    let mut manifest = PatchManifest::new();
++    manifest.patches.insert(
++        PURL.to_string(),
++        make_record(
++            "50650650-0000-4000-8000-000000000506",
++            "package/src/lib.rs",
++            compute_git_sha256_from_bytes(BEFORE).as_str(),
++            compute_git_sha256_from_bytes(AFTER).as_str(),
++            "GHSA-cfg-if-506",
++            &["CVE-2024-506"],
++        ),
++    );
++    write_manifest(&project, &manifest);
++
++    let out = cli()
++        .args([
++            "vex",
++            "--cwd",
++            project.to_str().unwrap(),
++            "--product",
++            "pkg:cargo/app@0.1.0",
++        ])
++        .env("CARGO_HOME", &cargo_home)
++        .output()
++        .expect("invoke vex");
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    assert!(
++        !stdout.contains("GHSA-cfg-if-506"),
++        "must not attest the crates.io crate from a git dependency's copy:\n\
++         {stdout}\nstderr:\n{stderr}"
++    );
++    assert!(
++        !out.status.success(),
++        "nothing left to attest is a non-zero exit:\n{stderr}"
++    );
++}
+-- 
+2.43.0
+
+
+From ba4fd41aa4988916096fbd73b4c2483516c26192 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 23:35:53 +0000
+Subject: [PATCH 2/2] Leave a vendored git crate to its repository
+
+In a cargo vendor directory, a crate Cargo.lock takes from a git
+source is no longer crawled, patched or attested as the crates.io
+crate of the same name and version, the rule #506 set for the
+registry cache. apply reports package_not_installed and vex omits
+it; rollback still finds and restores a copy an earlier release
+patched. A crate the lock does not list, and a tree with no
+readable lock, are walked as before.
+
+Vendored mode names the git source (vendor_source_unsupported)
+before it sends such a crate to apply (already_vendored_in_tree).
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   7 +-
+ crates/socket-patch-cli/src/commands/apply.rs |   3 +-
+ .../src/ecosystem_dispatch.rs                 |  12 +-
+ .../src/crawlers/cargo_crawler.rs             | 200 +++++++++++++++---
+ crates/socket-patch-core/src/vendor/cargo.rs  |  24 ++-
+ docs/ecosystems.md                            |   6 +-
+ 6 files changed, 214 insertions(+), 38 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..1aa65558 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -1066,7 +1066,10 @@ are patched by `socket-patch apply` like every other ecosystem:
+   The directory source is the one cargo builds from: the `[source.crates-io] replace-with` chain of
+   every `.cargo/config*` cargo reads (the working directory and each ancestor, then `$CARGO_HOME`'s),
+   wherever it points (#338). A `vendor/` no config wires is not crawled, and a configured directory
+-  that is missing yields nothing rather than the registry copy cargo ignores. The
++  that is missing yields nothing rather than the registry copy cargo ignores. A crate in the
++  directory that `Cargo.lock` takes from a git repository (`cargo vendor` copies git dependencies
++  there too) is not the crates.io crate of its name and version: it is `package_not_installed`,
++  as in the registry cache, and vendored mode refuses it as `vendor_source_unsupported`. The
+   `.cargo-checksum.json` sidecar is rewritten so `cargo build` accepts the modified files; when it
+   cannot be (unreadable, not the JSON cargo writes) the crate is left unpatched and the patch fails
+   (see "`sidecars[]` and failure"). Rollback
+@@ -3090,7 +3093,7 @@ command's integration tests check its output.
+ | `gem_other_project_copy_skipped` | `skipped` | apply (gem), and the apply that `get` / `scan --mode agent` run: the record is for a gem whose every installed copy is one Bundler does not load for the project. Either the copies sit in a `gem env` home Bundler does not load the project's gems from, and the project's Bundler lock, which was read, does not list the gem (another project's gem); or that lock takes the gem from a `GIT` or `PATH` section, and the copy is a registry release of it (#2560); or that lock lists the gem at other versions only, and the copy is of a version the project moved off (#2565). Nothing was applied. Keyed by the manifest key; the detail names the copy (for the second kind, the lock section and its remote too; for the third, the versions the lock resolves) and gives `socket-patch rollback <purl>`, which drops the record and restores the copy if an earlier release patched it. Never flips status or exit; the human summary counts the patch as `not applicable`. With no lock read the gem is `package_not_installed` instead. See "Copy classes". |
+ | `patch_stale` | `skipped` | apply, `apply --check`, and the apply that `get` / `scan --mode agent` run: a stale patch. The manifest entry has no installed copy, no lockfile resolves its version, and the project's lockfiles or its installed tree hold the same package at another version (compared as canonical purls, so a name's spelling, a qualifier or an equal PEP 440 spelling is not another version): the project moved off the version the record patches, and nothing pruned the record. The lockfiles are asked first; the installed tree is crawled only for the entries no lockfile names, and only for npm, PyPI and Composer, whose packages are installed in a tree of the project's own. A gem home, the Cargo registry, the Go module cache, a Maven or Gradle repository and the NuGet packages folder are shared by every project on the machine, so another version found there is no evidence: such a record is stale only when a lockfile says so (Maven and NuGet have no lockfile view, so their records are never stale). A Bundler lock is asked for every source section (`GEM`, `GIT`, `PATH`, `PLUGIN SOURCE`), as the gem copy rule under "Copy classes" is. A `-g` / `--global-prefix` run has no project to ask and reports no stale patch: its unmatched entries stay `package_not_installed`. The `reason` names the record's version, the version in use and where it was found (`the project lockfile resolves 2.0.0` / `2.0.0 is installed`), and the remedy ``socket-patch scan --prune <scope>``, where `<scope>` repeats the run's `--cwd`, `--manifest-path`, `-g` / `--global-prefix` and `--ecosystems`. A Cargo or PyPI record whose copy of the old version is still patched on this machine (the shared registry cache, an environment that still holds the old release) is one `scan --prune` keeps, so its `reason` and its line in the warning name ``socket-patch rollback <purl> <scope>`` instead, which restores that copy and removes the record; `<scope>` gains `-g` when the copy is one only a global rollback reaches (a Python package in another interpreter or a tool's environment, a crate in the registry cache that a `cargo vendor` directory hides). A gem record with a copy of its version still on disk (one Bundler does not load: the copy of a version the lock moved off, another project's copy in a `gem env` home) is also one `scan --prune` keeps, since the prune counts a gem on disk as installed whatever the copy holds: its `reason` and its line name the same ``socket-patch rollback <purl> <scope>``, which removes the record and restores the copy if an earlier release patched it. In the warning those lines come first, and the `scan --prune` line then covers the rest. **Never a failure**: the status stays `success` and the exit 0 (one exception, as for any run that applied nothing: `apply --vex <path>` still fails as `no_applicable_patches` when no patch was applied), even when it is the only manifest entry or no other entry matched (such a run exited 1 as `package_not_installed` before); a `package_not_installed` entry with no such evidence beside it still fails an all-miss run. Human path: one `Warning: N manifest patch(es) … stale (the project uses another version of the package; skipped):` block on stderr that lists each purl with the version in use and ends with the remedy (hidden by `--silent`; under `--json` the events are the channel), and an `S stale` bucket in the summary line, shown only when non-zero, in place of counting the entry as `not found on disk`. `scan` names the same entries when it does not prune (see the `patch_stale` warning). Telemetry reports the patch with the outcome `stale`, not `skipped` or `failed`. |
+ | `patch_superseded` | `skipped` | apply, `apply --check`, and the apply that `get` / `scan --mode agent` run: a manifest record that a lockfile-wired hosted patch superseded. An agent-mode project recorded patch A; a later hosted scan wired a newer patch B of the same release into the lockfile and left record A in the manifest (the state `vex` reports as `vex_record_superseded` and `rollback` as `rollback_record_superseded`). The package manager then installs B's build, whose files are neither side of record A. The record is superseded when the project's lockfiles pin a hosted patch for the same package release and no such pin carries the record's own uuid (wiring that no lock installs any more, such as a leftover `resolutions` selector, supersedes nothing). It is skipped per installed copy, and only on a copy that holds another build of the release: every file of the record is there, at least one holds content that is neither its original nor its patched bytes, and nothing was written (for a release-variant base, a copy that matches no variant and is such a build of one of the base's records, with every record of the base superseded). A copy that still holds the record's original bytes (the install has not caught up with the lockfile) is patched as before, a copy that holds its patched bytes is `already_patched`, and every other failure (a missing file, a missing blob, a write error) stands, as does an edited copy under a record the lockfile wires itself or under no hosted pin. When another copy of the record is applied or fails in the same run (or is drift in `apply --check`), that outcome is the record's: no `patch_superseded` event is recorded for it, and the skip is only the warning. `apply --check` judges each copy by the same rule: a copy `apply` would skip is no drift, and a copy it would patch or fail beside one is still drift. Maven records are never skipped this way, and a `-g` / `--global-prefix` run has no project lockfile to ask and skips nothing this way. The `reason` names the wired patch's uuid and the copy that was left as it is. **Never a failure**: the status stays `success` and the exit 0. Human path: one `Warning: <purl>: the recorded patch is superseded by the lockfile-wired hosted patch <uuid>; …` line per record and copy on stderr (hidden by `--silent`; under `--json` the events are the channel), and a `P superseded` bucket in the summary line, shown only when non-zero. **Its patch files are not required** (but for a Go record's, whose patched copy under `.socket/go-patches/` is built from them: such a run stops as before). A superseded record does not stop a run that cannot get its patch files (`offline_missing_sources` / `sources_download_failed`): the patch it names was replaced and its files are often no longer served, and the skip reads none of them. The run still asks the server for them when it is online (a download that fails for such a record alone is not listed on stderr), the other records are applied, and a copy the record still applies to then fails by name when no file was had (`failed`, `cause: "blob_missing"`, exit 1; in a `--dry-run` too, which reads no patch file but knows which it lacks), its error ending with what puts it right: `The lockfile wires the hosted patch <uuid> for this package: installing the project's packages again replaces a copy the lockfile installs, and `socket-patch repair` downloads the recorded patch's files for any other` (human path: a `Note: <purl>: …` line on stderr after the copy's `Error:` line, hidden by `--silent`). The lockfiles are read only when a copy fails that way or a record has no patch file to be had, so a run with neither reads none for it. |
+-| `package_not_installed`   | `skipped`        | apply: manifest entry has no matching installed package (a record whose package the project uses at another version is `patch_stale` instead; an installed gem or PyPI copy that holds a patched file with content no record of its release was made for is `no_matching_variant` instead). When the project's lockfiles resolve the purl (a platform-gated optional dependency, a devDependency under `--omit=dev`), the detail says it is lockfile-only and the entry never fails the run, even when no other patch matched; only an all-miss run with an unmatched purl that no lock resolves exits 1 (`partialFailure`). **Cargo is never lockfile-only (v5.0, #616)**: `cargo fetch` unpacks every `Cargo.lock` entry (target-gated ones included), so a locked crate missing from `$CARGO_HOME/registry/src` was simply not fetched yet (a cold CI cache, a pruned `registry/src`) and the next `cargo build` would compile it unpatched; it counts as an unresolved purl (an all-miss run exits 1, as in 4.x) and its detail, the human error and the human warning say to run `cargo fetch` first. A crate `Cargo.lock` takes from a path, git, `[patch]` or `[replace]` source is never looked up in the registry cache (#506): cargo does not build that copy, so the same detail also names that case. |
++| `package_not_installed`   | `skipped`        | apply: manifest entry has no matching installed package (a record whose package the project uses at another version is `patch_stale` instead; an installed gem or PyPI copy that holds a patched file with content no record of its release was made for is `no_matching_variant` instead). When the project's lockfiles resolve the purl (a platform-gated optional dependency, a devDependency under `--omit=dev`), the detail says it is lockfile-only and the entry never fails the run, even when no other patch matched; only an all-miss run with an unmatched purl that no lock resolves exits 1 (`partialFailure`). **Cargo is never lockfile-only (v5.0, #616)**: `cargo fetch` unpacks every `Cargo.lock` entry (target-gated ones included), so a locked crate missing from `$CARGO_HOME/registry/src` was simply not fetched yet (a cold CI cache, a pruned `registry/src`) and the next `cargo build` would compile it unpatched; it counts as an unresolved purl (an all-miss run exits 1, as in 4.x) and its detail, the human error and the human warning say to run `cargo fetch` first. A crate `Cargo.lock` takes from a path, git, `[patch]` or `[replace]` source is never looked up in the registry cache (#506): cargo does not build that copy, so the same detail also names that case. The copy `cargo vendor` makes of a git dependency is left alone the same way: cargo builds it, but it is the repository's crate, not the crates.io one. |
+ | `apply_failed`            | `failed`         | apply: hash mismatch, write error, archive read error. Also a manifest key that is not a purl (see `invalid_purl`). The copy is left as it was: every file is staged (its blob read and hash-checked, with the file's final mode and owner) before the first is renamed into place, and a rename that fails puts the files already replaced back. The `error` names the file (`Cannot apply patch: <file> - <cause>`); a blob that does not hold its hash's bytes is named with the remedy (`blob <path> is corrupt … Run \`socket-patch repair\``). Only when putting a file back fails too does the `error` end with the files left changed; the original of such a file is kept beside it as `.socket-kept-<file>-<uuid>`, a name no later run removes. A run killed between two renames can still leave some files patched; the next `apply` finishes it. A killed run also leaves `.socket-stage-<file>-<uuid>` / `.socket-orig-<file>-<uuid>` files beside the patch's files (staged content and the second names of the files being replaced, never the package's own content); an `apply` or `rollback` of that package removes them once they are ten minutes old. For a PyPI distribution it may also leave `.socket-optional-stage-RECORD-<uuid>` / `.socket-optional-orig-RECORD-<uuid>` in the `.dist-info`, from the rewrite of its `RECORD` rows; the next `apply`, `rollback` or `remove` of the package removes those at once (see "PyPI `.dist-info/RECORD` in agent mode"). |
+ | `native_extension_not_rebuilt` | `failed` | apply (gem), and the apply that `get` / `scan --mode agent` run: the patch is incomplete. Its files were written into the installed copy and are left there (unlike `apply_failed`, where the copy is as it was), and the compiled code the copy runs is not the patch's: the build compiled nothing of it, or, on the JRuby build of a gem, the patch changes sources of the gem's jars and does not bring the jars. `error` says what was written and what is not in effect; `files` lists what this run wrote. The run exits 1 (`partialFailure`), the patch stays recorded, `apply --check` is out of sync and `vex` does not attest it; `rollback` restores the files. The same code is a `warnings[]` entry of the run, and the `apply --check` / `vex` tag of such a copy. See "A build that builds nothing of the patch". |
+ | `multi_release_unpatched_copy` | `failed` (apply, `apply --check`); `skipped` (vex); run-level `warnings[]` | Maven, a record keyed by jar members: every member the patch lists is in place, and its jar, a multi-release jar, holds one of them again under `META-INF/versions/<n>/` without the patch, which a Java runtime of release `<n>` or later loads instead of the patched member. apply, and the apply that `get` / `scan --mode agent` run: the patch is incomplete, as with `native_extension_not_rebuilt`. The jar was swapped and is left swapped (the base member is patched), the copy's event is `failed` under this code, the run exits 1 (`partialFailure`), the patch stays recorded and `rollback` restores the jar. `apply --check`: drift under this code. vex: the package is omitted under this code wherever `vex` reads the jar, which for a hosted pin is only where a local cache holds the suffixed jar (the section says when it is not read). In each, a `warnings[]` entry (for `apply --check`, the drift's `reason`) names the jar, the member and the versioned paths. The same code covers a jar that could not be checked for such a copy (the text then says "could not be checked"): one that is not checked is not taken for patched. Vendored mode vendors the jar and reports the same as a `vendor_jvm_degraded` warning with `reason: multi_release_unpatched_copy`, exit 0. No command clears it by being run again: it takes a patch that lists the versioned copy. See [Other copies of a patched class](#other-copies-of-a-patched-class). |
+diff --git a/crates/socket-patch-cli/src/commands/apply.rs b/crates/socket-patch-cli/src/commands/apply.rs
+index 5cebb4fc..a3a630b9 100644
+--- a/crates/socket-patch-cli/src/commands/apply.rs
++++ b/crates/socket-patch-cli/src/commands/apply.rs
+@@ -6755,7 +6755,8 @@ fn cargo_fetch_hint(unmatched: &[String]) -> Option<&'static str> {
+         .then_some(
+             "Cargo crates are patched in the registry cache: run `cargo fetch` first so every \
+              locked crate is unpacked there, then re-run apply. A crate Cargo.lock takes from a \
+-             path, git or [patch] source is never patched there: cargo does not build that copy.",
++             path, git or [patch] source is never patched, there or in a `cargo vendor` \
++             directory: the project does not build the crates.io crate.",
+         )
+ }
+ 
+diff --git a/crates/socket-patch-cli/src/ecosystem_dispatch.rs b/crates/socket-patch-cli/src/ecosystem_dispatch.rs
+index aac15069..aa4f02df 100644
+--- a/crates/socket-patch-cli/src/ecosystem_dispatch.rs
++++ b/crates/socket-patch-cli/src/ecosystem_dispatch.rs
+@@ -913,12 +913,14 @@ pub async fn find_all_packages_for_purls(
+     found
+ }
+ 
+-/// Drop the Cargo copies a local project's build never consumes: a
++/// Drop the Cargo copies that are not the crates.io crate a local
++/// project's build consumes (`CargoCrawler::locked_registry_crates`): a
+ /// registry-cache copy of a crate its `Cargo.lock` takes from a path, git
+-/// or `[patch]` source instead (`CargoCrawler::locked_registry_crates`).
+-/// The cache is shared machine-wide, so such a copy is often there, and
+-/// patching or attesting it would vouch for code cargo does not build
+-/// (#506). Only the commands that patch or attest call this: rollback and
++/// or `[patch]` source instead, and the copy `cargo vendor` made of a git
++/// dependency. The cache is shared machine-wide, so the first is often
++/// there, and patching or attesting it would vouch for code cargo does not
++/// build (#506); the second is the repository's crate under the upstream
++/// name and version. Only the commands that patch or attest call this: rollback and
+ /// `scan --prune` still find the copy, since an earlier apply may have
+ /// patched it (#1278).
+ async fn retain_locked_cargo_copies(
+diff --git a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+index 75ed503b..5f6471b2 100644
+--- a/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/cargo_crawler.rs
+@@ -158,30 +158,44 @@ impl CargoCrawler {
+         )
+     }
+ 
+-    /// The crates a local Cargo project's build takes from the shared
+-    /// registry cache or pnpm's links: one per registry-sourced `Cargo.lock` entry
+-    /// ([`registry_lock_scope`]), the crates [`Self::crawl_all`] looks up there.
+-    /// `None` when the cache is not scoped to a lock (a global run, a
+-    /// `cargo vendor` directory source, no readable `Cargo.lock`).
++    /// The crates of a local Cargo project that are the crates.io crates
++    /// their name and version say, where its `Cargo.lock` can tell:
+     ///
+-    /// [`Self::find_by_purls`] matches a registry dir by name and version
+-    /// alone, so it also finds a copy another project left behind of a
+-    /// crate this lock takes from a path, git or `[patch]` source. Cargo
+-    /// never builds that copy: callers that patch or attest the build's
+-    /// copy keep only these crates (#506).
++    /// - over the shared registry cache or pnpm's links, one per
++    ///   registry-sourced lock entry ([`registry_lock_scope`]), the crates
++    ///   [`Self::crawl_all`] looks up there;
++    /// - over a `cargo vendor` directory source, every crate but the ones
++    ///   the lock takes from another source ([`vendored_from_elsewhere`]).
++    ///
++    /// `None` when no lock scopes the crates (a global run, no readable
++    /// `Cargo.lock`, a directory source whose lock names no such crate).
++    ///
++    /// [`Self::find_by_purls`] matches a crate dir by name and version
++    /// alone. In the registry cache it so finds a copy another project left
++    /// behind of a crate this lock takes from a path, git or `[patch]`
++    /// source, which cargo never builds. In a directory source it finds the
++    /// copy `cargo vendor` made of a git dependency, which cargo does build
++    /// and which is the repository's crate, not the crates.io one a patch
++    /// was made for. Callers that patch or attest keep only these crates
++    /// (#506).
+     pub async fn locked_registry_crates(
+         &self,
+         options: &CrawlerOptions,
+     ) -> Option<LockedRegistryCrates> {
+         let (src_paths, project_registry) = source_roots(options).await;
+-        Some(LockedRegistryCrates(
+-            registry_lock_scope(options, project_registry, &src_paths)
+-                .await
+-                .0?
+-                .into_iter()
+-                .map(|(name, version)| (fold_cargo_name(&name).into_owned(), version))
+-                .collect(),
+-        ))
++        if let Some(scope) = registry_lock_scope(options, project_registry, &src_paths)
++            .await
++            .0
++        {
++            return Some(LockedRegistryCrates::Only(
++                scope
++                    .into_iter()
++                    .map(|(name, version)| (fold_cargo_name(&name).into_owned(), version))
++                    .collect(),
++            ));
++        }
++        let elsewhere = vendored_from_elsewhere(options, project_registry, &src_paths).await;
++        (!elsewhere.is_empty()).then_some(LockedRegistryCrates::AllBut(elsewhere))
+     }
+ 
+     /// Crawl all discovered crate source directories and return every
+@@ -192,7 +206,9 @@ impl CargoCrawler {
+     /// `Cargo.lock` is only looked up for the registry packages the lock
+     /// resolves ([`registry_lock_scope`], [`locate_crates`]), so a crate another
+     /// project left in `$CARGO_HOME/registry/src` is never crawled, and
+-    /// the crawl no longer reads every cached crate's `Cargo.toml`.
++    /// the crawl no longer reads every cached crate's `Cargo.toml`. A
++    /// `vendor/` tree's crate that the lock takes from git is left out
++    /// ([`vendored_from_elsewhere`]).
+     ///
+     /// The scan runs as one blocking-pool task (a registry cache holds
+     /// thousands of crates, and one runtime hop per stat and `Cargo.toml`
+@@ -220,6 +236,7 @@ impl CargoCrawler {
+         if src_paths.is_empty() {
+             return (Vec::new(), lockless);
+         }
++        let elsewhere = vendored_from_elsewhere(options, project_registry, &src_paths).await;
+         let packages = run_blocking(move || {
+             let mut packages = Vec::new();
+             let mut seen = HashSet::new();
+@@ -229,6 +246,9 @@ impl CargoCrawler {
+                     None => packages.extend(scan_crate_source(src_path, &mut seen)),
+                 }
+             }
++            packages.retain(|p: &CrawledPackage| {
++                !elsewhere.contains(&(fold_cargo_name(&p.name).into_owned(), p.version.clone()))
++            });
+             packages
+         })
+         .await;
+@@ -444,20 +464,30 @@ impl CargoCrawler {
+     }
+ }
+ 
+-/// The registry-sourced `(name, version)`s of a project's `Cargo.lock`
+-/// ([`CargoCrawler::locked_registry_crates`]), names folded
++/// Which crates of a project are the crates.io crates their name and
++/// version say ([`CargoCrawler::locked_registry_crates`]), names folded
+ /// ([`fold_cargo_name`]).
+-#[derive(Debug, Clone, Default)]
+-pub struct LockedRegistryCrates(HashSet<(String, String)>);
++#[derive(Debug, Clone)]
++pub enum LockedRegistryCrates {
++    /// The registry-sourced `(name, version)`s of the project's
++    /// `Cargo.lock`, and no other crate: the shared registry cache.
++    Only(HashSet<(String, String)>),
++    /// Every crate but these, which the lock takes from another source: a
++    /// `cargo vendor` directory source.
++    AllBut(HashSet<(String, String)>),
++}
+ 
+ impl LockedRegistryCrates {
+-    /// Whether the lock takes `purl`'s `name@version` from a registry,
++    /// Whether the project takes `purl`'s `name@version` from a registry,
+     /// comparing crate names as crates.io does (`lazy-static` is the lock's
+     /// `lazy_static`). A purl that is not a Cargo one never is.
+     pub fn contains_purl(&self, purl: &str) -> bool {
+         crate::utils::purl::parse_cargo_purl(purl).is_some_and(|(name, version)| {
+-            self.0
+-                .contains(&(fold_cargo_name(&name).into_owned(), version.into_owned()))
++            let key = (fold_cargo_name(&name).into_owned(), version.into_owned());
++            match self {
++                Self::Only(listed) => listed.contains(&key),
++                Self::AllBut(elsewhere) => !elsewhere.contains(&key),
++            }
+         })
+     }
+ }
+@@ -688,6 +718,47 @@ async fn registry_lock_scope(
+     (Some(scope), None)
+ }
+ 
++/// The crates in a local project's `cargo vendor` directory source that
++/// its `Cargo.lock` takes from a source other than a registry, names folded
++/// ([`fold_cargo_name`]). `cargo vendor` copies a git dependency into the
++/// directory beside the registry crates, under the name and version its
++/// manifest declares, and the lock names the repository as its source. That
++/// copy is the repository's crate: a fork keeps the upstream name and
++/// version, with the published bytes or with its own. It is never the
++/// crates.io crate a patch was made for, so it is not crawled, patched or
++/// attested, as in the registry cache (#506).
++///
++/// Empty when the roots are not such a directory (the registry cache, a
++/// pnpm directory, a global run), when no lock is readable (the tree is
++/// then walked whole, as before), and for a name and version the lock also
++/// takes from a registry.
++async fn vendored_from_elsewhere(
++    options: &CrawlerOptions,
++    project_registry: bool,
++    roots: &[PathBuf],
++) -> HashSet<(String, String)> {
++    if options.global || options.global_prefix.is_some() || project_registry || roots.is_empty() {
++        return HashSet::new();
++    }
++    let Ok(Some(packages)) = crate::vendor::cargo_lock::project_packages(&options.cwd).await else {
++        return HashSet::new();
++    };
++    let key = |p: &crate::formats::cargo::LockedPackage| {
++        (fold_cargo_name(&p.name).into_owned(), p.version.clone())
++    };
++    let from_registry: HashSet<(String, String)> = packages
++        .iter()
++        .filter(|p| p.is_from_registry() && p.replace.is_none())
++        .map(key)
++        .collect();
++    packages
++        .iter()
++        .filter(|p| p.source.is_some() && !p.is_from_registry())
++        .map(key)
++        .filter(|k| !from_registry.contains(k))
++        .collect()
++}
++
+ /// The `(name, version)` of every crates.io `[[package]]` with a checksum
+ /// in `<root>/Cargo.lock` that no `[replace]` swaps out, in lock order: the
+ /// crates a pnpm-generated Cargo source may link. `None` when there is no
+@@ -1013,7 +1084,7 @@ mod tests {
+ 
+     #[test]
+     fn locked_registry_crates_match_a_folded_crate_name() {
+-        let locked = LockedRegistryCrates(
++        let locked = LockedRegistryCrates::Only(
+             [("lazy_static", "1.4.0"), ("Inflector", "0.11.4")]
+                 .into_iter()
+                 .map(|(n, v)| (fold_cargo_name(n).into_owned(), v.to_string()))
+@@ -1976,6 +2047,81 @@ version = "fake"
+             );
+         }
+ 
++        /// `cargo vendor` copies a git dependency into the directory source
++        /// beside the registry crates. The lock names the repository as its
++        /// source, so it is not the crates.io crate of its name and
++        /// version: the walk leaves it out and `locked_registry_crates`
++        /// says so. A registry crate and a crate the lock does not list
++        /// are walked as before.
++        #[tokio::test]
++        #[serial_test::serial]
++        async fn vendored_git_dependency_is_not_the_crates_io_crate() {
++            let home = tempfile::tempdir().unwrap();
++            cache(home.path());
++            let _g = CargoHome::set(home.path());
++            let project = tempfile::tempdir().unwrap();
++            let git = "git+https://example.com/fork/lazy_static?branch=fix#abc";
++            write(
++                &project.path().join("Cargo.lock"),
++                &lock(&[
++                    ("member", "0.1.0", None),
++                    ("serde", "1.0.200", Some(CRATES_IO)),
++                    ("lazy_static", "1.4.0", Some(git)),
++                ]),
++            );
++            let vendor = project.path().join("vendor");
++            for (name, version) in [
++                ("serde", "1.0.200"),
++                ("lazy_static", "1.4.0"),
++                ("unlocked", "1.0.0"),
++            ] {
++                write(
++                    &vendor.join(name).join("Cargo.toml"),
++                    &format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
++                );
++            }
++            wire_vendor(project.path());
++
++            let options = local(project.path());
++            let crawler = CargoCrawler::new();
++            assert_eq!(
++                purls(&crawler.crawl_all(&options).await),
++                ["pkg:cargo/serde@1.0.200", "pkg:cargo/unlocked@1.0.0"]
++            );
++            let locked = crawler
++                .locked_registry_crates(&options)
++                .await
++                .expect("the lock names a crate from another source");
++            assert!(locked.contains_purl("pkg:cargo/serde@1.0.200"));
++            assert!(locked.contains_purl("pkg:cargo/unlocked@1.0.0"));
++            assert!(!locked.contains_purl("pkg:cargo/lazy_static@1.4.0"));
++            assert!(!locked.contains_purl("pkg:cargo/lazy-static@1.4.0"));
++
++            // A lock that takes the same release from crates.io as well
++            // (cargo refuses to vendor the two together) keeps the crate.
++            write(
++                &project.path().join("Cargo.lock"),
++                &lock(&[
++                    ("lazy_static", "1.4.0", Some(CRATES_IO)),
++                    ("lazy_static", "1.4.0", Some(git)),
++                ]),
++            );
++            assert_eq!(
++                purls(&crawler.crawl_all(&options).await),
++                [
++                    "pkg:cargo/lazy_static@1.4.0",
++                    "pkg:cargo/serde@1.0.200",
++                    "pkg:cargo/unlocked@1.0.0"
++                ]
++            );
++            assert!(crawler.locked_registry_crates(&options).await.is_none());
++
++            // With no lock the tree is walked whole.
++            std::fs::remove_file(project.path().join("Cargo.lock")).unwrap();
++            write(&project.path().join("Cargo.toml"), "[workspace]\n");
++            assert_eq!(crawler.crawl_all(&options).await.len(), 3);
++        }
++
+         /// A lock with no registry packages resolves nothing from the cache.
+         #[tokio::test]
+         #[serial_test::serial]
+diff --git a/crates/socket-patch-core/src/vendor/cargo.rs b/crates/socket-patch-core/src/vendor/cargo.rs
+index 459d6ea0..3e0b82cf 100644
+--- a/crates/socket-patch-core/src/vendor/cargo.rs
++++ b/crates/socket-patch-core/src/vendor/cargo.rs
+@@ -475,8 +475,13 @@ async fn cargo_prelude(
+     };
+ 
+     // ── pre-flight refusals (read-only) ───────────────────────────────────
+-    // (a) A real `cargo vendor` tree already provides this crate.
++    // (a) A real `cargo vendor` tree already provides this crate. The tree
++    // holds the project's git dependencies too: one is the repository's
++    // crate, which `apply` leaves alone as well, so say whose it is.
+     if is_vendored(project_root, name, version).await {
++        if let Some(refusal) = lock_source_refusal(project_root, name, version).await {
++            return Err(refusal);
++        }
+         return Err(refused(
+             "already_vendored_in_tree",
+             format!(
+@@ -4639,7 +4644,7 @@ mod tests {
+         assert_eq!(preflight_refusal(PURL, dir.path(), &record).await, None);
+ 
+         type Shape = fn(&Path) -> PathBuf;
+-        let shapes: [(&str, &str, Shape); 12] = [
++        let shapes: [(&str, &str, Shape); 13] = [
+             (NO_LOCKFILE, PURL, |root| {
+                 std::fs::write(root.join("Cargo.lock"), "not = [toml").unwrap();
+                 root.to_path_buf()
+@@ -4684,6 +4689,21 @@ mod tests {
+                 .unwrap();
+                 root.to_path_buf()
+             }),
++            // `cargo vendor` copies a git dependency into the tree too: the
++            // crate there is the repository's, and `apply` leaves it alone,
++            // so the refusal names the source, not `apply`.
++            ("vendor_source_unsupported", PURL, |root| {
++                let lock =
++                    lock_body().replace(SOURCE, "git+https://example.com/fork/cfg-if#abc123");
++                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
++                std::fs::create_dir_all(root.join("vendor/cfg-if")).unwrap();
++                std::fs::write(
++                    root.join("vendor/cfg-if/Cargo.toml"),
++                    "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n",
++                )
++                .unwrap();
++                root.to_path_buf()
++            }),
+             (NOT_WORKSPACE_ROOT, PURL, |root| {
+                 let member = root.join("m");
+                 std::fs::create_dir_all(&member).unwrap();
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b96..51da36bf 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -4345,7 +4345,11 @@ Agent mode patches only crates that `Cargo.lock` takes from a registry. When the
+ takes a crate from a path, a git repository, a `[patch]` entry or a `[replace]` entry
+ (a registry entry whose `replace` key names the copy cargo builds), cargo never builds
+ the registry cache's copy, even if another project left one there. So `apply` doesn't
+-patch that copy, and `vex` doesn't attest it (#506). A user-authored `[patch]` or
++patch that copy, and `vex` doesn't attest it (#506). A `cargo vendor` directory holds
++the project's git dependencies beside its registry crates. The copy there is the one
++cargo builds, but it is the repository's crate under the upstream name and version, a
++fork with the published files or with its own, so it is left alone and unattested the
++same way. A user-authored `[patch]` or
+ `[replace]` entry is reported as `user_patch_conflict`, unless `--allow-patch-conflicts`
+ lets apply try it. That case, a git dependency and a `path` dependency are reported as
+ `package_not_installed`. A run where no targeted patch matched exits 1.
+-- 
+2.43.0
+
