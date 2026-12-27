@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-27 · 379 runs · `main` at 585a105._
+_Updated 2026-12-27 · 380 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,13 +22,13 @@ _Updated 2026-12-27 · 379 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 651 leads, L01–L1455 | — | in the entries | rejected (647) or already fixed (4) |
+| 655 leads, L01–L1460 | — | in the entries | rejected (651) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 176 leads, L535–L1451 | — | in the issues | filed #2898–#3111 (`agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
 | L796, L813, L815–L817, L820–L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 177 leads, L119–L1446, L797 | — | in the entries | filed as comments, #905, #2292–#3109; L829: decision; L797: #2787 |
-| 112 leads, L08–L1432 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
+| 113 leads, L08–L1459 | — | in the entries | out of charter (L1459: #416); L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
 | other leads, L06–L790 | — | in the issues | filed #2259–#2881 (#2881: fixed); L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter.
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; the undo where it was installed; .NET project shapes; mounts: case-folding, a layer, `chmod` ignored, a write refused at `close`; another uid's checkout; a failed lock or sync call; a build after the patch; a grant's stated metadata; a refused undo's remedy; a gem source's credential; env switches; a redirect's next host; a tool's list we copy; a Maven scan's scope against the build; a config spelling against the tool; a registry out of reach; a check's warnings, plain; a vendored build beside the release a cache keeps; a remedy with no record kept; a Go takeover's undo; a warning's remedy by kind of copy | 11-25–12-27 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; the undo where it was installed; .NET project shapes; mounts: case-folding, a layer, `chmod` ignored, a write refused at `close`; another uid's checkout; a failed lock or sync call; a build after the patch; a grant's stated metadata; a refused undo's remedy; a gem source's credential; env switches; a redirect's next host; a tool's list we copy; a Maven scan's scope against the build; a config spelling against the tool; a registry out of reach; a check's warnings, plain; a vendored build beside the release a cache keeps; a remedy with no record kept; a Go takeover's undo; a warning's remedy by kind of copy; a `cargo vendor` tree: made again, shapes, undo | 11-25–12-27 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; none in a subagent), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
@@ -47,7 +47,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - A read or write around the group commit, a dry run that writes: the tracer and hook of entry 12-14 11:57Z. A `--cwd` spelling against the absolute one: `reldrive.py`.
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run no CLI suite beside a pass. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` for `git log -S`.
-- Here: pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, Python 3.11–3.13. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd` starts Docker: its suites, .NET 6–11, scala-cli, `alpine`, `ruby:4.0` run. Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner (vexctl: `go install`), formatters but prettier. Mounts: `casefold/`, `overlay/`, `sharefs/` (NTFS). Other uid: `otheruser/`. Failing calls: `preload/`. sshfs: `closeerr/`. pnpm builds: `pnpmsfx/`. Gem credential: `gemcred/`. Env switches: `offrow/`. Bun's list: `bunlist.py`. pip indexes: `pipindex/`. Bundler's config: `bundlecfg/`. Maven's scope: `mvnscope/` (Central rate-limits: warm, then `-o`). Registry out of reach: `mvnmirror/`. Failed delete: `undofail/`. Any command's stand-in: `gotakeover/`. Gradle derived copies: `gradlederived/`. A copied venv's `pip` runs the original's Python: make it in place.
+- Here: pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, Python 3.11–3.13. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd` starts Docker: its suites, .NET 6–11, scala-cli, `alpine`, `ruby:4.0` run. Not here: deno, conda, pixi, JDK 8, turbo, public patch API, npm's key host, a scanner (vexctl: `go install`), formatters but prettier. Mounts: `casefold/`, `overlay/`, `sharefs/` (NTFS). Other uid: `otheruser/`. Failing calls: `preload/`. sshfs: `closeerr/`. pnpm builds: `pnpmsfx/`. Maven's scope: `mvnscope/` (Central rate-limits: warm, then `-o`). Registry out of reach: `mvnmirror/`. Failed delete: `undofail/`. Any command's stand-in: `gotakeover/`. Gradle derived copies: `gradlederived/`. `cargo vendor` trees: `cargorevendor/` (members: `cargo new --vcs none`). A copied venv's `pip` runs the original's Python: make it in place.
 - Ask the tool what it reads, which release runs: `cargo metadata`, `uv run python`, `find_spec`, `bundle exec ruby -e`, `go list -m`, `mvn dependency:list`. An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
 - After a bump (`<tool> add pkg@other`): the tool's lock check and frozen install, the undo, both again. After `add` of the patched release: each undo (#2961; `pnpm/addsince.sh`; chains: `undox.sh`). After a tool's `add` or `remove`, a newer patch: each undo (#2965; `NEWER=1`). Undo rows: first the scan's clean reinstall; read a pnpm tree by `require.resolve`, not `find` (#3085). After a second tool writes its lock: each undo, then its clean install, cold cache (`BUN_INSTALL_CACHE_DIR`) (#3017). After a move to another tool, or a tool upgrade that writes the lock again: a second scan, each undo, a frozen install (#3018; PyPI: #3019, #3020).
 - Pick by a "not run" or "read only" line no later entry ran (#3090, #3101), a guard, fix or issue that names one tool, family or setting: the others (#3018, #3037, #3045, #3069), a warning pushed with no print beside it (#3107), a warning a clean control carries (#3108), a remedy that needs a record where none is kept (#3109): each undo and flag, one remedy for two kinds of thing (#3111).
