@@ -1,0 +1,187 @@
+From 681378fe269b5a5eab2058b3fe47569709d0cf30 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:12:08 +0000
+Subject: [PATCH 1/2] Add red tests for vex over a suffixed JVM pin
+
+Two tests that fail on main. A vendored Maven or sbt build is pinned
+to the suffixed release (1.0-socket.<id>) in the committed tree, but
+vex still judges the base release that the local repository or the
+Coursier cache holds, and warns vendored_tree_out_of_sync with
+"re-run your package manager's install to resync it". No mvn or sbt
+run rewrites that copy, so the warning repeats on every run.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/tests/e2e_sbt_vendor.rs  | 45 ++++++++++++++++
+ .../socket-patch-cli/tests/vendor_jvm_cli.rs  | 51 +++++++++++++++++++
+ 2 files changed, 96 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_sbt_vendor.rs b/crates/socket-patch-cli/tests/e2e_sbt_vendor.rs
+index afbf0971..ba301a46 100644
+--- a/crates/socket-patch-cli/tests/e2e_sbt_vendor.rs
++++ b/crates/socket-patch-cli/tests/e2e_sbt_vendor.rs
+@@ -969,3 +969,48 @@ fn vendor_eject_the_gate_would_skip_is_refused() {
+     assert_eq!(std::fs::read(fx.proj().join(HOSTED_FILE)).unwrap(), hosted);
+     assert!(!fx.proj().join(VENDORED_FILE).exists());
+ }
++
++/// An sbt build pinned to the suffixed release resolves it from the
++/// committed tree. The base release the Coursier cache still holds is
++/// another version that this build no longer reads, so once `sbt update`
++/// has resolved the pin, `vex` attests without calling that copy an
++/// installed tree out of sync (no `sbt` run rewrites it).
++#[test]
++fn vex_does_not_call_the_base_release_in_the_coursier_cache_out_of_sync() {
++    let tmp = tempfile::tempdir().unwrap();
++    let fx = Fixture::new(tmp.path(), &[(GSON, GSON_UUID)]);
++    fx.ok(&["vendor"]);
++    fx.sbt_update(&[(GSON, GSON_UUID)]);
++    let cached = fx
++        .home
++        .coursier_cache()
++        .join("https")
++        .join(CENTRAL)
++        .join("com/google/code/gson/gson/2.8.9/gson-2.8.9.jar");
++    assert!(
++        cached.is_file(),
++        "the Coursier cache keeps the base release"
++    );
++    let vex = tmp.path().join("vex.json");
++    let env = fx.ok(&[
++        "vex",
++        "--offline",
++        "-O",
++        vex.to_str().unwrap(),
++        "--product",
++        "pkg:generic/x@1",
++    ]);
++    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&vex).unwrap()).unwrap();
++    assert_eq!(doc["statements"][0]["status"], "not_affected", "{doc}");
++    let out_of_sync: Vec<&serde_json::Value> = env["warnings"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .filter(|w| w["code"] == "vendored_tree_out_of_sync")
++        .collect();
++    assert!(
++        out_of_sync.is_empty(),
++        "the build is pinned to 2.8.9-socket.1d3c1fd2 and never reads the cached 2.8.9: \
++         {out_of_sync:?}"
++    );
++}
+diff --git a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+index b319beda..7ffea32f 100644
+--- a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
++++ b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+@@ -3351,3 +3351,54 @@ fn the_switch_leaves_what_a_vendored_run_wrote_for_a_hub_seen_and_undone() {
+         }
+     }
+ }
++
++/// The `vendored_tree_out_of_sync` details of a `vex --json` run over
++/// `root`, which must attest `not_affected`.
++fn out_of_sync_warnings(root: &Path) -> Vec<String> {
++    let vex = root.join("vex.json");
++    let env = ok(
++        root,
++        &[
++            "vex",
++            "-O",
++            vex.to_str().unwrap(),
++            "--product",
++            "pkg:generic/x@1",
++        ],
++    );
++    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&vex).unwrap()).unwrap();
++    assert_eq!(doc["statements"][0]["status"], "not_affected", "{doc}");
++    env["warnings"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .filter(|w| w["code"] == "vendored_tree_out_of_sync")
++        .map(|w| w["detail"].as_str().unwrap_or_default().to_string())
++        .collect()
++}
++
++/// A vendored Maven build reads the suffixed release (`1.0-socket.<id>`)
++/// from the committed repository. The base release the local repository
++/// still holds (`~/.m2/…/foo/1.0`, where the scan found the package) is
++/// another version: this build never reads it and no Maven run rewrites
++/// it, so `vex` does not call it an installed tree out of sync. Before,
++/// every `vex` on the machine that vendored the patch warned "re-run your
++/// package manager's install to resync it", which no `mvn` command can do.
++#[test]
++fn vex_does_not_call_the_base_release_in_the_local_repository_out_of_sync() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
++    ok(root, &["vendor"]);
++    assert!(
++        root.join("m2/org/example/foo/1.0/foo-1.0.jar").is_file(),
++        "the local repository keeps the base release"
++    );
++    let wired = wiring_text(root);
++    assert!(wired.contains("1.0-socket.1d3c1fd2"), "{wired}");
++    assert_eq!(
++        out_of_sync_warnings(root),
++        Vec::<String>::new(),
++        "the build is pinned to 1.0-socket.1d3c1fd2 and never reads m2/org/example/foo/1.0"
++    );
++}
+-- 
+2.43.0
+
+
+From 29d03df0aa479a025e77646be2bf99504bde18ab Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:19:57 +0000
+Subject: [PATCH 2/2] Stop vex judging a suffixed pin's base release
+
+vex no longer warns vendored_tree_out_of_sync for a Maven or sbt
+entry committed under .socket/vendor/maven2 over the base release
+that a local repository or a resolver cache still holds. The build
+is pinned to the suffixed release (1.0-socket.<id>), a version of
+its own, so that copy is a sibling no build of the project reads,
+and "re-run your package manager's install to resync it" named a
+step no mvn or sbt run can take. The attestation is unchanged: it
+stands on the committed artifact, as before.
+
+Go's module cache and Gradle's files-2.1 copies were already exempt
+for the same reason.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vex/verify.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-core/src/vex/verify.rs b/crates/socket-patch-core/src/vex/verify.rs
+index d2580461..05446a10 100644
+--- a/crates/socket-patch-core/src/vex/verify.rs
++++ b/crates/socket-patch-core/src/vex/verify.rs
+@@ -339,10 +339,22 @@ pub async fn applied_patches_with_copies(
+                     // build resolves the GAV from the committed repository
+                     // only (exclusiveContent), so the cache copy is a
+                     // pristine sibling the build never reads.
++                    //
++                    // So is every copy of a Maven entry committed under
++                    // `.socket/vendor/maven2`: the build is pinned to the
++                    // suffixed release (`1.0-socket.<id>`), a version of
++                    // its own, so the base release a local repository or
++                    // a resolver cache still holds is a sibling no build
++                    // of this project reads and no `mvn` or `sbt` run
++                    // rewrites.
+                     let go_cache_copy = Ecosystem::from_purl(purl) == Some(Ecosystem::Golang);
++                    let suffixed_sibling = entry
++                        .artifact
++                        .path
++                        .starts_with(&format!("{}/", crate::vendor::jvm::layout::MAVEN2_TREE));
+                     let installed = package_copies
+                         .get(purl)
+-                        .filter(|_| !go_cache_copy)
++                        .filter(|_| !go_cache_copy && !suffixed_sibling)
+                         .map(Vec::as_slice)
+                         .unwrap_or_default()
+                         .iter()
+-- 
+2.43.0
+
