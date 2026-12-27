@@ -1,0 +1,196 @@
+From 94b1681151b3c55fba382bf0e63dd1437e3c5956 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 11:21:27 +0000
+Subject: [PATCH 1/2] Add red tests for vendor --check's JVM warnings
+
+Two tests that fail on main. vendor --check records its two JVM run
+warnings in the --json envelope only: without --json, an entry a
+module may still build unpatched, and one whose upstream metadata
+no registry checksum vouched for, both read "committed artifact and
+wiring verified" and nothing else.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/tests/vendor_jvm_cli.rs  | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+index b319bed..3d7dea2 100644
+--- a/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
++++ b/crates/socket-patch-cli/tests/vendor_jvm_cli.rs
+@@ -3351,3 +3351,87 @@ fn the_switch_leaves_what_a_vendored_run_wrote_for_a_hub_seen_and_undone() {
+         }
+     }
+ }
++
++/// The detail of the `code` run warning in a `--json` envelope.
++fn run_warning(env: &serde_json::Value, code: &str) -> String {
++    env["warnings"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .find(|w| w["code"] == code)
++        .and_then(|w| w["detail"].as_str())
++        .unwrap_or_else(|| panic!("no {code}: {env}"))
++        .to_string()
++}
++
++/// `vendor --check` without `--json` passes and prints `detail` as a
++/// warning on stderr.
++fn assert_plain_check_warns(root: &Path, detail: &str) {
++    let out = spawn(root, &["vendor", "--check"], false);
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
++    assert!(
++        stderr.contains(&format!("Warning: {detail}")),
++        "the plain check does not say what --json says ({detail}):\n\
++         --stdout--\n{stdout}\n--stderr--\n{stderr}"
++    );
++}
++
++/// What `vendor --check` warns of under `--json` it prints without it: a
++/// module added after vendoring requires the base version, so Maven keeps
++/// the unpatched jar for it and `vex` does not attest the entry. Before,
++/// the warning went to the envelope's `warnings[]` alone, and the plain
++/// run printed "committed artifact and wiring verified" and nothing else.
++#[test]
++fn vendor_check_names_an_unattested_entry_without_json() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
++    let b = std::fs::read_to_string(root.join("proj/a/pom.xml"))
++        .unwrap()
++        .replace("<artifactId>a</artifactId>", "<artifactId>b</artifactId>")
++        .replace(
++            "<version>1.0</version></dependency>",
++            "<version>[1.0]</version></dependency>",
++        );
++    ok(root, &["vendor"]);
++    let agg = std::fs::read_to_string(root.join("proj/pom.xml")).unwrap();
++    write(
++        root,
++        "proj/pom.xml",
++        agg.replace(
++            "<module>a</module>",
++            "<module>a</module>\n    <module>b</module>",
++        )
++        .as_bytes(),
++    );
++    write(root, "proj/b/pom.xml", b.as_bytes());
++    let detail = run_warning(&ok(root, &["vendor", "--check"]), "vendor_jvm_unattested");
++    assert!(
++        detail.contains("b/pom.xml:6 may still build org.example:foo:1.0"),
++        "{detail}"
++    );
++    assert_plain_check_warns(root, &detail);
++}
++
++/// The same for upstream metadata no registry checksum vouched for: the
++/// entry was vendored online while the registry could not be reached, so
++/// the pom of the local repository was used as it is.
++#[test]
++fn vendor_check_names_unverified_upstream_metadata_without_json() {
++    let tmp = tempfile::tempdir().unwrap();
++    let root = tmp.path();
++    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
++    let (mut cmd, _fixture) = command(root, &["vendor"], true);
++    let out = cmd
++        .env("SOCKET_MAVEN_REGISTRY", "http://127.0.0.1:9/maven2")
++        .output()
++        .expect("run socket-patch");
++    assert_eq!(out.status.code(), Some(0), "{out:?}");
++    let detail = run_warning(
++        &ok(root, &["vendor", "--check"]),
++        "vendor_jvm_upstream_unverified",
++    );
++    assert_plain_check_warns(root, &detail);
++}
+-- 
+2.43.0
+
+
+From 9f4c6de07f0ce047328b27523f6f99c2b9869018 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 11:21:27 +0000
+Subject: [PATCH 2/2] Print vendor --check's JVM warnings without --json
+
+vendor --check now prints vendor_jvm_unattested and
+vendor_jvm_upstream_unverified on stderr as "Warning: <detail>"
+unless --json or --silent is set, as the other warning printers of
+the command do. Before, only the --json envelope carried them.
+
+The unverified warning no longer says the metadata "was accepted
+offline; run vendor online". A first vendoring cannot run offline,
+so the entry was vendored online while the registry published no
+checksum or could not be reached, and running vendor online again
+changed nothing. The text now names both causes and
+SOCKET_MAVEN_REGISTRY.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/src/commands/vendor.rs   | 34 ++++++++++++++++---
+ 1 file changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index e5eff87..883a62e 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -1679,6 +1679,18 @@ async fn run_vendor_command(args: VendorArgs) -> i32 {
+     exit
+ }
+ 
++/// A run warning of `vendor --check`: the envelope's `warnings[]`, and
++/// `Warning: <detail>` on stderr without `--json` (muted by `--silent`).
++fn check_warning(env: &mut Envelope, common: &GlobalArgs, code: &str, detail: String) {
++    if !common.json && !common.silent {
++        eprintln!("Warning: {detail}");
++    }
++    env.warnings.push(RunWarning {
++        code: code.into(),
++        detail,
++    });
++}
++
+ /// Read-only audit: no API client, lock recovery, staging, or telemetry is started.
+ async fn run_check(args: &VendorArgs) -> i32 {
+     let root = &args.common.project_root();
+@@ -1765,10 +1777,12 @@ async fn run_check(args: &VendorArgs) -> i32 {
+                 // declaration may still build the base. Re-vendoring cannot
+                 // clear that, so it warns rather than fails (the unattested
+                 // references rule).
+-                Ok(Some(why)) => env.warnings.push(RunWarning {
+-                    code: "vendor_jvm_unattested".into(),
+-                    detail: format!("{key}: {why}; vex does not attest it"),
+-                }),
++                Ok(Some(why)) => check_warning(
++                    &mut env,
++                    &args.common,
++                    "vendor_jvm_unattested",
++                    format!("{key}: {why}; vex does not attest it"),
++                ),
+                 Err(e) => failure = Some(e),
+             }
+         }
+@@ -1831,7 +1845,17 @@ async fn run_check(args: &VendorArgs) -> i32 {
+             }
+         }
+         if vendor::jvm::apply::upstream_unverified(entry) {
+-            env.warnings.push(RunWarning {code: "vendor_jvm_upstream_unverified".into(), detail: format!("{key}: upstream metadata was accepted offline; run vendor online to verify registry checksums")});
++            check_warning(
++                &mut env,
++                &args.common,
++                "vendor_jvm_upstream_unverified",
++                format!(
++                    "{key}: upstream metadata is not verified against registry checksums: it \
++                     was vendored offline, or the registry published no checksum for it or \
++                     could not be reached; run vendor online to verify it \
++                     (SOCKET_MAVEN_REGISTRY names a registry other than Maven Central)"
++                ),
++            );
+         }
+         let event = match failure {
+             Some(reason) => {
+-- 
+2.43.0
+
