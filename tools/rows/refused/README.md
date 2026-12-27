@@ -28,3 +28,21 @@ already satisfied" and `six.py` keeps the patch; `list` and `rollback` say
 checksums") and leaves the gem uninstalled. The successful undo replaces
 the gem and prints pip's reinstall. uv 0.11.32 is clean: a plain `uv sync`
 after `git checkout -- pyproject.toml uv.lock` replaces the patched build.
+
+Rows for the tools #3103 listed as not run (entry 12-27 05Z; its comment):
+
+- `toolrefused.sh <cli> <work> <api-url> poetry|pdm|pipenv offline|online`:
+  a project locked and installed by the real tool, against the same
+  `pyapi.py`. The printed `git checkout` is read out of the refusal and
+  run verbatim. PDM's install of the pin runs without the proxy variables
+  (its loopback download otherwise goes to the sandbox's proxy: 405).
+  Pipenv gets the patched build from a new virtualenv (#2302).
+- `jsrefused.sh <cli> <work> <api-url> npm|yarn|pnpm offline|online`: the
+  same over `ms` 2.1.3, against `../hapi.py <port> <log> ms@2.1.3`.
+- `uvpiprefused.sh <cli> <work> <api-url> offline|online`: the pip row in
+  a `uv venv` (no pip in it), with `uv pip install -r` and `uv pip sync`.
+
+On 585a105: PDM 2.29.7, Pipenv 2026.17.4 and `uv pip` (uv 0.11.32) keep
+the patched build after the checkout and their own install; Poetry 2.4.3,
+npm 10.9.9, Yarn 1.22.22 and pnpm 10.28.0 replace it. The reinstall the
+successful undo names for each of the three brings the published file back.
