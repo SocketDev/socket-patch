@@ -1,0 +1,36 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs b/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
+index 8c84a4ef..307b3b9d 100644
+--- a/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
+@@ -775,6 +775,16 @@ fn gradle_agent_refresh_vex_matches_disk() {
+     if !consumed_patched {
+         assert_eq!(statements, 0, "the build consumes an unpatched jar: {json}");
+     }
++    // rows: the advisory's remedy after a refresh, then the undo.
++    println!("ROW refresh behaviour={behaviour} consumed_patched={consumed_patched} dirs {}->{} vex statements={statements}", dirs_before.len(), dirs_after.len());
++    let (code, json) = c.socket(&["apply", "--offline"]);
++    println!("ROW apply after refresh exit={code:?} status={}", json["status"]);
++    println!("ROW build after apply: patched={}", c.consumed(&["--offline"], "second apply").1 == patched_notice());
++    let (statements, _) = c.vex(&[]);
++    println!("ROW vex after apply statements={statements}");
++    let (code, json) = c.socket(&["rollback", "--offline"]);
++    println!("ROW rollback exit={code:?} status={}", json["status"]);
++    println!("ROW build after rollback: patched={}", c.consumed(&["--offline"], "rollback").1 == patched_notice());
+     probe_report(
+         &c.cell_name("refresh"),
+         &serde_json::json!({
+@@ -1072,6 +1082,14 @@ fn gradle_agent_cache_semantics_canaries() {
+         "f_vexWarningsBeforeClear".into(),
+         codes_in(&vex_json["warnings"]).into(),
+     );
++    // rows: follow the remedy the vex warning names first.
++    println!("ROW vex#1 statements={statements} warnings={}", vex_json["warnings"]);
++    let (code2, json2) = c.socket(&["apply", "--offline"]);
++    println!("ROW apply#2 exit={code2:?} status={} warnings={}", json2["status"], json2["warnings"]);
++    let again = run(&["--offline", "buildLogicMarker", "printRuntimeClasspath"]);
++    println!("ROW build after apply#2 ok={} marker={:?}", ok(&again), marker(&again));
++    let (statements2, vex_json2) = c.vex(&[]);
++    println!("ROW vex#2 statements={statements2} warnings={}", vex_json2["warnings"]);
+     let caches = c.home.join("caches");
+     for entry in std::fs::read_dir(&caches).unwrap().flatten() {
+         let name = entry.file_name().to_string_lossy().into_owned();
