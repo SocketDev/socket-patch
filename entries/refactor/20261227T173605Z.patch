@@ -1,0 +1,323 @@
+From 166d3e96cea31e8c37570d0996c0bc3f8d3bce4d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:21:24 +0000
+Subject: [PATCH 1/2] Add a red test for the Go takeover undo remedy
+
+A vendored get that takes over an agent-mode go-patches redirect moves
+its record from the manifest to the vendor ledger. The undo drops the
+entry and names socket-patch apply as the way to restore the redirect.
+The test runs the named command after vendor --revert, rollback and
+remove, and expects the build to link the patched module again. On
+main it fails: apply finds no record, exits 0 and patches nothing.
+
+Under --preserve-state the entry stays and the module is still
+vendor-owned, so the test expects no command there, and the named
+command from the undo that drops the entry.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_vendor_golang_build.rs          | 191 +++++++++++++++++-
+ 1 file changed, 190 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_vendor_golang_build.rs b/crates/socket-patch-cli/tests/e2e_vendor_golang_build.rs
+index 41200150..e64b116a 100644
+--- a/crates/socket-patch-cli/tests/e2e_vendor_golang_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_vendor_golang_build.rs
+@@ -36,7 +36,7 @@ mod prebuilt_common;
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Output};
+ 
+-use wiremock::matchers::{method, path};
++use wiremock::matchers::{method, path, path_regex};
+ use wiremock::{Mock, MockServer, ResponseTemplate};
+ 
+ #[path = "common/cache_env.rs"]
+@@ -983,6 +983,195 @@ fn go_apply_vendor_interplay_takeover_and_yield() {
+     chmod_writable(tmp.path());
+ }
+ 
++/// The command an undo names must patch the module again in the project
++/// that printed it. A vendored `get` or `scan` that takes over an agent-mode
++/// redirect moves its record from the manifest to the vendor ledger, and
++/// the undo drops that entry. REGRESSION: the undo then named `socket-patch
++/// apply`, which finds no record, exits 0 and leaves the upstream module in
++/// the build. It now names the agent-mode command that records the patch
++/// again. The standalone `vendor` keeps the manifest record, and its undo
++/// still names `apply` (`go_apply_vendor_interplay_takeover_and_yield`).
++// multi_thread: the CLI/go subprocesses block a worker thread while wiremock
++// keeps serving the patch API on the others.
++#[tokio::test(flavor = "multi_thread")]
++async fn go_vendored_takeover_undo_names_a_command_that_patches_again() {
++    if !golang_e2e_matrix::toolchain_ready("e2e_vendor_golang_build") {
++        return;
++    }
++    let server = MockServer::start().await;
++    let vulnerabilities = serde_json::json!({ "GHSA-vend-golang-real": {
++        "cves": ["CVE-2024-88888"],
++        "summary": "capstone vex vuln",
++        "severity": "high",
++        "description": "d",
++    }});
++    let view = serde_json::json!({
++        "uuid": UUID,
++        "purl": UPURL,
++        "publishedAt": "2026-01-01T00:00:00Z",
++        "files": { "lib.go": {
++            "beforeHash": git_sha256(PRISTINE_LIB.as_bytes()),
++            "afterHash": git_sha256(PATCHED_LIB.as_bytes()),
++            "blobContent": b64(PATCHED_LIB.as_bytes()),
++        }},
++        "vulnerabilities": vulnerabilities,
++        "description": "capstone marker patch",
++        "license": "MIT",
++        "tier": "free",
++    });
++    prebuilt_common::mount_view(&server, &view, None).await;
++    Mock::given(method("GET"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/view/{UUID}")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(view.clone()))
++        .mount(&server)
++        .await;
++    Mock::given(method("GET"))
++        // The purl is percent-encoded in the request path.
++        .and(path_regex(format!("^/v0/orgs/{ORG}/patches/by-package/")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "patches": [{
++                "uuid": UUID,
++                "purl": UPURL,
++                "publishedAt": "2026-01-01T00:00:00Z",
++                "description": "capstone marker patch",
++                "license": "MIT",
++                "tier": "free",
++                "vulnerabilities": vulnerabilities,
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(&server)
++        .await;
++    let uri = server.uri();
++    let api = [
++        "--api-url",
++        uri.as_str(),
++        "--org",
++        ORG,
++        "--api-token",
++        "fake",
++    ];
++
++    // The command a warning names, as a person would read it off the line.
++    let named = |stderr: &str| -> Option<String> {
++        stderr
++            .lines()
++            .find(|line| line.contains("was not restored"))
++            .unwrap_or_else(|| panic!("no takeover warning: {stderr}"))
++            .split('`')
++            .skip(1)
++            .step_by(2)
++            .find_map(|quoted| quoted.strip_prefix("socket-patch "))
++            .map(str::to_string)
++    };
++
++    for undo in [
++        vec!["vendor", "--revert"],
++        vec!["rollback", "--yes", "--offline"],
++        vec!["remove", UPURL, "--yes", "--offline"],
++        // The entry stays, so the module is still vendor-owned and agent
++        // mode skips it: the warning names no command, and the undo that
++        // drops the entry does.
++        vec!["rollback", "--yes", "--offline", "--preserve-state"],
++    ] {
++        let tmp = tempfile::tempdir().unwrap();
++        let (consumer, modcache, proxy) = stage(tmp.path());
++        let goenv = go_env(modcache.to_str().unwrap(), &proxy);
++        let cs = consumer.to_str().unwrap();
++        let links = |when: &str| {
++            let run = go(&consumer, &["run", "."], &goenv);
++            assert!(
++                run.status.success(),
++                "{undo:?}: go run {when}: {}",
++                String::from_utf8_lossy(&run.stderr)
++            );
++            String::from_utf8_lossy(&run.stdout).trim().to_string()
++        };
++
++        // Agent mode: the record in the manifest, the go-patches redirect.
++        write_patch(&consumer);
++        let (code, stdout, stderr) = run_socket(
++            &consumer,
++            &["apply", "--offline", "--ecosystems", "golang", "--cwd", cs],
++            &modcache,
++        );
++        assert_eq!(code, 0, "{undo:?}: apply: {stdout}\n{stderr}");
++        assert_eq!(links("after apply"), "OUT: PATCHED");
++
++        // A vendored `get` takes the redirect over and moves the record
++        // into the ledger.
++        let (code, stdout, stderr) = run_socket(
++            &consumer,
++            &[
++                &[
++                    "get",
++                    UUID,
++                    "--mode",
++                    "vendored",
++                    "--yes",
++                    "--vendor-source",
++                    "service",
++                    "--cwd",
++                    cs,
++                ][..],
++                &api[..],
++            ]
++            .concat(),
++            &modcache,
++        );
++        assert_eq!(code, 0, "{undo:?}: vendored get: {stdout}\n{stderr}");
++        assert!(
++            stderr.contains("took over the `.socket/go-patches/` redirect"),
++            "{undo:?}: the vendored get takes the redirect over: {stdout}\n{stderr}"
++        );
++        let manifest =
++            std::fs::read_to_string(consumer.join(".socket/manifest.json")).unwrap_or_default();
++        assert!(
++            !manifest.contains(UPURL),
++            "{undo:?}: the record moved to the ledger: {manifest}"
++        );
++        assert_eq!(links("after the takeover"), "OUT: PATCHED");
++
++        // The undo, and the command its warning names, run as a person
++        // would type it.
++        let (code, stdout, stderr) = run_socket(
++            &consumer,
++            &[&undo[..], &["--cwd", cs][..]].concat(),
++            &modcache,
++        );
++        assert_eq!(code, 0, "{undo:?}: {stdout}\n{stderr}");
++        assert_eq!(links("after the undo"), "OUT: PRISTINE");
++        let mut command = named(&stderr);
++        if undo.contains(&"--preserve-state") {
++            assert_eq!(
++                command, None,
++                "{undo:?}: no command restores a module the ledger still owns: {stderr}"
++            );
++            let (code, stdout, stderr) =
++                run_socket(&consumer, &["vendor", "--revert", "--cwd", cs], &modcache);
++            assert_eq!(code, 0, "{undo:?}: vendor --revert: {stdout}\n{stderr}");
++            command = named(&stderr);
++        }
++        let command =
++            command.unwrap_or_else(|| panic!("{undo:?}: the warning names no command: {stderr}"));
++        let argv: Vec<&str> = command.split(' ').collect();
++        let (code, stdout, stderr) = run_socket(
++            &consumer,
++            &[&argv[..], &["--yes", "--cwd", cs][..], &api[..]].concat(),
++            &modcache,
++        );
++        assert_eq!(
++            links("after the named command"),
++            "OUT: PATCHED",
++            "{undo:?} named `{command}`, which exits {code} and leaves the upstream module \
++             in the build\nstdout={stdout}\nstderr={stderr}"
++        );
++        assert_eq!(code, 0, "`{command}`: {stdout}\n{stderr}");
++
++        chmod_writable(tmp.path());
++    }
++}
++
+ /// Correct-behavior pin for the vendor envelope: a successful first-time
+ /// golang vendor must surface as an `applied` event with
+ /// `summary.applied == 1` (CLI_CONTRACT.md: vendor events are `Applied`
+-- 
+2.43.0
+
+
+From 8117f7040bd4247d135355fc4c0348a8b6628313 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 17:22:56 +0000
+Subject: [PATCH 2/2] Name a working command in the Go takeover undo
+
+Vendoring over an agent-mode go-patches redirect takes it over, and
+the undo warned that socket-patch apply restores it. That holds for
+the standalone vendor command, which leaves the manifest record in
+place. A vendored scan or get moves the record into the ledger, the
+undo drops the entry, and apply then found no record, exited 0 and
+left the upstream module in the build.
+
+The undo's warning now names socket-patch get <purl> --mode agent
+for such an entry, which records the patch again, and still names
+apply where the manifest record is kept. Under --preserve-state the
+entry stays and the module is still vendor-owned, so the warning
+names no command and says the undo that drops the entry will. The
+takeover's own warning no longer promises apply ahead of time.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vendor/golang.rs | 30 ++++++++++++++++---
+ 1 file changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vendor/golang.rs b/crates/socket-patch-core/src/vendor/golang.rs
+index a1b4b3ab..dd77171e 100644
+--- a/crates/socket-patch-core/src/vendor/golang.rs
++++ b/crates/socket-patch-core/src/vendor/golang.rs
+@@ -395,11 +395,13 @@ pub async fn vendor_go_module<'a>(
+         let stale = copy_dir_for(project_root, GO_PATCHES_DIR, module, version);
+         crate::utils::group_commit::remove_after_commit(&stale, &project_root.join(GO_PATCHES_DIR))
+             .await;
++        // The undo names the command that restores it: which one depends on
++        // where the record lives by then (see `revert_go_vendor_opts`).
+         warnings.push(VendorWarning::new(
+             "vendor_takeover",
+             format!(
+-                "took over the `.socket/go-patches/` redirect for `{module}`; \
+-                 `socket-patch apply` will restore it after `vendor --revert`"
++                "took over the `.socket/go-patches/` redirect for `{module}`; undoing \
++                 the vendored patch will not restore it, and names the command that does"
+             ),
+         ));
+     }
+@@ -648,7 +650,7 @@ async fn cleanup_failed_service_stage(
+ 
+ /// Revert one vendored Go module: drop the vendor-owned `replace` directive
+ /// and remove the uuid dir. A taken-over go-patches redirect is **not**
+-/// restored (warned: re-run `socket-patch apply`).
++/// restored (warned, with the command that restores it).
+ pub async fn revert_go_vendor(
+     entry: &VendorEntry,
+     project_root: &Path,
+@@ -723,11 +725,31 @@ pub async fn revert_go_vendor_opts(
+     }
+ 
+     if entry.took_over_go_patches {
++        // What restores the redirect depends on where the patch's record is
++        // once this undo is done. `apply` works from the manifest record,
++        // which only the standalone `vendor` leaves in place. A vendored
++        // `scan` or `get` moved it into the ledger (`detached`), and the
++        // undo drops the entry: name the agent-mode run that records the
++        // patch again. `--preserve-state` keeps the entry, so the module
++        // stays vendor-owned and agent mode skips it: no command restores
++        // the redirect until an undo drops the entry, and that undo names it.
++        let restore = if keep_artifact {
++            "the vendored patch's entry is preserved, and the undo that drops it names \
++             the command that restores the redirect"
++                .to_string()
++        } else if entry.detached {
++            format!(
++                "run `socket-patch get {} --mode agent` to restore it",
++                entry.base_purl
++            )
++        } else {
++            "run `socket-patch apply` to restore it".to_string()
++        };
+         out.warnings.push(VendorWarning::new(
+             "takeover_not_restored",
+             format!(
+                 "the `.socket/go-patches/` redirect for `{module}` that vendoring \
+-                 took over was not restored; run `socket-patch apply` to restore it"
++                 took over was not restored; {restore}"
+             ),
+         ));
+     }
+-- 
+2.43.0
+
