@@ -5,11 +5,12 @@ its granted URL and the patch's own registry document beside it. Enough for
 `scan --mode hosted` (trustLockfile and the registry route), `scan --mode
 vendored`, `vex`, `rollback` and `vendor --revert` on a project locked by
 a real npm-family tool.
-usage: hapi.py <port> <log> <name>@<version>[=<file-in-package>] ...
+usage: hapi.py <port> <log> <name>@<version>[=<file-in-package>[+<file>...]] ...
   socket-patch <command> --api-url http://127.0.0.1:<port> --api-token tok
       --org o --patch-server-url http://127.0.0.1:<port>
 The patched tarball is the registry's (`npm pack`) with a marker line
-prepended to the named file (default index.js). HAPI_SEED=<n> serves another
+prepended to the named file (default index.js); `=a+b` names more than one,
+each a patched file of the record. HAPI_SEED=<n> serves another
 patch (uuid, bytes, a later publishedAt) for the same releases: restart with
 it for a newer patch. A fresh checkout of a project is its files without
 node_modules and .git. HAPI_BERRY=<path to yarn.js> adds the Yarn Berry
@@ -53,6 +54,7 @@ P = {}; UP = {}
 for i, arg in enumerate(sys.argv[3:]):
     spec, _, member = arg.partition("=")
     member = member or "index.js"
+    members = member.split("+"); member = members[0]; more = {}
     name, _, version = spec.rpartition("@")
     uuid = "%08x-1111-4111-8111-%012x" % (0xa0000000 + i + 0x100000 * SEED, i)
     d = tempfile.mkdtemp()
@@ -76,6 +78,8 @@ for i, arg in enumerate(sys.argv[3:]):
                 pj_text = data
             if m.name == "package/" + member:
                 before = git_sha256(data); data = MARKER + data; after = git_sha256(data); m.size = len(data)
+            elif m.name[len("package/"):] in members[1:]:
+                b = git_sha256(data); data = MARKER + data; more[m.name] = {"beforeHash": b, "afterHash": git_sha256(data)}; m.size = len(data)
             dst.addfile(m, io.BytesIO(data) if data is not None else None)
     assert before, f"{member} not in {spec}"
     patched = buf.getvalue()
@@ -108,7 +112,7 @@ for i, arg in enumerate(sys.argv[3:]):
         up_sri = "sha512-" + base64.b64encode(hashlib.sha512(open(tgz, "rb").read()).digest()).decode()
         UP[uuid] = {"name": name, "version": version, "integrity": up_sri, "yarnBerry10c0": up_berry}
     P[uuid] = dict(name=name, version=version, purl=f"pkg:npm/{name}@{version}", uuid=uuid, tgz=patched, sri=sri, berry=berry,
-                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, before=before, after=after, pj=(pj_before, pj_after),
+                   reg=reg, tarball=f"{reg}{base}-{version}.tgz", manifest=manifest, member=member, more=more, before=before, after=after, pj=(pj_before, pj_after),
                    pj_text=pj_text.decode("utf-8", "surrogateescape").encode("utf-8", "replace").decode() if pj_text is not None else None, sha1=hashlib.sha1(patched).hexdigest())
     print(uuid, spec, sri[:24], flush=True)
 class H(BaseHTTPRequestHandler):
@@ -130,7 +134,7 @@ class H(BaseHTTPRequestHandler):
                                                    "versions": {p["version"]: doc}}).encode())
             if path.endswith("/patches/view/" + p["uuid"]):
                 return self._send(200, json.dumps({"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
-                    "files": dict([("package/" + p["member"], {"beforeHash": p["before"], "afterHash": p["after"]})] + ([("package/package.json", {"beforeHash": p["pj"][0], "afterHash": p["pj"][1]})] if p["pj"][0] else [])),
+                    "files": dict([("package/" + p["member"], {"beforeHash": p["before"], "afterHash": p["after"]})] + list(p["more"].items()) + ([("package/package.json", {"beforeHash": p["pj"][0], "afterHash": p["pj"][1]})] if p["pj"][0] else [])),
                     "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": [], "summary": "s", "severity": "high", "description": "d"}},
                     "description": "x", "license": "MIT", "tier": "free"}).encode())
         if "/patches/by-package/" in path:
