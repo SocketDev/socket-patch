@@ -34,7 +34,7 @@ mkdir -p proj/packages/a proj/packages/b && cd proj && git init -q .
 case $SHAPE in
   tarball) mkdir vendor-tgz && cp ../left-pad-1.3.0.tgz vendor-tgz/; spec="file:../../vendor-tgz/left-pad-1.3.0.tgz" ;;
   dir) mkdir -p third_party && cp -a ../pub third_party/left-pad; spec="file:../../third_party/left-pad" ;;
-  url) mkdir ../srv && cp ../left-pad-1.3.0.tgz ../srv/ && (cd ../srv && exec python3 -m http.server $FPORT --bind 127.0.0.1 >/dev/null 2>&1) & PIDS="$PIDS $!"; sleep 1; spec="http://127.0.0.1:$FPORT/left-pad-1.3.0.tgz" ;;
+  url) mkdir ../srv && cp ../left-pad-1.3.0.tgz ../srv/; (cd ../srv && exec python3 -m http.server $FPORT --bind 127.0.0.1 >/dev/null 2>&1) & PIDS="$PIDS $!"; sleep 1; spec="http://127.0.0.1:$FPORT/left-pad-1.3.0.tgz" ;;
   githttp) mkdir ../fork && cp -a ../pub/. ../fork/ && (cd ../fork && git init -q . && G add -A && G commit -qm fork && git tag v1.3.0); mkdir ../srv && git clone -q --bare ../fork ../srv/fork.git && (cd ../srv/fork.git && git update-server-info); (cd ../srv && exec python3 -m http.server $FPORT --bind 127.0.0.1 >/dev/null 2>&1) & PIDS="$PIDS $!"; sleep 1; spec="git+http://${CRED:+$CRED@localhost}${CRED:-127.0.0.1}:$FPORT/fork.git#v1.3.0"; [ -n "${CRED:-}" ] && spec="git+http://$CRED@localhost:$FPORT/fork.git#v1.3.0" ;;
 esac
 if [ -n "${SINGLE:-}" ]; then
