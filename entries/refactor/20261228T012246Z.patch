@@ -1,0 +1,137 @@
+From 6fea1fe7c9fa2b76eda1504df5cfe5b036029109 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 01:22:31 +0000
+Subject: [PATCH] Test pnpm's refusal of a non-registry only copy
+
+A pnpm lock whose only copy of the patched release comes from a git
+remote, a file: or URL tarball or a file: directory is refused as
+vendor_lock_entry_not_found, with `pnpm install` as the remedy. The
+package is installed and locked, so that remedy changes nothing. The
+test asks for the refusal npm and Yarn classic give the same project
+(vendor_lock_entry_not_rewritable, naming the entry). It fails until
+the pnpm writers ask the lock for such copies (#3115).
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 105 ++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..24eee6c9 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -8606,6 +8606,111 @@ snapshots:
+         )
+     }
+ 
++    /// The only copy of the patched release is one pnpm takes from somewhere
++    /// that is not the registry: a git remote, a `file:` or URL tarball, a
++    /// `file:` directory. The package is installed and locked, so "make sure
++    /// the package is installed and locked (`pnpm install`)" names a remedy
++    /// that changes nothing. npm and Yarn classic refuse the same project
++    /// with `vendor_lock_entry_not_rewritable`, name the entry, and say the
++    /// install will not help. Each lock is cut down from the one pnpm 10.28
++    /// wrote.
++    #[tokio::test]
++    async fn only_copy_from_git_or_a_tarball_is_not_a_missing_entry() {
++        const SHA: &str = "8a483baf76c7438b4920df7eb19db75c1328cf3b";
++        // (case, specifier, packages key, entry lines, the copy's package.json)
++        let cases = [
++            (
++                "git remote",
++                "git+https://git.example.test/forks/left-pad.git#v1.3.0".to_string(),
++                format!("left-pad@git+https://git.example.test/forks/left-pad.git#{SHA}"),
++                format!(
++                    "    resolution: {{commit: {SHA}, repo: https://git.example.test/forks/left-pad.git, type: git}}\n    version: 1.3.0"
++                ),
++                None,
++            ),
++            (
++                "file: tarball",
++                "file:./vendor-tgz/left-pad-1.3.0.tgz".to_string(),
++                "left-pad@file:vendor-tgz/left-pad-1.3.0.tgz".to_string(),
++                "    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==, tarball: file:vendor-tgz/left-pad-1.3.0.tgz}\n    version: 1.3.0".to_string(),
++                None,
++            ),
++            (
++                "URL tarball",
++                "https://files.example.test/left-pad-1.3.0.tgz".to_string(),
++                "left-pad@https://files.example.test/left-pad-1.3.0.tgz".to_string(),
++                "    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==, tarball: https://files.example.test/left-pad-1.3.0.tgz}\n    version: 1.3.0".to_string(),
++                None,
++            ),
++            (
++                "file: directory",
++                "file:./third_party/left-pad".to_string(),
++                "left-pad@file:third_party/left-pad".to_string(),
++                "    resolution: {directory: third_party/left-pad, type: directory}".to_string(),
++                Some(r#"{"name":"left-pad","version":"1.3.0"}"#),
++            ),
++        ];
++        for (case, specifier, key, entry, manifest) in cases {
++            let version = key.trim_start_matches("left-pad@");
++            let pkg = format!(
++                "{{\n  \"name\": \"x\",\n  \"dependencies\": {{\n    \"left-pad\": \"{specifier}\"\n  }}\n}}\n"
++            );
++            let lock = format!(
++                "lockfileVersion: '9.0'
++
++settings:
++  autoInstallPeers: true
++  excludeLinksFromLockfile: false
++
++importers:
++
++  .:
++    dependencies:
++      left-pad:
++        specifier: {specifier}
++        version: {version}
++
++packages:
++
++  {key}:
++{entry}
++
++snapshots:
++
++  {key}: {{}}
++"
++            );
++            let fx = fixture_with(&pkg, &lock).await;
++            if let Some(manifest) = manifest {
++                let dir = fx.root().join("third_party/left-pad");
++                tokio::fs::create_dir_all(&dir).await.unwrap();
++                tokio::fs::write(dir.join(PACKAGE_JSON), manifest)
++                    .await
++                    .unwrap();
++            }
++            for dry_run in [true, false] {
++                let (code, detail) = match fx.vendor(dry_run).await {
++                    VendorOutcome::Refused { code, detail } => (code, detail),
++                    VendorOutcome::Done { result, .. } => {
++                        panic!(
++                            "{case}: expected a refusal, got Done (success={})",
++                            result.success
++                        )
++                    }
++                };
++                assert!(
++                    code == "vendor_lock_entry_not_rewritable"
++                        && detail.contains(&key)
++                        && detail.contains("`pnpm install` will not help")
++                        && !detail.contains("make sure the package is installed and locked"),
++                    "{case} dry_run={dry_run}: the lock holds left-pad@1.3.0 as `{key}`, yet the \
++                     refusal is {code}: {detail}"
++                );
++            }
++            assert_eq!(fx.read(PNPM_LOCK).await, lock, "{case}: lock untouched");
++        }
++    }
++
+     /// #935: vendoring writes an override pnpm applies to the registry edge
+     /// only, so a `file:` directory or tarball copy of the same
+     /// `name@version` elsewhere in the lock keeps installing the user's
+-- 
+2.43.0
+
