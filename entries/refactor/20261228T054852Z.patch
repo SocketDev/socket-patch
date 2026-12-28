@@ -1,0 +1,643 @@
+From 56a8ed24727a96973ad76ffc2b74eee091a5f331 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 05:30:51 +0000
+Subject: [PATCH 1/4] Test a git copy in a pnpm 13.0 lock
+
+One project, locked by pnpm 10 (9.0) and by pnpm 13 (13.0), holds
+a release from the registry and again from a git remote. The 9.0
+lock names the second copy; the 13.0 lock of the same project
+does not, so vex writes not_affected over it. Fails without the
+fix.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vex/discover/npm.rs | 57 +++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vex/discover/npm.rs b/crates/socket-patch-core/src/vex/discover/npm.rs
+index d9ceabed..08d1f449 100644
+--- a/crates/socket-patch-core/src/vex/discover/npm.rs
++++ b/crates/socket-patch-core/src/vex/discover/npm.rs
+@@ -7870,6 +7870,63 @@ packages:
+         }
+     }
+ 
++    /// One project, locked twice: `left-pad@1.3.0` from the registry and,
++    /// under the dependency name `lp2`, the same release from a git remote.
++    /// The 9.0 lock is pnpm 10.28.0's and the 13.0 lock pnpm
++    /// 13.0.0-alpha.0's (pnpm 12 writes the same with `lockfile.format:
++    /// v13`); only the host is changed. pnpm states no `integrity` for a
++    /// git entry in either syntax. Both locks install the second copy, so
++    /// both name it: a wiring of the registry entry is then withheld, and
++    /// `vex` does not write `not_affected` over an unpatched copy.
++    #[tokio::test]
++    async fn pnpm_git_copy_is_a_copy_in_a_9_0_and_in_a_13_0_lock() {
++        const PURL: &str = "pkg:npm/left-pad@1.3.0";
++        const SHA: &str = "3a789aade1d00c9f042cc81b8784c8f028386be2";
++        const UPSTREAM: &str = "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==";
++        let key = format!("left-pad@git+https://git.example.com/fork.git#{SHA}");
++        let v9 = format!(
++            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
++             excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      \
++             left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n      lp2:\n        \
++             specifier: git+https://git.example.com/fork.git#v1.3.0\n        version: {key}\n\n\
++             packages:\n\n  left-pad@1.3.0:\n    resolution: {{integrity: {UPSTREAM}}}\n    \
++             deprecated: use String.prototype.padStart()\n\n  {key}:\n    resolution: {{commit: \
++             {SHA}, repo: https://git.example.com/fork.git, type: git}}\n    version: 1.3.0\n\n\
++             snapshots:\n\n  left-pad@1.3.0: {{}}\n\n  {key}: {{}}\n"
++        );
++        let v13 = format!(
++            "{{\n\t\"lockfileVersion\": \"13.0\",\n\n\t\"settings\": {{\n\t\t\"autoInstallPeers\": \
++             true,\n\t\t\"excludeLinksFromLockfile\": false,\n\t}},\n\n\t\"projects\": {{\n\t\t\".\": \
++             {{\n\t\t\t\"dependencies\": {{\n\t\t\t\t\"left-pad\": \"1.3.0\",\n\t\t\t\t\"lp2\": \
++             {{\n\t\t\t\t\t\"specifier\": \"git+https://git.example.com/fork.git#v1.3.0\",\n\
++             \t\t\t\t\t\"version\": \"{key}\",\n\t\t\t\t}},\n\t\t\t}},\n\t\t}},\n\t}},\n\n\
++             \t\"packages\": {{\n\t\t\"left-pad@1.3.0\": {{\n\t\t\t\"integrity\": \"{UPSTREAM}\",\n\t\t}},\n\n\
++             \t\t\"{key}\": {{\n\t\t\t\"resolution\": {{\"commit\": \"{SHA}\", \"repo\": \
++             \"https://git.example.com/fork.git\", \"type\": \"git\"}},\n\t\t\t\"version\": \
++             \"1.3.0\",\n\t\t}},\n\t}},\n}}\n"
++        );
++        for (what, lock) in [("9.0", &v9), ("13.0", &v13)] {
++            let p = Project::new();
++            p.write(
++                "package.json",
++                r#"{"name":"root","version":"1.0.0","private":true,"dependencies":{"left-pad":"1.3.0","lp2":"git+https://git.example.com/fork.git#v1.3.0"}}"#,
++            );
++            p.write("pnpm-lock.yaml", lock);
++            let out = run(&p).await;
++            let copies: Vec<&str> = out
++                .unpatched_copies
++                .iter()
++                .filter(|copy| copy.purl == PURL)
++                .map(|copy| copy.key.as_str())
++                .collect();
++            assert_eq!(
++                copies,
++                [key.as_str()],
++                "the {what} lock installs a second copy of {PURL} from a git remote"
++            );
++        }
++    }
++
+     /// The other rows of #2404, on the lock of
+     /// [`pnpm_registry_routed_pin_needs_the_override_the_lock_records`]:
+     /// what keeps the lock's pin, what loses it, and that a pin that loses
+-- 
+2.43.0
+
+
+From 1cd655a96a283bc4324d5f5baf5d4df5f7448717 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 05:35:43 +0000
+Subject: [PATCH 2/4] Read a git entry of a pnpm 13.0 lock as a copy
+
+pnpm states no integrity for a package it takes from a git remote.
+The 13.0 reader asked every entry for one, so such an entry was
+unread: discovery saw no second copy of the release, vex wrote
+not_affected and `vendor --check` passed while pnpm installed the
+copy unpatched. The 9.0 lock of the same project withheld it.
+
+A git or url keyed entry with no integrity is now read as the
+copy it is, the way a `file:` directory with no resolution
+already was.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/formats/pnpm/v13.rs | 20 +++++++++----------
+ 1 file changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/formats/pnpm/v13.rs b/crates/socket-patch-core/src/formats/pnpm/v13.rs
+index 470850bb..51a99dd7 100644
+--- a/crates/socket-patch-core/src/formats/pnpm/v13.rs
++++ b/crates/socket-patch-core/src/formats/pnpm/v13.rs
+@@ -255,16 +255,16 @@ pub(super) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
+     let body = entry.body;
+     let object = object_at(body, 0)?;
+     // pnpm omits the resolution of a local directory if it can be
+-    // inferred from the key. It still counts as a second installed copy.
+-    if !object
+-        .members
+-        .iter()
+-        .any(|m| matches!(m.key.as_str(), "integrity" | "resolution"))
+-        && matches!(
+-            super::classify_pnpm_key(super::grammar::unquote(entry.key)),
+-            super::PnpmKey::V9File { .. }
+-        )
+-    {
++    // inferred from the key, and states no integrity for what it takes
++    // from a git remote (`{"commit": …, "repo": …, "type": "git"}`).
++    // Either still counts as a second installed copy.
++    let has = |name: &str| object.members.iter().any(|m| m.key == name);
++    let unpinned_copy = match super::classify_pnpm_key(super::grammar::unquote(entry.key)) {
++        super::PnpmKey::V9File { .. } => !has("integrity") && !has("resolution"),
++        super::PnpmKey::Other => !has("integrity"),
++        super::PnpmKey::Registry { .. } | super::PnpmKey::LegacyFile { .. } => false,
++    };
++    if unpinned_copy {
+         return Some(Resolution {
+             range: entry.offset..entry.offset,
+             fields: Vec::new(),
+-- 
+2.43.0
+
+
+From c7fc1b4db3b7aa98b01fd26f0047eb77769e7815 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 05:16:39 +0000
+Subject: [PATCH 3/4] Test pnpm copies from git or a URL in a scan
+
+A pnpm lock can hold the patched release twice: the registry entry
+and a copy from a git remote or a URL tarball. The vendored scan
+names a `file:` copy (vendor_copy_unpatched) and says nothing of
+these two, while vex and `vendor --check` withhold the package for
+them. Discovery also reports such a copy a second time, under the
+wired entry's own key. Both tests fail without the fix.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 127 ++++++++++++++++++
+ .../socket-patch-core/src/vex/discover/npm.rs |  60 +++++++++
+ 2 files changed, 187 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index bc37d744..ef5117ac 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -8700,6 +8700,133 @@ snapshots:
+         }
+     }
+ 
++    /// [`file_copy_lock`] with member `b` on `spec`: a git remote or a url
++    /// tarball, locked as pnpm 10.28.0 writes them (`version` is what the
++    /// importer records for it, `copy_key` its packages entry).
++    fn other_copy_lock(spec: &str, version: &str, copy_key: &str, copy_entry: &str) -> String {
++        format!(
++            "lockfileVersion: '9.0'
++
++settings:
++  autoInstallPeers: true
++  excludeLinksFromLockfile: false
++
++importers:
++
++  .: {{}}
++
++  packages/a:
++    dependencies:
++      left-pad:
++        specifier: 1.3.0
++        version: 1.3.0
++
++  packages/b:
++    dependencies:
++      left-pad:
++        specifier: {spec}
++        version: {version}
++
++packages:
++
++  left-pad@1.3.0:
++    resolution: {{integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}}
++    deprecated: use String.prototype.padStart()
++
++  {copy_key}:
++{copy_entry}
++
++snapshots:
++
++  left-pad@1.3.0: {{}}
++
++  {copy_key}: {{}}
++"
++        )
++    }
++
++    /// The rule of [`file_copy_of_the_vendored_release_is_named`] for a
++    /// copy pnpm fetches from a git remote or a url tarball: the override
++    /// reaches the registry edge alone, pnpm keeps installing that copy,
++    /// and `vex` and `vendor --check` withhold the package for it
++    /// (`record_pnpm_other_copy`). `docs/ecosystems.md` says the same holds
++    /// for such a copy, and a hosted scan names it
++    /// (`redirect_copy_unpatched`). A copy of another version is not
++    /// named.
++    #[tokio::test]
++    async fn git_or_url_copy_of_the_vendored_release_is_named() {
++        const SHA: &str = "39384baef707e5cc665a3a3347a2a79c63c2ffbb";
++        let git = format!("git+https://git.example.com/fork.git#{SHA}");
++        let git_entry = |version: &str| {
++            format!(
++                "    resolution: {{commit: {SHA}, repo: https://git.example.com/fork.git, type: git}}\n    version: {version}"
++            )
++        };
++        let url = "https://files.example.com/left-pad-1.3.0.tgz";
++        let url_entry = format!(
++            "    resolution: {{integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==, tarball: {url}}}\n    version: 1.3.0"
++        );
++        // (case, the dependency's specifier, its resolved version, entry, named?)
++        let cases = [
++            (
++                "git remote",
++                "git+https://git.example.com/fork.git#v1.3.0",
++                git.as_str(),
++                git_entry("1.3.0"),
++                true,
++            ),
++            ("url tarball", url, url, url_entry, true),
++            (
++                "git remote of another version",
++                "git+https://git.example.com/fork.git#v1.2.0",
++                git.as_str(),
++                git_entry("1.2.0"),
++                false,
++            ),
++        ];
++        for (case, spec, version, entry, named) in cases {
++            let key = format!("left-pad@{version}");
++            let lock = other_copy_lock(spec, version, &key, &entry);
++            let fx = fixture_with(P1_BEFORE_PKG, &lock).await;
++            tokio::fs::write(
++                fx.root().join(PNPM_WORKSPACE),
++                "packages:\n  - packages/*\n",
++            )
++            .await
++            .unwrap();
++            for dry_run in [true, false] {
++                let (result, _, warnings) = expect_done(fx.vendor(dry_run).await);
++                assert!(result.success, "{case}: {:?}", result.error);
++                let copies: Vec<&VendorWarning> = warnings
++                    .iter()
++                    .filter(|w| w.code == VENDOR_COPY_UNPATCHED)
++                    .collect();
++                if named {
++                    assert_eq!(
++                        copies.len(),
++                        1,
++                        "{case} dry_run={dry_run}: the lock holds left-pad@1.3.0 as `{key}` beside \
++                         the registry entry, and the run names no unpatched copy: {warnings:?}"
++                    );
++                    assert!(
++                        copies[0].detail.contains(&key)
++                            && copies[0].detail.contains("left-pad@1.3.0")
++                            && copies[0].detail.contains("UNPATCHED"),
++                        "{case}: {}",
++                        copies[0].detail
++                    );
++                } else {
++                    assert!(copies.is_empty(), "{case} dry_run={dry_run}: {warnings:?}");
++                }
++            }
++            // The copy's entry is never rewired.
++            assert!(
++                fx.read(PNPM_LOCK).await.contains(&format!("  {key}:\n")),
++                "{case}"
++            );
++        }
++    }
++
+     /// pnpm's two-document layout: `---`, the env document, `---`, the
+     /// project lock.
+     fn two_doc(env: &str, project: &str) -> String {
+diff --git a/crates/socket-patch-core/src/vex/discover/npm.rs b/crates/socket-patch-core/src/vex/discover/npm.rs
+index 08d1f449..2e796b29 100644
+--- a/crates/socket-patch-core/src/vex/discover/npm.rs
++++ b/crates/socket-patch-core/src/vex/discover/npm.rs
+@@ -5276,6 +5276,66 @@ mod tests {
+         assert_eq!(out.shadowed.len(), 1, "{out:#?}");
+     }
+ 
++    /// A git or url copy beside the wired registry entry is ONE unpatched
++    /// copy, named by its own lock key. The "another `packages:` key of the
++    /// same release" sentence is for a second registry key (pnpm <= 8, one
++    /// per peer set): for this lock it would name `left-pad@1.3.0`, the
++    /// wired entry itself, as the copy that resolves from elsewhere.
++    #[tokio::test]
++    async fn pnpm_git_or_url_copy_is_one_copy_named_by_its_own_key() {
++        const PURL: &str = "pkg:npm/left-pad@1.3.0";
++        const SHA: &str = "ff8e7ba8b4122829cf66125ca8445cac7f073bce";
++        let url = hosted_url("npm", "left-pad", "1.3.0", UUID_A, "left-pad-1.3.0.tgz");
++        let git_key = format!("left-pad@git+https://git@github.com:stevemao/left-pad.git#{SHA}");
++        let git = format!(
++            "  {git_key}:\n    resolution: {{commit: {SHA}, repo: \
++             git@github.com:stevemao/left-pad.git, type: git}}\n    version: 1.3.0\n"
++        );
++        let tarball_key =
++            format!("left-pad@https://codeload.github.com/stevemao/left-pad/tar.gz/{SHA}");
++        let tarball = format!(
++            "  {tarball_key}:\n    resolution: {{tarball: \
++             https://codeload.github.com/stevemao/left-pad/tar.gz/{SHA}}}\n    version: 1.3.0\n"
++        );
++        let directory_key = "left-pad@file:lp-fork";
++        let directory = format!(
++            "  {directory_key}:\n    resolution: {{directory: lp-fork, type: directory}}\n"
++        );
++        for (what, key, second) in [
++            ("a git copy", git_key.as_str(), &git),
++            ("a url tarball copy", tarball_key.as_str(), &tarball),
++            // The control: a `file:` copy has always been one copy.
++            ("a file: directory copy", directory_key, &directory),
++        ] {
++            let p = Project::nested("app");
++            p.write(
++                "pnpm-lock.yaml",
++                format!(
++                    "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
++                     left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n\npackages:\n\n  \
++                     left-pad@1.3.0:\n    resolution: {{integrity: {SRI}, tarball: {url}}}\n\n{second}"
++                ),
++            );
++            p.write(
++                "lp-fork/package.json",
++                r#"{"name":"left-pad","version":"1.3.0"}"#,
++            );
++            let out = run(&p).await;
++            let keys: Vec<&str> = out
++                .unpatched_copies
++                .iter()
++                .filter(|copy| copy.purl == PURL)
++                .map(|copy| copy.key.as_str())
++                .collect();
++            assert_eq!(
++                keys,
++                [key],
++                "{what}: the lock holds one copy beside the wired `left-pad@1.3.0`: {:#?}",
++                out.unpatched_copies
++            );
++        }
++    }
++
+     /// pnpm resolves a lock's `file:` tarball against the lock's own
+     /// directory (real pnpm 10.34.1 and 11.27.0, `sharedWorkspaceLockfile:
+     /// false`: `packages/a/pnpm-lock.yaml`'s `file:vendor/x.tgz` installs
+-- 
+2.43.0
+
+
+From 5b01d9f8b83f7d99e8f3107eb265c85649cd94b1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 05:27:01 +0000
+Subject: [PATCH 4/4] Name a pnpm copy from git or a URL in a scan
+
+A vendored pnpm run named a `file:` copy of the release it wired
+and nothing else, so beside a copy from a git remote or a URL
+tarball it reported a clean success that vex and `vendor --check`
+then refused. The run now asks discovery's own reader for every
+copy the override cannot reach, on 9.0, 13.0 and older locks.
+
+Discovery recorded such a copy before its pass over second
+registry keys, which then reported it again under the wired
+entry's key. The copies are now recorded after that pass, so a
+hosted scan prints one warning, naming the copy's own entry.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  2 +-
+ .../socket-patch-core/src/vendor/pnpm_lock.rs | 46 +++++++----
+ .../socket-patch-core/src/vex/discover/npm.rs | 81 +++++++++++++------
+ 3 files changed, 86 insertions(+), 43 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..637b164a 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -3200,7 +3200,7 @@ command's integration tests check its output.
+ | `vendor_npm_shrinkwrap_only` | `skipped` (warning) | vendor / scan / get `--mode vendored` (npm, #899): the package was wired into `npm-shrinkwrap.json`, the only npm lock (also on an in-sync re-run). npm >= 12 never reads the shrinkwrap and installs the unpatched registry bytes; rename the lock to `package-lock.json` (or commit a copy under that name) and re-run. |
+ | `vendor_npm_deno_lock` | `skipped` (warning) | vendor / scan / get `--mode vendored` (npm, every lockfile flavor, #406): the package was vendored (also on an in-sync re-run), but the project root's `deno.lock` locks the same `name@version`. `deno install` installs a `package.json` project's npm dependencies from `deno.lock` and never reads the rewired lock, so installs Deno runs keep the registry copy and `vex` omits the patch (`vex_deno_lock_copy`); npm / pnpm / yarn / bun installs are patched. To patch what Deno installs, run `deno install` and then `socket-patch scan --mode agent`. |
+ | `vendor_workspace_member_skipped` | `skipped` (warning) | vendor / scan / get `--mode vendored` (npm, #688): a lock entry with the package's `name@version` is the project's own source (a workspace member or a `file:` directory), so it is left alone while the lock's registry copies are vendored; patch that source directly if it needs the fix. When it is the only instance, vendoring refuses instead. |
+-| `vendor_copy_unpatched` | `skipped` (warning) | vendor / scan / get `--mode vendored` (yarn berry, #939; pnpm, #935): the registry entry was wired, but the lock also installs the same `name@version` from a source the wiring never reaches. For yarn berry, a `file:` tarball / directory, URL tarball or `portal:` / `link:` dependency declared under another name (`lp2@file:…`), which the name-keyed `resolutions` entry never reaches. For pnpm, a `file:` directory or tarball dependency in `pnpm-lock.yaml` (a directory's version is read from its `package.json`), which the `name@version` override never reaches. The detail names that entry, and that copy stays unpatched (`vex` does not attest the package beside it). |
++| `vendor_copy_unpatched` | `skipped` (warning) | vendor / scan / get `--mode vendored` (yarn berry, #939; pnpm, #935): the registry entry was wired, but the lock also installs the same `name@version` from a source the wiring never reaches. For yarn berry, a `file:` tarball / directory, URL tarball or `portal:` / `link:` dependency declared under another name (`lp2@file:…`), which the name-keyed `resolutions` entry never reaches. For pnpm, a `file:` directory or tarball dependency in `pnpm-lock.yaml` (a directory's version is read from its `package.json`), or a dependency taken from a git remote or a url tarball (its `version:` line says the release), which the `name@version` override never reaches. The detail names that entry, and that copy stays unpatched (`vex` does not attest the package beside it). |
+ | `vendor_npm_allow_file` | `skipped` (warning, printed as `Warning (vendor_npm_allow_file)`) | vendor / scan / get `--mode vendored` (package-lock, #969): the effective npm `allow-file` setting (env > project `.npmrc` > user > global > builtin) is not `all`, so npm >= 11.14 refuses the vendored `file:` tarball (EALLOWFILE) on install. The setting is respected, never rewritten; the detail names where it comes from and the remedy (`allow-file=all`). `vendor --check` fails the entry for the same reason. |
+ | `vendor_npm_allow_scripts` | `skipped` (warning, printed as `Warning (vendor_npm_allow_scripts)`) | vendor / scan / get `--mode vendored` (package-lock, #1595): the root package.json `allowScripts` approves a vendored package's install script only by version (`"pkg@x.y.z": true`), which npm 12 matches only against a registry tarball URL, so the next install blocks the approved script (every install fails under `strict-allow-scripts`). Raised only when a lock entry has `hasInstallScript`, no name-only approval (`pkg`, `pkg@*`) covers it and no deny matches. The policy is never rewritten; the detail names the pinned keys and the name-only remedy. |
+ | `vendor_yarn_berry_unsupported` | `failed` | vendor (npm): yarn-berry Plug'n'Play layout; use its native `yarn patch` workflow. |
+diff --git a/crates/socket-patch-core/src/vendor/pnpm_lock.rs b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+index ef5117ac..fc136c41 100644
+--- a/crates/socket-patch-core/src/vendor/pnpm_lock.rs
++++ b/crates/socket-patch-core/src/vendor/pnpm_lock.rs
+@@ -116,10 +116,23 @@ pub(crate) const VENDOR_PNPM_LOCK_MULTI_DOCUMENT: &str = "vendor_pnpm_lock_multi
+ pub(crate) const VENDOR_CONFIG_DEPENDENCY_UNPATCHED: &str = "vendor_config_dependency_unpatched";
+ 
+ /// Warning code: the registry entry was wired, but the lock also installs the same
+-/// `name@version` from a `file:` directory or tarball, which the override
+-/// never reaches (#935).
++/// `name@version` from a `file:` directory or tarball, a git remote or a
++/// url tarball, which the override never reaches (#935).
+ pub(crate) const VENDOR_COPY_UNPATCHED: &str = "vendor_copy_unpatched";
+ 
++/// Whether `text` (a packages key of a 9.0 or 13.0 lock, or a line that
++/// may hold one) spells `name@` before anything but a version: the key of
++/// a `file:`, git or url copy of the package. A vendored artifact
++/// (`.socket/vendor/`) is not the user's copy.
++fn names_unwired_copy(text: &str, name: &str) -> bool {
++    if text.contains(".socket/vendor/") {
++        return false;
++    }
++    let needle = format!("{name}@");
++    text.match_indices(&needle)
++        .any(|(at, _)| !text[at + needle.len()..].starts_with(|c: char| c.is_ascii_digit()))
++}
++
+ /// The root-only workspace member list written into a freshly created
+ /// `pnpm-workspace.yaml`. pnpm 9 refuses a workspace file whose `packages`
+ /// field is missing or empty; `.` (the root, already the sole importer) is a
+@@ -331,28 +344,27 @@ impl NpmLockBackend for PnpmBackend {
+                 ),
+             ));
+         }
+-        // A `file:` directory or tarball copy of the same release elsewhere
+-        // in the lock: the override reaches only the registry edge, so pnpm
++        // A copy of the same release from outside the registry, elsewhere
++        // in the lock (a `file:` directory or tarball, a git remote, a url
++        // tarball): the override reaches only the registry edge, so pnpm
+         // keeps installing that copy from the user's bytes (#935). Named,
+         // not refused: the registry copy is still patched. The lock is only
+         // re-parsed when it may hold such a copy: a v9 key names the
+-        // package (`name@file:…`), a legacy `file:` key does not.
+-        let v9_key = format!("{name}@file:");
+-        let has_file = match &project.lock {
++        // package (`name@file:…`, `name@git+…`), a legacy one does not (a
++        // `file:` key, or an entry with a `name:` line).
++        let may_hold_copy = match &project.lock {
+             ProjectLock::V13(graph) => graph
+                 .packages()
+-                .any(|(key, _)| key.starts_with(&v9_key) && !key.contains(".socket/vendor/")),
+-            ProjectLock::V9(lines) => lines
+-                .iter()
+-                .any(|l| l.contains(&v9_key) && !l.contains(".socket/vendor/")),
+-            ProjectLock::Legacy(lock) => lock
+-                .lines
+-                .iter()
+-                .any(|l| l.contains("file:") && !l.contains(".socket/vendor/")),
++                .any(|(key, _)| names_unwired_copy(key, name)),
++            ProjectLock::V9(lines) => lines.iter().any(|l| names_unwired_copy(l, name)),
++            ProjectLock::Legacy(lock) => lock.lines.iter().any(|l| {
++                (l.contains("file:") && !l.contains(".socket/vendor/"))
++                    || (l.trim_start().starts_with("name:") && l.contains(name))
++            }),
+         };
+-        if has_file {
++        if may_hold_copy {
+             let text = project.lock.render();
+-            let copies = crate::vex::discover::npm::pnpm_lock_file_copies(
++            let copies = crate::vex::discover::npm::pnpm_lock_unwired_copies(
+                 project_root,
+                 PNPM_LOCK,
+                 &text,
+diff --git a/crates/socket-patch-core/src/vex/discover/npm.rs b/crates/socket-patch-core/src/vex/discover/npm.rs
+index 2e796b29..bf96646e 100644
+--- a/crates/socket-patch-core/src/vex/discover/npm.rs
++++ b/crates/socket-patch-core/src/vex/discover/npm.rs
+@@ -1744,7 +1744,7 @@ async fn extract_pnpm_document(
+     disabled: Option<&str>,
+     out: &mut Discovery,
+ ) {
+-    let mut copies: Vec<PnpmFileCopy> = Vec::new();
++    let mut copies = PnpmCopies::default();
+     let mut bundles: Vec<(&str, Bundled<'_>)> = Vec::new();
+     let mut withheld: BTreeSet<String> = BTreeSet::new();
+     let entries_from = out.elsewhere.len();
+@@ -1753,8 +1753,14 @@ async fn extract_pnpm_document(
+         pnpm_entry_ref(ctx, tree, package, &mut copies, withhold, out);
+         bundles.extend(entry_bundled(&package.entry).map(|b| (package.key, b)));
+     }
++    // The twins are the registry-keyed entries. The copies are recorded
++    // after them, each under its own key, so that a copy from a git remote
++    // or a url is not also counted as a second registry key of its release.
+     record_pnpm_registry_twins(tree, entries_from, out);
+-    record_pnpm_file_copies(ctx, tree, copies, out).await;
++    for package in copies.others {
++        record_pnpm_other_copy(tree, package, out);
++    }
++    record_pnpm_file_copies(ctx, tree, copies.files, out).await;
+     record_pnpm_bundled_copies(tree, bundles, out);
+     let label = &tree.label;
+     if let (Some(source), false) = (disabled, withheld.is_empty()) {
+@@ -1890,6 +1896,27 @@ fn record_pnpm_bundled_copies(
+     }
+ }
+ 
++/// The entries of one pnpm document that install a copy of a package from
++/// outside the registry, awaiting the document's registry twins: a `file:`
++/// directory or tarball ([`record_pnpm_file_copies`]), and a git remote or
++/// a url ([`record_pnpm_other_copy`]).
++#[derive(Default)]
++struct PnpmCopies<'p, 't> {
++    files: Vec<PnpmFileCopy>,
++    others: Vec<&'p PnpmPackage<'t>>,
++}
++
++impl<'p, 't> PnpmCopies<'p, 't> {
++    /// File `package`, an entry that is no Socket wiring, under the kind
++    /// its key names (`directory`: its resolution has no tarball).
++    fn push(&mut self, package: &'p PnpmPackage<'t>, directory: bool) {
++        self.files.extend(pnpm_file_copy(package, directory));
++        if classify_pnpm_key(package.key) == PnpmKey::Other {
++            self.others.push(package);
++        }
++    }
++}
++
+ /// A pnpm `packages:` entry installed from a user's `file:` directory or
+ /// tarball, awaiting [`record_pnpm_file_copies`].
+ struct PnpmFileCopy {
+@@ -1995,12 +2022,14 @@ async fn record_pnpm_file_copies(
+     }
+ }
+ 
+-/// The `file:` directory and tarball copies of `name@version` that the
+-/// pnpm lock at root-relative `file` (text `text`) installs: the entries
+-/// discovery contests a wiring of the same lock with (#935), read the way
+-/// [`record_pnpm_file_copies`] reads them. The vendored pnpm backend names
+-/// each one, since the override it writes reaches only the registry edge.
+-pub(crate) async fn pnpm_lock_file_copies(
++/// The copies of `name@version` that the pnpm lock at root-relative `file`
++/// (text `text`) installs from outside the registry: a `file:` directory or
++/// tarball (#935), a git remote or a url tarball. They are the entries
++/// discovery contests a wiring of the same lock with, read the way
++/// [`record_pnpm_file_copies`] and [`record_pnpm_other_copy`] read them.
++/// The vendored pnpm backend names each one, since the override it writes
++/// reaches only the registry edge.
++pub(crate) async fn pnpm_lock_unwired_copies(
+     root: &std::path::Path,
+     file: &str,
+     text: &str,
+@@ -2012,12 +2041,12 @@ pub(crate) async fn pnpm_lock_file_copies(
+     };
+     let ctx = DiscoverCtx::with_origins(root, &[]);
+     let lock = PnpmLock::parse(text);
+-    let mut copies: Vec<PnpmFileCopy> = Vec::new();
++    let mut copies = PnpmCopies::default();
+     // The vendored backend wires the project document alone.
+     for package in lock.packages_of(PnpmDocument::Project) {
+         // As `pnpm_entry_ref` classifies them: an entry without a tarball
+-        // is a directory copy; one with a tarball is a copy unless it is a
+-        // Socket wiring (or one discovery rejects as such).
++        // is a directory or git copy; one with a tarball is a copy unless
++        // it is a Socket wiring (or one discovery rejects as such).
+         let Some((_, tarball, _)) = pnpm_pins(package) else {
+             continue;
+         };
+@@ -2032,16 +2061,20 @@ pub(crate) async fn pnpm_lock_file_copies(
+                 false
+             }
+         };
+-        // Only a copy that may be `name@version` is worth reading: the key
+-        // or entry names most of them.
+-        copies.extend(pnpm_file_copy(package, directory).filter(|copy| {
+-            copy.name.as_deref().is_none_or(|n| n == name)
+-                && copy.version.as_deref().is_none_or(|v| v == version)
+-        }));
++        copies.push(package, directory);
+     }
++    // Only a `file:` copy that may be `name@version` is worth reading: the
++    // key or entry names most of them.
++    copies.files.retain(|copy| {
++        copy.name.as_deref().is_none_or(|n| n == name)
++            && copy.version.as_deref().is_none_or(|v| v == version)
++    });
+     let mut scratch = Discovery::default();
+     let tree = PnpmTree::of(file, PnpmDocument::Project);
+-    record_pnpm_file_copies(&ctx, &tree, copies, &mut scratch).await;
++    for package in copies.others {
++        record_pnpm_other_copy(&tree, package, &mut scratch);
++    }
++    record_pnpm_file_copies(&ctx, &tree, copies.files, &mut scratch).await;
+     let purl = crate::utils::purl_key::canonical_base_purl(&purl);
+     scratch
+         .unpatched_copies
+@@ -2167,11 +2200,11 @@ fn pnpm_unread_entry(
+ }
+ 
+ /// Classify one `packages:` entry and push its ref, if any.
+-fn pnpm_entry_ref(
++fn pnpm_entry_ref<'p, 't>(
+     ctx: &DiscoverCtx<'_>,
+     tree: &PnpmTree<'_>,
+-    package: &PnpmPackage<'_>,
+-    copies: &mut Vec<PnpmFileCopy>,
++    package: &'p PnpmPackage<'t>,
++    copies: &mut PnpmCopies<'p, 't>,
+     withheld: Option<&mut BTreeSet<String>>,
+     out: &mut Discovery,
+ ) {
+@@ -2222,8 +2255,7 @@ fn pnpm_entry_ref(
+         }
+         // A plain registry entry (integrity only) or a directory/git dep.
+         out.resolved_elsewhere_in(file, tree.part, pnpm_registry_key_purl(key));
+-        copies.extend(pnpm_file_copy(package, true));
+-        record_pnpm_other_copy(tree, package, out);
++        copies.push(package, true);
+         return;
+     };
+     let integrity = integrity.filter(|sri| is_sri_pin(sri)).map(|sri| {
+@@ -2289,8 +2321,7 @@ fn pnpm_entry_ref(
+         // A registry-keyed entry fetching some other tarball, a user's
+         // `file:` tarball, or a url-keyed one.
+         out.resolved_elsewhere_in(file, tree.part, pnpm_registry_key_purl(key));
+-        copies.extend(pnpm_file_copy(package, false));
+-        record_pnpm_other_copy(tree, package, out);
++        copies.push(package, false);
+     }
+ }
+ 
+-- 
+2.43.0
+
