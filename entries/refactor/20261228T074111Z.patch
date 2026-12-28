@@ -1,0 +1,388 @@
+From 40701a7fbf09354c3ee5eb3b31fd309570e7d753 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 07:53:17 +0000
+Subject: [PATCH 1/2] Test the remedy for a lock entry Gradle keeps
+
+Gradle keeps the lock state of a configuration it no longer
+resolves. A re-lock leaves the gradle.lockfile entry of a
+configuration removed from the build, and the legacy file of one
+this Gradle no longer locks, as they were, and nothing reads them.
+A hosted refusal and a vendored warning over such an entry both
+say to re-lock, which changes nothing.
+
+These two tests ask each message for the configurations to check
+and for what to do with a dead one. They fail until the fix that
+follows.
+
+Assisted-by: Claude Code
+---
+ .../src/patch/redirect/gradle.rs              | 57 +++++++++++++++++++
+ .../src/vendor/jvm/gradle.rs                  | 49 ++++++++++++++++
+ 2 files changed, 106 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/patch/redirect/gradle.rs b/crates/socket-patch-core/src/patch/redirect/gradle.rs
+index e1c7fe0..ee367d5 100644
+--- a/crates/socket-patch-core/src/patch/redirect/gradle.rs
++++ b/crates/socket-patch-core/src/patch/redirect/gradle.rs
+@@ -2442,6 +2442,63 @@ mod tests {
+         );
+     }
+ 
++    /// Gradle keeps the lock state of a configuration it no longer
++    /// resolves, so a re-lock leaves such an entry as it was: a
++    /// `gradle.lockfile` line of a configuration removed from the build,
++    /// a legacy file of one this Gradle no longer locks. The refusal
++    /// names the configurations to check and what to do with a dead one.
++    #[test]
++    fn a_lock_conflict_names_the_remedy_for_an_entry_a_relock_leaves() {
++        let s = ("settings.gradle", "rootProject.name = 'app'\n");
++        let detail = |r: &RewriteResult| {
++            r.warnings
++                .iter()
++                .find(|w| w.code == "redirect_gradle_lock_conflict")
++                .map(|w| w.detail.clone())
++                .unwrap()
++        };
++        let removed = detail(&assert_refused(
++            &[
++                s,
++                (
++                    "gradle.lockfile",
++                    "com.socketfixture:victim:1.10.0=runtimeClasspath\n\
++                     com.socketfixture:victim:1.9=extra\nempty=\n",
++                ),
++            ],
++            dep(),
++            "redirect_gradle_lock_conflict",
++        ));
++        assert!(
++            removed.contains("gradle.lockfile:2 locks")
++                && removed.contains("re-lock (`--write-locks`) first")
++                && removed.contains("check its configurations (extra)")
++                && removed.contains("such an entry can be deleted"),
++            "{removed}"
++        );
++        let legacy = detail(&assert_refused(
++            &[
++                s,
++                (
++                    "gradle.lockfile",
++                    "com.socketfixture:victim:1.10.0=runtimeClasspath\nempty=\n",
++                ),
++                (
++                    "gradle/dependency-locks/default.lockfile",
++                    "com.socketfixture:victim:1.9\n",
++                ),
++            ],
++            dep(),
++            "redirect_gradle_lock_conflict",
++        ));
++        assert!(
++            legacy.contains("gradle/dependency-locks/default.lockfile:1 locks")
++                && legacy.contains("check its configuration (default)")
++                && legacy.contains("such a file can be deleted"),
++            "{legacy}"
++        );
++    }
++
+     /// The files a restore can touch: every build's settings (a missing
+     /// one included), every lock and the owned files.
+     #[test]
+diff --git a/crates/socket-patch-core/src/vendor/jvm/gradle.rs b/crates/socket-patch-core/src/vendor/jvm/gradle.rs
+index 83d7020..4fbeca2 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/gradle.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/gradle.rs
+@@ -5403,6 +5403,55 @@ mod tests {
+         assert!(references(&|r: &str| edited.get(r).cloned(), &p.coords()));
+     }
+ 
++    /// Gradle keeps the lock state of a configuration it no longer
++    /// resolves, so a re-lock leaves such an entry as it was and the build
++    /// does consume the vendored copy. The warning names the
++    /// configurations to check and what to do with a dead one: for a
++    /// `gradle.lockfile` line and for a legacy file.
++    #[test]
++    fn lock_override_names_the_remedy_for_an_entry_a_relock_leaves() {
++        let p = patch();
++        let after = vendored_with(&app_build(), &p);
++        let detail = |extra: &[(&str, &str)]| {
++            let replan = run(&with_files(&after, extra), &p).unwrap();
++            assert_eq!(
++                degraded_reasons(&replan),
++                vec!["gradle_lock_overrides_vendored"],
++                "{extra:?}"
++            );
++            replan
++                .warnings
++                .iter()
++                .find(|w| w.code == DEGRADED)
++                .map(|w| w.detail.clone())
++                .unwrap()
++        };
++        let removed = detail(&[(
++            "app/gradle.lockfile",
++            "com.google.code.gson:gson:2.10.1=runtimeClasspath\n\
++             com.google.code.gson:gson:2.9.0=extra\nempty=\n",
++        )]);
++        assert!(
++            removed.contains("app/gradle.lockfile:2 locks")
++                && removed.contains("check its configurations (extra)")
++                && removed.contains("such an entry can be deleted"),
++            "{removed}"
++        );
++        let legacy = detail(&[
++            ("app/gradle.lockfile", LOCK_AT),
++            (
++                "app/gradle/dependency-locks/default.lockfile",
++                "com.google.code.gson:gson:2.9.0\n",
++            ),
++        ]);
++        assert!(
++            legacy.contains("app/gradle/dependency-locks/default.lockfile:1 locks")
++                && legacy.contains("check its configuration (default)")
++                && legacy.contains("such a file can be deleted"),
++            "{legacy}"
++        );
++    }
++
+     const LOCK_AT: &str = "com.google.code.gson:gson:2.10.1=compileClasspath,runtimeClasspath\n";
+     const LOCK_ABOVE: &str = "com.google.code.gson:gson:2.11.0=compileClasspath,runtimeClasspath\n";
+     const LOCK_BELOW: &str = "com.google.code.gson:gson:2.9.0=runtimeClasspath\n";
+-- 
+2.43.0
+
+
+From b54bf7f6de812c4901301a22286f8a4b4ea37617 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 07:56:37 +0000
+Subject: [PATCH 2/2] Name the remedy for a lock entry Gradle keeps
+
+Gradle keeps the lock state of a configuration it no longer
+resolves: a re-lock leaves the gradle.lockfile entry of a
+configuration removed from the build, and the legacy file of one
+this Gradle no longer locks, as they were. Over such an entry the
+hosted lock conflict refusal and the vendored lock warning told the
+user to re-lock, which changed nothing: the hosted patch stayed
+refused, and the vendored patch stayed out of the VEX document
+while the build ran it.
+
+Both messages now name the entry's configurations to check when a
+re-lock leaves it as it is, and say that the entry of one the build
+no longer has can be deleted. The files alone can't tell such an
+entry from a live one, so the refusal and the warning stand. One
+helper writes the sentence for both. The contract rows and the
+vendoring design note say the same.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  4 +-
+ crates/socket-patch-core/src/gradle/locks.rs  | 90 +++++++++++++++++++
+ .../src/patch/redirect/gradle.rs              |  6 +-
+ .../src/vendor/jvm/gradle.rs                  |  8 +-
+ docs/design/maven-vendoring.md                | 10 +++
+ 5 files changed, 113 insertions(+), 5 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f589..f82e2fc 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -5013,7 +5013,7 @@ The following codes identify the reason for each refusal.
+ | `redirect_gradle_latest_selector` | A declaration requests `latest.release` / `latest.integration`, which the pin cannot rewrite; the build would fail until upstream ships a release above the base. Declare the base version explicitly and scan again. |
+ | `redirect_gradle_exclusive_content_conflict` | A user `exclusiveContent` rule routes the group to another repository. |
+ | `redirect_gradle_version_conflict` | The index already pins the GA at another base, or two patches pin it in one run. |
+-| `redirect_gradle_lock_conflict` | A lock entry names the GA below the base (and not at the suffixed version); re-lock (`--write-locks`) first. A lock above the base is a newer upstream release the pin lets resolve, not a conflict. |
++| `redirect_gradle_lock_conflict` | A lock entry names the GA below the base (and not at the suffixed version); re-lock (`--write-locks`) first. A lock above the base is a newer upstream release the pin lets resolve, not a conflict. Gradle keeps the lock state of a configuration it no longer resolves (one removed from the build; in a legacy `gradle/dependency-locks/*.lockfile`, one this Gradle no longer locks), so a re-lock can leave the entry as it is: the detail names the entry's configurations to check and says that the entry of one the build no longer has can be deleted. |
+ | `redirect_gradle_verification_unparseable` | `gradle/verification-metadata.xml` cannot be edited. |
+ 
+ Warnings on a confirmed run: `redirect_gradle_detached_configs_unguarded` (always:
+@@ -5049,7 +5049,7 @@ with `reason: <reason>: `:
+ |---|---|---|
+ | `vendor_jvm_shape_unsupported` | refusal, nothing written | `gradle_below_6_8`, `android_or_kmp` (also `available-at` module redirects), `gradle_exclusive_content_conflict` (a user rule claiming the module, in any script), `gradle_range_excludes_vendored` (no declared selector admits the vendored version), `gradle_classifier_computed` (a declaration of the module names its classifier through a variable, such as `${osdetector.classifier}`: the vendored repository would claim that jar without holding it), `gradle_verification_unparseable`, `gradle_index_unreadable`, `build_file_unreadable` (including a non-UTF-8 settings file), `build_file_outside_root`, `not_build_root` (run from a directory an ancestor settings file includes or may include, from a project with no settings file of its own below one, or below an ancestor settings file that is not UTF-8; `repair` refuses there too), `no_build_file` (no `pom.xml`, Gradle, sbt or scala-cli build at the root), `legacy_maven_root` (the root's ledger still holds a pre-v5 single-POM `maven_pom_repository` entry; the whole root is refused until `vendor --revert`, then vendor again) |
+ | `vendor_jvm_upstream_unavailable` | refusal | `classifier_unavailable` (a declared classifier jar no cache or registry has), `module_unavailable` (the pom declares Gradle module metadata that cannot be sourced), `pom_unavailable`, `verification_metadata_unavailable`; for a suffixed Maven / sbt pom also `suffix_unavailable` (the upstream pom computes its own version), `parent_unavailable` (a first vendoring whose upstream parent poms are in no local cache and cannot be fetched, so the suffixed pom cannot be checked) and `inherited_version_unresolvable` (a parent pom names `${project.version}` where the suffixed pom cannot declare the base version instead: in a profile, a management key or a repository URL) |
+-| `vendor_jvm_degraded` | applied, VEX withheld | `gradle_unscanned_build_logic`, `unwired_build_logic` (a nonliteral included build), `settings_plugins_unwired`, `classifier_unpatched_copy` (a classifier jar carries an unpatched copy of a patched member, or cannot be read to check for one), `multi_release_unpatched_copy` (every vendored JVM layout, Maven reactor, Gradle, sbt, scala-cli and the jar committed for a Bazel hub alike: the vendored jar is a multi-release jar that holds a patched member again under `META-INF/versions/<n>/` without the patch, or holds such a copy and cannot be read to tell whether a runtime loads it, or cannot be opened as a jar to be checked; reported on the first vendoring and on every in-sync run; `vendor --check` passes, since the artifact holds every file of the patch; see [Other copies of a patched class](#other-copies-of-a-patched-class)), `verification_parent_chain_unhandled`, `gradle_lock_overrides_vendored` (a dependency lock of the build, buildscript and settings classpath locks included, pins the module at a version no vendored row serves), `gradle_settings_lock_unrouted` (a `settings-gradle.lockfile` locks the module but that build's settings script does not hold the in-block repository entry for it), `gradle_lock_unreadable` (a lock file, or a followed custom `lockFile`, is missing, unreadable, outside the checkout or not UTF-8), `gradle_custom_lock_file` (a `lockFile` location that cannot be followed statically: anything but a literal `file(…)` in a project's own build script), `gradle_wiring_uncommitted` (VEX liveness only, never reported by `vendor`: the committed settings files, index, derived `maven-metadata.xml`, script or verification file lack wiring a re-plan would write, such as a removed apply line or in-block entry; the git hygiene files do not count), `conflicting_managed_version` / `management_unresolved` (Maven reactor: an imported BOM or an out-of-checkout parent manages the artifact at another version, or its POM is unavailable; that local root is not pinned), `selection_undetermined` (Maven reactor: what one or more modules resolve cannot be read, so no pin is written where that is so and one already there is left as it is; one event however many modules, naming the first and counting the rest), `pin_would_move_module` (Maven reactor: a parent pom resolves the base version itself above a module that resolves another version, so the parent takes no pin. See [Maven version selection](#maven-version-selection-hosted-and-vendored-maven)) |
++| `vendor_jvm_degraded` | applied, VEX withheld | `gradle_unscanned_build_logic`, `unwired_build_logic` (a nonliteral included build), `settings_plugins_unwired`, `classifier_unpatched_copy` (a classifier jar carries an unpatched copy of a patched member, or cannot be read to check for one), `multi_release_unpatched_copy` (every vendored JVM layout, Maven reactor, Gradle, sbt, scala-cli and the jar committed for a Bazel hub alike: the vendored jar is a multi-release jar that holds a patched member again under `META-INF/versions/<n>/` without the patch, or holds such a copy and cannot be read to tell whether a runtime loads it, or cannot be opened as a jar to be checked; reported on the first vendoring and on every in-sync run; `vendor --check` passes, since the artifact holds every file of the patch; see [Other copies of a patched class](#other-copies-of-a-patched-class)), `verification_parent_chain_unhandled`, `gradle_lock_overrides_vendored` (a dependency lock of the build, buildscript and settings classpath locks included, pins the module at a version no vendored row serves; the detail names the entry's configurations to check when a re-lock leaves it as it is, since Gradle keeps the lock state of a configuration the build no longer has, and says that such an entry can be deleted), `gradle_settings_lock_unrouted` (a `settings-gradle.lockfile` locks the module but that build's settings script does not hold the in-block repository entry for it), `gradle_lock_unreadable` (a lock file, or a followed custom `lockFile`, is missing, unreadable, outside the checkout or not UTF-8), `gradle_custom_lock_file` (a `lockFile` location that cannot be followed statically: anything but a literal `file(…)` in a project's own build script), `gradle_wiring_uncommitted` (VEX liveness only, never reported by `vendor`: the committed settings files, index, derived `maven-metadata.xml`, script or verification file lack wiring a re-plan would write, such as a removed apply line or in-block entry; the git hygiene files do not count), `conflicting_managed_version` / `management_unresolved` (Maven reactor: an imported BOM or an out-of-checkout parent manages the artifact at another version, or its POM is unavailable; that local root is not pinned), `selection_undetermined` (Maven reactor: what one or more modules resolve cannot be read, so no pin is written where that is so and one already there is left as it is; one event however many modules, naming the first and counting the rest), `pin_would_move_module` (Maven reactor: a parent pom resolves the base version itself above a module that resolves another version, so the parent takes no pin. See [Maven version selection](#maven-version-selection-hosted-and-vendored-maven)) |
+ | `vendor_jvm_note` | applied, informational | `range_declared` (a range, prefix or rich selector lists versions from the derived `maven-metadata.xml`), `ide_sources_unavailable` |
+ | `vendor_jvm_upstream_unverified` | warning | Upstream metadata was taken offline, or from a local cache while the registry published no checksum for it (a parent pom from a corporate repository), and not authenticated against registry checksums. |
+ | `vendor_jvm_unattested` | warning (`vendor --check`) | A Maven reactor entry is intact and wired, but a declaration may still build the base release (an executable classifier or type copy, a version a property, profile or unpinned local root may move), so `vex` does not attest it. The entry stays `verified`; the detail names the purl and the declarations (`<pom>:<line>`). |
+diff --git a/crates/socket-patch-core/src/gradle/locks.rs b/crates/socket-patch-core/src/gradle/locks.rs
+index 46483aa..7867c21 100644
+--- a/crates/socket-patch-core/src/gradle/locks.rs
++++ b/crates/socket-patch-core/src/gradle/locks.rs
+@@ -33,6 +33,54 @@ pub fn is_settings_lock(rel: &str) -> bool {
+ /// The legacy per-configuration lock directory, relative to a project.
+ pub const LEGACY_LOCK_DIR: &str = "gradle/dependency-locks";
+ 
++/// Whether `rel` is a legacy per-configuration lock
++/// (`<project>/gradle/dependency-locks/<conf>.lockfile`).
++pub fn is_legacy_lock(rel: &str) -> bool {
++    rel.rsplit_once('/').is_some_and(|(dir, name)| {
++        name.ends_with(".lockfile")
++            && dir
++                .strip_suffix(LEGACY_LOCK_DIR)
++                .is_some_and(|project| project.is_empty() || project.ends_with('/'))
++    })
++}
++
++/// What a refusal over the lock entry `entry` of `rel` adds to its
++/// "re-lock" remedy.
++///
++/// Gradle keeps the lock state of a configuration it no longer resolves.
++/// A re-lock rewrites the entries of the configurations it resolves and
++/// leaves every other one as it was: the `gradle.lockfile` entry of a
++/// configuration that was removed from the build (a dropped plugin, a
++/// renamed source set), and the legacy file of one this Gradle no longer
++/// resolves (`default`, `compile`, `runtime`, which Gradle 5 locked).
++/// Nothing reads such an entry, and re-locking never clears it. The files
++/// alone can't tell it from a live one (a configuration a plugin adds, a
++/// second configuration that does resolve the older version), so a
++/// refusal over it stands and says what to check when the re-lock leaves
++/// the entry as it is.
++pub fn stale_entry_hint(rel: &str, entry: &LockEntry) -> String {
++    let legacy = is_legacy_lock(rel)
++        .then(|| rel.rsplit('/').next()?.strip_suffix(".lockfile"))
++        .flatten();
++    match legacy {
++        Some(conf) => format!(
++            "; if a re-lock leaves the file as it is, check its configuration ({conf}): Gradle \
++             keeps the lock file of a configuration the build no longer has or resolves, nothing \
++             reads it, and such a file can be deleted"
++        ),
++        None => format!(
++            "; if a re-lock leaves the line as it is, check its configurations ({}): Gradle \
++             keeps the lock state of a configuration the build no longer has, nothing reads it, \
++             and such an entry can be deleted",
++            if entry.confs.is_empty() {
++                "none named".to_string()
++            } else {
++                entry.confs.join(",")
++            }
++        ),
++    }
++}
++
+ /// Directories never searched for lock files.
+ const PRUNED: &[&str] = &["build", ".gradle", "node_modules", ".socket", ".git"];
+ /// How deep below the root the search goes.
+@@ -405,6 +453,48 @@ com.socketfixture:victim:1.10.0=compileClasspath,runtimeClasspath
+ empty=annotationProcessor,testAnnotationProcessor
+ ";
+ 
++    #[test]
++    fn a_legacy_lock_is_told_by_its_directory() {
++        for rel in [
++            "gradle/dependency-locks/default.lockfile",
++            "app/gradle/dependency-locks/runtimeClasspath.lockfile",
++        ] {
++            assert!(is_legacy_lock(rel), "{rel}");
++        }
++        for rel in [
++            "gradle.lockfile",
++            "app/buildscript-gradle.lockfile",
++            "mygradle/dependency-locks/default.lockfile",
++            "gradle/dependency-locks/notes.txt",
++            "gradle/dependency-locks/nested/default.lockfile",
++        ] {
++            assert!(!is_legacy_lock(rel), "{rel}");
++        }
++    }
++
++    /// The hint names the configurations to check: the ones on a
++    /// `gradle.lockfile` line, the file's own for a legacy lock.
++    #[test]
++    fn the_stale_entry_hint_names_the_configurations_to_check() {
++        let entry = |text: &str| parse(text).entries.remove(0);
++        let line = stale_entry_hint(
++            "app/gradle.lockfile",
++            &entry("com.socketfixture:victim:1.9=checkstyle,pmd\n"),
++        );
++        assert!(
++            line.contains("the line") && line.contains("(checkstyle,pmd)"),
++            "{line}"
++        );
++        let file = stale_entry_hint(
++            "app/gradle/dependency-locks/default.lockfile",
++            &entry("com.socketfixture:victim:1.9\n"),
++        );
++        assert!(
++            file.contains("the file") && file.contains("(default)"),
++            "{file}"
++        );
++    }
++
+     #[test]
+     fn parses_single_file_format() {
+         let s = parse(SINGLE);
+diff --git a/crates/socket-patch-core/src/patch/redirect/gradle.rs b/crates/socket-patch-core/src/patch/redirect/gradle.rs
+index ee367d5..5817fa3 100644
+--- a/crates/socket-patch-core/src/patch/redirect/gradle.rs
++++ b/crates/socket-patch-core/src/patch/redirect/gradle.rs
+@@ -877,8 +877,10 @@ fn plan_dep(
+                 "redirect_gradle_lock_conflict",
+                 format!(
+                     "{rel}:{} locks {ga} at {}, below the patched {base} (and not {suffixed}), \
+-                     which the pin would reject; re-lock (`--write-locks`) first",
+-                    e.line, e.version
++                     which the pin would reject; re-lock (`--write-locks`) first{}",
++                    e.line,
++                    e.version,
++                    locks::stale_entry_hint(rel, e)
+                 ),
+             ));
+         }
+diff --git a/crates/socket-patch-core/src/vendor/jvm/gradle.rs b/crates/socket-patch-core/src/vendor/jvm/gradle.rs
+index 4fbeca2..d8d4623 100644
+--- a/crates/socket-patch-core/src/vendor/jvm/gradle.rs
++++ b/crates/socket-patch-core/src/vendor/jvm/gradle.rs
+@@ -978,6 +978,9 @@ fn check_locks(
+     let served = |w: &str| w == v || vendored.contains(w);
+ 
+     let (mut overrides, mut unrouted, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
++    // What to check when a re-lock leaves the first overriding entry as
++    // it is.
++    let mut override_hint = String::new();
+     for (rel, state) in &lock_files {
+         let Some(state) = state else {
+             unreadable.push(rel.clone());
+@@ -986,6 +989,9 @@ fn check_locks(
+         let settings = locks::is_settings_lock(rel);
+         for e in state.entries_of(g, a) {
+             if !served(&e.version) {
++                if overrides.is_empty() {
++                    override_hint = locks::stale_entry_hint(rel, e);
++                }
+                 overrides.push(format!(
+                     "{rel}:{} locks {g}:{a} at {} for {}, not the vendored {v}",
+                     e.line,
+@@ -1020,7 +1026,7 @@ fn check_locks(
+             format!(
+                 "{found}; Gradle resolves the locked version (or fails lock validation), so \
+                  that build does not consume the patched {g}:{a}:{v}; lock {v} or vendor the \
+-                 locked version"
++                 locked version{override_hint}"
+             ),
+         ));
+     }
+diff --git a/docs/design/maven-vendoring.md b/docs/design/maven-vendoring.md
+index 86fe9bc..5d1cbe9 100644
+--- a/docs/design/maven-vendoring.md
++++ b/docs/design/maven-vendoring.md
+@@ -280,6 +280,16 @@ entry), a lock file that cannot be read (`gradle_lock_unreadable`), and a
+ custom `lockFile` that cannot be followed (`gradle_custom_lock_file`). The
+ patch is still applied, and `vex` does not attest it.
+ 
++A lock entry Gradle no longer reads counts like any other. Gradle keeps the
++lock state of a configuration it no longer resolves: a re-lock rewrites the
++entries of the configurations it resolves and leaves the `gradle.lockfile`
++entry of a configuration removed from the build, and the legacy file of one
++this Gradle no longer locks (`default`, `compile`, `runtime`), as they were.
++The files alone can't tell such an entry from a live one, so the warning
++stands. Its detail names the entry's configurations to check when a re-lock
++leaves it as it is, and says that the entry of a configuration the build no
++longer has can be deleted.
++
+ `vex` liveness re-plans over the committed tree but judges only the committed
+ files: a re-plan that would still write a settings file (an apply line of any
+ wired build, an in-block entry), the index, the derived `maven-metadata.xml`,
+-- 
+2.43.0
+
