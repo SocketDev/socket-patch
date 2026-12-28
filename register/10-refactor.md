@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-28 · 385 runs · `main` at 585a105._
+_Updated 2026-12-28 · 386 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-28 · 385 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 667 leads, L01–L1481 | — | in the entries | rejected (663) or already fixed (4) |
+| 672 leads, L01–L1488 | — | in the entries | rejected (668) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 184 leads, L535–L1483 | — | in the issues | filed #2898–#3118 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; the undo where it was installed; .NET project shapes; mounts (four kinds); another uid's checkout; a failed lock or sync call; a build after the patch; a grant's stated metadata; a refused undo's remedy; a gem source's credential; env switches; a redirect's next host; a tool's list we copy; a Maven scan's scope against the build; a config spelling against the tool; a registry out of reach; a check's warnings; a vendored build beside a cached release; a remedy with no record kept; a Go takeover's undo; a warning's remedy by kind of copy; a `cargo vendor` tree (five ways); Go's version order; a git fork under the registry's name, by tool; two Rubies' trees; a second pnpm copy, by lock format; lock entries Gradle keeps | 11-25–12-28 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock; a move to another tool; a config, a build or a workspace above the root; a project by path, below or a member; the undo where it was installed; .NET project shapes; mounts; another uid's checkout; a failed lock or sync call; a build after the patch; a grant's stated metadata; a refused undo's remedy; a gem source's credential; env switches; a redirect's next host; a tool's list we copy; a Maven scan's scope against the build; a config spelling against the tool; a registry out of reach; a check's warnings; a vendored build beside a cached release; a remedy with no record kept; a Go takeover's undo; a warning's remedy by kind of copy; a `cargo vendor` tree; Go's version order; a git fork under the registry's name; two Rubies' trees; a second pnpm copy, by lock format; lock entries Gradle keeps; pnpm lock settings; uv link modes | 11-25–12-28 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; none in a subagent), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
