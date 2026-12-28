@@ -53,3 +53,52 @@ a path `[patch]` of the untouched crate and a `file:` resolution of the
 untouched tarball go quiet the same way, so the rule is each tool's.
 `allow-registry` takes a hosted pin's exact index URL, with or without
 `sparse+`; the host or a prefix is refused.
+
+## 12-28 19Z: the ecosystems #3123 left (its comment of that hour)
+
+- `go.sh <new-work-dir> <cli> <repo>` with `GOVULN=<govulncheck>` and
+  `GOVULNDB=<directory of OSV entries>`: `golang.org/x/text` v0.3.6
+  (GO-2021-0113, GO-2022-1059), `govulncheck ./...` and `-mode binary`
+  before, after an agent `apply --offline`, after `vendor` through
+  `../undofail/drive.sh`, after `get <uuid> --mode hosted` against
+  `goapi.py` and a file proxy, and in the control (the user's own
+  directory `replace`). `vuln.go.dev` is out of the sandbox's reach: the
+  entries are `data/osv/GO-*.json` of the `golang.org/x/vulndb` module zip
+  (`curl -L https://proxy.golang.org/golang.org/x/vulndb/@v/<version>.zip`,
+  the version from `/@latest`), unzipped flat into one directory.
+- `goapi.py`: the patch API for one hosted Go patch (`view/<uuid>` and a
+  `patches/package` grant with a `goproxy` override), after the mocks of
+  `tests/e2e_golang_hosted_build.rs`.
+- `gem.sh <new-work-dir> <cli> <repo> <vendored|hosted>` with
+  `AUDIT_GEM_HOME` and `AUDIT_HOME` (where `gem install bundler-audit` and
+  `bundle-audit update` ran): `rack` 2.2.3 against the repository's gem
+  stand-in (`../wrapgem/svc.rb`).
+- `composer.sh <new-work-dir> <cli> <repo> <vendored|hosted>`:
+  `firebase/php-jwt` v5.5.1; vendored through `../undofail/drive.sh`,
+  hosted against `../composer/capi.py` (the lock only). The project's
+  `.gitignore` must say `/vendor/`: an unanchored `vendor/` also ignores
+  `.socket/vendor/` and the vendored run refuses, as documented.
+- `js.sh` under a pnpm shim (`npm i pnpm12@npm:pnpm@12 pnpm11@npm:pnpm@11`,
+  a `pnpm` script on `PATH` that runs `bin/pnpm.mjs` or `bin/pnpm.cjs`):
+  give each run a valid `PORT`. A scan that exits 1 leaves an unpinned
+  project whose audit "names it before and after".
+- `nuget_audit.rs`: scratch rows for the end of
+  `tests/e2e_nuget_dotnet_build.rs`, with the suite put on
+  `Newtonsoft.Json` 12.0.3 (its header says how); the SDK as in
+  `../nugetundo/README.md` (`sdk:10.0` gave 10.0.405).
+
+| Tool | Before | Agent | Vendored | Hosted |
+|---|---|---|---|---|
+| `govulncheck ./...`, `-mode binary` (v1.11.0, go 1.27.5) | exit 3 | exit 0, nothing | exit 0, nothing | exit 0, nothing |
+| `bundle-audit check` (0.9.3) | exit 1, 39 | not run | exit 1, 39 | exit 1, 39 |
+| `composer audit`, `--locked` (2.8.12) | exit 1, 2 | not run | exit 1, 2 | exit 1, 2 (`--locked`) |
+| `pnpm audit` (12.31.0, 11.29.1) | names it | not run | names it | names it |
+| `dotnet restore` audit (SDK 10.0.405) | NU1903 | not run | NU1903 | NU1903 |
+| `dotnet list package --vulnerable` | names it | not run | names it | exit 1 against the suite's stand-in feed |
+
+The Go control (the user's own `replace` to a directory copy of the
+untouched module) goes quiet the same way. The last row is the .NET CLI
+on a source whose index lists `PackageBaseAddress` only: a hand-made feed
+of that shape gives the same `Object reference not set to an instance of
+an object`, and with a `RegistrationsBaseUrl` resource it exits 0 and
+names the advisory. What the patch service's index lists was not read.
