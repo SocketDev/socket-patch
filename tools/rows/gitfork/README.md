@@ -31,5 +31,31 @@ Hosted and vendored mode, against `../hapi.py`:
   remedy it prints, the scan again, `--dry-run --json`, the hosted scan.
   The `url` shape starts a file server on `FPORT` and stops it by pid.
 
+  `githttp` is the git shape over loopback HTTP (a bare clone, the dumb
+  protocol): pnpm 8.15.9's install hangs on a `git+file://` dependency.
+  Another pnpm: `npm i pnpm8@npm:pnpm@8.15.9` and a shim named `pnpm`
+  first on `PATH`. `vlt` as the tool needs `VLT_JS=<vlt.js>`. `LOCKTAIL=1`
+  prints the lock's `packages:` head.
+- `berryonly.sh <dir> <cli> <git|tarball|dir|portal|url>`: the same rows
+  under Yarn berry (`YBJS=<yarn.js>`). Berry refuses a `git+file://` spec
+  ("Invalid URL") and, from 4.x, a git host no `approvedGitRepositories`
+  pattern admits: the script serves the fork over loopback HTTP and
+  approves `**`.
+
+A gem (entry 12-28 03Z), against `../cargovendor/cargoapi.py`:
+
+- `gemrow.sh <dir> <cli> <registry|same|changed|path|pathchanged>`:
+  `colorize` 0.8.1 from rubygems.org (the control), from a git fork
+  (`bundler/gems/<repo>-<sha>`), or from a `path:`; the agent scan,
+  `apply`, the check, `vex`, the undo, then the vendored and hosted scans.
+  With no registry gem in `vendor/bundle` the scan falls back to the
+  `gem env` homes (the contract's rule) and lists the Ruby install's gems.
+
 Give each run its own `PORT`. Yarn 1's hosted row warns about a missing
 sha1 first: start `hapi.py` with `HAPI_REF=1` to get past it.
+
+12-28 03Z on 585a105: pnpm 8.15.9 (lock 6.0) and 7.33.7 (lock 5.4) print
+#3115's remedy for every shape (a comment there has the lock keys); Yarn
+berry 4.19.0 (`vendor_override_conflict`) and vlt 1.10.1
+(`vendor_lock_entry_unsupported`) name the entry and print no install
+remedy; a git or `path:` gem is left alone in all three modes.
