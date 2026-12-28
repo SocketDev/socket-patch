@@ -1,0 +1,53 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_cargo_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_cargo_build.rs
+index a3c7a8cd..8702ae1d 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_cargo_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_cargo_build.rs
+@@ -87,7 +87,7 @@ use vex_e2e_common::{
+ };
+ 
+ const ORG: &str = "test-org";
+-const DEP: &str = "cfg-if";
++const DEP: &str = "smallvec";
+ /// Canonical lowercase patch uuid — names the managed cargo registry
+ /// (`socket-patch-<uuid>`) and the hosted URL path level.
+ const UUID: &str = "6b7c8d9e-0f1a-4a1b-8c2d-3e4f5a6b7c8d";
+@@ -239,7 +239,7 @@ fn stage_fixture(tmp: &Path, tag: &str) -> Option<(PathBuf, PathBuf, String, Pat
+     std::fs::write(
+         proj.join("Cargo.toml"),
+         format!(
+-            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{DEP} = \"1.0\"\n"
++            "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{DEP} = \"=1.6.0\"\n"
+         ),
+     )
+     .unwrap();
+@@ -1046,3 +1046,30 @@ async fn cargo_hosted_tampered_crate_fails_fresh_fetch() {
+         "the failure must be the checksum check, not something incidental:\n{chatter}"
+     );
+ }
++
++// SCRATCH (never committed): hold a hosted project and its stand-in open for shell rows.
++#[tokio::test(flavor = "multi_thread")]
++#[ignore]
++async fn zz_row_hold() {
++    let Some(fx) = redirect_scanned_project("rowhold", false, Driver::ScanVex).await else {
++        return;
++    };
++    let (fresh, fresh_home, fetch) = fresh_checkout_cargo_fetch(&fx);
++    let out = std::env::var("ROW_OUT").expect("ROW_OUT");
++    std::fs::write(
++        &out,
++        format!(
++            "proj={}\nfresh={}\nfresh_home={}\nserver={}\nfetch_ok={}\n",
++            fx.proj.display(),
++            fresh.display(),
++            fresh_home.display(),
++            fx.server_uri,
++            fetch.status.success()
++        ),
++    )
++    .unwrap();
++    let stop = std::path::PathBuf::from(std::env::var("ROW_STOP").expect("ROW_STOP"));
++    while !stop.exists() {
++        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
++    }
++}
