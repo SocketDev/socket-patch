@@ -30,7 +30,9 @@ text alone (a classic pin then downloads). HAPI_REF_FILE=<path> reads that
 switch from a file on every request, so one running server answers both
 ways for the same tarballs. Other values state something else in place of
 the text, each with no sha1: `text:<any text>`, `bom` (the text behind a
-byte order mark), `big` (the text and 4 MiB of blanks), `number` (7)."""
+byte order mark), `big` (the text and 4 MiB of blanks), `number` (7).
+HAPI_VULNS=<json object> is the record's `vulnerabilities` map (default: one
+made-up advisory), for rows that need the patch to claim a real one."""
 import base64, gzip, hashlib, io, json, subprocess, sys, tarfile, tempfile, os, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile = int(sys.argv[1]), sys.argv[2]
@@ -40,6 +42,7 @@ SEED = int(os.environ.get("HAPI_SEED", "0"))
 MARKER = os.environ["HAPI_MARKER"].encode() + b"\n" if os.environ.get("HAPI_MARKER") else (b"/* socket-patched */\n" if not SEED else b"/* socket-patched %d */\n" % SEED)
 DEPS = json.loads(os.environ.get("HAPI_DEPS", "{}"))
 WITHDRAWN = set(filter(None, os.environ.get("HAPI_WITHDRAWN", "").split(",")))
+VULNS = json.loads(os.environ.get("HAPI_VULNS") or '{"GHSA-xxxx-yyyy-zzzz": {"cves": [], "summary": "s", "severity": "high", "description": "d"}}')
 REF_FILE = os.environ.get("HAPI_REF_FILE")
 def ref(): return open(REF_FILE).read().strip() if REF_FILE and os.path.exists(REF_FILE) else os.environ.get("HAPI_REF", "")
 def stated(p):
@@ -135,7 +138,7 @@ class H(BaseHTTPRequestHandler):
             if path.endswith("/patches/view/" + p["uuid"]):
                 return self._send(200, json.dumps({"uuid": p["uuid"], "purl": p["purl"], "publishedAt": "2026-0%d-01T00:00:00Z" % (1 + SEED),
                     "files": dict([("package/" + p["member"], {"beforeHash": p["before"], "afterHash": p["after"]})] + list(p["more"].items()) + ([("package/package.json", {"beforeHash": p["pj"][0], "afterHash": p["pj"][1]})] if p["pj"][0] else [])),
-                    "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": [], "summary": "s", "severity": "high", "description": "d"}},
+                    "vulnerabilities": VULNS,
                     "description": "x", "license": "MIT", "tier": "free"}).encode())
         if "/patches/by-package/" in path:
             tail = path.split("/patches/by-package/", 1)[1]

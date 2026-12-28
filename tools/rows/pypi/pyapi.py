@@ -19,7 +19,9 @@ PYAPI_NOSHA=1 grants the artifact with no sha256 (a hosted scan then warns
 `<name> has no sha256 integrity` and pins nothing). PYAPI_REF=1 states the
 header block of the served wheel's METADATA in the grant
 (`pypiWheelMetadata`), so a uv pin needs no download (#2627);
-PYAPI_REF_FILE=<path> reads that switch from a file on every request."""
+PYAPI_REF_FILE=<path> reads that switch from a file on every request.
+PYAPI_VULNS=<json object> is the record's `vulnerabilities` map (default:
+one made-up advisory)."""
 import base64, hashlib, io, json, os, sys, urllib.parse, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile, wheel, name, version, member = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
@@ -84,7 +86,7 @@ def asked_matches(purl):
     return norm(base.rsplit("@", 1)[1]) == norm(version)
 VIEW = {"uuid": UUID, "purl": PURL, "publishedAt": "2026-01-01T00:00:00Z",
         "files": dict([(member, {"beforeHash": before, "afterHash": after})] + ([(meta_name, {"beforeHash": meta_before, "afterHash": meta_after})] if meta_name else [])),
-        "vulnerabilities": {"GHSA-xxxx-yyyy-zzzz": {"cves": ["CVE-2024-10000"], "summary": "s", "severity": "high", "description": "d"}},
+        "vulnerabilities": json.loads(os.environ.get("PYAPI_VULNS") or '{"GHSA-xxxx-yyyy-zzzz": {"cves": ["CVE-2024-10000"], "summary": "s", "severity": "high", "description": "d"}}'),
         "description": "x", "license": "MIT", "tier": "free"}
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass

@@ -1,0 +1,26 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_vendor_cargo_build.rs b/crates/socket-patch-cli/tests/e2e_vendor_cargo_build.rs
+index 8850b6c..21e8705 100644
+--- a/crates/socket-patch-cli/tests/e2e_vendor_cargo_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_vendor_cargo_build.rs
+@@ -686,6 +686,21 @@ fn cargo_vendor_fresh_checkout_locked_offline_build_and_revert() {
+             .contains("(vendored)"),
+         "vendored attestation must carry the (vendored) marker: {vex_doc}"
+     );
++    // SCRATCH (never commit): the lock names the crate at its tagged version,
++    // which is the one a lock scanner reports it under; some product must
++    // name that version, or the scanner finds no statement for the crate.
++    let locked = locked_version(&std::fs::read_to_string(&lock_path).unwrap(), DEP).unwrap();
++    assert_eq!(locked, tagged(&version, UUID), "the lock carries the tag");
++    let products: Vec<&str> = vex_stmts[0]["products"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .map(|p| p["@id"].as_str().unwrap())
++        .collect();
++    assert!(
++        products.contains(&format!("pkg:cargo/{DEP}@{locked}").as_str()),
++        "no product names the version Cargo.lock carries ({locked}): {products:?}"
++    );
+ 
+     // The `[patch.crates-io]` entry lives in the ROOT MANIFEST (appended
+     // after the user's content, which is otherwise byte-identical); no
