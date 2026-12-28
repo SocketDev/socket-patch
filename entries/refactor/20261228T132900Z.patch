@@ -1,0 +1,142 @@
+From f1c89a475d130721c7dff77c5cab62426d83307e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 13:23:29 +0000
+Subject: [PATCH] Test a rollback under a build that outlives the CLI
+
+A gem's in-place extension build leads its own process group. A CLI
+ended by SIGKILL cannot end it, and the rebuild lock goes with the
+CLI, so the build compiles on in the gem's tree with nothing holding
+the copy. A rollback run meanwhile restores the sources and the
+install-time build and exits 0; the build then installs what it
+compiled over them, and no record of the patch is left.
+
+The stand-in Ruby can now run a hung build on to its end, and the
+new test kills the CLI outright, rolls back under the running build,
+lets the build finish and asks for the install-time copy. It fails
+on main: the extension dir holds the killed run's build.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_gem_native_ext_build.rs         | 92 ++++++++++++++++++-
+ 1 file changed, 91 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_gem_native_ext_build.rs b/crates/socket-patch-cli/tests/e2e_gem_native_ext_build.rs
+index 6504e571..8b662077 100644
+--- a/crates/socket-patch-cli/tests/e2e_gem_native_ext_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_gem_native_ext_build.rs
+@@ -840,7 +840,15 @@ build)
+     echo $! > "$state/compiler.pid"
+     : > "$state/building"
+     wait
+-    exit 1
++    [ -e "$state/hang-then-install" ] || exit 1
++    # The compiler is done and the build runs on to its end, as RubyGems'
++    # builder does: what it compiled goes where Ruby loads it.
++    mkdir -p "$ext/sp_native" "$lib/sp_native"
++    printf 'rebuilt' > "$ext/sp_native/sp_native.so"
++    cp "$ext/sp_native/sp_native.so" "$lib/sp_native/sp_native.so"
++    : > "$ext/gem.build_complete"
++    : > "$state/installed"
++    exit 0
+   fi
+   if [ -e "$state/fail-extconf" ]; then
+     extconf_failure "$ext" >&2
+@@ -968,6 +976,28 @@ esac
+         }
+     }
+ 
++    /// A build that hangs installs what it built once its compiler has
++    /// ended ([`Self::end_compiler`]), instead of failing.
++    fn install_after_the_hang(&self) {
++        std::fs::write(self.state.join("hang-then-install"), b"").unwrap();
++    }
++
++    /// End the hung build's compiler and wait until the build has run to
++    /// its end ([`Self::install_after_the_hang`]).
++    fn end_compiler(&self, build: &BuildGroup) {
++        use std::time::{Duration, Instant};
++        // SAFETY: plain kill(2) on the stand-in compiler this test's CLI
++        // started.
++        unsafe {
++            libc::kill(build.compiler, libc::SIGKILL);
++        }
++        let deadline = Instant::now() + Duration::from_secs(30);
++        while !self.state.join("installed").exists() {
++            assert!(Instant::now() < deadline, "the build never finished");
++            std::thread::sleep(Duration::from_millis(20));
++        }
++    }
++
+     /// Let later builds finish again.
+     fn finish_builds(&self) {
+         for flag in ["hang", "hang-half-built", "building"] {
+@@ -1206,6 +1236,66 @@ fn an_interrupted_rebuild_is_ended_with_the_cli_and_the_next_run_recovers() {
+     }
+ }
+ 
++/// A kill nothing can catch (SIGKILL) ends the CLI and not its build: the
++/// build leads its own process group and compiles on in the gem's own
++/// tree. A `rollback` meanwhile must not report an undo that the build
++/// then writes over: whether it waits for the build's end, refuses until
++/// then or ends the build itself, once the build is gone and `rollback`
++/// has exited 0 the copy is the install-time one, sources and compiled
++/// code.
++#[cfg(unix)]
++#[test]
++fn a_build_that_outlives_a_killed_cli_does_not_undo_the_rollback() {
++    const ORIGINAL: &[u8] = b"\x7fELF original";
++    let (_tmp, proj, gem_dir) = fake_native_gem(true);
++    write_manifest(&proj.join(".socket"), &c_source(1), &c_source(2));
++    let ext_root = proj.join("vendor/bundle/ruby/3.4.0/extensions/x86_64-linux/3.4.0");
++    let ext = ext_root.join(FULL_NAME);
++    let ext_so = ext.join("sp_native/sp_native.so");
++    let lib_so = gem_dir.join("lib/sp_native/sp_native.so");
++    let ruby = FakeRuby::new();
++    ruby.hang_builds(false);
++    ruby.install_after_the_hang();
++
++    let (mut cli, build) = ruby.spawn_until_building(&proj, &["apply", "--json"]);
++    // SAFETY: plain kill(2) on our own child's pid.
++    assert_eq!(
++        unsafe { libc::kill(cli.id() as libc::pid_t, libc::SIGKILL) },
++        0
++    );
++    cli.wait().unwrap();
++    assert!(
++        build.outlives_the_cli(),
++        "the premise: nothing ends the build of a CLI that was killed outright"
++    );
++
++    // The build is still compiling in the gem's tree.
++    let (first, stdout, stderr) = ruby.run(&proj, &["rollback", "--json"], &[]);
++    let under_the_build = format!("rollback under the build: exit {first}\n{stdout}\n{stderr}");
++
++    // Its compiler ends, and the build installs what it compiled.
++    ruby.end_compiler(&build);
++    ruby.finish_builds();
++
++    let (code, stdout, stderr) = ruby.run(&proj, &["rollback", "--json"], &[]);
++    assert_eq!(
++        code, 0,
++        "rollback once the build is gone:\n{stdout}\n{stderr}"
++    );
++    for (what, file) in [("the extension dir", &ext_so), ("lib/", &lib_so)] {
++        assert_eq!(
++            String::from_utf8_lossy(&std::fs::read(file).unwrap()),
++            String::from_utf8_lossy(ORIGINAL),
++            "after a rollback that exited 0, {what} holds what the killed run's build \
++             compiled.\n{under_the_build}"
++        );
++    }
++    assert_eq!(
++        std::fs::read_to_string(gem_dir.join(C_KEY)).unwrap(),
++        c_source(1)
++    );
++}
++
+ /// A dry run starts no Ruby at all: it verifies the record against the
+ /// installed copy, says the extension would be rebuilt, and changes nothing.
+ #[cfg(unix)]
+-- 
+2.43.0
+
