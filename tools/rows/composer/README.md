@@ -36,3 +36,15 @@ control without the setting asks the stand-in once.
 A real install of a package here (from the register's notes, moved 12-23):
 Composer clones a package, and its dist download is refused. Install a
 `file://` zip made by `git archive` at the locked reference instead.
+
+`block.sh <new-work-dir> <cli> <rows-dir>`: Composer's security blocking
+(2.9 and later) over a lock that holds `firebase/php-jwt` v5.5.1, with and
+without a hosted pin (#3125, entry 12-28 21Z). `COMPOSERS` is a list of
+`label=command` words with `+` for a space, such as
+`c2.11=php+<dir>/vendor/bin/composer`. Composer 2.9, 2.10 and 2.11 install
+from Packagist into a scratch directory: `composer require
+"composer/composer:2.11.*"`, then `php <dir>/vendor/bin/composer`. Write
+the rows to a file: `| head` ends the script at its first full pipe.
+On 585a105 the routine commands have the same exits with and without the
+pin on 2.9.8, 2.10.3 and 2.11.4; `composer update --no-install <package>`
+of the advised release exits 2 there and 0 with `--no-security-blocking`.
