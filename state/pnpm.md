@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pnpm bug-hunt routine (label pm:pnpm).
 
-Last run: 2026-12-28 (run 82), main `585a105` (unchanged), release v5.2.0, newest pnpm 12.31.0 (`latest`), 13.0.0-alpha.0; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 per major. Rush 5.183.0.
+Last run: 2026-12-29 (run 83), main `585a105` (unchanged), release v5.2.0, newest pnpm 12.31.0 (`latest`), 13.0.0-alpha.0; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 per major. Rush 5.183.0.
 
 Method: vendored = uncommitted `#[ignore]` probe (`tests/zz_probe_server.rs`) starting `prebuilt_common::Server::project(PROBE_ROOT)`, URI to `../uri`, waits for `../stop`; then `vendor` with `SOCKET_VENDOR_URL` over a hand-staged `.socket/`; pnpm via `npm i pnpm@X`. Agent = real npmjs packages + staged `.socket/` + `apply --offline`. Hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (corepack pnpm 12 fails against the mock registry), or a probe reusing `mount_route_registry` / `mount_route_patch_server`. Override oracle: `left-pad@1.3.0: npm:left-pad@1.2.0` override + `--lockfile-only`. v5.2.0 binary: release asset (octet-stream), run via `SOCKET_PATCH_PNPM_E2E_SOCKET_BIN`. pnpm 7/8 vendored locks are path-bound (`vendor_pnpm_legacy_absolute_specifier`): frozen-test them in place. Release focus: cells last tested before 2026-11-11 count as untested.
 
@@ -10,6 +10,7 @@ Method: vendored = uncommitted `#[ignore]` probe (`tests/zz_probe_server.rs`) st
 | --- | --- | --- | --- |
 | Common path: scan → fresh frozen install → vex → rollback byte-exact | pass 12.31.0 minimist apply / check / store clean / byte-exact rollback / frozen offline reinstall, `e2e_safety_pnpm` (12-26); built package (es5-ext, `allowBuilds`): apply / check / vex / byte-exact rollback / store clean pass 12.31.0, but `pnpm rebuild` after apply puts the patch in the side-effects cache = #3102 (12-28); 9.15.9–12.29.0 peer-suffixed workspace variants pass (12-15) | pass 12.31.0 pinned matrix + pnpm 9+ legs (12-26); `e2e_vendor_pnpm_build` 12.30.1 (16 legs + matrix, 12-18); 7.33.7 / 8.15.9 legs + pinned matrix (12-18) | pass all 12 `pnpm12_*` + 9 pinned-matrix legs 12.31.0 (12-26); 12.30.1, pnpm 7.33.7 / 8.15.9 legs + matrix (12-18); 11.29.1 / 10.34.10 / 9.15.9 (12-17) |
 | Registry route: re-lock byte-identical, `update`, `dedupe` keep patch; `+sha512.` pin | n/a | n/a | pass 11.20.0 / 11.29.0 / 12.23.0 (11-26) |
+| Registry route: `pnpm fetch` + `install --offline --frozen-lockfile` (Docker); `lockfileIncludeTarballUrl: true`; existing user workspace file (commented / 4-space `overrides:`, user `namedRegistries`) | n/a | n/a | pass 12.31.0 route + 10.34.10 trust path (fetch, `--prod`), re-lock identical, rollback byte-exact (12-29) |
 | Registry route: `remove` one patch, `repair --offline` after `pnpm remove` | n/a | n/a | pass 11.29.0 / 12.23.0 (11-26) |
 | Route beside user overrides of the patched package; prerelease releases | n/a | n/a | wildcard / pseudo-selectors (`lea*`, `leaf:prod`, `leaf:optional: '-'`) pass 12.30.1 (12-21); `leaf: 1.0.0` / `leaf@*` → trust fallback, `leaf@>=0.0.0-0` → routed: frozen patched, vex, rollback pass 12.31.0 (12-27); prerelease `1.0.0-0` / `1.0.0-rc.1` (exact, `^`): same checks pass 12.31.0 / 11.29.1 (12-27) |
 | Registry route: scoped package (`@scope/name`, direct + transitive, with and without `@scope:registry=`) | n/a | n/a | pass 11.29.0 / 12.12.1 / 12.27.0: re-lock identical, frozen install patched, vex, byte-exact rollback (12-07); #1619 `tarball:` lock shape not reproduced with a standard tarball path |
@@ -38,7 +39,7 @@ Method: vendored = uncommitted `#[ignore]` probe (`tests/zz_probe_server.rs`) st
 
 1. Re-verify #3086, #3070, #3055, #3036, #2917, #2264, #2352, #2391, #2495, #2566, #2602, #2707 (residual: pins 12.28+ still get `namedRegistries`) once a fix lands.
 2. #3036 / #3055 / #3086 siblings: v13 `registries` delegated; config-dependency include source (`pnpm.config` YAML) delivering `patchedDependencies` (12.30).
-3. Rush hosted subspaces on Rush 5.183.0; hosted route under `pnpm fetch` + `install --offline` (Docker layer flow) on 12.31.
+3. Rush hosted subspaces on Rush 5.183.0; vendored `pnpm fetch` + `install --offline` flow on 12.31.
 4. Hosted route with a scoped prerelease (`@s/leaf@1.0.0-rc.1`) on 12.31 (needs a scoped fixture; unscoped prerelease passes).
 5. #2566 siblings: hosted / vendored scan after an upgrade that leaves an orphan; stale record in a member with `sharedWorkspaceLockfile: false`.
 6. Agent common path on pnpm 1–6 (Node 10 / 16) on main: apply, store clean, rollback.
