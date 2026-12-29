@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-28, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
+Last run: 2026-12-29, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
 
-Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341, #2423, #2562, #2676). Every `#N` below is closed unless marked open.
+Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341, #2423, #2562, #2676, #3057). `#N` without (open) is closed. 
 
 ## Coverage matrix
 
@@ -15,7 +15,7 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | `omit-lockfile-registry-resolved=true` + `npm install` (8.19.4 / 10.9.9 / 11.21.3 / 12.2.3) | n/a | **fail #2562** (open; #2331 closed as its duplicate 2026-12-15) | warned (#1871, documented); remedy it names is #2331 |
 | Common-path cycle, npm 11.21.3 (Node 22; Node 24.24.0; Node 26.15.1 + alias to scoped) | pass (2026-12-16; Node 24 12-14; Node 26 12-27) | pass (same) | pass (same) |
 | Global agent (`scan -g`, `--mode agent`, `vex -g`, `rollback -g`; hosted refused), 12.2.3 / 10.9.11; version move; `vex -g` in a project with an unpatched copy | pass (2026-12-27; post-move `apply -g` exit 1 by design); **#2502** (open) | n/a | refused as documented (2026-12-27) |
-| `.npmrc` `registry=` mirror (12.2.3 / 10.9.11); `replace-registry-host=always` (12.2.3); `min-release-age=7` with `npm ci` / `npm install` / `install <new dep>` (12.2.3) | n/a | min-release-age pass (2026-12-27) | pass; mirror rollback URL is #2367; `always` warned (2026-12-27) |
+| `.npmrc` `registry=` mirror (12.2.3 / 10.9.11); `replace-registry-host=always` (12.2.3); `min-release-age=7` with `npm ci` / `npm install` / `install <new dep>`; `before=` alone and beside it (12.2.3) | n/a | min-release-age pass (2026-12-27); `before=` pass (12-29) | pass; `before=` 12-29; mirror rollback URL is #2367; `always` warned (2026-12-27) |
 | Common-path cycle, npm 7.24.2 (v2 lock) | pass (2026-12-16) | pass (2026-12-16) | pass (2026-12-16; alias warns `redirect_npm_legacy_alias_client`, 11-27) |
 | Common-path cycle, npm 9.9.4 (v3 lock) | pass (2026-12-18, `585a105`) | pass (2026-12-18) | pass (2026-12-18) |
 | Common-path cycle, npm 8.19.4 (v2 lock) | pass (2026-12-16) | pass (2026-12-16) | pass (2026-12-16) |
@@ -48,8 +48,8 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | `npm prune` / `install --prefer-dedupe`; `npm ci --offline` / `--prefer-offline`, warm and cold cache, 12.2.3; hosted `npm install` over a live tree (10.9.9 / 12.2.3), `--package-lock-only <dep>` | n/a | pass (2026-12-19; cold ENOTCACHED is npm's) | pass (2026-12-19; install / plo 12-23) |
 | Patch service failures (tarball 500; `forbidden` grant / view 500), 12.2.3 | n/a | pass (12-13; exit 1) | pass (12-13) |
 | `show` / `report --dry-run`; `npm audit` / `sbom` / `outdated` / `ls` over pins, 12.2.3 | pass (2026-12-26) | pass (show 12-26; audit etc. 12-28) | pass (same) |
-| Interrupted runs (SIGKILL at a chosen `rename()` via an LD_PRELOAD shim), 12.2.3 | n/a | first scan killed before `state.json`: `rollback` / `remove` / `apply` don't replay the journal **#2535** (open, npm comment 12-28); killed `rollback` re-runs clean | killed between `.npmrc` and lock: re-scan recovers; `rollback` leaves `allow-remote=all` (#2764) (12-28) |
-| Crawl: hidden reify leftovers `node_modules/.left-pad-XXXX`, `.cache/**/node_modules` copies; dangling `yarn.lock` / `pnpm-lock.yaml` / `npm-shrinkwrap.json` links in a git repo, 12.2.3 | pass, hidden skipped (2026-12-28) | dangling links pass (12-28) | dangling links pass (12-28) |
+| Interrupted runs (SIGKILL at a `rename()` / `unlink()`, LD_PRELOAD shim), 12.2.3 | `apply` killed between two files: re-`apply` / `rollback` pass (12-29) | first scan killed before `state.json`: `rollback` / `remove` / `apply` don't replay the journal **#2535** (open, npm comment 12-28); killed `rollback` re-runs clean; `vendor --revert` / `remove` killed mid-delete re-run clean, lock byte-exact (12-29) | killed between `.npmrc` and lock: re-scan recovers; `rollback` leaves `allow-remote=all` (#2764) (12-28); `rollback` killed between `.npmrc` delete and lock: re-run restores, stage file left (#2337) (12-29) |
+| Crawl: hidden reify leftovers `node_modules/.left-pad-XXXX`, `.cache/**/node_modules` copies; dangling `yarn.lock` / `pnpm-lock.yaml` / `npm-shrinkwrap.json` links in a git repo, 12.2.3 | pass, hidden skipped (2026-12-28) | dangling links pass (12-28; npm 10.9.11 12-29) | dangling links pass (12-28; 10.9.11 12-29) |
 | v3 lock rewritten as v2 after pinning (npm 7.24.2 `npm install`; 12.2.3 `--lockfile-version=2`), then `rollback` | n/a | **fail #2358** (open; re-checked 2026-12-12 on `c93ae85`: rollback leaves the patched mirror integrity). v2 from the start: pass (2026-11-29) | pass 12.2.3 (2026-11-29) |
 | `file:./libs/a` dir dep with a nested dep (12.2.3 v3; 8.19.4 v2; npm 6 consumer); `install-links=true` 12.2.3 | pass (2026-11-30; install-links 2026-12-18) | pass (same) | pass (same; a pre-existing `.npmrc` keeps `allow-remote=all`, documented) |
 | No lock at all (`.npmrc` `package-lock=false`), 12.2.3 / 8.19.4 | n/a | **fail #2379** (open) | `redirect_npm_no_lockfile`, no hint at the setting (#2379) |
@@ -66,25 +66,24 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | socket.yml (12.2.3): `ignorePackages`/`packages` over an alias; `ignorePaths`/`includePaths` (`policy_shared_copy`); `enabled: false` + `--prune`; `--max-new-patches 1`; filters added after pins (retained) | pass (12-22/23); retained counted "left to patch" #2304 (12-23) | same | same |
 | Project patch: npm 12.2.3 `npm patch` (v4 lock) / `patch-package` file (10.9.9) over a Socket patch | skip `user_patch_conflict`; `vex` remedy loops **#2731** (2026-12-15) | refused `user_patch_conflict` exit 1; consent wires (2026-12-12) | pass (2026-12-13) |
 | `remove` one of two patches; clone under `* text eol=crlf`, 12.2.3 | pass (12-14) | pass (12-14) | pass (12-14) |
+| Lock symlink `package-lock.json -> locks/…` (no manifest there), 12.2.3 / 10.9.11 | n/a | **#3057** (12-29 comment) | **#3057**: `.npmrc` in `locks/`, npm 12 EALLOWREMOTE |
+| Stale `yarn.lock` beside `package-lock.json` (12-29) | n/a | Yarn backend, warned; `npm ci` drops it, fails closed | rollback leaves `yarn.lock` (#2987) |
 
 ## Backlog
 
 1. Re-check open issues when main moves (next re-triage oldest-first: #2275, #2304; main unchanged since their 12-18 re-check).
-2. Interrupted vendored `vendor --revert` / `remove`, and agent `apply` killed between two files of one package, then `apply` / `rollback` (use the shim: `KILL_ON=<suffix> LD_PRELOAD=k.so`).
-3. `before=<date>` beside `min-release-age` across `.npmrc` sources, hosted and vendored, 12.2.3.
+2. Lone `package-lock.json` with no `package.json` (`backup/`), no symlink: scanned as a project? hosted writes `.npmrc` there?
+3. Read-only `package-lock.json` (mode 0444) and a lock owned by another user: mode kept after hosted / vendored rewrite and rollback?
 4. Live API purl case for `JSONStream` (a lowercased purl fails every mode); file only if the live service sends it.
-5. npm 10.9.11 with a dangling `npm-shrinkwrap.json` link: `npm ci` vs socket-patch's lock choice.
-6. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
-7. `npm audit signatures` (blocked: sigstore TUF); Grype / Trivy `%40scope` match (blocked: their DB hosts are refused).
-8. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
+5. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
+6. `npm audit signatures` (blocked: sigstore TUF); Grype / Trivy `%40scope` match (blocked: their DB hosts are refused).
+7. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
 
-Mock tip: a ~120-line Python `http.server` org-API mock (batch, by-package, by-cve, view with base64 blobs, blob, POST `patches/package` with tarball + sha512, tarball route; git-sha256 keys; gzip `mtime=0`). Pass `--api-url --api-token --org --patch-server-url` on EVERY command. Kill shim: an LD_PRELOAD `rename*` wrapper that SIGKILLs when the target contains `$KILL_ON`.
+Mock tip: ~120-line Python `http.server` org-API mock (batch, by-package, by-cve, view with base64 `blobContent`, blob, POST `patches/package` → granted tarball URL + sha512, tarball route; git-sha256 keys; gzip `mtime=0`). Pass `--api-url --api-token --org --patch-server-url` on EVERY command; `vex` output is `-O`. Kill shim: LD_PRELOAD `rename*`/`unlink*` wrapper, SIGKILL when the target contains `$KILL_ON` / `$KILL_UNLINK`.
 
 ## Known non-bugs
 
 Full list: `known-non-bugs/npm.md` (search it with `git grep`). Most likely to be re-filed:
 - A bare `scan` after `rollback` re-pins in hosted mode (v5 default for a project with no state).
 - npm itself drops a hosted pin on `npm update` / `npm install <pkg>@<same ver>`; `vex` then refuses and a re-scan re-pins.
-- Hosted / vendored `rollback` restores the lock but leaves installed patched bytes until the next `npm ci` (documented "reinstall" step).
-- `show` / `report` / `rollback` name a package by its real name (`left-pad`), not its npm alias key (`lp`); every command agrees.
 - `vex` / `list` / `scan` / `apply` from a workspace member dir see nothing when the lock and `.socket/` are at the root (cwd-scoped).
