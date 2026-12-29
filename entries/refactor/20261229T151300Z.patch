@@ -1,0 +1,57 @@
+diff --git a/crates/socket-patch-cli/tests/maven_sidecar_cli.rs b/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
+index 36dc1d6..07b0f29 100644
+--- a/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
++++ b/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
+@@ -376,6 +376,52 @@ fn an_ambiguous_maven_config_patches_nothing_and_says_so() {
+     assert_eq!(std::fs::read(&later_pom).unwrap(), PRISTINE);
+ }
+ 
++/// The same state under the commands that read or undo the patch. Each
++/// finds no copy for the reason `apply` gives (neither repository is read),
++/// so each names it: a check that reads "not installed", a `vex` that says
++/// to run the install and an undo that drops the record all leave the jar
++/// the build loads out of the answer.
++#[test]
++fn an_ambiguous_maven_config_is_named_by_the_check_vex_and_the_undos() {
++    let commands: [&[&str]; 4] = [
++        &["apply", "--check", "--offline"],
++        &["vex", "--offline", "--output", "vex.json"],
++        &["rollback", "--offline", "--yes"],
++        &["remove", PURL, "--offline", "--yes"],
++    ];
++    let mut silent = Vec::new();
++    for args in commands {
++        let f = fx(&[]);
++        // A record `vex` has an advisory to attest for.
++        let manifest = f.proj.join(".socket/manifest.json");
++        let mut json: serde_json::Value =
++            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
++        json["patches"][PURL]["vulnerabilities"] = serde_json::json!({ "GHSA-uvbu-ildv-ex01": {
++            "cves": ["CVE-2026-7101"], "summary": "s", "severity": "high", "description": "d",
++        } });
++        std::fs::write(&manifest, serde_json::to_string_pretty(&json).unwrap()).unwrap();
++        let later = PathBuf::from(format!("{} -B", f.m2.display()));
++        std::fs::create_dir_all(later.join("com/example/lib/2.0")).unwrap();
++        std::fs::create_dir_all(f.proj.join(".mvn")).unwrap();
++        std::fs::write(
++            f.proj.join(".mvn/maven.config"),
++            format!("-Dmaven.repo.local={} -B\n", f.m2.display()),
++        )
++        .unwrap();
++        let (code, json, stderr) = run_plain(&f.proj, args, &[]);
++        if !json["warnings"]
++            .to_string()
++            .contains("maven_local_repository_undetermined")
++        {
++            silent.push(format!(
++                "{args:?}: exit {code:?}, status {}, warnings {}, events {}\n{stderr}",
++                json["status"], json["warnings"], json["events"]
++            ));
++        }
++    }
++    assert!(silent.is_empty(), "{}", silent.join("\n"));
++}
++
+ /// A stored jar of `members`.
+ fn jar(members: &[(&str, &[u8])]) -> Vec<u8> {
+     use std::io::Write as _;
