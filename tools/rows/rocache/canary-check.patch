@@ -1,0 +1,18 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs b/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
+index 8c84a4ef..5527ca49 100644
+--- a/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_gradle_agent_build.rs
+@@ -1072,6 +1072,13 @@ fn gradle_agent_cache_semantics_canaries() {
+         "f_vexWarningsBeforeClear".into(),
+         codes_in(&vex_json["warnings"]).into(),
+     );
++    // rows (never committed): the check over the same state.
++    println!("ROW build logic after apply: marker={logic_marker} patched={logic_patched} stale={stale}");
++    println!("ROW vex#1 statements={statements} warnings={:?}", codes_in(&vex_json["warnings"]));
++    let (ccode, cjson) = c.socket(&["apply", "--check", "--offline"]);
++    println!("ROW check#1 exit={ccode:?} status={} events={} warnings={}", cjson["status"], cjson["events"], cjson["warnings"]);
++    let (acode, ajson) = c.socket(&["apply", "--offline"]);
++    println!("ROW apply#2 exit={acode:?} status={} warnings={:?}", ajson["status"], codes_in(&ajson["warnings"]));
+     let caches = c.home.join("caches");
+     for entry in std::fs::read_dir(&caches).unwrap().flatten() {
+         let name = entry.file_name().to_string_lossy().into_owned();
