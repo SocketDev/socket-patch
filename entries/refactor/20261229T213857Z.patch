@@ -1,0 +1,107 @@
+From 61197c6436bc941f4492f3d0051d7be1a2faccdf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 21:26:27 +0000
+Subject: [PATCH 1/2] Test a post-release bound as uv now reads it
+
+uv 0.11.29 changed how it reads an upper bound that is a
+post-release: `<1.16.post1` now excludes the dev builds of 1.16.post1
+and admits the prereleases of 1.16, as `packaging` 26 does. Through
+0.11.28 it was the other way round, and the rows here were checked on
+0.11.19.
+
+The rows now hold what uv 0.11.32 resolves. They fail until the
+matcher follows.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/utils/pep440.rs | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/utils/pep440.rs b/crates/socket-patch-core/src/utils/pep440.rs
+index d98b56d..a5401f5 100644
+--- a/crates/socket-patch-core/src/utils/pep440.rs
++++ b/crates/socket-patch-core/src/utils/pep440.rs
+@@ -465,8 +465,21 @@ mod tests {
+             ("1.16rc1", "<=1.16", true),
+             ("1.16rc1", ">=1.16", false),
+             ("1.16.post0.dev1", "<1.16.post1", true),
+-            ("1.16.post1.dev1", "<1.16.post1", true),
+-            ("1.16rc1", "<1.16.post1", false),
++            // A post-release upper bound, as uv 0.11.29 and later and
++            // `packaging` 26 read it (run on uv 0.11.32 the same way):
++            // it excludes the dev builds of that post-release and
++            // nothing else of the release. uv through 0.11.28 excluded
++            // the release's prereleases and admitted those dev builds.
++            ("1.16.post1.dev1", "<1.16.post1", false),
++            ("1.16.post1.dev1", "<1.16.post2", true),
++            ("1.16.post1.dev1", ">=1.16,<1.16.post2", true),
++            ("1.16rc1", "<1.16.post1", true),
++            ("1.16.dev0", "<1.16.post1", true),
++            ("1.16a1.post1", "<1.16.post1", true),
++            ("1.16", "<1.16.post1", true),
++            ("1.16.post1", "<1.16.post1", false),
++            ("1.16.dev0", "<1.16", false),
++            ("1.16a1.post1", "<1.16", false),
+             ("1!1.2", "==1.*", false),
+             (
+                 "1234567891234567890123456789",
+-- 
+2.43.0
+
+
+From 0058bde28eaa6a62e5a0d7c34a95a3ffc63d0993 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 21:29:25 +0000
+Subject: [PATCH 2/2] Read a post-release upper bound as uv 0.11.29 does
+
+After a uv rollback the lock's requirement entry gets the declared
+specifier back only when that specifier admits the restored release.
+The check read `<1.0.post1` as uv did through 0.11.28: it excluded the
+prereleases of 1.0 and admitted the dev builds of 1.0.post1. From
+0.11.29 uv reads it the other way, as `packaging` 26 does, so the
+rollback warned about a requirement uv accepts, or restored a
+specifier uv rejects.
+
+A bound that is no prerelease now excludes its own prereleases only:
+below a final release, that release's prereleases and dev builds;
+below a post-release, that post-release's dev builds. A final bound
+reads as before.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/utils/pep440.rs | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/utils/pep440.rs b/crates/socket-patch-core/src/utils/pep440.rs
+index a5401f5..363f8f1 100644
+--- a/crates/socket-patch-core/src/utils/pep440.rs
++++ b/crates/socket-patch-core/src/utils/pep440.rs
+@@ -196,15 +196,17 @@ impl Version {
+             ">=" => order.is_ge(),
+             "<=" => order.is_le(),
+             "<" => {
+-                // For a stable upper bound uv excludes prereleases below
+-                // the final release. A dev build of a post-release is later.
+-                let before_final =
+-                    self.pre.is_some() || (self.dev.is_some() && self.post.is_none());
++                // A bound that is no prerelease excludes its own
++                // prereleases, as uv (0.11.29 and later) and `packaging`
++                // read it: below a final release, that release's
++                // prereleases and dev builds; below a post-release, that
++                // post-release's dev builds and nothing else.
++                let of_bound = match &bound.post {
++                    None => self.pre.is_some() || (self.dev.is_some() && self.post.is_none()),
++                    Some(_) => self.pre.is_none() && self.post == bound.post && self.dev.is_some(),
++                };
+                 order.is_lt()
+-                    && !(release.is_eq()
+-                        && before_final
+-                        && bound.pre.is_none()
+-                        && bound.dev.is_none())
++                    && !(release.is_eq() && of_bound && bound.pre.is_none() && bound.dev.is_none())
+             }
+             ">" => {
+                 // Exclude post-releases of the bound itself. A later rc
+-- 
+2.43.0
+

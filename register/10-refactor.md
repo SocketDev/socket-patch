@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-29 · 403 runs · `main` at 585a105._
+_Updated 2026-12-29 · 404 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,13 +22,13 @@ _Updated 2026-12-29 · 403 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 715 leads, L01–L1567 | — | in the entries | rejected (711) or already fixed (4) |
+| 719 leads, L01–L1576 | — | in the entries | rejected (715) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 202 leads, L535–L1566 | — | in the issues | filed #2898–#3132 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
 | L796, L813, L815–L817, L820–L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 193 leads, L119–L1571, L797 | — | in the entries | filed as comments, #905, #2277–#3127; L829: decision; L797: #2787 |
-| 122 leads, L08–L1570 | — | in the entries | out of charter (L1459: #416); L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
+| 123 leads, L08–L1573 | — | in the entries | out of charter (L1459: #416); L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
 | other leads, L06–L790 | — | in the issues | filed #2259–#2881 (#2881: fixed); L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter.

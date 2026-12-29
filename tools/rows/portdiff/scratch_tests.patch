@@ -1,0 +1,91 @@
+diff --git a/crates/socket-patch-core/src/patch/gem_source.rs b/crates/socket-patch-core/src/patch/gem_source.rs
+index 6b3e820..3d73852 100644
+--- a/crates/socket-patch-core/src/patch/gem_source.rs
++++ b/crates/socket-patch-core/src/patch/gem_source.rs
+@@ -648,6 +648,38 @@ impl Requirement {
+ mod tests {
+     use super::*;
+ 
++    /// Scratch (not committed): answer each line of `GEM_PAIRS`.
++    #[test]
++    fn scratch_gem_pairs() {
++        let Ok(path) = std::env::var("GEM_PAIRS") else {
++            return;
++        };
++        let out = std::env::var("GEM_OUT").unwrap();
++        let mut lines = Vec::new();
++        for line in std::fs::read_to_string(path).unwrap().lines() {
++            let parts: Vec<&str> = line.split('\t').collect();
++            let got = match parts[0] {
++                "valid" => Version::parse(parts[1]).is_some().to_string(),
++                "cmp" => match (Version::parse(parts[1]), Version::parse(parts[2])) {
++                    (Some(a), Some(b)) => format!("{:?}", a.cmp(&b)),
++                    _ => "invalid".to_string(),
++                },
++                "req" => match (Requirement::parse(parts[1]), Version::parse(parts[2])) {
++                    (Some(r), Some(v)) => r.allows(&v).to_string(),
++                    _ => "invalid".to_string(),
++                },
++                "pre" => match Requirement::parse(parts[1]) {
++                    Some(r) => r.names_prerelease().to_string(),
++                    None => "invalid".to_string(),
++                },
++                "meets" => meets(Some(parts[2]), parts[1]).to_string(),
++                _ => unreachable!(),
++            };
++            lines.push(format!("{line}\t{got}"));
++        }
++        std::fs::write(out, lines.join("\n") + "\n").unwrap();
++    }
++
+     fn v(text: &str) -> Version {
+         Version::parse(text).unwrap_or_else(|| panic!("{text} is a version"))
+     }
+diff --git a/crates/socket-patch-core/src/utils/pep440.rs b/crates/socket-patch-core/src/utils/pep440.rs
+index d98b56d..7090d14 100644
+--- a/crates/socket-patch-core/src/utils/pep440.rs
++++ b/crates/socket-patch-core/src/utils/pep440.rs
+@@ -395,6 +395,43 @@ pub(crate) fn equivalent_release_spellings(version: &str) -> Vec<String> {
+ mod tests {
+     use super::*;
+ 
++    /// Scratch (not committed): print `admits_version` for each
++    /// `clauses<TAB>version` line of the file named by `PEP440_PAIRS`.
++    #[test]
++    fn scratch_pairs() {
++        let Ok(path) = std::env::var("PEP440_PAIRS") else {
++            return;
++        };
++        let out = std::env::var("PEP440_OUT").unwrap();
++        let mut lines = Vec::new();
++        for line in std::fs::read_to_string(path).unwrap().lines() {
++            let (clauses, version) = line.split_once('\t').unwrap();
++            if clauses == "norm" {
++                let got = normalize(version).unwrap_or_else(|| "INVALID".to_string());
++                lines.push(format!("{clauses}\t{version}\t{got}"));
++                continue;
++            }
++            if let Some(other) = clauses.strip_prefix("disj ") {
++                let got = disjoint_release_bounds(other, version);
++                lines.push(format!("{clauses}\t{version}\t{got}"));
++                continue;
++            }
++            if let Some(other) = clauses.strip_prefix("eq ") {
++                let got = versions_equal(other, version);
++                lines.push(format!("{clauses}\t{version}\t{got}"));
++                continue;
++            }
++            let list: Vec<String> = clauses.split(',').map(str::to_owned).collect();
++            let got = match admits_version(&list, version) {
++                Some(true) => "yes",
++                Some(false) => "no",
++                None => "none",
++            };
++            lines.push(format!("{clauses}\t{version}\t{got}"));
++        }
++        std::fs::write(out, lines.join("\n") + "\n").unwrap();
++    }
++
+     #[test]
+     fn release_bounds_must_prove_the_ranges_disjoint() {
+         for (a, b, disjoint) in [
