@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-28 · 393 runs · `main` at 585a105._
+_Updated 2026-12-29 · 394 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-28 · 393 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 691 leads, L01–L1518 | — | in the entries | rejected (687) or already fixed (4) |
+| 696 leads, L01–L1527 | — | in the entries | rejected (692) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 190 leads, L535–L1513 | — | in the issues | filed #2898–#3125 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above the root; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX | 11-25–12-28 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above the root; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling | 11-25–12-29 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; none in a subagent), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
