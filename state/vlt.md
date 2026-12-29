@@ -6,7 +6,7 @@ Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node 
 
 ## Coverage matrix
 
-Cells tested before 2026-11-11 count as untested for the release. Mock variants: the #1494 `mock.mjs`; a multi-patch mock (`mock2.mjs`, 2026-12-17: left-pad 1.3.0 with two competing patches by `publishedAt`, a patchable left-pad 1.1.0, `@sc/pad`, `JSONStream`), `bundler` + `BOMS=` (12-11), `VER=` / peer right-pad / `UUIDL=` `PTXT=` (12-09), `WW=1`, `postinstall`, `NO_ALT=`, uppercase / prerelease (12-03). Give each mock variant its own port pair so the vlt cache never mixes them.
+Cells tested before 2026-11-11 count as untested for the release. Mock variants (older ones: `git log -S mock2.mjs origin/bughunt/ledger -- state/vlt.md`): the #1494 `mock.mjs`; `mock2.mjs` (competing patches, left-pad 1.1.0, `@sc/pad`, `JSONStream`). Give each variant its own port pair.
 
 | Workflow (Linux) | Hosted | Vendored | Agent |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Cells tested before 2026-11-11 count as untested for the release. Mock variants:
 | Cross-version lock (1.0.10 ↔ 1.10.0, and 1.0.10 ↔ 1.9.0) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) | n/a |
 | Hosted rotated / competing grants (2 patches per purl → newest wins; `get <older uuid>` rotates back; CRLF lock), big workspace | pass 1.10.1 on `a71ed5c` (2026-12-17); big workspace (12-15) | big workspace refuses `vendor_vlt_transitive_unsupported` (documented) | pass 1.10.0 (12-15) |
 | Lock layout: CRLF; Prettier / 2-space / tab / minified | pass: refusal + both remedies (`vlt ci`, delete `node_modules` + `vlt install`) work, 1.10.1 / 1.0.10 (#2889 fixed by #2891, 2026-12-17) | pass (same, 2026-12-17) | n/a |
-| `scan --dry-run` in each mode | pass, tree byte-identical (2026-12-15) | pass (2026-12-15) | pass (2026-12-15) |
+| `scan --dry-run` in each mode | pass (2026-12-15) | pass (2026-12-15) | pass (2026-12-15) |
 | `pnpm-workspace.yaml` workspaces, nested non-member dirs (#1564 / #1584 fixed) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | pass 1.10.0 incl. alias member (2026-12-13) |
 | Named registries (+ userinfo credentials in `vlt.json`, #2445 redaction) | skip + hint pass; following "use agent mode" gives a working hosted + agent mix, rollback clean (2026-12-03) | refusal pass, no credential printed (2026-12-03) | pass (2026-12-03) |
 | `vlt build` / plain `vlt install` / plain `vlt ci` (default script policy) right after a scan | pass: build installs nothing (as warned), install + frozen → patched, vex 0 (2026-12-05); `postinstall` with scripts blocked pass (12-07) | pass 1.10.0: `vlt build` leaves pristine (scan says run `vlt install`), plain install / frozen / ci → patched, vex 0 (2026-12-09) | n/a |
@@ -37,13 +37,13 @@ Cells tested before 2026-11-11 count as untested for the release. Mock variants:
 | Agent record superseded by a newer hosted patch (#2588) | record at root: pass 1.10.0 (2026-12-11); record in a **member** `.socket` (agent run from the member, hosted from root): fail #2701 (apply / check / rollback / vex exit 1; still on `0f72d1d` after #2620, 2026-12-15) | n/a | (agent side of the same cell) |
 | BOM (+CRLF) package.json: root, workspace members, the dependency's own, a bundling parent and its bundled copy (#2636) | pass 1.10.0: bytes kept, rollback byte-identical, bundled copy warned + vex refuses (2026-12-11) | pass 1.10.0 (same, 2026-12-11) | pass 1.10.0, bundled copy patched too (2026-12-11) |
 | Stale rule vs a sibling vlt project's lock below `--cwd` (#2632), also below a workspace root | n/a | n/a | pass 1.10.1: root lock / sibling apps lock v0 + v1 / stray member lock: stale vs not-installed right, `--prune` right (12-17, 12-21, 12-25) |
-| Legacy `.socket/blob/` folder (cead598 / #2594) | n/a | untested | pass 1.10.0: `apply --offline` reads it with the warning, `repair --offline` copies, warning gone (2026-12-09) |
-| Agent permissions-only patch (#2433 `mode`) | n/a | n/a | moot on vlt: vlt extracts every file 0644 under umask 022; CoW keeps the cache link intact (2026-12-03) |
+| Legacy `.socket/blob/` folder (#2594) | n/a | untested | pass 1.10.0 (2026-12-09) |
+| Agent permissions-only patch (#2433) | n/a | n/a | moot on vlt (files 0644) (2026-12-03) |
 | Real-vlt capstones (all five suites, leg checker) | pass 1.10.1 / 1.0.10 / rc.5 / 0.0.0-20 (12-17); 1.4.0, 1.7.0, 1.10.1 copy / unpack on `585a105` (2026-12-21) | pass (same) | pass (same) |
 | Optional dependency, then plain `vlt install` | hosted: plain install keeps the pristine optional copy, as warned; `vlt ci` remedy pass 1.3.8 / 1.10.0 (2026-12-15); rollback keeps the patched optional copy, as warned (1.10.1, 2026-12-21) | pass 1.3.8 / 1.10.0: plain install relinks, text matches (#2777 fixed, 2026-12-15) | n/a |
 | `VLT_STORE_LINKER` hardlink / auto / copy / unpack, shared cache | pass 1.10.0 hardlink (12-13) | pass 1.10.0 hardlink (12-13) | pass 1.10.1: CoW breaks the hardlink, cache + other projects pristine (2026-12-17) |
 | `get` (uuid / purl / name), `remove <purl>` | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) |
-| Odd npm names (`x.y_z`, `pad~x`, legacy `pad!x`) | pass; `pad!x` refused as not a plain name (deliberate) (2026-12-13) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) |
+| Odd npm names (`x.y_z`, `pad~x`, legacy `pad!x`) | pass; `pad!x` refused (deliberate) (2026-12-13) | pass 1.10.0 (2026-12-13) | pass 1.10.0 (2026-12-13) |
 | Same name@version also from `file:` dir / tarball / git in a member | warned + vex withholds (correct), but `vex` / `scan --vex` say `not_applied` / `stale_install` with a reinstall remedy: #2946 (still on `585a105` / 1.10.1, 2026-12-19); agent remedy works for the tarball shape | refused `vendor_lock_entry_unsupported` (documented) | tarball copy patched; `file:` dir refused (#634, intended) |
 | Credential in a vlt lock key (#2947): member dep from `http://user:pw@…tgz?token=…`, lock v1 (1.10.1) and v0 (rc.5) | pass on `585a105`: scan plain / `--verbose` / `--json`, vex, `scan --vex`, rollback all redact (2026-12-19) | pass: `vendor_lock_entry_unsupported` refusal redacted (2026-12-19) | fail #2949: plain `apply` after `vlt ci`, `rollback` (plain / `--json`) print the `remote~` store path (1.10.1, also v5.2.0, 2026-12-27) |
 | Stray member `vlt-lock.json` (vlt ignores it), bare scan from the root in a git checkout | fail #3069: exit 1, remedy loops (1.10.1 / 1.4.0 / 1.0.10; also v5.1.0 / v5.2.0, 2026-12-23) | fail #3069 (same) | pass, exit 0 |
@@ -70,7 +70,7 @@ Cells tested before 2026-11-11 count as untested for the release. Mock variants:
 
 Full list: `known-non-bugs/vlt.md` (search it with `git grep`). Most likely to be re-filed:
 
-- Hosted pins are recognized only on `patch.socket.dev` or `SOCKET_PATCH_SERVER_URL`; a mock without it gives "Manifest not found".
+- Hosted pins are recognized only on `patch.socket.dev` or `SOCKET_PATCH_SERVER_URL`.
 - vlt cold-cache "Failed to fetch security data" (sandbox): `--allow-scripts :scripts`.
 - `vlt update` (>= 1.0.8) drops hosted pins (documented, re-confirmed 2026-12-25).
 - A hosted scan or rollback deletes the stale store copies, so `require` fails until `vlt ci` (documented, warned).
