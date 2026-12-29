@@ -4,6 +4,7 @@ A patch API for one agent-mode patch of any ecosystem: the batch, the
 package's patch list, the patch view and both blobs (the pristine file and
 the file with a marker line appended). GOAPI_SEED=<n> serves a newer patch
 of the same release (another uuid, another marker, a later publishedAt).
+GOAPI_AFTER=<file> is the patched file as given (a whole jar, say) in place of the marker line.
 GOAPI_INLINE=0 leaves `blobContent` / `beforeBlobContent` out of the view (the 12-29 07Z rows ran
 that way). The patch service sends them, and `get` / `scan` keep them in `.socket/blobs/`; without
 them nothing is kept, and an in-place update to a newer patch fails as unknown drift.
@@ -16,6 +17,7 @@ INLINE = os.environ.get("GOAPI_INLINE", "1") != "0"
 def gsha(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 before = open(PRISTINE, "rb").read()
 after = before + (b"\n// socket-patched\n" if not SEED else b"\n// socket-patched, patch %d\n" % (SEED + 1))
+if os.environ.get("GOAPI_AFTER"): after = open(os.environ["GOAPI_AFTER"], "rb").read()  # the patched file as given (a jar)
 BLOBS = {gsha(before): before, gsha(after): after}
 UUID = "4d5e6f7%d-8192-4a1b-8c2d-0123456789ac" % SEED
 PUB = "2026-0%d-01T00:00:00Z" % (1 + SEED)

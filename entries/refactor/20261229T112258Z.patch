@@ -1,0 +1,87 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_sbt/agent.rs b/crates/socket-patch-cli/tests/e2e_sbt/agent.rs
+index 61195940..d799b404 100644
+--- a/crates/socket-patch-cli/tests/e2e_sbt/agent.rs
++++ b/crates/socket-patch-cli/tests/e2e_sbt/agent.rs
+@@ -858,6 +858,49 @@ fn agent_mixed_sbt_and_gradle_root_patches_the_m2_copy() {
+     assert_eq!(std::fs::read(m2.join(JAR)).unwrap(), PATCHED, "{env}");
+ }
+ 
++/// An sbt build reads `~/.m2` only through a `Resolver.mavenLocal` it
++/// declares, and agent mode does not read sbt's resolvers. With the jar in
++/// `~/.m2` alone (another build of this machine fetched it; sbt has not
++/// resolved yet) the copy is patched, and the run says the build may
++/// download the pristine jar instead: the warning a Gradle build that may
++/// read `~/.m2` gets (`gradle_m2_may_be_unconsumed`), never a bare success.
++#[test]
++fn agent_m2_only_copy_of_an_sbt_build_warns_it_may_be_unconsumed() {
++    let fx = fixture();
++    let m2 = fx.home.m2().join("org/slf4j/slf4j-api/1.7.36");
++    std::fs::create_dir_all(&m2).unwrap();
++    std::fs::write(m2.join(JAR), ORIGINAL).unwrap();
++    std::fs::write(m2.join("slf4j-api-1.7.36.pom"), SLF4J.pom()).unwrap();
++    stage_manifest(&fx.project, SLF4J);
++
++    let (code, env, stderr) = run(&fx, &["apply", "--offline", "--json"], &[]);
++    assert_eq!(code, 0, "apply: {env}\n{stderr}");
++    assert_eq!(std::fs::read(m2.join(JAR)).unwrap(), PATCHED, "{env}");
++    let warnings = codes_in(&env["warnings"]);
++    assert!(
++        warnings
++            .iter()
++            .any(|code| code.ends_with("m2_may_be_unconsumed")),
++        "the only patched copy is one this build may never read: {warnings:?}\n{env}"
++    );
++    // With a Coursier copy patched too there is nothing to warn about.
++    let fx = fixture();
++    let m2 = fx.home.m2().join("org/slf4j/slf4j-api/1.7.36");
++    std::fs::create_dir_all(&m2).unwrap();
++    std::fs::write(m2.join(JAR), ORIGINAL).unwrap();
++    std::fs::write(m2.join("slf4j-api-1.7.36.pom"), SLF4J.pom()).unwrap();
++    write_coursier_artifact(&fx.home.coursier_cache(), CENTRAL, SLF4J, ORIGINAL);
++    stage_manifest(&fx.project, SLF4J);
++    let (code, env, stderr) = run(&fx, &["apply", "--offline", "--json"], &[]);
++    assert_eq!(code, 0, "apply: {env}\n{stderr}");
++    assert!(
++        !codes_in(&env["warnings"])
++            .iter()
++            .any(|code| code.ends_with("m2_may_be_unconsumed")),
++        "{env}"
++    );
++}
++
+ /// Base and `sources` variants, and an Ivy `srcs/` jar neither was made
+ /// for: the variant gate skips it as it would a `~/.m2` or Coursier copy.
+ /// Only a Gradle hash dir's name proves pristine bytes, so this is no
+diff --git a/crates/socket-patch-cli/tests/gradle_agent_cli.rs b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+index 76c4dbdd..8c1e7d0f 100644
+--- a/crates/socket-patch-cli/tests/gradle_agent_cli.rs
++++ b/crates/socket-patch-cli/tests/gradle_agent_cli.rs
+@@ -637,6 +637,28 @@ fn m2_only_copy_with_maven_local_declared_warns_it_may_be_unconsumed() {
+     );
+ }
+ 
++/// The state above (another repository before mavenLocal(), no Gradle
++/// cache copy yet), read by the two commands that attest it. `apply` says
++/// the build may download the pristine jar instead; `apply --check` and
++/// `vex` judge the same lone `~/.m2` copy, so they say it too: a check
++/// that passes and a `not_affected` statement with no caveat read as "the
++/// build runs the patch".
++#[test]
++fn m2_only_copy_with_maven_local_declared_warns_on_check_and_vex() {
++    let f = fx("    mavenCentral()\n    mavenLocal()\n");
++    f.m2(&as_refs(&pristine_files()));
++    f.leaf_manifest();
++    f.run(&["apply", "--offline"])
++        .ok()
++        .has("gradle_m2_may_be_unconsumed");
++    f.run(&["apply", "--check", "--offline"])
++        .ok()
++        .has("gradle_m2_may_be_unconsumed");
++    let (out, statements) = f.vex(&[]);
++    out.ok().has("gradle_m2_may_be_unconsumed");
++    assert!(statements > 0, "{}", out.json);
++}
++
+ /// mavenLocal() declared only in a user-home init script still makes the
+ /// build read `~/.m2`: the m2 copy is patched.
+ #[test]
