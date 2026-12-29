@@ -1,0 +1,711 @@
+From 5090e19d0921d928d6d42f1d190b3f22ac47e419 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:33:25 +0000
+Subject: [PATCH 1/2] Test a Bun user .npmrc the environment names
+
+Bun 1.4.4 and later read the user's .npmrc from the file
+NPM_CONFIG_USERCONFIG (else npm_config_userconfig) names, and then
+not from ~/.npmrc. Bun 1.4.3 and earlier ignore both variables. The
+hosted restore reads ~/.npmrc alone, so where the variable names a
+file with other registries it asks a registry the newer Bun never
+resolved the package against.
+
+Two tests beside #1276's, on its fixture:
+
+- the registries and the scope's token are in the file the variable
+  names and ~/.npmrc does not exist. Every 1.4.x release writes
+  lockfileVersion 2, so the lock does not say which Bun resolved the
+  package: `remove` must refuse both pins and leave them in place.
+  Red on main: it exits 0 for left-pad, restored from the default
+  registry.
+- a variable that moves no registry (it names ~/.npmrc itself, a copy
+  of it, or a file with other keys beside a global bunfig) changes
+  nothing: both pins restore to the pristine lock. Green on main.
+
+The suite's harness no longer hands an ambient NPM_CONFIG_USERCONFIG
+to the binary: npm exports it to every script it runs.
+
+Assisted-by: Claude Code
+---
+ .../tests/in_process_vendor_bun_takeover.rs   |   6 +-
+ .../registry.rs                               | 107 ++++++++++++++++++
+ 2 files changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover.rs b/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover.rs
+index 76cd6543..7a137302 100644
+--- a/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover.rs
++++ b/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover.rs
+@@ -429,12 +429,16 @@ fn run_cli_env(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> (i32, Strin
+     // A registry exported by npm (`npm_config_registry`) or Bun would
+     // steer the Bun restores off the fixtures' registries (#992).
+     // So would a user-level `.npmrc` / bunfig under `XDG_CONFIG_HOME`
+-    // (#1276); `HOME` is the stand-in `prepare_command` pins.
++    // (#1276), or the user `.npmrc` that `NPM_CONFIG_USERCONFIG` names for
++    // Bun ≥ 1.4.4 (npm exports it to every script it runs); `HOME` is the
++    // stand-in `prepare_command` pins.
+     for key in [
+         "BUN_CONFIG_REGISTRY",
+         "NPM_CONFIG_REGISTRY",
+         "npm_config_registry",
+         "XDG_CONFIG_HOME",
++        "NPM_CONFIG_USERCONFIG",
++        "npm_config_userconfig",
+     ] {
+         cmd.env_remove(key);
+     }
+diff --git a/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover/registry.rs b/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover/registry.rs
+index 05b3c256..31443ebf 100644
+--- a/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover/registry.rs
++++ b/crates/socket-patch-cli/tests/in_process_vendor_bun_takeover/registry.rs
+@@ -423,6 +423,113 @@ async fn bun_remove_reads_the_xdg_config_home_npmrc_and_bunfig() {
+     }
+ }
+ 
++/// Bun ≥ 1.4.4 reads the user's `.npmrc` from the file
++/// `NPM_CONFIG_USERCONFIG` (else `npm_config_userconfig`) names, where a
++/// CI step often writes the scope's registry and token; Bun ≤ 1.4.3
++/// ignores the variable and reads `~/.npmrc` (measured on Bun 1.4.2 –
++/// 1.4.5). Both write lockfileVersion 2, so when the two files send a
++/// package to different registries the lock does not say which one Bun
++/// resolved it against. The restore refuses with the checkout remedy and
++/// leaves the pin in place; reading `~/.npmrc` alone looked both packages
++/// up on a registry the newer Bun never asked.
++#[tokio::test(flavor = "multi_thread")]
++async fn bun_remove_refuses_when_the_userconfig_variable_moves_a_registry() {
++    let registries = Registries::start().await;
++    for variable in ["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"] {
++        let tmp = tempfile::tempdir().unwrap();
++        let (root, home) = (tmp.path().join("proj"), tmp.path().join("home"));
++        let runner_temp = tmp.path().join("runner-temp");
++        for dir in [&root, &home, &runner_temp] {
++            std::fs::create_dir_all(dir).unwrap();
++        }
++        write_hosted_lock(&root, &registries, 2);
++        let hosted = read(&root, "bun.lock");
++        let named = runner_temp.join(".npmrc");
++        std::fs::write(&named, registries.user_npmrc()).unwrap();
++        let cwd = root.to_str().unwrap();
++        let env = [
++            ("HOME", home.to_str().unwrap().to_string()),
++            ("USERPROFILE", home.to_str().unwrap().to_string()),
++            (USER_TOKEN_VAR, SCOPE_TOKEN.to_string()),
++            (variable, named.to_str().unwrap().to_string()),
++        ];
++        for (purl, name, registry) in [
++            (PURL, NAME, "/mirror/"),
++            (SCOPED_PURL, SCOPED_NAME, "/corp/"),
++        ] {
++            let (code, out) = run_json_env(
++                &root,
++                &["remove", purl, "--yes", "--json", "--cwd", cwd],
++                &env,
++            );
++            assert_ne!(
++                code, 0,
++                "{variable}, {purl}: the restore can't tell the registry: {out:#}"
++            );
++            let text = out.to_string();
++            assert!(
++                text.contains("Bun 1.4.4") && text.contains(variable) && text.contains(registry),
++                "{variable}, {purl}: the refusal names the variable, the Bun versions and the \
++                 registry the named file gives: {out:#}"
++            );
++            assert!(
++                !text.contains(SCOPE_TOKEN),
++                "the scope's token is never reported: {out:#}"
++            );
++            assert_eq!(
++                lock_line(&read(&root, "bun.lock"), name),
++                lock_line(&hosted, name),
++                "{variable}, {purl}: the pin stays in place"
++            );
++        }
++    }
++}
++
++/// A `NPM_CONFIG_USERCONFIG` that changes no registry changes nothing: it
++/// names `~/.npmrc` itself (as npm exports it to the scripts it runs), a
++/// copy of it, or a file that sets other keys beside a global bunfig that
++/// carries the registries. Every Bun then resolves both packages against
++/// the same registries, and the restore lands on the pristine lock.
++#[tokio::test(flavor = "multi_thread")]
++async fn bun_remove_restores_when_the_userconfig_variable_moves_no_registry() {
++    let registries = Registries::start().await;
++    for case in [
++        "the home file itself",
++        "a copy",
++        "other keys beside a bunfig",
++    ] {
++        let tmp = tempfile::tempdir().unwrap();
++        let (root, home) = (tmp.path().join("proj"), tmp.path().join("home"));
++        let runner_temp = tmp.path().join("runner-temp");
++        for dir in [&root, &home, &runner_temp] {
++            std::fs::create_dir_all(dir).unwrap();
++        }
++        let pristine = write_hosted_lock(&root, &registries, 2);
++        let named = match case {
++            "the home file itself" => {
++                std::fs::write(home.join(".npmrc"), registries.user_npmrc()).unwrap();
++                home.join(".npmrc")
++            }
++            "a copy" => {
++                std::fs::write(home.join(".npmrc"), registries.user_npmrc()).unwrap();
++                std::fs::write(runner_temp.join(".npmrc"), registries.user_npmrc()).unwrap();
++                runner_temp.join(".npmrc")
++            }
++            _ => {
++                std::fs::write(home.join(".bunfig.toml"), registries.bunfig()).unwrap();
++                std::fs::write(runner_temp.join(".npmrc"), "always-auth=false\n").unwrap();
++                runner_temp.join(".npmrc")
++            }
++        };
++        assert_removes_restore_pristine(
++            &root,
++            &home,
++            &[("NPM_CONFIG_USERCONFIG", named.to_str().unwrap().to_string())],
++            &pristine,
++        );
++    }
++}
++
+ /// #1276: a global `~/.bunfig.toml` (no `XDG_CONFIG_HOME`) carries the
+ /// registries, the scope's token included.
+ #[tokio::test(flavor = "multi_thread")]
+-- 
+2.43.0
+
+
+From d39cfa0f6e4ed8183a3cd0c4b8f3900577cd248b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 23:33:25 +0000
+Subject: [PATCH 2/2] Refuse a Bun restore the userconfig var decides
+
+A hosted bun.lock or bun.lockb entry is restored from the version
+document of the registry Bun resolves the package against. The
+restore read the user's .npmrc from $XDG_CONFIG_HOME or ~ only, as
+every Bun did when #1276 was fixed. Bun 1.4.4 and later read it from
+the file NPM_CONFIG_USERCONFIG (else npm_config_userconfig) names.
+With a private scope in that file, `rollback` and `remove` asked the
+public registry for the package: they sent its name there, then
+failed with a 404 or, when a package of that name exists there, wrote
+its integrity into the lock and exited 0. The next cold frozen
+install then failed its integrity check.
+
+The restore now reads both files when the variable names another one.
+A package the two send to different registries or credentials is
+refused with the reason and the checkout remedy, the way a package an
+.npmrc and a bunfig disagree on is refused on an older lock: every
+1.4.x release writes lockfileVersion 2, so the lock does not say
+which Bun installs it. A package both readings agree on is restored
+as before.
+
+The cost: a project on Bun 1.4.3 or earlier whose environment
+exports the variable for another registry is now refused, where the
+old answer was right for that Bun.
+
+Measured on Bun 1.4.2 to 1.4.5: the upper-case variable wins, an
+empty one counts as unset, `~/` is the home directory, a relative
+path starts where Bun runs, and a named file that is missing means no
+user .npmrc.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   2 +-
+ .../src/patch/redirect/upstream/npm.rs        | 324 +++++++++++++++---
+ docs/ecosystems.md                            |   5 +-
+ 3 files changed, 290 insertions(+), 41 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..d36837de 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -2678,7 +2678,7 @@ v5.0 replaces v4's per-purl reverts and whole-ledger reverse replay (`revert_rem
+ 
+ * **Scope.** The hosted pins are what lockfile discovery finds — `(purl, patch uuid, files wiring it)`, recognized only on `https://patch.socket.dev` or the `--patch-server-url` / `SOCKET_PATCH_SERVER_URL` origin or under the `--patch-mirror-url` / `SOCKET_PATCH_MIRROR_URL` base. A scoped rollback (paths / identifiers / `--ecosystems`) restores exactly the pins in scope; each pin restores or refuses on its own (there is no whole-ledger replay, and a pre-v5 ledger's edits are never replayed). A pin discovery cannot see is out of reach: a lockless cargo `registry = "socket-patch-<uuid>"` pin, a nuget exact-id mapping with no `packages.lock.json`, a gem wired only in the `Gemfile` (pre-bundler-2.6 mixed state) — restore those files from version control.
+ * **What a restore does.** Every file wiring the pin is rewritten back to the DEFAULT UPSTREAM registry entry for `name@version`, re-resolving whatever the entry pins (tarball URL, integrity, checksum, hashes) from the public registry; only the hosted entries change and every other byte stays the file's own. A pin is **all-or-nothing**: refused in one of its files, it is restored in none of them, so no pin is left half hosted. Nothing reaches disk until every pin has resolved, and `--dry-run` resolves exactly like a wet run — registry lookups included — and skips only the write. Per format:
+-  * **npm family** — `package-lock.json` / `npm-shrinkwrap.json`, `yarn.lock` (classic and berry), `pnpm-lock.yaml` / `shrinkwrap.yaml`, `bun.lock`: resolution + integrity (+ shasum where recorded) from the npm registry's version document (`SOCKET_NPM_REGISTRY`); a yarn berry lock whose settings name another registry reads that registry's document instead — the registry yarn itself resolves the package against (#1017): a scoped package's `npmScopes.<scope>.npmRegistryServer`, else `YARN_NPM_REGISTRY_SERVER`, else `npmRegistryServer`, each from the closest `.yarnrc.yml` (`YARN_RC_FILENAME`) that sets it among the lock's directory, every parent directory and then the home directory, with a `${VAR:-default}` / `${VAR-default}` reference to an unset variable read as its default, as yarn reads it (a reference to a variable that is set is not expanded — the rc file must not choose which of the process's variables lands in a requested URL — and, like a reference yarn cannot expand or an `npmScopes` written as a flow mapping, falls back to the default registry with `upstream_registry_fallback`), so a mirror's off-path `dist.tarball` keeps its `::__archiveUrl=` binding (a berry entry the hosted pin keyed by its tarball URL also takes the version document's `bin` back, in place of the served tarball's own spelling the pin wrote, as yarn writes the `npm:` entry, #1131), and a pnpm lock whose sibling settings name a registry reads that registry's document — `.npmrc` `registry` (or, for a scoped name, `@scope:registry`); on pnpm 10 a pnpm-workspace.yaml `registries` map instead when present; on pnpm 11+ (or an unknown major) pnpm-workspace.yaml `registries."@scope"` / `registry` / `registries.default` too, ahead of the matching `.npmrc` key — so a mirror's `tarball:` comes back as pnpm recorded it and a URL conventional under that registry stays derived (falling back to the default registry, with `upstream_registry_fallback`, when the mirror can't be read; a value holding an unexpanded `${VAR}` is read as unset). pnpm 12.0–12.12 (named by the same install record, package.json pin or rush.json `pnpmVersion` as tier 2 below) compare a scoped package's URL with the default registry's rather than its scope registry's, so they record `tarball:` for every package from a scope registry other than the default one, and the restore gives it back, both in the entry and when reading the lock's evidence below (#1619); pnpm 12.13+ derive it from the scope registry like pnpm <= 11. Whether a restored pnpm entry gets its `tarball:` back follows `lockfileIncludeTarballUrl` as the pnpm that wrote the lock read it (#902), from the strongest evidence available: (1) the lock's own unpinned registry resolutions (a bare one proves it off; a URL pnpm could have derived proves it on; pnpm 11+'s env lockfile document does not count); else (2) the settings file the installed pnpm major reads (`node_modules/.modules.yaml` `packageManager`, else package.json `packageManager`; a pre-9 lock or shrinkwrap means pnpm <= 8): `.npmrc` `lockfile-include-tarball-url` on pnpm <= 9, pnpm-workspace.yaml `lockfileIncludeTarballUrl` on pnpm >= 11 (also assumed for a lock carrying an env lockfile document), the workspace file then `.npmrc` on pnpm 10; else (3) pnpm 10's reading. A Rush lock (`common/config/rush/pnpm-lock.yaml` or a subspace lock, with `rush.json` at the Rush root) takes its pnpm major from rush.json `pnpmVersion` instead of tier 2's install record and package.json pin. A 9.0 lock may come from pnpm 9, 10 or 11+, so when tier 3's reading differs from pnpm 9's (`.npmrc` only) or pnpm >= 11's (pnpm-workspace.yaml only) — e.g. `.npmrc` on with the workspace file silent, or the workspace file setting it with `.npmrc` silent or disagreeing — the restore follows pnpm 10 but warns `upstream_pnpm_tarball_setting_guessed` (once per lock, naming the entries); a URL pnpm records anyway (not derivable from the registry) never warns. A `bun.lock` 4-tuple's registry slot is rebuilt the way Bun writes it (#992): `""` for a package from registry.npmjs.org, otherwise the full tarball URL — Bun 1.1.39–1.3.6 read `""` as npmjs whatever the project configures. The registry is the one Bun resolves the package against: a scope's `.npmrc` `@scope:registry` or `bunfig.toml` `[install.scopes]` entry, else `BUN_CONFIG_REGISTRY` / `NPM_CONFIG_REGISTRY`, then the `.npmrc` `registry` or `bunfig.toml` `[install] registry`. Bun reads these from the files beside the lock and from the user's own (#1276): `$XDG_CONFIG_HOME/.npmrc` when it exists, else `~/.npmrc` (never `NPM_CONFIG_USERCONFIG`), and the global bunfig `$XDG_CONFIG_HOME/.bunfig.toml` when `XDG_CONFIG_HOME` is set, else `~/.bunfig.toml`. A key set beside the lock wins over the user's own file of the same kind. Between the two kinds, Bun ≤ 1.3 takes any `.npmrc` over any bunfig and Bun ≥ 1.4 any bunfig over any `.npmrc`. A lockfileVersion-2 `bun.lock` is Bun ≥ 1.4's (Bun 1.3 ignores it); when the kinds disagree on a package of a lockfileVersion-0/1 `bun.lock` (which Bun 1.4 keeps as is) or a `bun.lockb`, the restore refuses that pin rather than guess. Only the conventional token variables (`NPM_TOKEN`, `NODE_AUTH_TOKEN`, `BUN_AUTH_TOKEN`) expand in the project's files; the user's own files expand any variable, as Bun does. Its version document's `dist.tarball` fills the slot, and when it can't be read (`upstream_registry_fallback`) the default registry's conventional URL is re-based on it. The `bun.lockb` takeover restore records the same URL. Side settings: a project `.npmrc` that is exactly `allow-remote=all\n` is deleted once no root npm lock entry is hosted, otherwise a remaining top-level `allow-remote=all` warns `npm_allow_remote_left`; a `pnpm-workspace.yaml` that is exactly the scaffold hosted mode creates (in either line ending) is deleted once neither `pnpm-lock.yaml` nor, under `sharedWorkspaceLockfile: false`, any member's own `pnpm-lock.yaml` is hosted any more (#1268; a keyless file hosted mode spliced the scaffold into gets the spliced lines removed, #1096), otherwise a remaining `trustLockfile: true` warns `pnpm_trust_lockfile_left`. **`bun.lockb` (binary)**: `rollback` and `remove` refuse it (the checkout remedy). The hosted → vendored takeover and the eject DO restore it, since the vendor ledger then records the rebuilt record as its pre-vendor original: the native codec turns each hosted remote-tarball record back into Bun's npm registry record for `name@version` (the registry's `dist.tarball` + `dist.integrity`, the package metadata hash re-derived, the hosted URL string dropped from the string pool). The hosted rewrite keeps the registry record's inactive bytes (padding, semver) in the tarball record, so a lock it wrote comes back byte for byte — early writers' uninitialized padding included; a record without them (an older socket-patch or a Bun re-save) is rebuilt the way Bun writes one, and refused for a prerelease/build version. A lock the hosted rewrite had to normalize is marked in the root package's resolution value bytes (which no Bun reader reads): a binary format 1 lock it promoted to format 2 is demoted back to its exact format-1 bytes (verified by promoting it again, otherwise refused), and a lock whose workspace dependency behaviors it normalized is refused with the `git checkout -- bun.lockb` remedy.
++  * **npm family** — `package-lock.json` / `npm-shrinkwrap.json`, `yarn.lock` (classic and berry), `pnpm-lock.yaml` / `shrinkwrap.yaml`, `bun.lock`: resolution + integrity (+ shasum where recorded) from the npm registry's version document (`SOCKET_NPM_REGISTRY`); a yarn berry lock whose settings name another registry reads that registry's document instead — the registry yarn itself resolves the package against (#1017): a scoped package's `npmScopes.<scope>.npmRegistryServer`, else `YARN_NPM_REGISTRY_SERVER`, else `npmRegistryServer`, each from the closest `.yarnrc.yml` (`YARN_RC_FILENAME`) that sets it among the lock's directory, every parent directory and then the home directory, with a `${VAR:-default}` / `${VAR-default}` reference to an unset variable read as its default, as yarn reads it (a reference to a variable that is set is not expanded — the rc file must not choose which of the process's variables lands in a requested URL — and, like a reference yarn cannot expand or an `npmScopes` written as a flow mapping, falls back to the default registry with `upstream_registry_fallback`), so a mirror's off-path `dist.tarball` keeps its `::__archiveUrl=` binding (a berry entry the hosted pin keyed by its tarball URL also takes the version document's `bin` back, in place of the served tarball's own spelling the pin wrote, as yarn writes the `npm:` entry, #1131), and a pnpm lock whose sibling settings name a registry reads that registry's document — `.npmrc` `registry` (or, for a scoped name, `@scope:registry`); on pnpm 10 a pnpm-workspace.yaml `registries` map instead when present; on pnpm 11+ (or an unknown major) pnpm-workspace.yaml `registries."@scope"` / `registry` / `registries.default` too, ahead of the matching `.npmrc` key — so a mirror's `tarball:` comes back as pnpm recorded it and a URL conventional under that registry stays derived (falling back to the default registry, with `upstream_registry_fallback`, when the mirror can't be read; a value holding an unexpanded `${VAR}` is read as unset). pnpm 12.0–12.12 (named by the same install record, package.json pin or rush.json `pnpmVersion` as tier 2 below) compare a scoped package's URL with the default registry's rather than its scope registry's, so they record `tarball:` for every package from a scope registry other than the default one, and the restore gives it back, both in the entry and when reading the lock's evidence below (#1619); pnpm 12.13+ derive it from the scope registry like pnpm <= 11. Whether a restored pnpm entry gets its `tarball:` back follows `lockfileIncludeTarballUrl` as the pnpm that wrote the lock read it (#902), from the strongest evidence available: (1) the lock's own unpinned registry resolutions (a bare one proves it off; a URL pnpm could have derived proves it on; pnpm 11+'s env lockfile document does not count); else (2) the settings file the installed pnpm major reads (`node_modules/.modules.yaml` `packageManager`, else package.json `packageManager`; a pre-9 lock or shrinkwrap means pnpm <= 8): `.npmrc` `lockfile-include-tarball-url` on pnpm <= 9, pnpm-workspace.yaml `lockfileIncludeTarballUrl` on pnpm >= 11 (also assumed for a lock carrying an env lockfile document), the workspace file then `.npmrc` on pnpm 10; else (3) pnpm 10's reading. A Rush lock (`common/config/rush/pnpm-lock.yaml` or a subspace lock, with `rush.json` at the Rush root) takes its pnpm major from rush.json `pnpmVersion` instead of tier 2's install record and package.json pin. A 9.0 lock may come from pnpm 9, 10 or 11+, so when tier 3's reading differs from pnpm 9's (`.npmrc` only) or pnpm >= 11's (pnpm-workspace.yaml only) — e.g. `.npmrc` on with the workspace file silent, or the workspace file setting it with `.npmrc` silent or disagreeing — the restore follows pnpm 10 but warns `upstream_pnpm_tarball_setting_guessed` (once per lock, naming the entries); a URL pnpm records anyway (not derivable from the registry) never warns. A `bun.lock` 4-tuple's registry slot is rebuilt the way Bun writes it (#992): `""` for a package from registry.npmjs.org, otherwise the full tarball URL — Bun 1.1.39–1.3.6 read `""` as npmjs whatever the project configures. The registry is the one Bun resolves the package against: a scope's `.npmrc` `@scope:registry` or `bunfig.toml` `[install.scopes]` entry, else `BUN_CONFIG_REGISTRY` / `NPM_CONFIG_REGISTRY`, then the `.npmrc` `registry` or `bunfig.toml` `[install] registry`. Bun reads these from the files beside the lock and from the user's own (#1276): `$XDG_CONFIG_HOME/.npmrc` when it exists, else `~/.npmrc`, and the global bunfig `$XDG_CONFIG_HOME/.bunfig.toml` when `XDG_CONFIG_HOME` is set, else `~/.bunfig.toml`. Bun ≥ 1.4.4 reads the user's `.npmrc` from the file `NPM_CONFIG_USERCONFIG` (else `npm_config_userconfig`) names instead, and Bun ≤ 1.4.3 ignores both variables; both write the same lock, so when the two files disagree on a package the restore refuses that pin rather than guess. A key set beside the lock wins over the user's own file of the same kind. Between the two kinds, Bun ≤ 1.3 takes any `.npmrc` over any bunfig and Bun ≥ 1.4 any bunfig over any `.npmrc`. A lockfileVersion-2 `bun.lock` is Bun ≥ 1.4's (Bun 1.3 ignores it); when the kinds disagree on a package of a lockfileVersion-0/1 `bun.lock` (which Bun 1.4 keeps as is) or a `bun.lockb`, the restore refuses that pin rather than guess. Only the conventional token variables (`NPM_TOKEN`, `NODE_AUTH_TOKEN`, `BUN_AUTH_TOKEN`) expand in the project's files; the user's own files expand any variable, as Bun does. Its version document's `dist.tarball` fills the slot, and when it can't be read (`upstream_registry_fallback`) the default registry's conventional URL is re-based on it. The `bun.lockb` takeover restore records the same URL. Side settings: a project `.npmrc` that is exactly `allow-remote=all\n` is deleted once no root npm lock entry is hosted, otherwise a remaining top-level `allow-remote=all` warns `npm_allow_remote_left`; a `pnpm-workspace.yaml` that is exactly the scaffold hosted mode creates (in either line ending) is deleted once neither `pnpm-lock.yaml` nor, under `sharedWorkspaceLockfile: false`, any member's own `pnpm-lock.yaml` is hosted any more (#1268; a keyless file hosted mode spliced the scaffold into gets the spliced lines removed, #1096), otherwise a remaining `trustLockfile: true` warns `pnpm_trust_lockfile_left`. **`bun.lockb` (binary)**: `rollback` and `remove` refuse it (the checkout remedy). The hosted → vendored takeover and the eject DO restore it, since the vendor ledger then records the rebuilt record as its pre-vendor original: the native codec turns each hosted remote-tarball record back into Bun's npm registry record for `name@version` (the registry's `dist.tarball` + `dist.integrity`, the package metadata hash re-derived, the hosted URL string dropped from the string pool). The hosted rewrite keeps the registry record's inactive bytes (padding, semver) in the tarball record, so a lock it wrote comes back byte for byte — early writers' uninitialized padding included; a record without them (an older socket-patch or a Bun re-save) is rebuilt the way Bun writes one, and refused for a prerelease/build version. A lock the hosted rewrite had to normalize is marked in the root package's resolution value bytes (which no Bun reader reads): a binary format 1 lock it promoted to format 2 is demoted back to its exact format-1 bytes (verified by promoting it again, otherwise refused), and a lock whose workspace dependency behaviors it normalized is refused with the `git checkout -- bun.lockb` remedy.
+   * **vlt** — `vlt-lock.json`: slot [2] from the registry's `dist.integrity`, slot [3] per the lock's own convention (see the vlt hosted-mode contract); every hosted instance of the pin together.
+   * **cargo** — `Cargo.lock` back on crates.io (source + the sparse index's checksum, `SOCKET_CRATES_INDEX`). When the lock already holds a crates.io block for the same `name@version` (a later dependent locked its own copy, #679), the Socket block merges into it instead: it is dropped (with a v1 lock's `[metadata]` line), and dependents' references take the spelling cargo writes, so no duplicate block is left that cargo cannot parse (#863), and no index lookup is needed; every `Cargo.toml` declaration loses its `registry = "socket-patch-<uuid>"` pin (the shorthand the rewriter produced collapses back); every `[registries.socket-patch-<uuid>]` block no manifest or lock still references leaves the project cargo config — including a superseded patch generation's block an earlier re-pin left behind (#864). A declaration it cannot unpin refuses.
+   * **golang** — the hosted `replace` (in the root `go.mod`, an in-root workspace member's `go.mod`, or `go.work`) and the socket module's sum lines (its `go.sum`, `go.work.sum`, and for a `go.work` pin each in-root member's `go.sum`) go; the upstream module's two go.sum lines come back: for a `go.mod` pin into the `go.sum` beside it; for a `go.work` pin, which leaves the members' pair in place, only when no sum file holds them, into each sum file that held the socket pair, else `go.work.sum`. A `go.work.sum` left empty is removed; hashed from the module proxy (`SOCKET_GOPROXY`, else `GOPROXY` / `GONOPROXY` / `GOPRIVATE` as go reads them) and cross-checked against the checksum database (`SOCKET_GOSUMDB_URL`, else `sum.golang.org` unless `GOSUMDB=off` / `GONOSUMDB` / `GOPRIVATE` say go would not ask it). A `replace` the user had before the hosted run is not recorded anywhere, so the restore lands on the plain upstream module.
+diff --git a/crates/socket-patch-core/src/patch/redirect/upstream/npm.rs b/crates/socket-patch-core/src/patch/redirect/upstream/npm.rs
+index de9e42d6..62b34387 100644
+--- a/crates/socket-patch-core/src/patch/redirect/upstream/npm.rs
++++ b/crates/socket-patch-core/src/patch/redirect/upstream/npm.rs
+@@ -2296,6 +2296,7 @@ fn bun_lookup_registry(
+ 
+ /// One Bun config file: its text, and whether it is the user's own (the
+ /// user `.npmrc` or the global bunfig) rather than the project's.
++#[derive(Clone)]
+ pub(super) struct BunConfigFile {
+     text: String,
+     users: bool,
+@@ -2305,23 +2306,46 @@ pub(super) struct BunConfigFile {
+ /// precedence first: the project `.npmrc` then the user's, the project
+ /// `bunfig.toml` then the global one. A key the project file sets wins
+ /// over the user's or global file; any other key still comes from those
+-/// (#1276, measured on Bun 1.1.39 – 1.4.2).
+-#[derive(Default)]
++/// (#1276, measured on Bun 1.1.39 – 1.4.5).
++#[derive(Clone, Default)]
+ pub(super) struct BunConfigFiles {
+     npmrc: Vec<BunConfigFile>,
+     bunfig: Vec<BunConfigFile>,
+ }
+ 
++/// Where Bun reads the user's `.npmrc` and the global bunfig
++/// ([`bun_user_config_paths`]).
++#[derive(Debug, PartialEq)]
++struct BunUserConfigPaths {
++    /// The user's `.npmrc` as Bun ≤ 1.4.3 reads it.
++    npmrc: Option<std::path::PathBuf>,
++    /// The variable that names the user's `.npmrc` for Bun ≥ 1.4.4, and
++    /// the file it names, when one is set.
++    npmrc_from_env: Option<(&'static str, std::path::PathBuf)>,
++    bunfig: Option<std::path::PathBuf>,
++}
++
++/// The variables Bun ≥ 1.4.4 reads the path of the user's `.npmrc` from,
++/// the first one set first.
++const BUN_USERCONFIG_VARS: [&str; 2] = ["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"];
++
+ /// Where Bun reads the user's `.npmrc` and the global bunfig, measured on
+-/// Bun 1.1.39 – 1.4.2 (#1276): `$XDG_CONFIG_HOME/.npmrc` when that file
+-/// exists, else `~/.npmrc` (Bun ignores `NPM_CONFIG_USERCONFIG`); and
+-/// `$XDG_CONFIG_HOME/.bunfig.toml` when `XDG_CONFIG_HOME` is set — Bun
+-/// then never looks in `~` — else `~/.bunfig.toml`. The home dir is
+-/// `HOME`, or `USERPROFILE` on Windows.
++/// Bun 1.1.39 – 1.4.5 (#1276): `$XDG_CONFIG_HOME/.npmrc` when that file
++/// exists, else `~/.npmrc`; and `$XDG_CONFIG_HOME/.bunfig.toml` when
++/// `XDG_CONFIG_HOME` is set — Bun then never looks in `~` — else
++/// `~/.bunfig.toml`. The home dir is `HOME`, or `USERPROFILE` on Windows.
++///
++/// Bun ≥ 1.4.4 reads the user's `.npmrc` from the file
++/// `NPM_CONFIG_USERCONFIG` names instead, else the one
++/// `npm_config_userconfig` names (a variable that is empty counts as
++/// unset): a leading `~/` is the home dir, a relative path starts at
++/// `cwd`, the directory Bun runs in, and a file that is not there means
++/// no user `.npmrc` at all. Bun ≤ 1.4.3 ignores both variables.
+ fn bun_user_config_paths(
+     var: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+     exists: &dyn Fn(&std::path::Path) -> bool,
+-) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
++    cwd: &std::path::Path,
++) -> BunUserConfigPaths {
+     use std::path::PathBuf;
+     let dir = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+     let xdg = dir("XDG_CONFIG_HOME");
+@@ -2331,11 +2355,23 @@ fn bun_user_config_paths(
+         .map(|xdg| xdg.join(".npmrc"))
+         .filter(|path| exists(path))
+         .or_else(|| home.as_ref().map(|home| home.join(".npmrc")));
++    let npmrc_from_env = BUN_USERCONFIG_VARS.iter().find_map(|key| {
++        let named = dir(key)?;
++        let path = match (named.strip_prefix("~"), &home) {
++            (Ok(rest), Some(home)) => home.join(rest),
++            _ => cwd.join(&named),
++        };
++        Some((*key, path))
++    });
+     let bunfig = match xdg {
+         Some(xdg) => Some(xdg.join(".bunfig.toml")),
+         None => home.map(|home| home.join(".bunfig.toml")),
+     };
+-    (npmrc, bunfig)
++    BunUserConfigPaths {
++        npmrc,
++        npmrc_from_env,
++        bunfig,
++    }
+ }
+ 
+ /// The variables a config file may expand: any for the user's own files,
+@@ -2698,6 +2734,10 @@ impl BunConfigOrder {
+ /// global bunfig (#1276), and the registry environment variables.
+ pub(super) struct BunRegistrySettings {
+     files: BunConfigFiles,
++    /// The files as Bun ≥ 1.4.4 reads them, and the variable that names
++    /// its user `.npmrc`, when that is another file than the one Bun
++    /// ≤ 1.4.3 reads ([`bun_user_config_paths`]).
++    env_files: Option<(&'static str, BunConfigFiles)>,
+     env_registry: Option<String>,
+     order: BunConfigOrder,
+ }
+@@ -2726,21 +2766,43 @@ impl BunRegistrySettings {
+         // `npm_config_registry` to child processes whenever one is
+         // configured, and a developer's `~/.npmrc` would steer the
+         // fixtures' restores the same way.
++        let mut env_files = None;
+         let env_registry = if cfg!(test) {
+             None
+         } else {
+-            let (npmrc, bunfig) =
+-                bun_user_config_paths(&|key| std::env::var_os(key), &|path| path.is_file());
+-            for (path, kind) in [(npmrc, &mut files.npmrc), (bunfig, &mut files.bunfig)] {
+-                let Some(path) = path else { continue };
+-                if let Ok(text) = crate::utils::fs::read_regular_to_string(&path).await {
+-                    kind.push(BunConfigFile { text, users: true });
++            use crate::utils::fs::read_regular_to_string as read;
++            let paths = bun_user_config_paths(
++                &|key| std::env::var_os(key),
++                &|path| path.is_file(),
++                &view.root().join(&dir_prefix),
++            );
++            if let Some(path) = &paths.bunfig {
++                if let Ok(text) = read(path).await {
++                    files.bunfig.push(BunConfigFile { text, users: true });
++                }
++            }
++            // Bun ≥ 1.4.4's reading, when the variable names another file
++            // than the user `.npmrc` every earlier Bun reads.
++            if let Some((variable, path)) = paths
++                .npmrc_from_env
++                .filter(|(_, path)| Some(path) != paths.npmrc.as_ref())
++            {
++                let mut moved = files.clone();
++                if let Ok(text) = read(&path).await {
++                    moved.npmrc.push(BunConfigFile { text, users: true });
++                }
++                env_files = Some((variable, moved));
++            }
++            if let Some(path) = &paths.npmrc {
++                if let Ok(text) = read(path).await {
++                    files.npmrc.push(BunConfigFile { text, users: true });
+                 }
+             }
+             bun_env_registry(|key| std::env::var(key).ok())
+         };
+         Self {
+             files,
++            env_files,
+             env_registry,
+             order,
+         }
+@@ -2750,12 +2812,26 @@ impl BunRegistrySettings {
+     fn from_files(files: BunConfigFiles, order: BunConfigOrder) -> Self {
+         Self {
+             files,
++            env_files: None,
+             env_registry: None,
+             order,
+         }
+     }
+ 
+-    fn lookup(&self, name: &str, bunfig_first: bool) -> Option<ProjectRegistry> {
++    /// [`Self::from_files`] where `variable` names another user `.npmrc`,
++    /// which makes the files `moved` for Bun ≥ 1.4.4.
++    #[cfg(test)]
++    fn with_env_files(mut self, variable: &'static str, moved: BunConfigFiles) -> Self {
++        self.env_files = Some((variable, moved));
++        self
++    }
++
++    fn lookup(
++        &self,
++        files: &BunConfigFiles,
++        name: &str,
++        bunfig_first: bool,
++    ) -> Option<ProjectRegistry> {
+         // Unit tests read no ambient variables, as for `env_registry`.
+         let var = |key: &str| {
+             if cfg!(test) {
+@@ -2765,7 +2841,7 @@ impl BunRegistrySettings {
+             }
+         };
+         bun_lookup_layered(
+-            &self.files,
++            files,
+             self.env_registry.as_deref(),
+             &var,
+             name,
+@@ -2779,34 +2855,62 @@ impl BunRegistrySettings {
+     }
+ 
+     /// [`Self::registry`] with the credentials Bun sends it. Under
+-    /// [`BunConfigOrder::Unknown`] it is Bun ≤ 1.3's answer: call it only
+-    /// for a package [`Self::refuse_ambiguous`] kept, where both agree.
++    /// [`BunConfigOrder::Unknown`] it is Bun ≤ 1.3's answer, and with a
++    /// user `.npmrc` the environment moves it is Bun ≤ 1.4.3's: call it
++    /// only for a package [`Self::refuse_ambiguous`] kept, where every
++    /// Bun agrees.
+     pub(super) fn registry_with_credentials(&self, name: &str) -> Option<ProjectRegistry> {
+-        self.lookup(name, self.order == BunConfigOrder::BunfigFirst)
++        self.lookup(&self.files, name, self.order == BunConfigOrder::BunfigFirst)
+     }
+ 
+-    /// Why the registry Bun resolves `name` against can't be told: under
+-    /// [`BunConfigOrder::Unknown`], Bun ≤ 1.3 and Bun ≥ 1.4 resolve it
+-    /// against different registries (or credentials) because an `.npmrc`
+-    /// and a bunfig both set the deciding key.
++    /// Why the registry Bun resolves `name` against can't be told: Bun
++    /// ≤ 1.4.3 and Bun ≥ 1.4.4 resolve it against different registries (or
++    /// credentials) because the environment names another user `.npmrc`
++    /// for the later ones, and both write the same lock; or, under
++    /// [`BunConfigOrder::Unknown`], Bun ≤ 1.3 and Bun ≥ 1.4 do because an
++    /// `.npmrc` and a bunfig both set the deciding key.
+     fn ambiguity(&self, rel: &str, name: &str) -> Option<String> {
+-        if self.order != BunConfigOrder::Unknown {
+-            return None;
+-        }
+-        let (old, new) = (self.lookup(name, false), self.lookup(name, true));
+         let same = |a: &Option<ProjectRegistry>, b: &Option<ProjectRegistry>| match (a, b) {
+             (Some(a), Some(b)) => a.base == b.base && a.authorization == b.authorization,
+             (None, None) => true,
+             _ => false,
+         };
+-        if same(&old, &new) {
+-            return None;
+-        }
+         // Never a credential: only the bases, which carry no userinfo.
+         let shown = |r: &Option<ProjectRegistry>| match r {
+             Some(r) => r.base.clone(),
+             None => "npmjs".to_string(),
+         };
++        // Bun 1.4.0 – 1.4.3 against Bun ≥ 1.4.4: both take a bunfig first
++        // and write lockfileVersion 2, so no lock tells them apart.
++        if let Some((variable, moved)) = &self.env_files {
++            let (old, new) = (
++                self.lookup(&self.files, name, true),
++                self.lookup(moved, name, true),
++            );
++            if !same(&old, &new) {
++                let (old_shown, new_shown) = (shown(&old), shown(&new));
++                let against = if old_shown == new_shown {
++                    format!("{old_shown} with different credentials")
++                } else {
++                    format!("{old_shown} but Bun 1.4.4+ against {new_shown}")
++                };
++                return Some(format!(
++                    "Bun ≤ 1.4.3 resolves {name} against {against} (Bun 1.4.4+ reads the \
++                     user's .npmrc from the file {variable} names), and {rel} does not say \
++                     which Bun installs it"
++                ));
++            }
++        }
++        if self.order != BunConfigOrder::Unknown {
++            return None;
++        }
++        let (old, new) = (
++            self.lookup(&self.files, name, false),
++            self.lookup(&self.files, name, true),
++        );
++        if same(&old, &new) {
++            return None;
++        }
+         let (old_shown, new_shown) = (shown(&old), shown(&new));
+         let against = if old_shown == new_shown {
+             format!("{old_shown} with different credentials")
+@@ -3463,37 +3567,106 @@ mod tests {
+         };
+         let paths = |pairs: &'static [(&'static str, &'static str)], existing: &[&str]| {
+             let existing: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();
+-            super::bun_user_config_paths(&env(pairs), &|p: &Path| existing.iter().any(|e| e == p))
++            let found = super::bun_user_config_paths(
++                &env(pairs),
++                &|p: &Path| existing.iter().any(|e| e == p),
++                Path::new("/proj"),
++            );
++            (found.npmrc, found.bunfig, found.npmrc_from_env)
+         };
+         let some = |p: &str| Some(PathBuf::from(p));
+         // No XDG: both under the home dir.
+         assert_eq!(
+             paths(&[("HOME", "/h")], &[]),
+-            (some("/h/.npmrc"), some("/h/.bunfig.toml"))
++            (some("/h/.npmrc"), some("/h/.bunfig.toml"), None)
+         );
+         // XDG set: the XDG `.npmrc` replaces `~/.npmrc` only when it exists,
+         // while the global bunfig is the XDG one whether or not it exists.
+         assert_eq!(
+             paths(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")], &[]),
+-            (some("/h/.npmrc"), some("/x/.bunfig.toml"))
++            (some("/h/.npmrc"), some("/x/.bunfig.toml"), None)
+         );
+         assert_eq!(
+             paths(
+                 &[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")],
+                 &["/x/.npmrc", "/h/.npmrc"]
+             ),
+-            (some("/x/.npmrc"), some("/x/.bunfig.toml"))
++            (some("/x/.npmrc"), some("/x/.bunfig.toml"), None)
+         );
+         // An empty variable counts as unset; no home and no XDG: nothing.
+         assert_eq!(
+             paths(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "")], &[]),
+-            (some("/h/.npmrc"), some("/h/.bunfig.toml"))
++            (some("/h/.npmrc"), some("/h/.bunfig.toml"), None)
+         );
+-        assert_eq!(paths(&[], &[]), (None, None));
+-        // Bun never reads `NPM_CONFIG_USERCONFIG`.
++        assert_eq!(paths(&[], &[]), (None, None, None));
++        // Bun ≤ 1.4.3 never reads `NPM_CONFIG_USERCONFIG`; Bun ≥ 1.4.4 reads
++        // the user's `.npmrc` from the file it names, whether or not that
++        // file or the XDG one exists (measured on Bun 1.4.2 – 1.4.5). The
++        // file every earlier Bun reads stays as it was.
++        let moved = |variable: &'static str, path: &str| Some((variable, PathBuf::from(path)));
+         assert_eq!(
+             paths(&[("NPM_CONFIG_USERCONFIG", "/u/npmrc")], &[]),
+-            (None, None)
++            (None, None, moved("NPM_CONFIG_USERCONFIG", "/u/npmrc"))
++        );
++        assert_eq!(
++            paths(
++                &[
++                    ("HOME", "/h"),
++                    ("XDG_CONFIG_HOME", "/x"),
++                    ("NPM_CONFIG_USERCONFIG", "/u/npmrc")
++                ],
++                &["/x/.npmrc"]
++            ),
++            (
++                some("/x/.npmrc"),
++                some("/x/.bunfig.toml"),
++                moved("NPM_CONFIG_USERCONFIG", "/u/npmrc")
++            )
++        );
++        // The upper-case spelling wins; an empty one counts as unset.
++        assert_eq!(
++            paths(
++                &[
++                    ("NPM_CONFIG_USERCONFIG", "/u/npmrc"),
++                    ("npm_config_userconfig", "/l/npmrc")
++                ],
++                &[]
++            )
++            .2,
++            moved("NPM_CONFIG_USERCONFIG", "/u/npmrc")
++        );
++        assert_eq!(
++            paths(
++                &[
++                    ("NPM_CONFIG_USERCONFIG", ""),
++                    ("npm_config_userconfig", "/l/npmrc")
++                ],
++                &[]
++            )
++            .2,
++            moved("npm_config_userconfig", "/l/npmrc")
++        );
++        assert_eq!(
++            paths(&[("HOME", "/h"), ("NPM_CONFIG_USERCONFIG", "")], &[]).2,
++            None
++        );
++        // A leading `~/` is the home dir; a relative path starts where Bun
++        // runs.
++        assert_eq!(
++            paths(
++                &[("HOME", "/h"), ("NPM_CONFIG_USERCONFIG", "~/ci/npmrc")],
++                &[]
++            )
++            .2,
++            moved("NPM_CONFIG_USERCONFIG", "/h/ci/npmrc")
++        );
++        assert_eq!(
++            paths(
++                &[("HOME", "/h"), ("NPM_CONFIG_USERCONFIG", "../npmrc")],
++                &[]
++            )
++            .2,
++            moved("NPM_CONFIG_USERCONFIG", "/proj/../npmrc")
+         );
+     }
+ 
+@@ -3689,6 +3862,79 @@ mod tests {
+             .is_some_and(|why| why.contains("different credentials") && !why.contains("Bearer")));
+     }
+ 
++    /// Bun ≥ 1.4.4 reads the user's `.npmrc` from the file
++    /// `NPM_CONFIG_USERCONFIG` names and Bun ≤ 1.4.3 from `~/.npmrc`
++    /// (measured on Bun 1.4.2 – 1.4.5). Both write lockfileVersion 2, so
++    /// a package the two files send to different registries is refused on
++    /// every lock, and one they agree on is not.
++    #[test]
++    fn bun_refuses_a_registry_the_userconfig_variable_would_decide() {
++        use super::{BunConfigOrder, BunRegistrySettings};
++        const VARIABLE: &str = "NPM_CONFIG_USERCONFIG";
++        let home = || {
++            files(
++                &[(
++                    "@s:registry=https://home.example/\n@t:registry=https://t.example/\n",
++                    true,
++                )],
++                &[],
++            )
++        };
++        let named = || {
++            files(
++                &[(
++                    "@s:registry=https://ci.example/\n@t:registry=https://t.example/\n",
++                    true,
++                )],
++                &[],
++            )
++        };
++        for order in [BunConfigOrder::BunfigFirst, BunConfigOrder::Unknown] {
++            let settings =
++                BunRegistrySettings::from_files(home(), order).with_env_files(VARIABLE, named());
++            let why = settings.ambiguity("bun.lock", "@s/a").expect("ambiguous");
++            assert!(
++                why.contains("https://home.example/")
++                    && why.contains("https://ci.example/")
++                    && why.contains(VARIABLE)
++                    && why.contains("Bun 1.4.4+")
++                    && why.contains("bun.lock does not say which Bun"),
++                "{why}"
++            );
++            // A package both files send to one registry is not ambiguous,
++            // nor is one neither names.
++            assert_eq!(settings.ambiguity("bun.lock", "@t/a"), None);
++            assert_eq!(settings.ambiguity("bun.lock", "a"), None);
++            // A variable naming a file that is not there: Bun ≥ 1.4.4 has
++            // no user `.npmrc`, and resolves the scope against npmjs.
++            let missing = BunRegistrySettings::from_files(home(), order)
++                .with_env_files(VARIABLE, files(&[], &[]));
++            let why = missing.ambiguity("bun.lock", "@s/a").expect("ambiguous");
++            assert!(
++                why.contains("https://home.example/") && why.contains("against npmjs"),
++                "{why}"
++            );
++            // No variable: one reading, nothing refused.
++            let plain = BunRegistrySettings::from_files(home(), order);
++            assert_eq!(plain.ambiguity("bun.lock", "@s/a"), None);
++            assert_eq!(
++                plain.registry("@s/a").as_deref(),
++                Some("https://home.example/")
++            );
++        }
++        // Same registry, other credentials: still refused, never shown.
++        let token = |token: &str| {
++            let npmrc = format!("registry=https://r.example/\n//r.example/:_authToken={token}\n");
++            files(&[(npmrc.as_str(), true)], &[])
++        };
++        let creds =
++            BunRegistrySettings::from_files(token("home-token"), BunConfigOrder::BunfigFirst)
++                .with_env_files(VARIABLE, token("ci-token"));
++        assert!(creds.ambiguity("bun.lock", "a").is_some_and(|why| {
++            why.contains("different credentials") && !why.contains("-token")
++        }));
++    }
++
+     #[test]
+     fn bun_reads_the_registry_in_bun_s_own_order() {
+         let bunfig = "[install]\nregistry = \"https://b.example/\"\n\n\
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b96..8a2e72dd 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -852,7 +852,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
+   `$XDG_CONFIG_HOME/.bunfig.toml` or `~/.bunfig.toml` (#1276). Bun ≥ 1.4 takes a bunfig
+   key over an `.npmrc` one and Bun ≤ 1.3 the reverse, so when they disagree on a package
+   of a lockfileVersion-0/1 `bun.lock` or a `bun.lockb` (either Bun may install it) the
+-  restore refuses that pin with the checkout remedy. It sends the credentials
++  restore refuses that pin with the checkout remedy. Bun ≥ 1.4.4 reads the user's
++  `.npmrc` from the file `NPM_CONFIG_USERCONFIG` (else `npm_config_userconfig`) names
++  and Bun ≤ 1.4.3 ignores both variables; when the two files disagree on a package the
++  restore refuses that pin the same way, whatever the lock's version. It sends the credentials
+   those settings give it — a bunfig `token` or `username` / `password` (`$VAR`
+   expanded only for `NPM_TOKEN`, `NODE_AUTH_TOKEN` and `BUN_AUTH_TOKEN` in the project's
+   files, any variable in the user's own; any other
+-- 
+2.43.0
+
