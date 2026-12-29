@@ -1,0 +1,408 @@
+From de0807469f6ead0878f0f4c3a7ec230e9f182561 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 19:25:35 +0000
+Subject: [PATCH 1/2] Test absolute and `.` path scopes from the project
+
+Agent-mode `scan [PATHS]` and `rollback <path>` select nothing for a
+directory spelled by its absolute path while `--cwd` is relative (the
+default `.`), for `.`, and for a store a relative `--global-prefix`
+names. The scan exits 0 with no patch applied, and the rollback fails.
+
+Seven tests fail on main: four of the matcher (an absolute pattern
+under `--cwd .`, under a relative `--cwd` below, for a copy that
+climbs out of the working directory, and `.`), one of the scan and
+two of the rollback, each run from the project with no `--cwd`. The
+existing rollback test becomes the relative spelling of one body.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/src/path_scope.rs     | 81 +++++++++++++++++++
+ .../rollback/rollback_duality_invariants.rs   | 47 +++++++++--
+ .../tests/scan/scan_paths_e2e.rs              | 52 ++++++++++++
+ 3 files changed, 175 insertions(+), 5 deletions(-)
+
+diff --git a/crates/socket-patch-cli/src/path_scope.rs b/crates/socket-patch-cli/src/path_scope.rs
+index 8bde15b6..51bfa592 100644
+--- a/crates/socket-patch-cli/src/path_scope.rs
++++ b/crates/socket-patch-cli/src/path_scope.rs
+@@ -298,4 +298,85 @@ mod tests {
+         assert!(bound.matches(Path::new("./node_modules/foo")));
+         assert!(!bound.matches(Path::new("./node_modules/bar")));
+     }
++
++    /// An absolute pattern under the default relative `--cwd .`, whose
++    /// candidates are `./node_modules/foo` (#2336).
++    #[test]
++    fn absolute_pattern_matches_under_a_relative_cwd() {
++        let here = std::env::current_dir().unwrap();
++        let member = here.join("packages/b").to_string_lossy().into_owned();
++        let s = scope(&[member.as_str()]);
++        // Control: the same pattern with `--cwd` spelled absolute.
++        let abs = s.bind(&here);
++        assert!(abs.matches(&here.join("packages/b/node_modules/left-pad")));
++        assert!(!abs.matches(&here.join("packages/a/node_modules/left-pad")));
++        // The default `--cwd .`.
++        let rel = s.bind(Path::new("."));
++        assert!(
++            rel.matches(Path::new("./packages/b/node_modules/left-pad")),
++            "absolute pattern {member} selects nothing under --cwd ."
++        );
++        assert!(!rel.matches(Path::new("./packages/a/node_modules/left-pad")));
++    }
++
++    /// A relative `--cwd` that is not `.`: the crawler's copies are
++    /// relative to the working directory, not to `--cwd`.
++    #[test]
++    fn absolute_pattern_matches_under_a_relative_cwd_below() {
++        let here = std::env::current_dir().unwrap();
++        let member = here.join("ws/packages/b").to_string_lossy().into_owned();
++        let s = scope(&[member.as_str()]);
++        let rel = s.bind(Path::new("ws"));
++        assert!(rel.matches(Path::new("ws/packages/b/node_modules/left-pad")));
++        assert!(!rel.matches(Path::new("ws/packages/a/node_modules/left-pad")));
++    }
++
++    /// A store outside `--cwd` named by a relative `--global-prefix`
++    /// yields copies that climb out of the working directory. An absolute
++    /// pattern is the one way to reach them, so `..` is folded as text.
++    #[test]
++    fn absolute_pattern_matches_a_relative_copy_outside_cwd() {
++        let here = std::env::current_dir().unwrap();
++        let store = here.parent().expect("the test runs below the root");
++        let pattern = store
++            .join("prefix/lib/node_modules/left-pad")
++            .to_string_lossy()
++            .into_owned();
++        let s = scope(&[pattern.as_str()]);
++        let rel = s.bind(Path::new("."));
++        assert!(
++            rel.matches(Path::new("../prefix/lib/node_modules/left-pad")),
++            "absolute pattern {pattern} selects nothing for ../prefix/…"
++        );
++        assert!(!rel.matches(Path::new("../prefix/lib/node_modules/ms")));
++        // A relative pattern still never reaches outside `--cwd`.
++        let relative = scope(&["../prefix"]);
++        assert!(!relative
++            .bind(Path::new("."))
++            .matches(Path::new("../prefix/lib/node_modules/left-pad")));
++    }
++
++    /// `.` names `--cwd`, an ancestor of every copy under it (#2336).
++    #[test]
++    fn dot_scopes_everything_under_cwd() {
++        // Control: the patterns that already mean "everything under cwd".
++        for all in ["*", "**"] {
++            assert!(scope(&[all]).matches(&cwd(), Path::new("/proj/node_modules/foo")));
++        }
++        for dot in [".", "./."] {
++            let s = scope(&[dot]);
++            assert!(
++                s.matches(&cwd(), Path::new("/proj/node_modules/foo")),
++                "pattern {dot:?} selects nothing under an absolute --cwd"
++            );
++            assert!(
++                s.bind(Path::new("."))
++                    .matches(Path::new("./packages/b/node_modules/foo")),
++                "pattern {dot:?} selects nothing under --cwd ."
++            );
++            // `--cwd` is no ancestor of a copy outside it.
++            assert!(!s.matches(&cwd(), Path::new("/global/store/foo")));
++            assert_eq!(s.raw(), [dot.to_string()], "echoed as typed");
++        }
++    }
+ }
+diff --git a/crates/socket-patch-cli/tests/rollback/rollback_duality_invariants.rs b/crates/socket-patch-cli/tests/rollback/rollback_duality_invariants.rs
+index 875d29ae..d3a79e0a 100644
+--- a/crates/socket-patch-cli/tests/rollback/rollback_duality_invariants.rs
++++ b/crates/socket-patch-cli/tests/rollback/rollback_duality_invariants.rs
+@@ -580,6 +580,22 @@ fn path_target_matching_nothing_errors() {
+ 
+ #[test]
+ fn path_scoped_rollback_selects_by_installed_path() {
++    path_scoped_rollback_selects(|_| "packages/app".to_string());
++}
++
++/// The same directory as a script spells it, by its absolute path, with
++/// `rollback` started in the project and no `--cwd` (#2336). The crawler's
++/// copies are then relative (`./packages/app/node_modules/…`).
++#[test]
++fn path_scoped_rollback_selects_by_absolute_path_under_the_default_cwd() {
++    path_scoped_rollback_selects(|project| {
++        project.join("packages/app").to_string_lossy().into_owned()
++    });
++}
++
++/// A rollback scoped to `packages/app`, spelled as `pattern_of` spells it
++/// for the project directory, restores that package alone.
++fn path_scoped_rollback_selects(pattern_of: impl Fn(&Path) -> String) {
+     let root_before: &[u8] = b"path-root-original\n";
+     let root_after: &[u8] = b"path-root-patched\n";
+     let root_before_hash = git_sha256(root_before);
+@@ -623,10 +639,9 @@ fn path_scoped_rollback_selects_by_installed_path() {
+     stage_blob(&socket, &app_before_hash, app_before);
+     stage_blob(&socket, &app_after_hash, app_after);
+ 
+-    let (code, stdout, stderr) = run(
+-        tmp.path(),
+-        &["--json", "--offline", "--yes", "packages/app"],
+-    );
++    // The project as the child's working directory spells it.
++    let pattern = pattern_of(&crate::common::hermetic::os_spelling(tmp.path()));
++    let (code, stdout, stderr) = run(tmp.path(), &["--json", "--offline", "--yes", &pattern]);
+     assert_eq!(
+         code, 0,
+         "path-scoped rollback must succeed; stdout=\n{stdout}\nstderr=\n{stderr}"
+@@ -635,7 +650,7 @@ fn path_scoped_rollback_selects_by_installed_path() {
+     assert_eq!(v["status"], "success", "stdout=\n{stdout}");
+     assert_eq!(
+         v["paths"],
+-        serde_json::json!(["packages/app"]),
++        serde_json::json!([pattern]),
+         "the envelope echoes the pattern verbatim; stdout=\n{stdout}"
+     );
+     assert_eq!(
+@@ -687,6 +702,28 @@ fn path_scoped_rollback_selects_by_installed_path() {
+     );
+ }
+ 
++/// `.` has no separator, so `rollback .` is read as an identifier, and
++/// the error's hint names the directory spelling `./.`: the project
++/// itself, so every patched package under it (#2336).
++#[test]
++fn the_dot_hint_names_a_pattern_that_selects_the_project() {
++    let fx = default_fixture();
++    let (code, stdout, stderr) = run(fx.root.path(), &["--offline", "--yes", "."]);
++    assert_eq!(code, 1, "stdout=\n{stdout}\nstderr=\n{stderr}");
++    assert!(
++        stderr.contains("use ./. or ./**"),
++        "the hint names the directory spellings; stderr=\n{stderr}"
++    );
++
++    let (code, stdout, stderr) = run(fx.root.path(), &["--offline", "--yes", "./."]);
++    assert_eq!(
++        code, 0,
++        "`./.` is the project directory; stdout=\n{stdout}\nstderr=\n{stderr}"
++    );
++    let content = std::fs::read(fx.pkg_dir.join("index.js")).expect("read installed file");
++    assert_eq!(content, fx.before, "the installed file is restored");
++}
++
+ // ---------------------------------------------------------------------------
+ // 8. Invalid glob = usage error
+ // ---------------------------------------------------------------------------
+diff --git a/crates/socket-patch-cli/tests/scan/scan_paths_e2e.rs b/crates/socket-patch-cli/tests/scan/scan_paths_e2e.rs
+index 781a8de6..ab7240e9 100644
+--- a/crates/socket-patch-cli/tests/scan/scan_paths_e2e.rs
++++ b/crates/socket-patch-cli/tests/scan/scan_paths_e2e.rs
+@@ -251,6 +251,58 @@ async fn paths_scope_narrows_the_query() {
+     );
+ }
+ 
++/// The spellings a script gives a directory: its absolute path, and `.`
++/// for the project itself, with the scan started in the project and no
++/// `--cwd` (#2336). The crawler's copies are then relative
++/// (`./packages/app/node_modules/…`), and each spelling is an ancestor of
++/// the copies below it.
++#[tokio::test]
++async fn absolute_and_dot_paths_scope_under_the_default_cwd() {
++    type PatternOf = fn(&Path) -> String;
++    let cases: [(PatternOf, u64, bool); 3] = [
++        (
++            |project| project.join("packages/app").to_string_lossy().into_owned(),
++            1,
++            false,
++        ),
++        (|project| project.to_string_lossy().into_owned(), 2, true),
++        (|_| ".".to_string(), 2, true),
++    ];
++    for (pattern_of, scanned, root_in_scope) in cases {
++        let server = MockServer::start().await;
++        mock_batch_empty(&server).await;
++
++        let tmp = tempfile::tempdir().unwrap();
++        write_two_subtree_project(tmp.path());
++        // The project as the child's working directory spells it.
++        let pattern = pattern_of(&hermetic::os_spelling(tmp.path()));
++
++        let (code, stdout, stderr) = run_scan(
++            tmp.path(),
++            &server.uri(),
++            &[&pattern, "--mode", "agent", "--dry-run"],
++        );
++        assert_eq!(code, 0, "{pattern}: stdout={stdout}; stderr={stderr}");
++
++        let v = parse_envelope(&stdout);
++        assert_eq!(v["paths"], serde_json::json!([pattern]));
++        assert_eq!(
++            v["scannedPackages"], scanned,
++            "{pattern} is an ancestor of {scanned} installed package(s); got {v}"
++        );
++        let reqs = recorded(&server).await;
++        let posts = batch_posts(&reqs);
++        assert_eq!(posts.len(), 1, "{pattern}: one batch query");
++        let body = req_body(posts[0]);
++        assert!(body.contains(APP_PURL), "{pattern}: body: {body}");
++        assert_eq!(
++            body.contains("root-dep"),
++            root_in_scope,
++            "{pattern}: body: {body}"
++        );
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // 2. The prune universe is NEVER narrowed by path scoping (data-loss pin).
+ // ---------------------------------------------------------------------------
+-- 
+2.43.0
+
+
+From cbb73faf85c63a1ef4a88dfe111fe7e40f490a0d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 19:25:35 +0000
+Subject: [PATCH 2/2] Match absolute path scopes under a relative cwd
+
+An absolute pattern was compared with a copy's path as the crawler
+spelled it. Under the default `--cwd .` that is `./node_modules/foo`,
+so `scan --mode agent "$PWD/packages/a"` found no installed package
+and exited 0 with nothing patched, and `rollback "$PWD/packages/a"`
+failed. A relative `--global-prefix` left its store out of reach of
+every pattern, since a relative one never matches outside `--cwd`.
+
+A relative copy is now read from the working directory with `.` and
+`..` folded as text, by the helper core already uses for config walks.
+No file is read. A copy the crawler spelled absolute is matched as
+before.
+
+`.` now names `--cwd` itself and selects every copy under it, so the
+`./.` that `rollback .` suggests works. `./` stays a usage error.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  2 +-
+ crates/socket-patch-cli/src/path_scope.rs     | 41 +++++++++++++++----
+ crates/socket-patch-core/src/utils/mod.rs     |  1 +
+ crates/socket-patch-core/src/utils/relpath.rs |  2 +-
+ 4 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..139b0a4f 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -564,7 +564,7 @@ Pinned by `tests/scan/scan_proxy_fallback_e2e.rs`, `tests/cli/api_client_errors_
+ * A search that cannot be completed is reported, never guessed around: a `socket.yml` that cannot be honored stops it (`Warning: the project directories below this one were not searched for Socket patches: ...`), and a tree of more than 500,000 entries is searched only that far (`Warning: this directory tree is too large ...`); `list --json` carries either as a `projects_below_not_searched` warning.
+ 
+ * **Hosted and vendored mode (bare `scan` included) — project directories** (`run_project_dirs`). Each PATH is a directory, or a glob (`*?[`) matching directories, relative to `--cwd`; the set is sorted and deduplicated, and each directory is scanned on its own exactly as if it were `--cwd` (its own lockfiles, ledgers and `.socket/`). With more than one directory, each run is headed `== <dir> ==` on stdout (unless `--silent`; `--cwd` itself is headed `== . ==`), and the exit code is the worst of the runs. Usage errors (exit 2, stderr only, before any scan): a PATH that is not a directory (`` `X` is not a directory``), a glob matching no directory (`` `X` matches no directory``), an invalid glob, and `--json` with more than one directory (`--json takes one project directory (N given); run one scan per directory`), so stdout stays one document. Likewise `--vex` with more than one directory (`--vex takes one project directory (N given); run one scan per directory`): the one output path would be overwritten by each run.
+-* **Agent mode (and a mode-less `--prune`/`--global` report) — installed-path globs** scoping DISCOVERY at the **purl level**: a package is in scope iff ANY of its crawled installed copies sits under a matching path (every copy, enumerated the way `rollback`'s path targets enumerate them: any package link in a `node_modules` root, such as a pnpm workspace member's link into the root `.pnpm` store (or npm's linked `.store`), alias links included (`packages/a/node_modules/lp` for `"lp": "npm:left-pad@1.3.0"`, matched by its target's own `package.json` name@version), and a nested member copy count, not just the one copy the crawl records per purl), and a selected package is then handled with ALL its copies (scoping selects which packages are considered, never which copies). Glob semantics (shared with `rollback`'s path targets, `src/path_scope.rs`): Unix-shell globs with `require_literal_separator` — `*`/`?` never cross a `/`, `**` spans directories; a pattern matching any **ancestor** directory of the copy path also matches, so a bare `scan packages/foo` scopes the whole subtree without `/**`; relative patterns match against the copy path relativized to `--cwd`, absolute patterns against the absolute path (the ONLY way to reach paths outside the project tree, e.g. `--global` stores — a relative pattern never matches outside `--cwd`); leading `./` and trailing `/` are normalized away, matching is purely textual (no filesystem access or symlink resolution), case-sensitive except on Windows (whose filesystems are not); an unparseable or empty pattern is a usage error (exit 2). **The prune universe is never narrowed**: the path filter is applied strictly AFTER the `scanned_purls` capture (and after `--ecosystems`), so `scan PATHS --prune` prunes exactly what an unscoped `scan --prune` would — a scoped scan can never treat an out-of-scope package as uninstalled (the same fail-safe as the `--ecosystems` filter). Lockfile-only and vendor-ledger supplement records have no installed path and are EXCLUDED from a path-scoped scan, surfaced as one run-level `path_scope_excluded_supplements` warning carrying the count. A scope matching nothing is a normal empty scan — exit 0, zero packages, **no GC** (the zero-package early return fires before any GC). `PATHS` combine with `--mode agent`/`--sync`/`--prune`/`--global`. Every scan JSON envelope past the argument checks (success, zero-package, all-batches-failed) carries a `paths` key echoing the patterns verbatim (empty array when unscoped; a hosted/vendored per-directory run is unscoped, so it is `[]`). One-sentence duality rule: **a target that selects nothing is an error on `rollback` (exit 1) and an empty scan on an agent-mode `scan` (exit 0)**.
++* **Agent mode (and a mode-less `--prune`/`--global` report) — installed-path globs** scoping DISCOVERY at the **purl level**: a package is in scope iff ANY of its crawled installed copies sits under a matching path (every copy, enumerated the way `rollback`'s path targets enumerate them: any package link in a `node_modules` root, such as a pnpm workspace member's link into the root `.pnpm` store (or npm's linked `.store`), alias links included (`packages/a/node_modules/lp` for `"lp": "npm:left-pad@1.3.0"`, matched by its target's own `package.json` name@version), and a nested member copy count, not just the one copy the crawl records per purl), and a selected package is then handled with ALL its copies (scoping selects which packages are considered, never which copies). Glob semantics (shared with `rollback`'s path targets, `src/path_scope.rs`): Unix-shell globs with `require_literal_separator` — `*`/`?` never cross a `/`, `**` spans directories; a pattern matching any **ancestor** directory of the copy path also matches, so a bare `scan packages/foo` scopes the whole subtree without `/**`; relative patterns match against the copy path relativized to `--cwd`, absolute patterns against the absolute path (the ONLY way to reach paths outside the project tree, e.g. `--global` stores — a relative pattern never matches outside `--cwd`), which for a copy found under a relative `--cwd` or `--global-prefix` (the default `--cwd .` included) is its path from the working directory with `.` and `..` folded; leading `./` and trailing `/` are normalized away, and `.` (so `./.` too) names `--cwd` itself and selects every copy under it; matching is purely textual (no filesystem access or symlink resolution), case-sensitive except on Windows (whose filesystems are not); an unparseable or empty pattern is a usage error (exit 2). **The prune universe is never narrowed**: the path filter is applied strictly AFTER the `scanned_purls` capture (and after `--ecosystems`), so `scan PATHS --prune` prunes exactly what an unscoped `scan --prune` would — a scoped scan can never treat an out-of-scope package as uninstalled (the same fail-safe as the `--ecosystems` filter). Lockfile-only and vendor-ledger supplement records have no installed path and are EXCLUDED from a path-scoped scan, surfaced as one run-level `path_scope_excluded_supplements` warning carrying the count. A scope matching nothing is a normal empty scan — exit 0, zero packages, **no GC** (the zero-package early return fires before any GC). `PATHS` combine with `--mode agent`/`--sync`/`--prune`/`--global`. Every scan JSON envelope past the argument checks (success, zero-package, all-batches-failed) carries a `paths` key echoing the patterns verbatim (empty array when unscoped; a hosted/vendored per-directory run is unscoped, so it is `[]`). One-sentence duality rule: **a target that selects nothing is an error on `rollback` (exit 1) and an empty scan on an agent-mode `scan` (exit 0)**.
+ 
+ `scan --mode vendored` swaps the in-place apply for the vendor pipeline: discover → download the selected patch records **into memory** (no manifest write) → vendor every selected dependency via the same engine as the `vendor` command (under the same lock). Vendored mode is **manifest-free (v5.0)**. It checks an existing `.socket/manifest.json` for ownership and migration, and never creates one. Each ledger entry carries `detached: true` plus an embedded copy of the patch record (`record`) as its verification source, and the run's footprint is `.socket/vendor/**` only. The vendor step's scope is what discovery selected — the former "whole manifest is vendored" re-vendor on an empty discovery is retired (`repair` verifies and redownloads committed vendored state; `scan --prune` reconciles ledger entries whose dependency left the lockfile). The vendor-ledger discovery supplement (the fresh-clone rule: a ledger entry with no installed copy stays discoverable because its committed artifact IS the dependency) holds only while the lockfile still resolves through that artifact: an entry the lockfile in-use probe (the one `--prune` reverts by) proves unwired, because the dependency was upgraded or removed, is NOT discovered and so is never re-vendored. A run without a non-hosted `--prune` reports it through the run-level `vendor_ledger_entry_unwired` warning; a `--prune` run reverts it in its GC and exits 0. That GC runs even when the crawl found no packages, as its vendored half alone (the manifest prune stays skipped there). A package the ledger holds at an older patch uuid is still **re-vendored automatically** when discovery selects the newer patch (its old uuid dir is removed — `vendor_stale_artifact_removed`) — unless the patch service has no prebuilt artifact for the newer patch yet (or at all): the package then keeps the older patch and is a `skipped` `vendor_prebuilt_pending` / `vendor_prebuilt_unavailable` event, not a failure, in every ecosystem (#954, #1235); same-uuid re-runs reuse the embedded record, skip the patch-view fetch, and are `already_vendored` skips. **Legacy manifest-mode entries**: when a vendored run vendors a purl that also has a `.socket/manifest.json` record (a project vendored by a pre-5.0 binary, or by standalone `vendor` from an agent-mode manifest), that manifest record is dropped in the same run — the ledger becomes the owner (migration write); an emptied manifest is left as `{"patches": {}}`, never deleted. The migration is reported through the run-level `warnings[]` (stderr in human mode): `vendor_manifest_record_migrated` (`N manifest records moved to the vendor ledger (vendored mode is manifest-free): <purls>`) or `vendor_manifest_migration_failed` (the manifest or the ledger could not be read or rewritten; the legacy records were left in place). A corrupt `.socket/manifest.json` normally leaves a vendored scan or get free to continue. Manifest-driven `vendor` still requires a readable manifest. A Cargo replacement also requires it when the old entry may own a patched copy that agent mode still uses. The vendor engine checks the old entry only when the backend produces a replacement. An unavailable or pending upgrade that keeps the old entry leaves the shared cache alone. If only the detached ledger holds that record, a failed restore blocks replacement with `cargo_cache_restore_failed`. If the manifest still owns the older patch, a failed restore or manifest rewrite after restoration keeps the record and reports `vendor_manifest_migration_failed` in `warnings[]` and a failed event for each affected manifest record. Both failures exit 1 and print an error on human runs even under `--silent`. Retry in vendored mode before using agent mode. With `--prune`, GC runs **after** the vendor step (running the sweep last lets it reclaim what the run itself orphaned — a migrated legacy record's blobs, a superseded uuid dir). Under `--json` (v5.0, MAJOR) the download phase and the vendor engine record into the ONE scan envelope (no nested `download` / `vendor` objects): a fetched patch is a `downloaded` event (the patch metadata in `details`, plus `details.oldUuid` when the ledger holds the purl at another uuid — the re-vendor the vendor step then performs — whose human `[fetch]` line reads `<purl> (replacing <short uuid>)`), a refused or failed one a `failed` event with its code, a patch the ledger already holds at the selected uuid no download event at all (reused, no fetch); then the vendor engine's events (`applied`, `rebuilt`, `skipped`, `failed`, `removed`, its uncounted advisories) follow with their warnings and sidecars. Every one of these events carries `details.mode: "vendored"`. Patch blobs are held in memory (see "Patch sources stay in memory" under the vendor contract). `--dry-run` previews per patch: `verified` (to vendor; `oldUuid` on a re-vendor), `skipped` / `already_vendored` (in sync), or `skipped` with the refusal code for an npm purl the wet run's Bun preflight (see the `get --mode vendored` bullet below) would refuse, or whose hosted pnpm pin the takeover would be refused on (see "Takeover reconciliation"), or for a PyPI purl the PyPI vendored backend's wiring guards would refuse before building anything (the project routing and lock guards a standalone `vendor --dry-run` reports, such as `pypi_no_requirements` or `pypi_uv_no_sources`, on the project lane and the PEP 723 script lane alike, #891; a PyPI purl with a live hosted pin is not judged, since the wet run restores its upstream entry before those guards run) — without network downloads or disk writes; the preview never flips status or exit (the human path — `scan` and `get` alike, through one shared printer — prints the headline `[dry-run] Would download and vendor N patches. No changes made.`, or, when some patches are in sync or would be refused, `[dry-run] Would download and vendor K of N patches (A already vendored, S would be skipped, R would be refused). No changes made.` with only the non-zero clauses (#1850), then a `[skip] <purl> (already vendored)` line on stderr for each in-sync patch — the wet run's line —, a `[skip] <purl> (<code>): <detail>` line on stderr for each patch the wet run skips under a benign refusal code (`vendor_gem_version_not_locked`, counted as "would be skipped", never as refused) and `[would-refuse] <purl> (<code>): <detail>` lines, all behind the `--silent` gate). Interactive mode prompts "Download and vendor N patches?" (singular for one).
+ 
+diff --git a/crates/socket-patch-cli/src/path_scope.rs b/crates/socket-patch-cli/src/path_scope.rs
+index 51bfa592..3a8b9944 100644
+--- a/crates/socket-patch-cli/src/path_scope.rs
++++ b/crates/socket-patch-cli/src/path_scope.rs
+@@ -11,7 +11,10 @@
+ //!   directories.
+ //! * Relative patterns match the package path relative to `--cwd`;
+ //!   absolute patterns match the absolute path (the only way to scope
+-//!   packages outside the project tree, e.g. `--global` stores).
++//!   packages outside the project tree, e.g. `--global` stores). A
++//!   crawler under a relative `--cwd` or `--global-prefix` yields
++//!   relative paths: such a path is read from the working directory.
++//! * `.` names `--cwd` itself, and so every package under it.
+ //! * A pattern that matches any ANCESTOR directory of the package path
+ //!   also matches, so `scan --mode agent packages/foo` scopes the whole subtree
+ //!   without needing an explicit `packages/foo/**`.
+@@ -77,8 +80,16 @@ impl PathScope {
+             if normalized.is_empty() {
+                 return Err(format!("invalid path pattern {r:?}: empty pattern"));
+             }
+-            let compiled = Pattern::new(&normalized)
+-                .map_err(|e| format!("invalid path pattern {r:?}: {e}"))?;
++            // `.` is `--cwd`, an ancestor of every copy under it. The
++            // ancestor walk stops at a copy's first segment, so the
++            // directory itself is spelled as the glob that matches them all.
++            let glob = if normalized == "." {
++                "**"
++            } else {
++                normalized.as_str()
++            };
++            let compiled =
++                Pattern::new(glob).map_err(|e| format!("invalid path pattern {r:?}: {e}"))?;
+             // `has_root` rather than `is_absolute`: identical on Unix, but a
+             // Windows drive-RELATIVE rooted pattern (`/global/store`, no
+             // drive letter) is not `is_absolute` — and a rooted pattern can
+@@ -142,17 +153,19 @@ impl BoundScope<'_> {
+         if self.scope.patterns.is_empty() {
+             return true;
+         }
+-        // Textual prefix-strip against the absolutized cwd; crawler paths
+-        // are already absolute, so this stays a pure string operation.
+-        let abs = slashed(candidate);
++        // Textual prefix-strip against the absolutized cwd, then against
++        // the cwd as given (see the `cwd` field): a pure string operation.
+         let rel = candidate
+             .strip_prefix(&self.abs_cwd)
+             .ok()
+             .or_else(|| candidate.strip_prefix(&self.cwd).ok())
+             .map(slashed);
++        // The copy's absolute path, worked out for the first absolute
++        // pattern only.
++        let mut abs: Option<String> = None;
+         self.scope.patterns.iter().any(|(pattern, is_absolute)| {
+             let target = if *is_absolute {
+-                Some(abs.as_str())
++                Some(abs.get_or_insert_with(|| absolute_text(candidate)).as_str())
+             } else {
+                 rel.as_deref()
+             };
+@@ -165,6 +178,20 @@ impl BoundScope<'_> {
+     }
+ }
+ 
++/// `candidate` as the text an absolute pattern is matched against. A
++/// rooted path is taken as the crawler spelled it. A relative one (a copy
++/// found under a relative `--cwd` or `--global-prefix`: `./node_modules/foo`,
++/// `../prefix/lib/node_modules/foo`) is read from the working directory
++/// with `.` and `..` folded, as the shell that printed `$PWD` spells it.
++/// No file is read and no link is resolved.
++fn absolute_text(candidate: &Path) -> String {
++    if candidate.has_root() {
++        slashed(candidate)
++    } else {
++        slashed(&socket_patch_core::utils::absolute_lexically(candidate))
++    }
++}
++
+ /// True when `pattern` matches `path` or any of its ancestor prefixes
+ /// (successively dropping trailing `/`-components), so a plain directory
+ /// pattern scopes its whole subtree.
+diff --git a/crates/socket-patch-core/src/utils/mod.rs b/crates/socket-patch-core/src/utils/mod.rs
+index ed169386..b7f88756 100644
+--- a/crates/socket-patch-core/src/utils/mod.rs
++++ b/crates/socket-patch-core/src/utils/mod.rs
+@@ -35,6 +35,7 @@ pub mod python_script;
+ pub(crate) mod record_csv;
+ pub mod redact;
+ pub(crate) mod relpath;
++pub use relpath::absolute_lexically;
+ pub mod repo_root;
+ pub(crate) mod requirements;
+ pub(crate) mod serde;
+diff --git a/crates/socket-patch-core/src/utils/relpath.rs b/crates/socket-patch-core/src/utils/relpath.rs
+index 3a9e1d4d..a6f493d6 100644
+--- a/crates/socket-patch-core/src/utils/relpath.rs
++++ b/crates/socket-patch-core/src/utils/relpath.rs
+@@ -156,7 +156,7 @@ pub(crate) fn normalize_lexically_keeping_escapes(path: &Path) -> PathBuf {
+ /// For upward config walks: a relative path's lexical ancestors stop at
+ /// the working directory, so under the default `--cwd .` a parent's
+ /// `.yarnrc` or `pnpm-workspace.yaml` would never be read (#1902).
+-pub(crate) fn absolute_lexically(path: &Path) -> PathBuf {
++pub fn absolute_lexically(path: &Path) -> PathBuf {
+     let path = if path.as_os_str().is_empty() {
+         Path::new(".")
+     } else {
+-- 
+2.43.0
+
