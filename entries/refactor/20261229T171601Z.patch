@@ -1,0 +1,357 @@
+diff --git a/crates/socket-patch-cli/tests/maven_sidecar_cli.rs b/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
+index 36dc1d6d..81f98a07 100644
+--- a/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
++++ b/crates/socket-patch-cli/tests/maven_sidecar_cli.rs
+@@ -529,3 +529,352 @@ fn a_second_project_rolls_back_a_shared_m2_jar_from_verified_upstream() {
+ fn md5_fixture_matches_rfc1321() {
+     assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+ }
++
++// ── a newer patch of the same release ──────────────────────────────────
++
++const ORG: &str = "test-org";
++const NEWER_UUID: &str = "8d2f1d3e-8c5f-4d2b-8a1f-3b4c5d6e7f80";
++
++/// Make `server` the patch API and the patch service for one patch of
++/// `PURL`: `uuid`, changing the file `key` from `before` to `after`.
++/// `service_jar` is the service's build of the whole jar (a record keyed by
++/// a jar member is applied by swapping that jar in); `upstream` is the jar
++/// the registry serves. Replaces whatever the server served before, the way
++/// the API starts serving a newer patch for a purl.
++async fn serve_patch(
++    server: &wiremock::MockServer,
++    uuid: &str,
++    (key, before, after): (&str, &[u8], &[u8]),
++    service_jar: &[u8],
++    upstream: &[u8],
++) {
++    use base64::Engine as _;
++    use wiremock::matchers::{method, path, path_regex};
++    use wiremock::{Mock, ResponseTemplate};
++    const JAR: &str = "lib-2.0.jar";
++    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
++    server.reset().await;
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "packages": [{ "purl": PURL, "patches": [{
++                "uuid": uuid, "purl": PURL, "tier": "free", "cveIds": [], "ghsaIds": [],
++                "severity": "high", "title": "newer patch fixture"
++            }] }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path_regex(format!(
++            "^/v0/orgs/{ORG}/patches/by-package/.+$"
++        )))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "patches": [{
++                "uuid": uuid, "purl": PURL, "publishedAt": "2024-01-01T00:00:00Z",
++                "description": "x", "license": "MIT", "tier": "free", "vulnerabilities": {}
++            }],
++            "canAccessPaidPatches": false,
++        })))
++        .mount(server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
++        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
++            "uuid": uuid, "purl": PURL, "publishedAt": "2024-01-01T00:00:00Z",
++            "files": { format!("package/{key}"): {
++                "beforeHash": git_sha256(before), "afterHash": git_sha256(after),
++                "blobContent": b64(after), "beforeBlobContent": b64(before),
++            } },
++            "vulnerabilities": {}, "description": "x", "license": "MIT", "tier": "free",
++        })))
++        .mount(server)
++        .await;
++    // The service's jar, granted on the route a token and an org select.
++    let url = format!("{}/artifacts/{uuid}/{JAR}", server.uri());
++    let sri = format!(
++        "sha512-{}",
++        b64(&<sha2::Sha512 as sha2::Digest>::digest(service_jar))
++    );
++    Mock::given(method("POST"))
++        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
++        .respond_with(
++            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": {
++            uuid: { "status": "granted", "purl": PURL, "url": url,
++                "artifacts": [{ "kind": "tarball", "url": url, "integrity": { "sha512": sri } }] }
++        } })),
++        )
++        .mount(server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path(format!("/artifacts/{uuid}/{JAR}")))
++        .respond_with(ResponseTemplate::new(200).set_body_bytes(service_jar.to_vec()))
++        .mount(server)
++        .await;
++    let route = format!("/com/example/lib/2.0/{JAR}");
++    Mock::given(method("GET"))
++        .and(path(&route))
++        .respond_with(ResponseTemplate::new(200).set_body_bytes(upstream.to_vec()))
++        .mount(server)
++        .await;
++    Mock::given(method("GET"))
++        .and(path(format!("{route}.sha1")))
++        .respond_with(ResponseTemplate::new(200).set_body_string(sha1_hex(upstream)))
++        .mount(server)
++        .await;
++}
++
++/// The uuid the manifest records for `PURL`.
++fn recorded_uuid(proj: &Path) -> String {
++    let text = std::fs::read_to_string(proj.join(".socket/manifest.json")).unwrap();
++    let manifest: serde_json::Value = serde_json::from_str(&text).unwrap();
++    manifest["patches"][PURL]["uuid"]
++        .as_str()
++        .expect("the package has a manifest record")
++        .to_owned()
++}
++
++/// One project, one `~/.m2` copy, and the patch API serving first one patch
++/// of the release and then a newer one that changes the same file `key`.
++/// `flow` fetches and applies the patch the API serves (`scan --mode agent`,
++/// or `get <uuid>`). After the newer patch arrives the copy must hold it,
++/// the check must pass, and a rollback must give the original files back.
++fn a_newer_patch_moves_the_copy(
++    flow: &str,
++    key: &str,
++    sides: [&[u8]; 3],
++    installed: &[(&str, Vec<u8>)],
++    builds: [&[u8]; 2],
++) {
++    let [original, older, newer] = sides;
++    let f = fx(&[]);
++    // No record yet: the first run records the patch itself.
++    std::fs::remove_dir_all(f.proj.join(".socket")).unwrap();
++    for (name, bytes) in installed {
++        std::fs::write(f.dir.join(name), bytes).unwrap();
++    }
++    let before = f.m2_files();
++    let upstream = installed
++        .iter()
++        .find(|(name, _)| name.ends_with(".jar"))
++        .map(|(_, bytes)| bytes.clone())
++        .unwrap_or_default();
++
++    let rt = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(1)
++        .enable_all()
++        .build()
++        .unwrap();
++    let server = rt.block_on(wiremock::MockServer::start());
++    let uri = server.uri();
++    let env = [
++        ("MAVEN_REPO_LOCAL", f.m2.to_str().unwrap()),
++        ("SOCKET_MAVEN_REGISTRY", uri.as_str()),
++    ];
++    let online = [
++        "--api-url",
++        &uri,
++        "--api-token",
++        "fake",
++        "--org",
++        ORG,
++        "--vendor-url",
++        &uri,
++        "--yes",
++    ];
++    let fetch = |uuid: &str| {
++        let command: &[&str] = match flow {
++            "get" => &["get", uuid, "--id", "--mode", "agent"],
++            _ => &["scan", "--mode", "agent", "--ecosystems", "maven"],
++        };
++        run_plain(&f.proj, &[command, &online[..]].concat(), &env)
++    };
++
++    rt.block_on(serve_patch(
++        &server,
++        UUID,
++        (key, original, older),
++        builds[0],
++        &upstream,
++    ));
++    let (code, json, stderr) = fetch(UUID);
++    assert_eq!(
++        code,
++        Some(0),
++        "{flow}: the first patch applies\n{json}\n{stderr}"
++    );
++    assert_eq!(recorded_uuid(&f.proj), UUID);
++
++    rt.block_on(serve_patch(
++        &server,
++        NEWER_UUID,
++        (key, original, newer),
++        builds[1],
++        &upstream,
++    ));
++    let (code, json, stderr) = fetch(NEWER_UUID);
++    assert_eq!(
++        recorded_uuid(&f.proj),
++        NEWER_UUID,
++        "{flow}: the newer patch is recorded"
++    );
++    assert_eq!(
++        code,
++        Some(0),
++        "{flow}: the newer patch must apply over the one it replaces\n{json}\n{stderr}"
++    );
++    let (leaf, want): (&str, &[u8]) = match is_member(key) {
++        true => ("lib-2.0.jar", builds[1]),
++        false => (key, newer),
++    };
++    assert!(
++        std::fs::read(f.dir.join(leaf)).unwrap() == want,
++        "{flow}: the copy holds the newer patch"
++    );
++
++    let (code, json, stderr) = run_plain(&f.proj, &["apply", "--check", "--offline"], &env);
++    assert_eq!(code, Some(0), "{flow}: the check passes\n{json}\n{stderr}");
++    let (code, json, stderr) = run_plain(&f.proj, &["rollback", "--offline"], &env);
++    assert_eq!(
++        code,
++        Some(0),
++        "{flow}: the rollback succeeds\n{json}\n{stderr}"
++    );
++    assert!(
++        f.m2_files() == before,
++        "{flow}: the rollback gives the original files back"
++    );
++}
++
++/// A key that names a member inside the jar, not a file of the version
++/// directory.
++fn is_member(key: &str) -> bool {
++    key.contains('/')
++}
++
++/// The control: a record keyed by a file of the version directory (the
++/// pom). The newer patch is written over the older one's bytes.
++#[test]
++fn a_newer_patch_of_a_pom_record_moves_the_copy() {
++    const NEWER: &[u8] =
++        b"<project><groupId>com.example</groupId><artifactId>lib</artifactId><version>2.0</version><!-- socket 2 --></project>\n";
++    // A scan finds the release by its jar.
++    let jar = jar(&[("com/example/Lib.class", b"\xca\xfe\xba\xbe")]);
++    for flow in ["scan", "get"] {
++        a_newer_patch_moves_the_copy(
++            flow,
++            POM,
++            [PRISTINE, PATCHED, NEWER],
++            &[("lib-2.0.jar", jar.clone())],
++            [b"", b""],
++        );
++    }
++}
++
++/// A record keyed by a jar member is applied by swapping the whole jar. A
++/// newer patch of the same member must replace the older one's jar: the
++/// project holds the original (`.socket/jvm-originals/`), so nothing has to
++/// be downloaded again or deleted by hand.
++#[test]
++fn a_newer_patch_of_a_jar_member_record_moves_the_copy() {
++    const NOTICE: &str = "META-INF/NOTICE.txt";
++    let class: (&str, &[u8]) = ("com/example/Lib.class", b"\xca\xfe\xba\xbe");
++    let original = jar(&[(NOTICE, b"pristine\n"), class]);
++    let older = jar(&[(NOTICE, b"patched\n"), class]);
++    let newer = jar(&[(NOTICE, b"patched again\n"), class]);
++    let sha1 = format!("{}\n", sha1_hex(&original));
++    for flow in ["scan", "get"] {
++        a_newer_patch_moves_the_copy(
++            flow,
++            NOTICE,
++            [b"pristine\n", b"patched\n", b"patched again\n"],
++            &[
++                ("lib-2.0.jar", original.clone()),
++                ("lib-2.0.jar.sha1", sha1.clone().into_bytes()),
++            ],
++            [&older, &newer],
++        );
++    }
++}
++
++/// A `~/.m2` is shared between projects. This one records the older patch;
++/// another project then moves the shared jar to the newer patch. When this
++/// project fetches the newer patch, the jar already holds it: the record is
++/// replaced and the run succeeds, with nothing to roll back.
++#[test]
++fn a_newer_patch_already_on_a_shared_copy_is_recorded() {
++    const NOTICE: &str = "META-INF/NOTICE.txt";
++    let class: (&str, &[u8]) = ("com/example/Lib.class", b"\xca\xfe\xba\xbe");
++    let original = jar(&[(NOTICE, b"pristine\n"), class]);
++    let older = jar(&[(NOTICE, b"patched\n"), class]);
++    let newer = jar(&[(NOTICE, b"patched again\n"), class]);
++    let f = fx(&[]);
++    std::fs::remove_dir_all(f.proj.join(".socket")).unwrap();
++    std::fs::write(f.dir.join("lib-2.0.jar"), &original).unwrap();
++
++    let rt = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(1)
++        .enable_all()
++        .build()
++        .unwrap();
++    let server = rt.block_on(wiremock::MockServer::start());
++    let uri = server.uri();
++    let env = [
++        ("MAVEN_REPO_LOCAL", f.m2.to_str().unwrap()),
++        ("SOCKET_MAVEN_REGISTRY", uri.as_str()),
++    ];
++    let scan = || {
++        run_plain(
++            &f.proj,
++            &[
++                "scan",
++                "--mode",
++                "agent",
++                "--ecosystems",
++                "maven",
++                "--yes",
++                "--api-url",
++                &uri,
++                "--api-token",
++                "fake",
++                "--org",
++                ORG,
++                "--vendor-url",
++                &uri,
++            ],
++            &env,
++        )
++    };
++    let installed = || std::fs::read(f.dir.join("lib-2.0.jar")).unwrap();
++
++    rt.block_on(serve_patch(
++        &server,
++        UUID,
++        (NOTICE, b"pristine\n", b"patched\n"),
++        &older,
++        &original,
++    ));
++    let (code, json, stderr) = scan();
++    assert_eq!(code, Some(0), "{json}\n{stderr}");
++    assert!(installed() == older);
++
++    // Another project's run swapped the newer patch's jar into the shared copy.
++    std::fs::write(f.dir.join("lib-2.0.jar"), &newer).unwrap();
++    rt.block_on(serve_patch(
++        &server,
++        NEWER_UUID,
++        (NOTICE, b"pristine\n", b"patched again\n"),
++        &newer,
++        &original,
++    ));
++    let (code, json, stderr) = scan();
++    assert_eq!(recorded_uuid(&f.proj), NEWER_UUID, "{json}\n{stderr}");
++    assert_eq!(
++        code,
++        Some(0),
++        "the copy already holds the newer patch\n{json}\n{stderr}"
++    );
++    assert!(installed() == newer);
++    let (code, json, stderr) = run_plain(&f.proj, &["apply", "--check", "--offline"], &env);
++    assert_eq!(code, Some(0), "{json}\n{stderr}");
++}
