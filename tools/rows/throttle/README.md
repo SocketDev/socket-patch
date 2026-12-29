@@ -40,3 +40,53 @@ Not run: the 60 s window (three waits of 25 s), a connection reset
 while it is opened, the public proxy's routes (the stand-in serves the
 org routes only), `list` and `show` on a terminal, vendored mode's own
 retry policy.
+
+## The public proxy's routes and the organization lookup (12-29 03Z)
+
+The first of the "Not run" lines above. No token, so the run is on the
+proxy's routes (`/patch/batch`, `/patch/by-package/<purl>`, `/patch/view`,
+`/patch/package`, `/patch/blob`); and a token with no `--org`, so the run
+starts with `GET /v0/organizations`.
+
+- `proxyroutes.py <port> <upstream port> <rules file> <log>`: those routes
+  in front of `../cap/hapi_agent.py` (a `/patch/<x>` request goes upstream
+  as `/v0/orgs/o/patches/<x>`; the organization lookup is answered here),
+  with `throttleproxy.py`'s rules and a sixth field for the body: `throttle`
+  (the proxy's error shape), `unsupported` (a legacy proxy's
+  `Unsupported endpoint` catch-all), `notconfigured` (the permanent
+  `Patch API is not configured`), `reset` (the connection is reset after
+  the request is read, which is not a reset while it is opened).
+- `spp.sh <project> <args>`: the CLI with `--proxy-url` at it and no token;
+  `TOKEN=1` gives a token and no `--org` (`--api-url` at it too).
+- `row.sh <label> <rules, ; between lines> <project> <args>`: one row: the
+  rules, the run, a digest of both streams, the requests the proxy saw;
+  `CMP=<prefix>` compares both streams with an earlier run's.
+
+    python3 ../cap/hapi_agent.py 8793 api.log left-pad@1.3.0 has-flag@4.0.0 is-number@7.0.0 &
+    python3 proxyroutes.py 8794 8793 rules.txt proxy.log &
+    SP_BIN=<cli> ./row.sh "batch 429 once" "batch * 429 1 1" <project> scan --mode hosted --dry-run --json
+
+12-29 03Z, 585a105, the same project: clean, 34 rows.
+
+| Row | Result |
+|---|---|
+| `scan --mode hosted --dry-run --json`, the batch 429 with `Retry-After: 1` once; 503 twice | both streams byte for byte the clean run's; exit 0; 6 and 7 requests |
+| the batch 429 or 503 always | 4 batch requests, no per-package request, `api_batch_failed` with "gave up after 3 retries", exit 1 |
+| a legacy proxy (the batch answers `Unsupported endpoint`) | one batch request, then each package looked up; exit 0, the same three patches |
+| the same, one package's lookup 429 once | both streams the same as the legacy clean run |
+| the same, one package's lookup 429 always | `partialFailure`, exit 1, `patch_lookup_failed` for it (a `failed` event and the warning), the other two reported |
+| the same, every lookup 429 always | `api_batch_failed`, exit 1, 4 requests a package |
+| the batch answers `Patch API is not configured` | one batch request (no retry), then the per-package path, exit 0 |
+| every request answers it | `api_batch_failed`, exit 1, one request each |
+| a project pinned by a wet hosted scan, then wet scans: the reference POST 429 always or not configured; one patch list 429 always; the batch 429 always; the legacy path with one lookup 429 always; everything not configured | exit 1 and 1, 0, 1, 1, 1, with the codes of the org routes' rows above (`reference_resolve_failed` and `redirect_withdrawn_check_failed`; `patch_details_failed`; `api_batch_failed`; `patch_lookup_failed`; `api_batch_failed`); the lock byte for byte the pinned one and `git status` empty after each |
+| a token and no `--org`: the organization lookup 429 with `Retry-After: 1` once | both streams the same as the clean run on the org routes |
+| the lookup 429 always; 503 with `Retry-After: 40` | 4 lookups, or 1; then the proxy's routes with no `Authorization` header; exit 0; `api_auth_fallback` in `warnings[]` and the same sentence on stderr, naming the exhausted retry or the cap |
+| the same, plain; `--silent` | the warning first on stderr; nothing under `--silent` ("Errors only") |
+| `show <purl>` and `show <uuid>`, the list or the view 429, 503 or not configured | `patch_lookup_failed` or `patch_fetch_failed`, exit 1; one request for the permanent 503, four for the others |
+| `get <purl>` and `get <uuid> --mode hosted`, the same | `patch_fetch_failed`, exit 1, `git status` empty |
+| `get <uuid> --mode agent`, the blob 429 always | `partialFailure`, exit 1, one blob request (blob downloads do not retry: #676, the contract's sentence), the record kept |
+
+Not run: a paid patch behind the fallback (the stand-in's patches are
+free), vendored mode on the proxy's routes, any ecosystem but npm, a reset
+while a connection is opened (core `tests/api_retry_e2e.rs` has it over
+TLS; a mutant of it is killed there: `../svcmut/`).

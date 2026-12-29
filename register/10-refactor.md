@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-29 · 394 runs · `main` at 585a105._
+_Updated 2026-12-29 · 395 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,13 +22,13 @@ _Updated 2026-12-29 · 394 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 696 leads, L01–L1527 | — | in the entries | rejected (692) or already fixed (4) |
+| 700 leads, L01–L1531 | — | in the entries | rejected (696) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 190 leads, L535–L1513 | — | in the issues | filed #2898–#3125 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
 | L796, L813, L815–L817, L820–L826 | — | #2909 | in PR #2911 (L825: decision); L817, L826: filed #2909 |
 | 189 leads, L119–L1522, L797 | — | in the entries | filed as comments, #905, #2277–#3123; L829: decision; L797: #2787 |
-| 113 leads, L08–L1459 | — | in the entries | out of charter (L1459: #416); L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
+| 114 leads, L08–L1532 | — | in the entries | out of charter (L1459: #416); L09, L15, L26, L31, L87, L110, L112, L541, L831, L875, L1398 need a decision; the contract allows L27–L29, L32, L35, L45, L839, L895, L1015, L1414. L130, L131: #2419 |
 | other leads, L06–L790 | — | in the issues | filed #2259–#2881 (#2881: fixed); L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter.
@@ -36,21 +36,21 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above the root; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling | 11-25–12-29 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling; retry, service-check mutants | 11-25–12-29 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
-- Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; none in a subagent), no `CARGO_TARGET_DIR`; the core lib suite: `NO_PROXY=127.0.0.1,localhost`.
+- Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; no subagent), no `CARGO_TARGET_DIR`; core lib suite: `NO_PROXY=127.0.0.1,localhost`.
 - Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`; `env -i` drops the proxy, `unshare -n` the network; `CI=1`: no pnpm global store. A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>` builds a hosted project for 20 tools, no blobs. Rows: `tools/rows/`: npm: `hapi.py` (after a restart, scan again); an agent record: `stage.py`. A batch names uninstalled locked packages too: read the "lockfile-only" note.
 - Vendored: no local build; a suite's server (it packs the installed copy); an ignored test holding `Server::project(<dir>)` open serves shell rows; any project: `tests/scratch_drive.rs`.
-- A test that can't fail: grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites, then `--ignored`. A rule tested under `--json` alone: run it plain, `--silent`, and on each early exit (#3075).
-- Notify the owner of harm issues. A fix built at the cap: `git format-patch` into `entries/refactor/<ts>.patch` (Next PR's `red:` and `built:` name the entry); later, its red tests on the new `main`, then `git am --3way`.
+- A test that can't fail: grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites (`svcmut/runall.sh`), then `--ignored`. A rule tested under `--json` alone: run it plain, `--silent`, and on each early exit (#3075).
+- Notify the owner of harm issues. A fix built at the cap: `git format-patch` into `entries/refactor/<ts>.patch` (Next PR's `red:`, `built:` name the entry); later, its red tests on the new `main`, then `git am --3way`.
 - A dry run writing around the group commit: the 12-14 11:57Z tracer.
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run no CLI suite beside a pass. Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` for `git log -S`.
-- Here: pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.27, Python 3.11–3.13. Composer 2.9–2.11, npm 11–12: registries. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd`: Docker's suites, .NET 6–11, scala-cli, `ruby:4.0` run. Trivy: `trivyrows/` (claim a real advisory). Not here: deno, conda, pixi, JDK 8, public patch API, npm's key host, OSV, Grype's DB, vuln.go.dev (entries: `x/vulndb`, Go proxy), vexctl (`go install`), formatters but prettier. turbo, Nx: `npm i` (refused 12-06 17Z: if refused, stop).
+- Here: pnpm 10.28, yarn 1, bun, uv, poetry, bundler, composer, java 21, mvn, gradle 8, go 1.27. Composer 2.9–2.11, npm 11–12: registries. PDM `==2.29.7` (later: #2398; drop `.pdm-python`), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd`: Docker's suites, .NET 6–11, scala-cli, `ruby:4.0` run. Trivy: `trivyrows/` (claim a real advisory). Not here: deno, conda, pixi, JDK 8, public patch API, npm's key host, OSV, Grype's DB, vuln.go.dev (entries: `x/vulndb`, Go proxy), vexctl (`go install`), formatters but prettier. turbo, Nx: `npm i` (refused 12-06 17Z: if refused, stop).
 - Ask the tool what it reads, which release runs, what an old release wrote (Docker `gradle:<5–7>-jdk11`; before filing: #3118): `cargo metadata`, `uv run python`, `find_spec`, `bundle exec ruby -e`, `go list -m`, `mvn dependency:list`. An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
 - After a bump (`<tool> add pkg@other`): the tool's lock check and frozen install, the undo, both again. After `add` of the patched release: each undo (#2961; `pnpm/addsince.sh`; chains: `undox.sh`). After a tool's `add` or `remove`, a newer patch: each undo (#2965; `NEWER=1`). Undo rows: first the scan's clean reinstall; read a pnpm tree by `require.resolve`, not `find` (#3085). After a second tool writes its lock: each undo, then its clean install, cold cache (`BUN_INSTALL_CACHE_DIR`) (#3017). After a move to another tool, or a tool upgrade that writes the lock again: a second scan, each undo, a frozen install (#3018; PyPI: #3019, #3020).
 - Pick by a "not run" or "read only" line no later entry ran, a guard, fix, doc or issue that names one tool, family or setting: the others, each mode (#3018, #3123), a warning with no print beside it (#3107) or on a clean control (#3108), a remedy that needs a record where none is kept (#3109): each undo and flag, one remedy for two kinds of thing (#3111), a lock scope one source has (#3114) or a rule one lock syntax reads (#3116): the other, a remedy one writer dropped: its twins (#3115), a re-lock remedy: what the re-lock leaves (#3118), a tool that prunes installs (#2277) or the lock: follow its fallback, cold (#3121), a fix for catchable signals: SIGKILL the parent, act while its children run (#3120), a "kept" on a package with no advisory: a live one (#2364), a doc's scanner: run it (#2494).
 - Before filing lock-reader drift: `docs/design/lock-model-divergences.md`. Before "the contract settles it": grep it for the exit's own sentence (#3075). Follow a printed remedy to its end with the real tool, with and without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, the check again, into each mode it names, the undo, a newer patch (#2769), the tool's newest release (#3125).
-- An issue's test may call what production does not; its planned fix is a lead too: write the CLI row first (#2947). Refetch the ledger before numbering. Search issues, Next PR, the entries (`-i`) and `docs/testing/` for the symptom, the area's words and the file name before a row or a run; read each hit and its comments (#2689).
+- An issue's test may call what production does not; its planned fix is a lead too: write the CLI row first (#2947). Refetch the ledger before numbering. Search issues, Next PR, the entries (`-i`) and `docs/testing/` for the symptom, the area's words and the file name before a row or run; read each hit and its comments (#2689).
 - Nothing pushed names a model (`Assisted-by: Claude Code`). Never call the PR-subscription, session-listing or `send_later` tools. A `ready` PR can have a live run: reread its heartbeat. A row with `cargo publish` or `rm -rf` is refused. A reviewer's note with no ask gates the merge: merge `main`, answer.

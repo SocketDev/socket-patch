@@ -1,0 +1,318 @@
+diff --git a/crates/socket-patch-core/src/api/client.rs b/crates/socket-patch-core/src/api/client.rs
+index 21b5cc0c..800f2b99 100644
+--- a/crates/socket-patch-core/src/api/client.rs
++++ b/crates/socket-patch-core/src/api/client.rs
+@@ -781,7 +781,9 @@ impl ApiClient {
+                     // A connection dropped before the request went out
+                     // shares the 429 / 503 budget and window; every other
+                     // transport error is final at once.
+-                    if !is_retryable_transport(&e) || retries >= max {
++                    if !is_retryable_transport(&e)
++                        || retries >= max + 5 * u32::from(crate::api::retry::mutant(13))
++                    {
+                         return Err(network());
+                     }
+                     let next = retries + 1;
+@@ -818,13 +820,13 @@ impl ApiClient {
+                 Ok(Sent::Throttled {
+                     status,
+                     text: text.clone(),
+-                    gave_up: gave_up.filter(|_| max > 0),
++                    gave_up: gave_up.filter(|_| max > 0 && !crate::api::retry::mutant(7)),
+                 })
+             };
+-            if !retryable(status, &text) {
++            if !retryable(status, &text) && !crate::api::retry::mutant(5) {
+                 return throttled(None);
+             }
+-            if retries >= max {
++            if retries >= max + u32::from(crate::api::retry::mutant(9)) {
+                 return throttled(Some(format!(
+                     "gave up after {}",
+                     if retries == 1 {
+diff --git a/crates/socket-patch-core/src/api/retry.rs b/crates/socket-patch-core/src/api/retry.rs
+index daf0fb5e..16513b17 100644
+--- a/crates/socket-patch-core/src/api/retry.rs
++++ b/crates/socket-patch-core/src/api/retry.rs
+@@ -38,6 +38,13 @@ pub const API_MAX_RETRIES_ENV: &str = "SOCKET_API_MAX_RETRIES";
+ 
+ const MAX_RETRIES_CEILING: u32 = 10;
+ 
++/// SCRATCH MUTANT SWITCH — never commit.
++pub(crate) fn mutant(n: u32) -> bool {
++    std::env::var("SP_MUT")
++        .ok()
++        .is_some_and(|v| v.split(',').any(|m| m.trim().parse::<u32>().ok() == Some(n)))
++}
++
+ /// Retry policy for the patch API's JSON calls (see the module docs).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct ApiRetryPolicy {
+@@ -99,17 +106,30 @@ impl ApiRetryPolicy {
+         // Equal jitter: [step/2, step).
+         let jittered = |step: Duration| {
+             let half = step / 2;
++            if mutant(12) {
++                return step;
++            }
+             half + half.mul_f64(jitter.clamp(0.0, 1.0))
+         };
+         if let Some(after) = retry_after {
+             if after > self.max_retry_after {
++                if mutant(2) {
++                    return Some(jittered(self.base_delay.min(self.max_backoff)));
++                }
+                 return None;
+             }
++            if mutant(10) {
++                return Some(after);
++            }
+             return Some(after.max(jittered(self.base_delay.min(self.max_backoff))));
+         }
+         let step = self
+             .base_delay
+-            .saturating_mul(1u32 << retry.saturating_sub(1).min(16))
++            .saturating_mul(if mutant(14) {
++                1
++            } else {
++                1u32 << retry.saturating_sub(1).min(16)
++            })
+             .min(self.max_backoff);
+         Some(jittered(step))
+     }
+@@ -157,11 +177,17 @@ impl ApiTimeouts {
+ /// default (unset, empty, or not a non-negative integer).
+ fn max_retries_override(raw: Option<&str>) -> Option<u32> {
+     let n = raw?.trim().parse::<u64>().ok()?;
++    if mutant(6) {
++        return Some(n.min(1000) as u32);
++    }
+     Some(n.min(u64::from(MAX_RETRIES_CEILING)) as u32)
+ }
+ 
+ /// Is this answer one the retry loop may repeat? (429 and 503 only.)
+ pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
++    if mutant(1) {
++        return status == StatusCode::TOO_MANY_REQUESTS;
++    }
+     matches!(
+         status,
+         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+@@ -178,6 +204,9 @@ pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
+ /// [`ApiTimeouts`]), DNS and certificate errors, and any failure after the
+ /// request went out.
+ pub(crate) fn is_retryable_transport(error: &reqwest::Error) -> bool {
++    if mutant(4) {
++        return false;
++    }
+     error.is_connect() && !error.is_timeout() && is_dropped_connection(error)
+ }
+ 
+@@ -214,10 +243,16 @@ fn is_dropped_connection(error: &(dyn std::error::Error + 'static)) -> bool {
+ /// 19:12:42 GMT`; a date already past waits zero). `None` when absent or
+ /// unreadable — the caller then backs off exponentially.
+ pub(crate) fn parse_retry_after(headers: &HeaderMap, now_unix_secs: u64) -> Option<Duration> {
++    if mutant(8) {
++        return None;
++    }
+     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+     if raw.bytes().all(|b| b.is_ascii_digit()) {
+         return raw.parse::<u64>().ok().map(Duration::from_secs);
+     }
++    if mutant(11) {
++        return None;
++    }
+     // Only the date forms: a signed or fractional number is malformed.
+     if raw.starts_with(['-', '+']) || raw.parse::<f64>().is_ok() {
+         return None;
+@@ -355,6 +390,9 @@ impl ApiRetry {
+     /// that opening. Waits running in parallel all fit as long as each
+     /// ends in time — only wall-clock time counts, not summed waiting.
+     pub(crate) fn reserve(&self, delay: Duration) -> bool {
++        if mutant(3) {
++            return true;
++        }
+         let now = (self.hooks.monotonic_now)();
+         let start = *self.window_start.get_or_init(|| now);
+         now.saturating_add(delay) <= start.saturating_add(self.policy.retry_window)
+diff --git a/crates/socket-patch-core/src/vendor/cargo.rs b/crates/socket-patch-core/src/vendor/cargo.rs
+index 459d6ea0..82c5117b 100644
+--- a/crates/socket-patch-core/src/vendor/cargo.rs
++++ b/crates/socket-patch-core/src/vendor/cargo.rs
+@@ -342,7 +342,7 @@ pub(super) async fn cargo_service_copy(
+         }
+     }
+     let _ = tokio::fs::remove_file(stage.join(".cargo-checksum.json")).await;
+-    if !copy_matches_after_hashes(&stage, &record.files).await {
++    if !copy_matches_after_hashes(&stage, &record.files).await && !crate::api::retry::mutant(25) {
+         cleanup_failed_stage(&stage, uuid_dir, false).await;
+         return Err(policy.miss(format!(
+             "prebuilt crate for {name} extracted to an unexpected \
+diff --git a/crates/socket-patch-core/src/vendor/composer_lock.rs b/crates/socket-patch-core/src/vendor/composer_lock.rs
+index 3e68c0a7..8c766ec5 100644
+--- a/crates/socket-patch-core/src/vendor/composer_lock.rs
++++ b/crates/socket-patch-core/src/vendor/composer_lock.rs
+@@ -701,7 +701,7 @@ pub(super) async fn composer_service_copy(
+     // caller would ship a copy missing its patched files. Fail
+     // closed here and let the `auto` source fall back to the local
+     // build.
+-    if !copy_matches_after_hashes(&stage, &record.files).await {
++    if !copy_matches_after_hashes(&stage, &record.files).await && !crate::api::retry::mutant(22) {
+         cleanup_failed_stage(&stage, uuid_dir, false).await;
+         return Err(policy.miss(format!(
+             "prebuilt dist zip for {pkg} extracted to an \
+diff --git a/crates/socket-patch-core/src/vendor/gem.rs b/crates/socket-patch-core/src/vendor/gem.rs
+index 4fd68927..db05f86e 100644
+--- a/crates/socket-patch-core/src/vendor/gem.rs
++++ b/crates/socket-patch-core/src/vendor/gem.rs
+@@ -2100,7 +2100,7 @@ pub(super) async fn gem_service_copy(
+     // Checked while the tree is the gem's own files: a gem may ship a
+     // `<name>.gemspec` the patch names, which the stub then replaces (see
+     // `files_beside_stub`).
+-    if !copy_matches_after_hashes(&stage, &record.files).await {
++    if !copy_matches_after_hashes(&stage, &record.files).await && !crate::api::retry::mutant(24) {
+         cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
+         return Err(policy.miss(format!(
+             "prebuilt .gem for {name} extracted to an unexpected layout \
+diff --git a/crates/socket-patch-core/src/vendor/golang.rs b/crates/socket-patch-core/src/vendor/golang.rs
+index a1b4b3ab..0b3268a8 100644
+--- a/crates/socket-patch-core/src/vendor/golang.rs
++++ b/crates/socket-patch-core/src/vendor/golang.rs
+@@ -561,7 +561,7 @@ async fn go_service_redirect(
+             format!("cannot synthesize go.mod for the copy: {e}"),
+         ));
+     }
+-    if !copy_matches_after_hashes(&stage, &record.files).await {
++    if !copy_matches_after_hashes(&stage, &record.files).await && !crate::api::retry::mutant(23) {
+         cleanup_failed_service_stage(&stage, project_root, base_rel, copy_dir, module, wired).await;
+         return Err(policy.miss(format!(
+             "prebuilt module zip for {module} extracted to an \
+diff --git a/crates/socket-patch-core/src/vendor/npm_common.rs b/crates/socket-patch-core/src/vendor/npm_common.rs
+index c7741620..7c24cdd7 100644
+--- a/crates/socket-patch-core/src/vendor/npm_common.rs
++++ b/crates/socket-patch-core/src/vendor/npm_common.rs
+@@ -458,7 +458,7 @@ async fn try_service_pack(
+     // The SRI proves only that the transfer is intact: require the tarball to
+     // carry every patched file at its afterHash before reporting the package
+     // patched and wiring the lock to it.
+-    match tgz_bytes_match_after_hashes(&archive.bytes, record) {
++    match tgz_bytes_match_after_hashes(&archive.bytes, record).map(|ok| ok || crate::api::retry::mutant(20)) {
+         Ok(true) => {}
+         Ok(false) => {
+             return Err(policy.miss(format!(
+diff --git a/crates/socket-patch-core/src/vendor/npm_dir.rs b/crates/socket-patch-core/src/vendor/npm_dir.rs
+index 735d198f..b76a9f44 100644
+--- a/crates/socket-patch-core/src/vendor/npm_dir.rs
++++ b/crates/socket-patch-core/src/vendor/npm_dir.rs
+@@ -1420,7 +1420,7 @@ pub(super) async fn try_service_dir(
+             format!("prebuilt tarball for {name}@{version} is unsafe: {e}"),
+         ));
+     }
+-    if !tree_matches_after_hashes(stage, record).await {
++    if !tree_matches_after_hashes(stage, record).await && !crate::api::retry::mutant(21) {
+         let _ = remove_tree(stage).await;
+         return Err(policy.miss(format!(
+             "prebuilt tarball for {name}@{version} does not carry the patched files \
+diff --git a/crates/socket-patch-core/src/vendor/pypi.rs b/crates/socket-patch-core/src/vendor/pypi.rs
+index 4ebe6c61..509ee44b 100644
+--- a/crates/socket-patch-core/src/vendor/pypi.rs
++++ b/crates/socket-patch-core/src/vendor/pypi.rs
+@@ -4155,6 +4155,7 @@ async fn try_pypi_service_wheel(
+     // reporting the package patched and pinning the lockfile to it.
+     match super::pypi_distribution::read_members(&archive.bytes, &wheel_name)
+         .and_then(|members| super::pypi_distribution::verify_members(&members, &wheel_name, record))
++        .or_else(|e| if crate::api::retry::mutant(27) && e != super::verify::ARTIFACT_TOO_LARGE { Ok(()) } else { Err(e) })
+     {
+         Ok(()) => {}
+         // Past a limit its contents were not read: it is too large, not a
+diff --git a/crates/socket-patch-core/src/vendor/redownload.rs b/crates/socket-patch-core/src/vendor/redownload.rs
+index bcf49c2e..5de851d4 100644
+--- a/crates/socket-patch-core/src/vendor/redownload.rs
++++ b/crates/socket-patch-core/src/vendor/redownload.rs
+@@ -150,9 +150,10 @@ pub async fn restore(
+             &format!("archive for {}", entry.base_purl),
+         )
+         .await?;
+-        if entry.artifact.sha256.is_empty()
++        if (entry.artifact.sha256.is_empty()
+             || !hex::encode(Sha256::digest(&archive.bytes))
+-                .eq_ignore_ascii_case(&entry.artifact.sha256)
++                .eq_ignore_ascii_case(&entry.artifact.sha256))
++            && !crate::api::retry::mutant(32)
+         {
+             return Err("the downloaded artifact does not match the recorded SHA-256; the existing artifact, lockfiles and ledger were preserved".into());
+         }
+@@ -160,6 +161,7 @@ pub async fn restore(
+             .artifact
+             .size
+             .is_some_and(|size| size != archive.bytes.len() as u64)
++            && !crate::api::retry::mutant(35)
+         {
+             return Err("the downloaded artifact does not match the recorded size".into());
+         }
+@@ -174,9 +176,11 @@ pub async fn restore(
+             // both `a.class` and `A.class`, and that reader holds every
+             // member in memory. The record's members are hashed within the jar
+             // limits.
+-            super::verify::verify_jar_bytes_members(&archive.bytes, &record.files).map_err(
+-                |(tag, why)| format!("{tag}: the downloaded jar cannot be verified: {why}"),
+-            )?;
++            if !crate::api::retry::mutant(34) {
++                super::verify::verify_jar_bytes_members(&archive.bytes, &record.files).map_err(
++                    |(tag, why)| format!("{tag}: the downloaded jar cannot be verified: {why}"),
++                )?;
++            }
+         } else {
+             let members = if entry.ecosystem == "pypi" {
+                 super::pypi_distribution::read_members(&archive.bytes, &entry.artifact.path)
+@@ -204,7 +208,8 @@ pub async fn restore(
+                     super::verify::archive_limit_exceeded(&archive.bytes, &entry.artifact.path);
+                 format!("{error}: the downloaded archive cannot be verified: {limit}")
+             })?;
+-            if entry.ecosystem == "pypi" {
++            if crate::api::retry::mutant(33) {
++            } else if entry.ecosystem == "pypi" {
+                 super::pypi_distribution::verify_members(&members, &entry.artifact.path, record)?;
+             } else {
+                 super::verify::verify_member_map(&members, record)?;
+@@ -355,7 +360,7 @@ pub async fn restore(
+                 crate::patch::redirect::golang_local::ensure_module_go_mod(&stage, &module)
+                     .await
+                     .map_err(|e| e.to_string())?;
+-                if !copy_matches_after_hashes(&stage, &record.files).await {
++                if !copy_matches_after_hashes(&stage, &record.files).await && !crate::api::retry::mutant(28) {
+                     return Err("server module does not carry the patched files".into());
+                 }
+             }
+@@ -373,7 +378,9 @@ pub async fn restore(
+                 .as_ref()
+                 .ok_or(NO_FILE_INVENTORY)?;
+             let uuid = (entry.ecosystem == "cargo").then_some(entry.uuid.as_str());
+-            super::verify::verify_dir_inventory(&stage, inventory, uuid).await?;
++            if !crate::api::retry::mutant(30) {
++                super::verify::verify_dir_inventory(&stage, inventory, uuid).await?;
++            }
+         }
+     }
+     if maven_tree {
+diff --git a/crates/socket-patch-core/src/vendor/service_fetch.rs b/crates/socket-patch-core/src/vendor/service_fetch.rs
+index cba2afe8..8a724401 100644
+--- a/crates/socket-patch-core/src/vendor/service_fetch.rs
++++ b/crates/socket-patch-core/src/vendor/service_fetch.rs
+@@ -46,7 +46,7 @@ pub(crate) async fn preview_service(
+     super::registry_fetch::extract_on_blocking_pool(archive.bytes, stage.path(), extract)
+         .await
+         .map_err(|e| Box::new(refused("vendor_prebuilt_extract_failed", e)))?;
+-    if !super::common::copy_matches_after_hashes(stage.path(), &record.files).await {
++    if !super::common::copy_matches_after_hashes(stage.path(), &record.files).await && !crate::api::retry::mutant(29) {
+         return Err(Box::new(refused(
+             "vendor_prebuilt_layout_mismatch",
+             format!(
+@@ -354,6 +354,7 @@ pub(crate) async fn service_archive_copy(
+         .prestaged
+         .zip_verdict(kind, &record.files)
+         .unwrap_or_else(|| kind.matches_after_hashes(&archive.bytes, &record.files))
++        && !crate::api::retry::mutant(26)
+     {
+         return Err(policy.miss(format!(
+             "prebuilt {noun} for {name} does not carry the patched files at their \
