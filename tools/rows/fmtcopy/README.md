@@ -60,9 +60,47 @@ first"); `get` records it, fails the apply and exits 1; `apply --check`,
 github.com/stretchr/testify@v1.7.0`. Machine A updates. The same error
 meets a fresh clone of the formatted commit.
 
+## The clone with nothing new on offer, and the skip's second remedy (12-29 09Z)
+
+- `goapi.py` sends `blobContent` and `beforeBlobContent` in the patch view
+  now (`GOAPI_INLINE=0` for the 07Z behaviour). With them `scan` keeps the
+  blobs in `.socket/blobs/`, the commit holds them and the clone has them.
+  Without them nothing is kept: `apply --offline` on the clone exits 1, and
+  an in-place update to a newer patch fails as unknown drift ("File hash
+  does not match expected value"). Both were this stand-in's doing.
+- `gosame.sh <goclone work dir> <cli>`: the service offers the patch the
+  manifest records. Six scan forms on the clone (`<work>/b0`) and on
+  machine A, then `apply`, `apply --offline` and `get <purl>` on each.
+  Restore `<work>/a/app` first if `goclone.sh` ran whole (`git checkout --
+  . && git clean -fd`: its last row moves A to the newer patch).
+- `govendb.sh <goclone work dir> <cli> <repo>`: `scan --mode vendored
+  --yes` on the clone, with the recorded patch and with a newer one, the
+  checks, `vex`, and each undo. The vendoring stand-in is `scratch_two`
+  (`scratch_two.rs`, appended to `../undofail/scratch_drive.rs` in the
+  repo's `crates/socket-patch-cli/tests/`, never committed): it serves
+  another root with an env of its own, here a copy of machine A with the
+  record's two blobs written beside it, because it archives from
+  `<root>/.socket/blobs`.
+- `cargoclone.sh <new-work-dir> <cli>`: the same question for a crate
+  patched in place (real hex 0.4.3, an empty `CARGO_HOME` on the clone).
+
+On 585a105, content inline:
+
+| Row | Result |
+|---|---|
+| clone, the recorded patch on offer: `scan` (six forms) | exit 0, `[skip] … (not installed; …)`, "1 vulnerability left to patch"; `package_not_installed`, `notInstalled: true` |
+| the same clone: `apply`, `apply --offline`, `get <purl>`, `apply --check`, `vex` | "already patched", in sync, `not_affected` |
+| machine A, the same scan | "1 already patched", "Nothing left to patch." |
+| clone: `scan --mode vendored --yes`, recorded or newer patch | exit 0, vendored, checks pass, three undos clean |
+| Cargo clone before `cargo fetch`: `apply` | exit 1, names `cargo fetch` (the docs' paragraph) |
+| Cargo clone after `cargo fetch`: scan, check, build, a newer patch | applied, in sync, hex recompiled, updated |
+
+The first three rows are the 09Z comment on #3127. The rest are clean.
+
 Not run: a `go.work` workspace, `GOFLAGS=-mod=vendor`, `goimports` or
 `gofumpt`, Prettier over a copy's Markdown and YAML, a vendored Cargo
-crate or gem under a formatter, `scan --mode vendored` on machine B.
+crate or gem under a formatter, a recorded Go patch whose committed copy
+is out of sync on the clone, Maven and NuGet caches on a fresh machine.
 
 A helper that prints `exit $?` after a command substitution prints the
 substitution's status: capture the code first (`afterget.sh` does).

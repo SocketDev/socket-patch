@@ -4,11 +4,15 @@ A patch API for one agent-mode patch of any ecosystem: the batch, the
 package's patch list, the patch view and both blobs (the pristine file and
 the file with a marker line appended). GOAPI_SEED=<n> serves a newer patch
 of the same release (another uuid, another marker, a later publishedAt).
+GOAPI_INLINE=0 leaves `blobContent` / `beforeBlobContent` out of the view (the 12-29 07Z rows ran
+that way). The patch service sends them, and `get` / `scan` keep them in `.socket/blobs/`; without
+them nothing is kept, and an in-place update to a newer patch fails as unknown drift.
   socket-patch scan --mode agent --yes --api-url http://127.0.0.1:<port> --api-token tok --org o"""
-import hashlib, json, os, sys, urllib.parse
+import base64, hashlib, json, os, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, logfile, PURL, KEY, PRISTINE = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 SEED = int(os.environ.get("GOAPI_SEED", "0"))
+INLINE = os.environ.get("GOAPI_INLINE", "1") != "0"
 def gsha(b): return hashlib.sha256(b"blob %d\0" % len(b) + b).hexdigest()
 before = open(PRISTINE, "rb").read()
 after = before + (b"\n// socket-patched\n" if not SEED else b"\n// socket-patched, patch %d\n" % (SEED + 1))
@@ -30,7 +34,8 @@ class H(BaseHTTPRequestHandler):
             if h in BLOBS: return self._send(200, BLOBS[h], "application/octet-stream")
         if path.endswith("/patches/view/" + UUID):
             return self._send(200, json.dumps({"uuid": UUID, "purl": PURL, "publishedAt": PUB,
-                "files": {KEY: {"beforeHash": gsha(before), "afterHash": gsha(after)}},
+                "files": {KEY: dict({"beforeHash": gsha(before), "afterHash": gsha(after)}, **({"blobContent": base64.b64encode(after).decode(),
+                    "beforeBlobContent": base64.b64encode(before).decode()} if INLINE else {}))},
                 "vulnerabilities": VULN, "description": "x", "license": "MIT", "tier": "free"}).encode())
         if "/patches/by-package/" in path:
             tail = path.split("/patches/by-package/", 1)[1]
