@@ -120,3 +120,10 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - A catalog `npm:` alias (`mk: npm:mkdirp@0.5.6`) merged with a member alias range: hosted skips with `redirect_yarn_berry_alias_skipped` and writes nothing (documented alias limitation, run 60).
 - `rollback pkg:npm/<lowercased name>` for a mixed-case npm package (`JSONStream`) answers `patch_not_found`: purl names aren't case-folded; fails closed, not Berry-specific (run 63).
 - A root `package.json` with a UTF-8 BOM is refused by yarn 4.19.0 itself ("Invalid package.json"), so it isn't a socket-patch shape (run 64).
+- v5 `rollback` drops the agent manifest entry, so a later `apply` is a no-op. (moved from state, run 65)
+- The default `scan` mode is hosted; pass `--mode agent` for the manifest flow. (moved from state, run 65)
+- Hosted vex on a tree that wasn't reinstalled reports `not_applied` (correct). (moved from state, run 65)
+- A workspace member named and versioned like the patched package (`left-pad@1.3.0`, `workspace:*`): agent `scan`/`apply` refuse it as first-party source and exit 1 on every run (the decision is #2561), vendored refuses `vendor_override_conflict`, hosted skips `redirect_yarn_berry_entry_not_found`; nothing is written (run 65).
+- `scan` lists a package the project patches itself (`yarn patch` → `patch:` descriptor) as skipped `user_patch_conflict` even when Socket has no patch for it; documented as the folded "covered by this project's own patches" note (CLI_CONTRACT, "Repeats are folded") (run 65).
+- A hosted re-scan that rewrites nothing still closes with "Patched 1 package … Saved about 2 hours" (totals describe the project, not the run); cosmetic and not Berry-specific (run 65).
+- Hosted rollback when the patch service's `/upstream/npm/<uuid>.json` is unavailable: `hosted_restore_refused`, nothing written, remedy `git checkout -- yarn.lock` (the missing `package.json` half is #2765) (run 65).
