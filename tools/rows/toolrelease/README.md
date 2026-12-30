@@ -133,3 +133,48 @@ On 585a105: Python 3.15.3 passes the 16 agent rows, the 43 tests of the
 vendored suite and the 9 hosted uv flows. Ruby 4.0.10 with Bundler 4.0.20
 passes the vendored suite (34) and the hosted suite (63, the five oracles
 of Bundler 4.1 included), and the three agent rows apply, attest and undo.
+
+## Pipenv 2026.20.1, Cargo 1.101.0, Bundler 4.1.4 and Go 1.28rc1 (12-30 09Z)
+
+More places to ask which release is new: `rustup check` (the `stable`
+toolchain on the host against the channel), the Go module proxy
+(`https://proxy.golang.org/golang.org/toolchain/@v/list`, with the release
+candidates; `…/@v/v0.0.1-go<v>.linux-amd64.info` has the date),
+`https://mcr.microsoft.com/v2/dotnet/sdk/tags/list`, and
+`https://services.gradle.org/versions/all` (the 8.x line beside 9.x, and
+milestones). One loop over the npm and PyPI names takes ten seconds: do
+it at the start of a run that has no lead.
+
+- **Pipenv**: `MODE=hosted|vendored PV=<v> pipenv_row.sh <work> <cli>
+  <port>` is `../pipenvpylock/hostedrow.sh` with no `rm -rf` (each row a
+  new directory) and a mode; `pipenv_pylockrow.sh` is the same for a
+  `use_pylock = true` project; `PV=<v> pipenv_remedyrow.sh` runs the two
+  reinstall remedies the warnings print, after the scan and after the
+  undo. All three want `../pypi/pyapi.py <port> <log> <six wheel> six
+  1.16.0 six.py` running. `diff` two releases' outputs after replacing
+  the version.
+- **Cargo**: `rustup toolchain install <v> --profile minimal` beside the
+  host's. `cargo_suites.sh <repo> <out> <v>` runs CI's five real-cargo
+  suites from built test binaries under that release with its own lock
+  version (the suites assert the release). `cargo_agentrow.sh <work>
+  <cli> <tools/rows> <toolchain>` is an agent record over real `hex`
+  through both profiles, with no remedy run, and the undo.
+- **Bundler**: `gem install bundler -v <v> --install-dir <d>/<v>` and the
+  wrapper `tests/common/bundler_e2e.rs` describes;
+  `bundler_suites.sh <repo> <out> <wrapper-dir> <v>` runs both real-Bundler
+  suites with `--include-ignored` and writes each failed set to a file.
+- **Go**: `GOTOOLCHAIN=go<v> go version` downloads a release (a candidate
+  too) into `$GOMODCACHE/golang.org/toolchain@v0.0.1-go<v>.linux-amd64/`;
+  `go_suites.sh <repo> <out> <that bin> <v>` runs the five real-go suites
+  with `GOTOOLCHAIN=local`. `../gotools/row.sh` (copy `mk.sh` without its
+  `rm -rf`) with that `go` first on `PATH` is the global-mode row.
+
+On 585a105: Pipenv 2026.20.1 beside 2026.14.4 writes the same
+`Pipfile.lock` and `pylock.toml` (the date aside) and gives the same rows
+in both modes, with and without `use_pylock`; both printed remedies do
+what they say. Cargo 1.101.0 beside 1.100.1: the same lock, `cargo vendor`
+tree, registry and build-directory layout and fingerprint fields; the
+agent row is the same line for line; the five suites pass (74 tests).
+Bundler 4.1.4 beside 4.1.3: 34 vendored pass, 58 hosted pass and the same
+five oracles fail at the same lines. Go 1.28rc1 beside 1.27.5: the five
+suites pass (79 tests each) and the global-mode row is the same.
