@@ -1,0 +1,105 @@
+From d66422be0b6f673f0ec1778ba0c7d1075ba29c67 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 23:26:47 +0000
+Subject: [PATCH 1/2] Test an apply from cut short at a script's end
+
+A Gradle script that ends inside `apply from:` (the argument is
+missing and nothing follows it) should be reported as a reference the
+reader cannot follow, like one cut short mid-script. On main the
+collector panics instead.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/gradle/graph.rs | 41 ++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/gradle/graph.rs b/crates/socket-patch-core/src/gradle/graph.rs
+index 6fea81c6..12646914 100644
+--- a/crates/socket-patch-core/src/gradle/graph.rs
++++ b/crates/socket-patch-core/src/gradle/graph.rs
+@@ -2422,6 +2422,47 @@ mod tests {
+         assert!(matches!(g.maven_local(), MavenLocal::Undetermined(_)));
+     }
+ 
++    #[test]
++    fn an_apply_from_cut_short_at_the_end_of_a_script_is_unresolved() {
++        // Gradle refuses such a script; the reader reports the reference
++        // it cannot follow, as it does for one cut short mid-script.
++        for tail in [
++            "apply from:",
++            "apply from:\n",
++            "apply from: // the shared script\n",
++        ] {
++            for rel in ["settings.gradle", "build.gradle", "gradle/shared.gradle"] {
++                let text = format!("// {rel}\n{tail}");
++                let mut files = vec![(rel, text.as_str())];
++                if rel == "gradle/shared.gradle" {
++                    files.push(("build.gradle", "apply from: 'gradle/shared.gradle'\n"));
++                }
++                let g = graph(&files);
++                let got: Vec<(&str, Site, usize)> = g
++                    .unresolved
++                    .iter()
++                    .map(|u| (u.rel.as_str(), u.site, u.line))
++                    .collect();
++                assert_eq!(got, [(rel, Site::ApplyFrom, 2)], "{rel} {tail:?}");
++            }
++            let g = graph_with_init(&[("build.gradle", "")], &[("init.d/corp.gradle", tail)]);
++            let got: Vec<(&str, Site, Reason)> = g
++                .unresolved
++                .iter()
++                .map(|u| (u.rel.as_str(), u.site, u.reason))
++                .collect();
++            assert_eq!(
++                got,
++                [("init.d/corp.gradle", Site::ApplyFrom, Reason::Contextual)],
++                "{tail:?}"
++            );
++        }
++        // Not at the end: the next statement's tokens follow, as before.
++        let g = graph(&[("build.gradle", "apply from:\nversion = '1'\n")]);
++        assert_eq!(g.unresolved.len(), 1);
++        assert_eq!(g.unresolved[0].site, Site::ApplyFrom);
++    }
++
+     #[test]
+     fn apply_from_depth_and_file_caps() {
+         let mut files: Vec<(String, String)> =
+-- 
+2.43.0
+
+
+From febc68ea725bc58bbdcdf6c77dfec96a53713d26 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 23:26:48 +0000
+Subject: [PATCH 2/2] Read an apply from cut short at a script's end
+
+A Gradle script ending inside `apply from:` gave the collector an
+argument with no token, and it indexed one past the last: every
+command that reads the build's scripts ended in a panic (exit 101).
+The reference is now reported as one the reader cannot follow, which
+is what the reader of an ancestor's settings already did.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/gradle/graph.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/socket-patch-core/src/gradle/graph.rs b/crates/socket-patch-core/src/gradle/graph.rs
+index 12646914..e56f82d9 100644
+--- a/crates/socket-patch-core/src/gradle/graph.rs
++++ b/crates/socket-patch-core/src/gradle/graph.rs
+@@ -966,7 +966,9 @@ impl Collector<'_> {
+                         None => Err(Reason::Contextual),
+                         Some(here) => resolve_path(&self.floor, build, here, &toks[first..last]),
+                     };
+-                    let at = toks[first].start;
++                    // An argument cut short at the end of the script has
++                    // no token of its own (`first == toks.len()`).
++                    let at = toks.get(first).map_or(text.len(), |t| t.start);
+                     (line, at, snippet(&text, &toks, first, last), resolved)
+                 })
+                 .collect();
+-- 
+2.43.0
+
