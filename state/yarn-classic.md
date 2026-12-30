@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-28 (run 62), main `585a105` (unchanged since run 57), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #3122, #3012, #2967 (fix PR #2970 still open), #2910, #2511, #2341.
+Last run: 2026-12-30 (run 63), main `585a105` (unchanged since run 57), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #3122, #3012, #2967 (fix PR #2970 still open), #2910, #2511, #2341.
 
 ## Coverage matrix
 
@@ -22,7 +22,7 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | `get <uuid> --mode X` on a CRLF workspace lock (sibling member on `~1.1.0`) | pass 1.22.22 (2026-12-06; CRLF kept, rollback byte-for-byte) | pass 1.7.0 / 1.22.22 (2026-12-06) | pass 1.22.22 (2026-12-06) |
 | `get <name>` / `list` / `remove <name>` | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) |
 | git dep (alone / member git copy beside registry) | pass, skips `redirect_yarn_classic_git_skipped` 1.22.22 (2026-11-28); standalone vex remedy: #2341 | pass (git-only refuses `vendor_lock_entry_not_rewritable`) 1.22.22 (2026-11-28) | pass 1.22.22 (2026-11-28) |
-| Merge flows (patch branch × `yarn add` branch, both orders; range-change conflict resolved by yarn's lock auto-merge) | pass 1.22.22 (2026-12-02) | pass 1.22.22 (2026-12-02) | n/a |
+| Merge flows (patch branch × `yarn add` branch, both orders; range-change conflict resolved by yarn's lock auto-merge); `yarn add` on a pinned CRLF lock | pass 1.22.22 (2026-12-02); `yarn add` keeps pins + CRLF, re-scan pins the new dep 1.0.2 / 1.7.0 / 1.22.22 (2026-12-30) | pass 1.22.22 (2026-12-02) | n/a |
 | Global (`-g`) | refused `global_scope_unsupported` 1.22.22 (2026-11-28) | refused (documented) | pass `~/.yarnrc` `prefix` (± `--global-folder`) 1.7.0 / 1.10.1 / 1.22.22: patched, vex `not_affected` (omits once unpatched), rollback (2026-12-26); 1.0.2 root / non-root default + `--global-folder` (2026-12-24) |
 | `file:` copies (dir, tarball) beside registry | pass 1.22.22 (2026-11-28); standalone vex remedy: #2341 | pass 1.22.22 (2026-11-28) | n/a |
 | Interrupted runs (SIGKILL 20–500 ms; agent `apply` 2–80 ms + `repair`) | pass 1.22.22 (2026-11-28) | pass 1.22.22 (2026-11-28) | pass 1.22.22 (2026-12-02; apply finishes before a 2 ms kill) |
@@ -41,15 +41,15 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | `.yarnrc --modules-folder` | pass 1.22.22 (2026-12-12; vex reads nm2, refuses tampered bytes) | pass 1.22.22 (2026-12-12; tampered tree warns, attests from artifact by design) | pass 1.22.22 (2026-12-10) |
 | Scoped hosted URL vs `.npmrc` scoped / always-auth tokens | pass 1.0.2 / 1.7.0 / 1.22.22: no registry token sent to the patch host (2026-12-12) | n/a | n/a |
 | Two / three patched packages: one grant `forbidden`; partial `rollback <name>` (+ CRLF+BOM lock) | pass 1.22.22 / 1.7.0 (2026-12-14) | pass 1.22.22 / 1.7.0 / 1.10.1 (2026-12-14) | pass forbidden-grant 1.22.22 (2026-12-14) |
-| #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass ws (pkg only in member) + CRLF 1.22.22 / 1.7.0 / 1.0.2 (2026-12-22; record dropped with `hosted_manifest_record_dropped`, CRLF kept, vex refuses stale A bytes before reinstall); single 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
-| #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass CRLF ws (pkg in member), plain + dep-adding (locked by a sibling member / unlocked) 1.22.22 (2026-12-24); 1.22.22 / 1.10.1 / 1.7.0 / 1.0.2, same lock bytes both ways (2026-12-16); unlocked-dep remedy `yarn add` fails in a ws root: #2735 | n/a | n/a |
+| #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass ws (pkg only in member) + CRLF 1.22.22 / 1.7.0 / 1.0.2 (2026-12-22); single 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
+| #2627 reference metadata (`npmPackageJson` + grant sha1, no tarball download) vs the download path | pass CRLF ws, plain + dep-adding 1.22.22 (2026-12-24); 1.0.2–1.22.22, same lock bytes both ways (2026-12-16); unlocked-dep remedy `yarn add` fails in a ws root: #2735 | n/a | n/a |
 | Dependency-changing patch: adds (locked / unlocked), removes, changes a range; then rollback / `remove` | scan pass 1.22.22 (2026-12-16); rollback / remove keep the patched sub-map: fail #2910 (1.22.22, 1.7.0, v5.1.0 too) | untested (needs vendor-service mock) | n/a |
 | Two patches of one release offered at once (older + newer uuid); re-scan after the newer is published; newer `forbidden` | pass 1.22.22 / 1.7.0: pins newest, re-scan repins A→B, fresh frozen + vex + rollback; forbidden newer keeps A (2026-12-20) | untested (needs vendor-service mock) | pass 1.22.22: newest applied, re-scan updates A→B (2026-12-20) |
 | Workspace member linked from outside the project, mirror above the link target | not a bug: `cd member` never reads the root lock, `--cwd member` reads spelled parents (1.22.22, 2026-12-24) | n/a | n/a |
 | Parent-`.yarnrc` `--modules-folder` under a symlinked `--cwd` | n/a | n/a | fail #3012 (1.22.22 / 1.7.0, v5.2.0 too, 2026-12-20): scan skips `package_not_installed`, rollback drops the record and leaves patched bytes, vex refuses |
 | Corepack-managed yarn (`packageManager: yarn@1.22.22`, also `+sha512…`; `yarn@1.10.1` / `yarn@1.7.0`; `devEngines`-only: berry warning correct, 2026-12-28) | pass 1.22.22 incl. hash, 1.10.1, 1.7.0 (2026-12-26; no berry-risk warning with the pin) | pass 1.22.22 incl. hash (2026-12-26) | pass 1.22.22 incl. hash, 1.10.1, 1.7.0 (2026-12-26) |
 | Project path with spaces + unicode (`w sp ü/pr oj ü`) | pass 1.22.22 / 1.7.0 (2026-12-26) | pass 1.22.22 / 1.7.0, rollback byte-for-byte (2026-12-26) | pass 1.22.22 / 1.7.0 (2026-12-26) |
-| `socket.yml` policy on a ws / nested project (`ignorePackages`, `packages`, `minSeverity`, `maxNewPatches` 1 over 3 re-scans, `includePaths` / `ignorePaths` on members, `--max-new-patches`, PATH glob over members) | pass 1.22.22 (2026-12-28); nested project under `ignorePaths`: remedy skipped by policy, fail #3122 | untested (needs vendor-service mock) | pass `maxNewPatches` + `ignorePackages`, nested `ignorePaths` (`policy_shared_copy` note) 1.22.22 (2026-12-28) |
+| `socket.yml` policy on a ws / nested project (`ignorePackages`, `packages`, `minSeverity`, `maxNewPatches` 1 over 3 re-scans, `includePaths` / `ignorePaths` on members, `--max-new-patches`, PATH glob over members) | pass 1.22.22 (2026-12-28); `maxNewPatches` 1 over 3 re-scans (ws+CRLF 1.7.0, single ±CRLF 1.0.2), `minSeverity` + `ignorePackages`, `ignorePaths` 1.7.0 / 1.0.2 (2026-12-30); nested project under `ignorePaths`: fail #3122 | untested (needs vendor-service mock) | pass 1.22.22 (2026-12-28), `maxNewPatches` / `minSeverity` 1.7.0 ws+CRLF / 1.0.2 (2026-12-30); nested `ignorePaths` (`policy_shared_copy` note) |
 | macOS / Windows | probes off; last results in history (run 31 / 18) | same | same |
 
 ## Backlog
@@ -63,7 +63,7 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 7. Vendor-service mock (see `tests/prebuilt_common`), then: vendored two-patch cell (older + newer uuid), vendored `socket.yml` `maxNewPatches` re-scans, vendored revert of dependency-changing patches.
 8. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…`) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, and stays silent on 1.7.0+.
 9. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
-10. `socket.yml` policy on yarn 1.7.0 / 1.0.2 (lock without `integrity`), and `maxNewPatches` with a CRLF workspace lock across re-scans.
+10. `yarn install --pure-lockfile` / `--prefer-offline` / `yarn autoclean` (`.yarnclean`) over hosted pins and agent-patched copies on 1.7.0 / 1.22.22.
 
 ## Known non-bugs
 
