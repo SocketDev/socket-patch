@@ -1,0 +1,87 @@
+From b85427ffab400ec1c1c30011fbf61c43a740cf88 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 21:21:13 +0000
+Subject: [PATCH 1/2] Test a url read after a multibyte character
+
+A note in a project file can run non-ASCII text into the url of a
+hosted pin: a fullwidth colon, a curly quote, an arrow. The test
+reads such a url through the foreign-host check and through the
+batched one, beside an ASCII control. Red: the read panics at a
+byte index inside the character before the scheme, and a hosted
+scan of that project exits 101.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-core/src/vex/discover/mod.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/vex/discover/mod.rs b/crates/socket-patch-core/src/vex/discover/mod.rs
+index cec5b34c..1653fad2 100644
+--- a/crates/socket-patch-core/src/vex/discover/mod.rs
++++ b/crates/socket-patch-core/src/vex/discover/mod.rs
+@@ -4849,6 +4849,25 @@ mod tests {
+         assert_eq!(pins[UUID_A].1, "berry.example");
+     }
+ 
++    /// A note that runs non-ASCII text into a pin's url (`"パッチ：https://…"`,
++    /// a curly quote) is text before the scheme, as `name@` is: the url is
++    /// read from its scheme, whatever the width of the character before it.
++    #[test]
++    fn a_url_is_read_from_its_scheme_after_a_multibyte_character() {
++        let url = format!("https://mirror.example/patch/npm/x/1.0.0/{TOKEN}/{UUID_A}/x-1.0.0.tgz");
++        for lead in ["note:", "パッチ：", "\u{201c}", "see\u{2192}", "é"] {
++            let text = format!("{{\"//\": \"{lead}{url}\"}}");
++            assert_eq!(
++                foreign_hosted_host_in_text(&text, UUID_A, &[]).as_deref(),
++                Some("mirror.example"),
++                "{lead:?}"
++            );
++            let files = BTreeMap::from([("package.json".to_string(), text)]);
++            let pins = foreign_hosted_pins(&files, [UUID_A].into_iter(), &[]);
++            assert_eq!(pins[UUID_A].1, "mirror.example", "{lead:?}");
++        }
++    }
++
+     /// The url token around each needle occurrence stops at quotes, markup
+     /// and binding separators, and never splits a multi-byte character.
+     #[test]
+-- 
+2.43.0
+
+
+From 362270de36193d625a94ec7dbdda744c5b21d002 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 21:21:13 +0000
+Subject: [PATCH 2/2] Read a url's scheme past a multibyte character
+
+from_scheme stepped one byte past the character before the scheme,
+which is the middle of a multibyte one. It now steps the width of
+that character, as the token reader beside it does. A hosted scan
+of a project whose note runs non-ASCII text into a pin's url reads
+the url and no longer panics.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-core/src/vex/discover/mod.rs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/vex/discover/mod.rs b/crates/socket-patch-core/src/vex/discover/mod.rs
+index 1653fad2..ca893c40 100644
+--- a/crates/socket-patch-core/src/vex/discover/mod.rs
++++ b/crates/socket-patch-core/src/vex/discover/mod.rs
+@@ -3332,8 +3332,10 @@ fn from_scheme(token: &str) -> &str {
+         return token;
+     };
+     let start = token[..at]
+-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+-        .map_or(0, |i| i + 1);
++        .char_indices()
++        .rev()
++        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
++        .map_or(0, |(i, c)| i + c.len_utf8());
+     &token[start..]
+ }
+ 
+-- 
+2.43.0
+
