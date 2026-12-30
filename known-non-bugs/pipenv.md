@@ -125,3 +125,4 @@ One line per ruled-out finding. Search with git grep; don't read the whole file.
 - 2026-12-24: hosted `use_pylock` rollback cuts pylock `upload-time` microseconds to milliseconds: #3035, not re-filed.
 - 2026-12-26: after `pipenv uninstall <patched pkg>`, `apply` / re-scan exit 1 "matched no installed package": documented (CLI_CONTRACT `package_not_installed`, all-miss run with no lock resolving the purl); `scan --prune` drops the record.
 - `socket-patch vex` (standalone) against a local mock without the public-proxy view route reports `record_unavailable`: a mock gap, not a bug. Use the scan's `--vex` or serve the proxy route (2026-12-28).
+- Hosted grant refused as "malformed" when the grant's sha512 is bare base64: the contract requires one `sha512-<base64>` token (mock artifact, 2026-12-30).
