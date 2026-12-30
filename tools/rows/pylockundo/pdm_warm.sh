@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: pdm_warm.sh <label> <hosted|vendored> [rollback|revert|remove]   env: PDM (the pdm binary), PORT (8473),
-#   FORMAT=pdm (the control: the same project locked as pdm.lock), UVREMEDY=1 (uv's reinstall before PDM's)
+#   FORMAT=pdm (the control: the same project locked as pdm.lock), UVREMEDY=1 (uv's reinstall before PDM's), PYV=<x.y> (the Python of the environments, 3.12)
 # A PDM project that locks in PEP 751 format (`pdm config -l lock.format pylock`): `pdm lock` writes
 # pylock.toml, `pdm install` / `pdm sync` read it. The scan, an install over the environment that holds the
 # upstream build, a new environment from the pinned lock, `vex`, `pdm lock --check`, the undo, the installs again.
@@ -11,7 +11,7 @@ SP="$S/sp-main"; API="--api-url http://127.0.0.1:$PORT --api-token tok --org o -
 printf '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.12"\ndependencies = ["six==1.16.0", "idna==3.7"]\n\n[tool.pdm]\ndistribution = false\n' > pyproject.toml
 FORMAT=${FORMAT:-pylock}
 if [ "$FORMAT" = pylock ]; then $PDM config -l lock.format pylock > $w/config.log 2>&1 || { echo "pdm config failed"; cat $w/config.log; exit 1; }; fi
-uv venv -q .venv --python 3.12
+uv venv -q .venv --python ${PYV:-3.12}
 $PDM lock > $w/lock.log 2>&1; echo "  pdm lock: exit $? $(tail -1 $w/lock.log | cut -c1-120)"; ls
 PY=.venv/bin/python
 six() { $PY -c 'import six; s=open(six.__file__).read(); print("      six: "+("PATCHED" if "socket-patched" in s else "upstream"))' 2>/dev/null || echo "      six: NOT INSTALLED"; }
@@ -40,7 +40,7 @@ run sync-after-scan $NP $PDM sync
 run sync-clean-after-scan $NP $PDM sync --clean
 run lock-check $PDM lock --check
 echo "  -- a new environment on the pinned lock"
-rm -rf .venv; uv venv -q .venv --python 3.12
+rm -rf .venv; uv venv -q .venv --python ${PYV:-3.12}
 $PDM install > $w/fresh-proxied.log 2>&1; run fresh-install-after-scan $NP $PDM install
 cmp -s $LOCK $w/lock.pinned || { echo "  $LOCK: CHANGED by pdm after the scan"; diff $w/lock.pinned $LOCK | grep '^[<>]' | head -8 | sed 's/^/    | /' | cut -c1-200; }
 $SP vex --json $API --product pkg:pypi/demo@0.1.0 --output $w/vex.json > $w/vex.out 2> $w/vex.err; echo "  vex exit $?: $(python3 -c "

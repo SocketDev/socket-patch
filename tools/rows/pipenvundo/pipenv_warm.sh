@@ -5,6 +5,7 @@
 # ROWS_HOME holds sp-main; PIPENV is the binary; the patch service is
 # ../pypi/pyapi.py 8473 <log> <six-1.16.0 wheel> six 1.16.0 six.py.
 # REMEDY=clean runs the advisory's second command (`pipenv --rm && ...`).
+# PYV=<x.y> is the Pipfile's python_version (3.12; this sandbox holds 3.13 alone).
 S=${ROWS_HOME:?}; label=$1; shape=$2; mode=$3; undo=${4:-rollback}; PORT=${PORT:-8473}
 PIPENV=${PIPENV:-pipenv}
 w=$S/py/$label-$shape-$mode-$undo; rm -rf $w; mkdir -p $w/proj; cd $w/proj
@@ -23,7 +24,7 @@ def state(n):
     return "PATCHED" if "socket-patched" in open(s.origin).read() else "upstream"
 print("    six: %s; idna: %s; packaging: %s" % (state("six"), state("idna"), state("packaging")))'
 head='[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = true\nname = "pypi"\n\n'
-tail='\n[requires]\npython_version = "3.12"\n'
+tail='\n[requires]\npython_version = "'${PYV:-3.12}'"\n'
 case $shape in
   default) printf "$head"'[packages]\nidna = "==3.7"\nsix = "==1.16.0"\n\n[dev-packages]\npackaging = "==24.0"\n'"$tail" > Pipfile; SYNC="sync --dev";;
   develop) printf "$head"'[packages]\nidna = "==3.7"\n\n[dev-packages]\nsix = "==1.16.0"\npackaging = "==24.0"\n'"$tail" > Pipfile; SYNC="sync --dev";;
