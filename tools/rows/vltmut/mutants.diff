@@ -1,0 +1,202 @@
+diff --git a/crates/socket-patch-core/src/lib.rs b/crates/socket-patch-core/src/lib.rs
+index 31b991ba..9b77e7c1 100644
+--- a/crates/socket-patch-core/src/lib.rs
++++ b/crates/socket-patch-core/src/lib.rs
+@@ -60,6 +60,11 @@ pub mod vex;
+ mod golden;
+ #[cfg(test)]
+ mod test_env;
++#[doc(hidden)]
++pub fn zzmut(n: u32) -> bool {
++    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *V.get_or_init(|| std::env::var("SPMUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == n
++}
+ #[cfg(test)]
+ mod test_env_tests;
+ #[cfg(test)]
+diff --git a/crates/socket-patch-core/src/vendor/npm_dir.rs b/crates/socket-patch-core/src/vendor/npm_dir.rs
+index 735d198f..d10fe35d 100644
+--- a/crates/socket-patch-core/src/vendor/npm_dir.rs
++++ b/crates/socket-patch-core/src/vendor/npm_dir.rs
+@@ -763,7 +763,7 @@ pub(super) async fn apply_transforms(
+     let Ok(text) = crate::utils::fs::read_regular_to_string(&path).await else {
+         return Ok(());
+     };
+-    match strip_dev_dependencies(&text) {
++    match (if crate::zzmut(21) { Ok(None) } else { strip_dev_dependencies(&text) }) {
+         Ok(None) => Ok(()),
+         Ok(Some(stripped)) => tokio::fs::write(&path, stripped).await.map_err(|e| {
+             Box::new(done_failure(
+@@ -860,7 +860,7 @@ pub(crate) async fn restore_uuid_metadata(uuid_dir: &Path) -> std::io::Result<bo
+ /// [`restore_uuid_metadata`] with the backend's own `.gitignore` text.
+ pub(crate) async fn write_uuid_metadata(uuid_dir: &Path, gitignore: &str) -> std::io::Result<bool> {
+     let mut rewritten = false;
+-    for (name, want) in [(GITIGNORE, gitignore), (GITATTRIBUTES, UUID_GITATTRIBUTES)] {
++    for (name, want) in [(GITIGNORE, if crate::zzmut(22) && gitignore == UUID_GITIGNORE { "!*\n" } else { gitignore }), (GITATTRIBUTES, if crate::zzmut(23) { LEGACY_UUID_GITATTRIBUTES } else { UUID_GITATTRIBUTES })] {
+         let path = uuid_dir.join(name);
+         let current = crate::utils::fs::read_regular_to_bytes(&path).await.ok();
+         if current.as_deref() != Some(want.as_bytes()) {
+@@ -1076,7 +1076,7 @@ pub(super) async fn stage_patch_dir(
+             // the next `vlt ci` keeps rewriting it.
+             if let Ok(pkg) = read_manifest(&rel_abs).await {
+                 if let Some(refusal) =
+-                    build_steps_refusal(&rel_abs, &pkg, &coords.name, &coords.version).await
++                    build_steps_refusal(&rel_abs, &pkg, &coords.name, &coords.version).await.filter(|_| !crate::zzmut(20))
+                 {
+                     return Err(Box::new(refusal));
+                 }
+@@ -1228,7 +1228,7 @@ async fn prune_staged_node_modules(
+         )));
+     }
+     if let Ok(pkg) = read_manifest(stage).await {
+-        if declares_bundled_deps(&pkg) {
++        if declares_bundled_deps(&pkg) && !crate::zzmut(24) {
+             return Err(Box::new(refused(
+                 "vendor_bundled_deps_unsupported",
+                 format!(
+@@ -1237,7 +1237,7 @@ async fn prune_staged_node_modules(
+                 ),
+             )));
+         }
+-        if let Some(refusal) = build_steps_refusal(stage, &pkg, name, version).await {
++        if let Some(refusal) = build_steps_refusal(stage, &pkg, name, version).await.filter(|_| !crate::zzmut(19)) {
+             return Err(Box::new(refusal));
+         }
+     }
+@@ -1285,6 +1285,24 @@ pub(crate) fn vlt_build_steps(pkg: &Value, has_binding_gyp: bool) -> Vec<String>
+     ]
+     .iter()
+     .filter(|k| {
++        if crate::zzmut(12) && **k == "preinstall" {
++            return false;
++        }
++        if crate::zzmut(13) && **k == "install" {
++            return false;
++        }
++        if crate::zzmut(14) && **k == "postinstall" {
++            return false;
++        }
++        if crate::zzmut(15) && **k == "preprepare" {
++            return false;
++        }
++        if crate::zzmut(16) && **k == "prepare" {
++            return false;
++        }
++        if crate::zzmut(17) && **k == "postprepare" {
++            return false;
++        }
+         scripts
+             .and_then(|s| s.get(**k))
+             .and_then(Value::as_str)
+@@ -1292,7 +1310,7 @@ pub(crate) fn vlt_build_steps(pkg: &Value, has_binding_gyp: bool) -> Vec<String>
+     })
+     .map(|k| format!("a `{k}` script"))
+     .collect();
+-    if has_binding_gyp {
++    if has_binding_gyp && !crate::zzmut(18) {
+         steps.push(format!("node-gyp for its {BINDING_GYP}"));
+     }
+     steps
+diff --git a/crates/socket-patch-core/src/vendor/vlt_lock.rs b/crates/socket-patch-core/src/vendor/vlt_lock.rs
+index 73af47b1..0ba61524 100644
+--- a/crates/socket-patch-core/src/vendor/vlt_lock.rs
++++ b/crates/socket-patch-core/src/vendor/vlt_lock.rs
+@@ -538,7 +538,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
+         }
+     }
+     let key = |i: usize| doc.nodes.entries[i].key.clone();
+-    if let Some(i) = foreign {
++    if let Some(i) = foreign.filter(|_| !crate::zzmut(1)) {
+         return Err((
+             UNSUPPORTED,
+             format!(
+@@ -548,7 +548,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
+             ),
+         ));
+     }
+-    if let Some(i) = outside {
++    if let Some(i) = outside.filter(|_| !crate::zzmut(2)) {
+         return Err((
+             UNSUPPORTED,
+             format!(
+@@ -601,7 +601,7 @@ fn find_target(doc: &LockDoc, name: &str, version: &str) -> Result<Target, Refus
+         if edge.target() != target_key {
+             continue;
+         }
+-        if !is_importer_dep_id(edge.from()) {
++        if !is_importer_dep_id(edge.from()) && !crate::zzmut(3) {
+             return Err((
+                 "vendor_vlt_transitive_unsupported",
+                 format!(
+@@ -699,7 +699,7 @@ fn check_declarations(
+             .iter()
+             .filter(|f| value.get(**f).and_then(|t| t.get(&edge.dep)).is_some())
+             .count();
+-        if declared > 1 {
++        if declared > 1 && !crate::zzmut(4) {
+             return Err((
+                 UNSUPPORTED,
+                 format!(
+@@ -714,7 +714,7 @@ fn check_declarations(
+             .and_then(|t| t.get(&edge.dep))
+             .and_then(Value::as_str);
+         let ours = importer_spec(&edge.dir, rel);
+-        if current != Some(edge.spec.as_str()) && current != Some(ours.as_str()) {
++        if current != Some(edge.spec.as_str()) && current != Some(ours.as_str()) && !crate::zzmut(5) {
+             return Err((
+                 OUT_OF_SYNC,
+                 format!(
+@@ -786,7 +786,7 @@ async fn analyze(
+     let doc = parse_doc(&text)?;
+     let target = find_target(&doc, name, version)?;
+     for edge in &target.importers {
+-        if let Some(detail) = linked_importer(project_root, &edge.pkg_rel()) {
++        if let Some(detail) = linked_importer(project_root, &edge.pkg_rel()).filter(|_| !crate::zzmut(6)) {
+             return Err((UNSUPPORTED, detail));
+         }
+     }
+@@ -813,7 +813,7 @@ pub async fn vlt_vendor_preflight(
+     purl: &str,
+     uuid: &str,
+ ) -> Result<(), Refusal> {
+-    if let Some(refusal) = super::npm_flavor::member_stray_lock_refusal(project_root).await {
++    if let Some(refusal) = super::npm_flavor::member_stray_lock_refusal(project_root).await.filter(|_| !crate::zzmut(7)) {
+         return Err(refusal);
+     }
+     let Some((name, version)) = super::npm_common::parse_npm_purl(purl) else {
+@@ -834,7 +834,7 @@ pub async fn vlt_vendor_preflight(
+         .join(PACKAGE_JSON);
+     if let Ok(text) = read_regular_to_string(&store).await {
+         if let Ok(pkg) = serde_json::from_str::<Value>(crate::formats::text::strip_bom(&text)) {
+-            if super::npm_common::declares_bundled_deps(&pkg) {
++            if super::npm_common::declares_bundled_deps(&pkg) && !crate::zzmut(8) {
+                 return Err((
+                     "vendor_bundled_deps_unsupported",
+                     format!("{name}@{version} declares bundleDependencies; vendoring would drop its bundled node_modules and break installs"),
+@@ -847,7 +847,7 @@ pub async fn vlt_vendor_preflight(
+                 None => false,
+             };
+             let steps = super::npm_dir::vlt_build_steps(&pkg, gyp);
+-            if !steps.is_empty() {
++            if !steps.is_empty() && !crate::zzmut(9) {
+                 return Err((
+                     super::npm_dir::BUILD_STEPS_UNSUPPORTED,
+                     super::npm_dir::build_steps_detail(&name, &version, &steps),
+@@ -863,7 +863,7 @@ pub async fn vlt_vendor_preflight(
+     }
+     if let Some(uuid_dir) = super::path::vendor_uuid_dir_rel("npm", uuid) {
+         if let Some(rules) =
+-            super::npm_dir::gitignored(project_root, &[format!("{uuid_dir}/")]).await
++            super::npm_dir::gitignored(project_root, &[format!("{uuid_dir}/")]).await.filter(|_| !crate::zzmut(10))
+         {
+             return Err((
+                 super::npm_dir::GITIGNORED,
+@@ -1396,7 +1396,7 @@ pub(crate) async fn vendor_vlt<'a>(
+             super::vlt_bundled::bundled_copy_detail(name, version, location),
+         ));
+     }
+-    if analysis.doc.is_era_a() {
++    if analysis.doc.is_era_a() && !crate::zzmut(11) {
+         warnings.push(VendorWarning::new(
+             "vendor_vlt_legacy_lockfile",
+             "vlt-lock.json was written by vlt 0.0.0-19 … 1.0.0-rc.8 (`··` or scalar-registry URL \
