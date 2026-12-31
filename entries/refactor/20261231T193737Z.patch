@@ -1,0 +1,88 @@
+From 5254ba8ebd30b78896b9cceebb3b640a757ee7d7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 19:37:37 +0000
+Subject: [PATCH] Test a Pipenv pyproject project's virtualenv
+
+Pipenv 2027 keeps a project in pyproject.toml and pylock.toml
+alone (`pipenv new --app`, `pipenv migrate`). Its virtualenv is
+named after the hash of pyproject.toml's path, and Pipenv writes a
+.venv file that holds the virtualenv's path. Both tests are red on
+main: the crawler reads neither unless the directory holds a
+Pipfile or a Pipfile.lock (#3151).
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/python_crawler.rs            | 57 +++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/crates/socket-patch-core/src/crawlers/python_crawler.rs b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+index 84265b0..f44631a 100644
+--- a/crates/socket-patch-core/src/crawlers/python_crawler.rs
++++ b/crates/socket-patch-core/src/crawlers/python_crawler.rs
+@@ -6505,6 +6505,63 @@ mod tests {
+             .is_empty());
+     }
+ 
++    /// #3151: Pipenv 2027 keeps a project in `pyproject.toml` and
++    /// `pylock.toml` alone (`pipenv new --app`, `pipenv migrate`). The
++    /// virtualenv's name then hashes the path of `pyproject.toml`.
++    #[tokio::test]
++    async fn pipenv_pyproject_project_virtualenv_is_discovered_by_name_and_hash() {
++        let (tmp, project, var) = pipenv_pyproject_project();
++        let real = std::fs::canonicalize(&project).unwrap();
++        let hash = pipenv_venv_hash(&pipenv_path_string(&real.join("pyproject.toml")));
++        let site = fake_venv(&tmp.path().join("wh"), &format!("app-{hash}"));
++        assert_eq!(
++            find_pipenv_virtualenv_site_packages_with(&project, &var).await,
++            Vec::from([site])
++        );
++    }
++
++    /// #3151: in that project Pipenv writes a `.venv` FILE holding the
++    /// virtualenv's absolute path, as it does beside a `Pipfile`.
++    #[tokio::test]
++    async fn pipenv_pyproject_project_virtualenv_is_discovered_by_venv_file() {
++        let (tmp, project, var) = pipenv_pyproject_project();
++        let site = fake_venv(&tmp.path().join("elsewhere"), "env");
++        let venv = tmp.path().join("elsewhere").join("env");
++        std::fs::write(project.join(".venv"), format!("{}\n", venv.display())).unwrap();
++        assert_eq!(
++            find_pipenv_virtualenv_site_packages_with(&project, &var).await,
++            Vec::from([site])
++        );
++    }
++
++    /// The project `pipenv new --app` and `pipenv install six==1.16.0`
++    /// leave on Pipenv 2027.0.0: no `Pipfile`, no `Pipfile.lock`.
++    fn pipenv_pyproject_project() -> (tempfile::TempDir, PathBuf, impl Fn(&str) -> Option<String>) {
++        let tmp = tempfile::tempdir().unwrap();
++        let project = tmp.path().join("app");
++        std::fs::create_dir_all(&project).unwrap();
++        std::fs::write(
++            project.join("pyproject.toml"),
++            "[dependency-groups]\napp = [\"six==1.16.0\"]\n",
++        )
++        .unwrap();
++        std::fs::write(
++            project.join("pylock.toml"),
++            "lock-version = \"1.0\"\ncreated-by = \"pipenv\"\n\n[[packages]]\nname = \"six\"\n\
++             version = \"1.16.0\"\n\n[tool.pipenv]\ngenerated_from = \"pyproject.toml\"\n",
++        )
++        .unwrap();
++        let workon = tmp.path().join("wh");
++        std::fs::create_dir_all(&workon).unwrap();
++        let workon_str = workon.to_string_lossy().into_owned();
++        let var = move |name: &str| match name {
++            "WORKON_HOME" => Some(workon_str.clone()),
++            "HOME" | "USERPROFILE" => Some("/nonexistent-home".to_string()),
++            _ => None,
++        };
++        (tmp, project, var)
++    }
++
+     /// Pipenv 2018–2021 with an absolute PIPENV_PYTHON append the whole
+     /// interpreter path to the venv name, so the virtualenv sits at the
+     /// bottom of `<workon>/<name>-<hash>-/<abs>/<python>/`; the crawler must
+-- 
+2.43.0
+
