@@ -114,3 +114,13 @@ and the frozen install then fails with `ERR_PNPM_IGNORED_BUILDS` (#3056;
 `user_patch_conflict`, `catalog` is refused in vendored mode as any
 catalog is and patched by `trustLockfile` in hosted mode, `inclws.sh star`
 passes every step in both modes.
+
+12-31 11Z on 585a105: pnpm 13.0.0-alpha.1 beside alpha.0 (a plain and a
+tar-integrity workspace), 11.29.2 beside 11.29.1 and 10.34.11 beside
+10.34.9, `mk.sh` and `row.sh` in both modes against one `hapi.py`
+(`supports-color@7.2.0 ms@2.1.3 has-flag@4.0.0`): the same lines but for
+pnpm's own warnings. alpha.1 adds one to the frozen install of a routed
+pin, per package: `The metadata of ms is missing the "time" field;
+skipping the minimumReleaseAge check` (the stand-in's version documents
+are undated). In a wrapper script, `wait` on the rows' process ids: a bare
+`wait` also waits for `hapi.py`, which never ends.
