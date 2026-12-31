@@ -37,3 +37,13 @@ the package twice (#2495).
 
 Search the issues for the symptom before a row like `peers.sh`: #2495 had this repro, word for
 word, three weeks earlier.
+- `variants.py <cli> <work dir> [N] [good|drift|missing ...]` (entry 12-31 09Z): one script for the
+  agent rows, on a hand-made project (eight npm packages, five patched files and four
+  advisories a record, so `manifest.patches`, `files` and `vulnerabilities` each have an order
+  to lose): twelve steps (`apply --check`, a dry run, `apply`, `apply` again, `list`, `vex`,
+  `vex --no-verify`, the rollback's dry run, `rollback --json`, `rollback` again; `--json` and
+  plain), N times each on a fresh copy at one path, as it is, with four files edited by hand
+  and with a package and a blob gone. Prints the distinct outputs and trees a step. On 585a105,
+  N = 12: `rollback --json` 12 of 12 in each variant and the plain `Failed to roll back` block
+  2 of 12 under `drift`, which is #3098; every other step one output, every step one tree.
+

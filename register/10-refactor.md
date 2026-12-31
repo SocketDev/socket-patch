@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-31 · 421 runs · `main` at 585a105._
+_Updated 2026-12-31 · 422 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-31 · 421 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 773 leads, L01–L1655 | — | in the entries | rejected (769) or already fixed (4) |
+| 778 leads, L01–L1661 | — | in the entries | rejected (774) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 216 leads, L535–L1656 | — | in the issues | filed #2898–#3148 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
@@ -36,13 +36,13 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed fals
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling; printed commands, snippets; an sbt upgrade; a tool's chmod in a vendored tree; a bundler's cache; homes; joins; one CPU; slow tools; purls; untested lines | 11-25–12-31 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling; printed commands, snippets; an sbt upgrade; a bundler's cache; homes; joins; slow tools; purls; strict lints; bad archives | 11-25–12-31 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; no subagent), no `CARGO_TARGET_DIR`; core lib: `NO_PROXY=127.0.0.1,localhost`.
 - Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`; `env -i` drops the proxy, `unshare -n` the network; `CI=1`: no pnpm global store. A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>`: a hosted project for 20 tools, no blobs. `tools/rows/`: npm `hapi.py`; an agent record `stage.py`.
 - Vendored: no local build; a suite's server packs the installed copy; an ignored test with `Server::project(<dir>)` open serves shell rows.
-- An issue's red test again: `redtests/`. A test that can't fail: grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites (`svcmut/runall.sh`), then `--ignored`. What no test runs: `covmap/` (92 tests return early; #3148). A rule tested under `--json` alone: run it plain, `--silent`, on each early exit (#3075). Panics: text `strfuzz/` (read a site's callers first: #3145); files `filefuzz/`, `wsfuzz/`, `binlock/` (#3146; built fixes in; a fixture's home is shared).
+- An issue's red test again: `redtests/`. A test that can't fail: grep the entries for the gate, mutate production at the call site; run survivors over all CLI suites (`svcmut/runall.sh`), then `--ignored`. What no test runs: `covmap/` (#3148). Lint lists (CI lints no test): `lints/`. A rule tested under `--json` alone: run it plain, `--silent`, on each early exit (#3075). Panics: text `strfuzz/` (read a site's callers first: #3145); files `filefuzz/`, `wsfuzz/`, `binlock/`, `archfuzz/` (#3146; built fixes in; a fixture's home is shared).
 - Notify the owner of harm issues. A fix built at the cap: `git format-patch` into `entries/refactor/<ts>.patch` (Next PR's `red:`/`built:` name the entry); later, its red tests on the new `main`, then `git am --3way`.
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`, closed too, before a row; `is:closed closed:>=<date>`: strike them from Next PR (a closed `Decide:` is an answer). `git fetch --deepen=2500 origin main`, `git log -S`.
