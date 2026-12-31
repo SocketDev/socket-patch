@@ -1,0 +1,18 @@
+diff --git a/crates/socket-patch-core/src/utils/fs.rs b/crates/socket-patch-core/src/utils/fs.rs
+index ae1d909..1253ae5 100644
+--- a/crates/socket-patch-core/src/utils/fs.rs
++++ b/crates/socket-patch-core/src/utils/fs.rs
+@@ -938,11 +938,8 @@ fn give_owner(stage: &std::fs::File, (uid, gid): (u32, u32)) -> std::io::Result<
+     if (now.uid(), now.gid()) == (uid, gid) {
+         return Ok(());
+     }
+-    fchown(stage, Some(uid), Some(gid)).inspect_err(|_| {
+-        if now.gid() != gid {
+-            let _ = fchown(stage, None::<u32>, Some(gid));
+-        }
+-    })
++    let _ = uid;
++    fchown(stage, None::<u32>, Some(gid))
+ }
+ 
+ /// Stage `content` next to `dest` with the mode and owner of `attrs`: the
