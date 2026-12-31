@@ -92,3 +92,4 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - 2026-12-21: Hosted scan of a vlt project with `node_modules` but no `vlt-lock.json` exits 0 (`redirect_vlt_no_lockfile`, `skipped: 1`), documented; `vlt install` + re-scan works.
 - 2026-12-21: Patched files in the vlt XDG cache after a hosted run are vlt's cache of the hosted patched artifact, not an agent write-through.
 - 2026-12-29: Agent-mode `vex` attesting a package whose patch-package patch was added after the agent apply is accurate (it hashes the on-disk Socket bytes); the `vex_npm_patched_dependency` withholding covers hosted / vendored pins.
+- Agent permissions-only patch (#2433) is moot on vlt: vlt installs files 0644 (2026-12-03; row dropped from state 12-31).
