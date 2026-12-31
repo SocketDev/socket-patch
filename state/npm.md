@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-30, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
+Last run: 2026-12-31, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
 
 Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341, #2423, #2562, #2676, #3057). `#N` without (open) is closed. 
 
@@ -47,7 +47,7 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | Patch service failures (tarball 500; `forbidden` grant / view 500), 12.2.3 | n/a | pass (12-13) | pass (12-13) |
 | `show` / `report --dry-run`; `npm audit` / `sbom` / `outdated` / `ls` over pins, 12.2.3 | pass (2026-12-26) | pass (show 12-26; audit etc. 12-28) | pass (same) |
 | Interrupted runs (SIGKILL at a `rename()` / `unlink()`, LD_PRELOAD shim), 12.2.3 | killed `apply` between files: re-`apply` / `rollback` pass (12-29) | first scan killed before `state.json`: journal not replayed **#2535** (npm comment 12-28); killed `rollback` / `vendor --revert` / `remove` re-run clean (12-29) | killed between `.npmrc` and lock: re-scan recovers, `rollback` leaves `allow-remote=all` (#2764); killed `rollback` re-run restores, stage file left (#2337) (12-29) |
-| Crawl: hidden reify leftovers `node_modules/.left-pad-XXXX`, `.cache/**/node_modules` copies; dangling `yarn.lock` / `pnpm-lock.yaml` / `npm-shrinkwrap.json` links in a git repo, 12.2.3 | pass, hidden skipped (2026-12-28) | dangling links pass (12-28; npm 10.9.11 12-29) | dangling links pass (12-28; 10.9.11 12-29) |
+| Crawl: hidden `node_modules/.left-pad-XXXX`, `.cache/**/node_modules`; dangling lock symlinks, 12.2.3 / 10.9.11 | pass (2026-12-28) | pass (12-28/29) | pass (12-28/29) |
 | v3 lock rewritten as v2 after pinning (npm 7.24.2 `npm install`; 12.2.3 `--lockfile-version=2`), then `rollback` | n/a | **fail #2358** (open; re-checked 2026-12-12 on `c93ae85`: rollback leaves the patched mirror integrity). v2 from the start: pass (2026-11-29) | pass 12.2.3 (2026-11-29) |
 | `file:./libs/a` dir dep with a nested dep (12.2.3 v3; 8.19.4 v2; npm 6 consumer); `install-links=true` 12.2.3 | pass (2026-11-30; install-links 2026-12-18) | pass (same) | pass (same; a pre-existing `.npmrc` keeps `allow-remote=all`, documented) |
 | No lock at all (`.npmrc` `package-lock=false`), 12.2.3 / 8.19.4 | n/a | **fail #2379** (open) | `redirect_npm_no_lockfile`, no hint at the setting (#2379) |
@@ -66,18 +66,20 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | `remove` one of two patches; clone under `* text eol=crlf`, 12.2.3 | pass (12-14) | pass (12-14) | pass (12-14) |
 | Lock symlink `package-lock.json -> locks/…` (no manifest there), 12.2.3 / 10.9.11 | n/a | **#3057** (12-29 comment) | **#3057**: `.npmrc` in `locks/`, npm 12 EALLOWREMOTE |
 | Stale `yarn.lock` beside `package-lock.json` (12-29) | n/a | Yarn backend, warned; `npm ci` drops it, fails closed | rollback leaves `yarn.lock` (#2987) |
-| 12.2.3 (12-30): lock mode 0444; lone `backup/package-lock.json` (no manifest); lockfile-only clone; rollback then `npm install` (also 10.9.9); `resolved` on registry.yarnpkg.com | 0444 n/a; lone lock not a root | pass (mode kept, byte-exact; lone lock vendored as its own project, by design) | pass; yarnpkg host restored as npmjs (#2367) |
+| 12.2.3 (12-30): lock 0444; lone `backup/package-lock.json`; lockfile-only clone; rollback then `npm install`; yarnpkg `resolved` | 0444 n/a | pass (lone lock = own project, by design) | pass; yarnpkg → npmjs (#2367) |
+| 12.2.3 (12-31): lock owned by another user, non-root run; `npm link` target; overrides URL / alias target (#1965); 2 independent projects under a bare root | link refused w/ remedy; alias pass | pass; URL target refused; root `vex` names dirs (documented) | pass; URL target warned |
+| v1 lock + npm 10.9.11 / 12.2.3 `npm ci`, `npm install` (→ v3), `vex`, `rollback` (12-31) | n/a | refused (documented) | pass |
 
 ## Backlog
 
 1. Re-check open issues when main moves (re-triage oldest-first: #2275, #2304).
-2. Lock owned by another user (needs a non-root user in the sandbox).
-3. Live API purl case for `JSONStream`; file only if the live service sends it.
-4. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
-5. `npm audit signatures`; Grype / Trivy `%40scope` match (blocked: hosts refused).
-6. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
+2. Live API purl case for `JSONStream`; file only if the live service sends it.
+3. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
+4. `npm audit signatures`; Grype / Trivy `%40scope` match (blocked: hosts refused).
+5. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
+6. Lock group-writable in a dir the user can't write, agent mode (`.socket/` outside?).
 
-Mock tip: ~50-line Python `http.server` org-API mock (batch `components[].purl`, by-package, by-cve, view with base64 `blobContent`, POST `patches/package` → granted `artifacts[{kind:tarball,url,integrity{sha512,sha1}}]`, tarball route; git-sha256 = sha256(`blob <len>\0`+bytes)). Pass `--api-url --api-token --org --patch-server-url` on EVERY command; `vex` output is `-O`. Kill shim: LD_PRELOAD `rename*`/`unlink*` wrapper, SIGKILL when the target contains `$KILL_ON` / `$KILL_UNLINK`.
+Mock tip: hosted URL must be `/patch/npm/<name>/<ver>/<tok>/<uuid>/<name>-<ver>.tgz` (else rollback/vex see nothing). ~50-line Python `http.server` org-API mock (batch `components[].purl`, by-package, by-cve, view with base64 `blobContent`, POST `patches/package` → granted `artifacts[{kind:tarball,url,integrity{sha512,sha1}}]`, tarball route; git-sha256 = sha256(`blob <len>\0`+bytes)). Pass `--api-url --api-token --org --patch-server-url` on EVERY command; `vex` output is `-O`. Kill shim: LD_PRELOAD `rename*`/`unlink*` wrapper, SIGKILL when the target contains `$KILL_ON` / `$KILL_UNLINK`.
 
 ## Known non-bugs
 
