@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-31 · 419 runs · `main` at 585a105._
+_Updated 2026-12-31 · 420 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-31 · 419 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 765 leads, L01–L1646 | — | in the entries | rejected (761) or already fixed (4) |
+| 769 leads, L01–L1651 | — | in the entries | rejected (765) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 215 leads, L535–L1636 | — | in the issues | filed #2898–#3146 (L1467: #2387; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed fals
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling; retry, service-check mutants; printed commands, snippets; an sbt upgrade; a tool's chmod in a vendored tree; a bundler's cache; the queue's tests; a text fuzz; garbled, cut files; homes; joins; Windows (Wine) | 11-25–12-31 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; a project by path, below, a member; a Maven scan's scope, a config's spelling; a vendored build by a cached one; undos: where installed, refused, a Go takeover's; a `cargo vendor` tree; a git fork under a registry name; lock entries Gradle keeps; lock or layout settings; a pruned install or lock; a gem's native build; own audits, their fixes, Composer's block; a scanner's VEX; throttling; retry, service-check mutants; printed commands, snippets; an sbt upgrade; a tool's chmod in a vendored tree; a bundler's cache; the queue's tests; a text fuzz; garbled, cut files; homes; joins; Wine; one CPU; slow tools; purls | 11-25–12-31 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; no subagent), no `CARGO_TARGET_DIR`; core lib: `NO_PROXY=127.0.0.1,localhost`.
@@ -46,8 +46,8 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed fals
 - Notify the owner of harm issues. A fix built at the cap: `git format-patch` into `entries/refactor/<ts>.patch` (Next PR's `red:`/`built:` name the entry); later, its red tests on the new `main`, then `git am --3way`.
 - Run `/code-review high` before the PR body; passes repeating one question: ask a person (#2911). Run `cli` after a test-file change, CLI `--lib` after a core one, each mode's `--ignored` suite after a shared rule. After a fix changes one caller of a reader or a primitive, run its input through the others (#2872). Widen `apply`: widen each undo; run the undo where the config never was (#2911).
 - Search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`, closed too, before a row; `is:closed closed:>=<date>`: strike them from Next PR (a closed `Decide:` is an answer). `git fetch --deepen=2500 origin main`, `git log -S`.
-- Here: pnpm 10.28, yarn 1, bun, uv, poetry, bundler, composer, java 21, mvn, gradle 8, go 1.27. PDM `==2.29.7` (later: #2398), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd`: Docker's suites, .NET 6–11, scala-cli, `ruby:4.0`. sbt, any release: `sbt21/`. Windows (Wine): `winrows/`. Not here: deno, conda, pixi, JDK 8, public patch API, npm's key host, OSV, Grype's DB, vuln.go.dev, vexctl (`go install`). turbo, Nx: `npm i` (refused: stop).
-- Ask the tool what it reads, which release runs, what an old release wrote (Docker `gradle:<5–7>-jdk11`; before filing: #3118). An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
+- Here: pnpm 10.28, yarn 1, bun, uv, poetry, bundler, composer, java 21, mvn, gradle 8, go 1.27. PDM `==2.29.7` (later: #2398), Pipenv, pip-tools, Poetry 1.x (`--python 3.11 --prerelease=allow`): `uvx`. `dockerd`: Docker's suites, .NET 6–11, scala-cli, `ruby:4.0`. sbt: `sbt21/`. Wine: `winrows/`. One CPU: `onecpu/`. Not here: deno, conda, pixi, JDK 8, public patch API, npm's key host, OSV, Grype's DB, vuln.go.dev, vexctl (`go install`). turbo, Nx: `npm i` (refused: stop).
+- Ask the tool what it reads, which release runs, what an old release wrote (Docker `gradle:<5–7>-jdk11`: #3118). An agent or `-g` run can write the OS Python or npm's packages: `--dry-run`.
 - After a bump (`<tool> add pkg@other`): the tool's lock check, frozen install, the undo, both again. After `add` of the patched release: each undo (#2961). After a tool's `add` or `remove`, a newer patch: each undo (#2965). Undo rows: first the scan's clean reinstall; read a pnpm tree by `require.resolve`, not `find` (#3085). After an install: `git status`, modes too (#3143). After a second tool writes its lock: each undo, then its clean install, cold (#3017). After a move to another tool, or a tool upgrade that writes the lock again: a rescan, each undo, a frozen install (#3018; PyPI: #3019–#3020).
 - Pick by a "not run" or "read only" line no later entry ran, a guard, fix, doc or issue that names one tool, family or setting: the others, each mode (#3018, #3123, #3129), a lock scope one source has (#3114) or a rule one lock syntax reads (#3116): the other.
 - Before filing lock-reader drift: `docs/design/lock-model-divergences.md`. Before "the contract settles it": grep it for the exit's own sentence (#3075). Follow a printed remedy to its end with the real tool, with, without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, a fresh clone (#3127), into each mode it names, the undo, a newer patch (#2769), the tool's newest release (#3125), its own scope (#3138–#3140), a snippet: each release of its tool (#3141). A line the code calls untested or past CI's pins (ten `*-compatibility` workflows off: #1692): its suites, then old files beside new ones (#3142).
