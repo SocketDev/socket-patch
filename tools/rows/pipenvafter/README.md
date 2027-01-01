@@ -39,3 +39,22 @@ the import of a requirements file with constraints
 (`../pipenvimport/`), the pin check of `pipenv migrate` (a `path` is
 compared with a leading `./`; the scan writes `file`), and the resolver
 (wheels of another platform are dropped when locking).
+
+01-01 07Z on 585a105, Pipenv 2027.0.2 (published 06:22Z) beside 2027.0.1,
+both modes: the same line for line, and so are `deploy.sh … direct` and
+`… both`, `green.sh`, `../pipenvpyproject/rows.sh … new`, `migrate.sh`
+and the eleven layouts of `../pipenvimport/rows.sh`. The release's diff
+(575 lines of `diff -ru` outside `patched/` and `vendor/`) checks every
+sha256, sha384 and sha512 checksum of a URL fragment (the scan writes
+`#sha256=` alone), resolves a package named to `upgrade` or `update`
+from its `Pipfile` entry, wraps a requirements import in a restore, and
+writes through a symlinked lock. Under `--json` the scan refuses such a
+lock and writes nothing; the plain vendored run and the refusal's JSON
+code are the comment of that hour on #3057 and #3157 (`../sharedpair/`).
+
+`PV=<release> named.sh <a scanned base of rows.sh>`: `pipenv upgrade
+six`, `update six`, `upgrade six==1.16.0` and `lock`, which name the
+pinned package or lock everything. Each locks six again from the
+`Pipfile` on both releases: the registry entry is back and a new venv
+imports upstream, the class `docs/testing/pipenv-compatibility.md`
+names ("Relocking drops the reference").

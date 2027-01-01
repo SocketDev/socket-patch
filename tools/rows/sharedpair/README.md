@@ -45,3 +45,21 @@ allow-remote` there is `undefined`).
 12-23 11Z, Yarn 4.19.0: the scan changes `package.json` and `yarn.lock`
 (and adds `.socket/` in vendored mode), no rc file; `tools/x` installs
 before and after in both modes.
+
+01-01 07Z on 585a105 (the entry of that hour):
+
+- `[PV=2027.0.2] pipenvlock.sh <new work> <cli> <port> <vendored|hosted>
+  [json]`: Pipenv, with a linked lock beside the directory's own
+  manifest (`svc/Pipfile` a copy, `svc/Pipfile.lock -> ../Pipfile.lock`).
+  `pipenv sync` in fresh clones of the root and of `svc` before the scan,
+  after it and after the undo. With `json` the vendored scan exits 0 with
+  `status: "success"` and the install in `svc` then fails: the comment of
+  that hour on #3057. The mirror layout (`Pipfile.lock ->
+  locks/Pipfile.lock`, then the refusal's remedy by hand in `locks/`) was
+  run by hand; the commands are in that comment.
+- `symcode.sh <new work> <cli> <port>`: the JSON code of a PyPI vendored
+  refusal raised while wiring (#3157). A linked `requirements.txt` and a
+  linked `uv.lock`: `failed` with `errorCode: apply_failed`, the tag in
+  the message, and a leftover `vendor_prebuilt_downloaded` advisory. The
+  uv project run from `locks/` refuses through the backend's other path
+  and carries its tag as the `errorCode`. Needs `uv`.
