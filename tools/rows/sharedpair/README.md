@@ -88,3 +88,41 @@ and #3161):
   tarball, and delete the tarball: #3161. Capture `$?` before any
   command substitution: the first version of this script printed
   `exit 0` for every row.
+
+01-01 19Z on 585a105 (the entry of that hour; #3161's "Not run" list,
+its comment):
+
+- `symrows3.sh <new work> <cli> <port> <yarn.js> <vlt.js> [part...]`
+  (`HAPI_BERRY=<yarn.js> ../hapi.py <port> <log> has-flag@4.0.0`; Yarn
+  berry and vlt from `npm i @yarnpkg/cli-dist vlt`; vlt needs a
+  `vlt.json` naming registry.npmjs.org here). Four vendored controls
+  (npm, pnpm, Yarn 4, vlt), then the parts:
+  - `keep`: the tool's own `add` through a linked lock. npm, pnpm,
+    Yarn 1, Yarn 4 and vlt leave the link; Bun 1.4.5 replaces it.
+  - `undo`: Yarn 4 and vlt with the lock a link, pnpm with
+    `package.json` or `pnpm-workspace.yaml` a link, npm with the target
+    outside the checkout. All exit 0, the link replaced (the workspace
+    file's link deleted), the target naming the deleted artifact.
+  - `prune`: the dependency left the linked lock (clean: the link
+    stays); an entry `vendor` made from a manifest entry, the patch
+    dropped from the manifest by hand, then `vendor` and `scan --prune`
+    (both replace the link), beside controls.
+  - `repair`: never writes the lock. After the whole uuid directory is
+    deleted it restores everything but `socket-patch.vendor.json`
+    (informational; `vendor --check` and `vex` pass without it).
+  - `copy`: no link, a regular copy of the vendored lock in `locks/`.
+    The npm, pnpm and Yarn 4 undo delete the tarball.
+- `[TAG=<x>] [API=<flags>] symremedy.sh <scanned control> <cli> <lock>
+  <A|B> [reader install command...]`: the refusal's printed remedy,
+  followed. `A` replaces the link by a copy of its target and undoes
+  again; `B` undoes from `locks/`. uv on `main` (`../pypi/pyapi.py`):
+  `A` keeps the wheel (`vendor_revert_residual_reference` names
+  `locks/uv.lock`), and a third undo after copying the restored lock
+  over the target removes it. npm with #3161's stored fix: `A` exits 0,
+  deletes the tarball and leaves `locks/package-lock.json` naming it
+  (`npm ci`: ENOENT). `B`: "Nothing vendored to revert." for both.
+- With the stored fix every `undo` row and the two dropped-patch rows
+  refuse (exit 1; the prune: a `skipped` event, exit 0), and the clean
+  prune row becomes a standing refusal, as uv's is on `main`.
+- Start a row's install before `CI=1` is exported, or pass
+  `--no-immutable`: Yarn 4 refuses to create a lock under `CI`.
