@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-31, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
+Last run: 2027-01-01, main `585a105` (unchanged since 12-18), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11); Node 26.15.1 bundles 11.21.3.
 
-Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089 (also tracked: #2341, #2423, #2562, #2676, #3057). `#N` without (open) is closed. 
+Open npm bughunt issues: #2275, #2304, #2358, #2379, #2502, #2609, #2731, #2895, #2984, #3073, #3089, #3156 (also tracked: #2341, #2423, #2562, #2676, #3057). `#N` without (open) is closed. 
 
 ## Coverage matrix
 
@@ -16,8 +16,7 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | Common-path cycle, npm 11.21.3 (Node 22; Node 24.24.0; Node 26.15.1 + alias to scoped) | pass (2026-12-16; Node 24 12-14; Node 26 12-27) | pass (same) | pass (same) |
 | Global agent (`scan -g`, `--mode agent`, `vex -g`, `rollback -g`; hosted refused), 12.2.3 / 10.9.11; version move; `vex -g` in a project with an unpatched copy | pass (2026-12-27; post-move `apply -g` exit 1 by design); **#2502** (open) | n/a | refused as documented (2026-12-27) |
 | `.npmrc` `registry=` mirror (12.2.3 / 10.9.11); `replace-registry-host=always` (12.2.3); `min-release-age=7` with `npm ci` / `npm install` / `install <new dep>`; `before=` alone and beside it (12.2.3) | n/a | min-release-age pass (2026-12-27); `before=` pass (12-29) | pass; `before=` 12-29; mirror rollback URL is #2367; `always` warned (2026-12-27) |
-| Common-path cycle, npm 7.24.2 and 8.19.4 (v2 lock) | pass (2026-12-16) | pass (2026-12-16) | pass (2026-12-16; 7.x alias warns `redirect_npm_legacy_alias_client`) |
-| Common-path cycle, npm 9.9.4 (v3 lock) | pass (2026-12-18, `585a105`) | pass (2026-12-18) | pass (2026-12-18) |
+| Common-path cycle, npm 7.24.2 / 8.19.4 (v2), 9.9.4 (v3) | pass (12-16; 9.x 12-18) | pass (same) | pass (same; 7.x alias warns `redirect_npm_legacy_alias_client`) |
 | Common-path cycle, npm 6.14.18 (v1 lock; shrinkwrap-only v1 12-28) | pass (2026-12-18; sw 12-28) | refused exit 1 (2026-12-18; documented; `Some(1)` wording #2732 not planned) | warned `redirect_npm_legacy_client`, cold-cache EINTEGRITY (documented, 2026-12-18) |
 | Patch mirror (`SOCKET_PATCH_MIRROR_URL`, #2180); v2 locks (legacy `dependencies` pinned too) | n/a | pass 10.9.9 (2026-12-04); 8.19.4 v2 (12-07) | pass 12.2.3, 6 pins; no mirror → withheld (`redirect_pin_on_unconfigured_host`) (2026-12-18) |
 | Workspaces, root scan, 2 members, nested copy in a member (npm 12.2.3; 11.21.3); object form `workspaces.packages` | pass (2026-12-15; object 12-28) | pass (same) | pass (same) |
@@ -40,12 +39,11 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | v3 pins then npm 6.14.18 `npm install` (rewrites a v1 lock) | n/a | pass (2026-12-13; `vex` fails closed `vendor_unwired`, rollback cleans) | pins dropped, known non-bug (`.npmrc` left, rollback exit 1) |
 | Version move onto another patched version (up, down, `npm dedupe`), 12.2.3 / 10.9.9 / 8.19.4 v2 | n/a | **fail #2984** (2026-12-20; workspace `-w b` same key too, 12-22; a move to a new lock key retires). To an unpatched version: pass (12-19) | pass 12.2.3 (2026-12-20) |
 | `install-strategy=linked` + workspaces; `nested` / `shallow`, 12.2.3 | pass (linked 12-20; nested/shallow 12-21) | pass (same; `npm ci --prefix` from the parent 12-21) | pass (same) |
-| Agent CI path: commit `.socket/`, fresh clone, `npm ci`, `apply --offline`, `vex --offline`; blobs deleted → `repair`, 12.2.3 | pass (2026-12-21) | n/a | n/a |
-| v4 `postinstall` hook (`apply --silent --ecosystems npm`) on `npm ci`, npm 10.9.9 / 11.21.3 / 12.2.3; left in a hosted / vendored project, no `.socket/`, empty manifest | pass (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) | pass, `npm ci` exit 0 (2026-12-21) |
-| `get <CVE>` in each mode; `node_modules` itself a symlink to a cache dir; mixed-case name `JSONStream@1.3.5`, 12.2.3 | pass (2026-12-21) | pass (2026-12-21) | pass (2026-12-21) |
+| Agent CI path: fresh clone, `npm ci`, `apply/vex --offline`; blobs deleted → `repair`, 12.2.3 | pass (12-21) | n/a | n/a |
+| v4 `postinstall` hook on `npm ci` (10.9.9 / 11.21.3 / 12.2.3), also left in hosted / vendored projects | pass (12-21) | pass (12-21) | pass (12-21) |
+| `get <CVE>`; `node_modules` symlinked to a cache dir; `JSONStream@1.3.5`, 12.2.3 | pass (12-21) | pass (12-21) | pass (12-21) |
 | `npm prune` / `install --prefer-dedupe`; `npm ci --offline` / `--prefer-offline`, warm and cold cache, 12.2.3; hosted `npm install` over a live tree (10.9.9 / 12.2.3), `--package-lock-only <dep>` | n/a | pass (2026-12-19; cold ENOTCACHED is npm's) | pass (2026-12-19; install / plo 12-23) |
-| Patch service failures (tarball 500; `forbidden` grant / view 500), 12.2.3 | n/a | pass (12-13) | pass (12-13) |
-| `show` / `report --dry-run`; `npm audit` / `sbom` / `outdated` / `ls` over pins, 12.2.3 | pass (2026-12-26) | pass (show 12-26; audit etc. 12-28) | pass (same) |
+| Service failures (tarball 500, `forbidden`, view 500); `show`, `report --dry-run`, `npm audit/sbom/outdated/ls` over pins, 12.2.3 | pass (12-26) | pass (12-13/28) | pass (12-13/28) |
 | Interrupted runs (SIGKILL at a `rename()` / `unlink()`, LD_PRELOAD shim), 12.2.3 | killed `apply` between files: re-`apply` / `rollback` pass (12-29) | first scan killed before `state.json`: journal not replayed **#2535** (npm comment 12-28); killed `rollback` / `vendor --revert` / `remove` re-run clean (12-29) | killed between `.npmrc` and lock: re-scan recovers, `rollback` leaves `allow-remote=all` (#2764); killed `rollback` re-run restores, stage file left (#2337) (12-29) |
 | Crawl: hidden `node_modules/.left-pad-XXXX`, `.cache/**/node_modules`; dangling lock symlinks, 12.2.3 / 10.9.11 | pass (2026-12-28) | pass (12-28/29) | pass (12-28/29) |
 | v3 lock rewritten as v2 after pinning (npm 7.24.2 `npm install`; 12.2.3 `--lockfile-version=2`), then `rollback` | n/a | **fail #2358** (open; re-checked 2026-12-12 on `c93ae85`: rollback leaves the patched mirror integrity). v2 from the start: pass (2026-11-29) | pass 12.2.3 (2026-11-29) |
@@ -57,18 +55,18 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 | Git dep (`github:` spec) beside a registry dep on an npm 10.9.9 v3 / 8.19.4 v2 lock | pass 10.9.9 / 8.19.4 (2026-12-06; both copies patched, `vex`, rollback) | pass (2026-12-01; git copy refused `vendor_lock_entry_not_rewritable`) | pass (2026-12-01; git copy warned) |
 | Aliased git dep (`lp: github:left-pad…`) beside registry `left-pad@1.3.0`, 12.2.3 | pass (both copies patched) | pass (git copy refused, `vex` exit 1) | scan pass; standalone `vex` says "No patches … run scan" exit 2 (#2341) |
 | Credentials in lock URLs (#2445): token in a git dep `resolved` (npm 10.9.9 / 12.2.3 write it verbatim), userinfo in a registry `resolved` | pass (2026-12-03) | **fail #2676** (open; #2476 closed as its duplicate 2026-12-15) | pass (2026-12-03; rollback restores the registry URL without its userinfo) |
-| `dev` / `optional` / `peer` / `devOptional` flags kept; `npm ci --omit=dev|optional|peer`, 12.2.3 | stale skip pass (12-10) | pass (12-10) | pass (12-14; `--omit=peer` documented) |
+| dev/optional/peer flags kept, `npm ci --omit=…`; `remove` one of two; `eol=crlf` clone, 12.2.3 | pass (12-10/14) | pass (12-10/14) | pass (12-14; `--omit=peer` documented) |
 | Stale-patch skip, single project: dev copy omitted by `npm ci --omit=dev`/`--only=prod` (v1 / v2 / v3 lock), aliased dev copy, shrinkwrap only, lockfile-only checkout | v2 / v3 / alias / shrinkwrap / lockfile-only pass (2026-12-09); **v1 lock fail #2609** | n/a | n/a |
 | BOM root `package.json`, all modes + `vex` + rollback; BOM in bundled copy + bundling parent (19f77cf), 12.2.3 | pass (2026-12-11) | pass; scan totals #2669 (2026-12-11) | pass; scan totals #2669 (2026-12-11) |
 | Stale rule (#2576 fix): shrinkwrap-only sub-project; leftover package-lock; root `.socket` over sibling sub-projects (lock / shrinkwrap / deep / unicode path) | pass (2026-12-20; a `.tools/` sibling is not crawled, documented) | n/a | n/a |
 | socket.yml (12.2.3): `ignorePackages`/`packages` over an alias; `ignorePaths`/`includePaths` (`policy_shared_copy`); `enabled: false` + `--prune`; `--max-new-patches 1`; filters added after pins (retained) | pass (12-22/23); retained counted "left to patch" #2304 (12-23) | same | same |
 | Project patch: npm 12.2.3 `npm patch` (v4 lock) / `patch-package` file (10.9.9) over a Socket patch | skip `user_patch_conflict`; `vex` remedy loops **#2731** (2026-12-15) | refused `user_patch_conflict` exit 1; consent wires (2026-12-12) | pass (2026-12-13) |
-| `remove` one of two patches; clone under `* text eol=crlf`, 12.2.3 | pass (12-14) | pass (12-14) | pass (12-14) |
 | Lock symlink `package-lock.json -> locks/…` (no manifest there), 12.2.3 / 10.9.11 | n/a | **#3057** (12-29 comment) | **#3057**: `.npmrc` in `locks/`, npm 12 EALLOWREMOTE |
 | Stale `yarn.lock` beside `package-lock.json` (12-29) | n/a | Yarn backend, warned; `npm ci` drops it, fails closed | rollback leaves `yarn.lock` (#2987) |
-| 12.2.3 (12-30): lock 0444; lone `backup/package-lock.json`; lockfile-only clone; rollback then `npm install`; yarnpkg `resolved` | 0444 n/a | pass (lone lock = own project, by design) | pass; yarnpkg → npmjs (#2367) |
-| 12.2.3 (12-31): lock owned by another user, non-root run; `npm link` target; overrides URL / alias target (#1965); 2 independent projects under a bare root | link refused w/ remedy; alias pass | pass; URL target refused; root `vex` names dirs (documented) | pass; URL target warned |
+| 12.2.3 (12-30/31): lock 0444 / other owner; lone `backup/` lock; lockfile-only clone; yarnpkg `resolved`; `npm link`; overrides URL/alias (#1965); bare root over 2 projects | link refused w/ remedy | pass (URL target refused) | pass (yarnpkg → npmjs #2367; URL warned) |
 | v1 lock + npm 10.9.11 / 12.2.3 `npm ci`, `npm install` (→ v3), `vex`, `rollback` (12-31) | n/a | refused (documented) | pass |
+| npm 12 `npm patch` on another package (v4 lock): fresh scan; pin/vendor first then `npm patch`; `npm patch rm` (lock stays v4), 12.2.3 (01-01) | pass | fresh: refused w/ working remedy; undo pass; **re-scan of in-sync entry exit 1 #3156** | pass (cycle, pin survives v4, rollback) |
+| Agent as non-root: root-owned `node_modules` (fail-closed EACCES, rollback clean); 0444 file / 0555 dir (modes kept); CACHEDIR.TAG at project root; `--json` parse per command (01-01) | pass | pass (json) | pass (json) |
 
 ## Backlog
 
@@ -77,9 +75,9 @@ Linux, real npm installs, local API mock. "Cycle" = scan → `npm ci` (patched) 
 3. `vex -g` + `--product` vs global-only packages after #2502 is fixed.
 4. `npm audit signatures`; Grype / Trivy `%40scope` match (blocked: hosts refused).
 5. Corepack `packageManager: npm@<ver>` vs the npm on PATH, hosted (low value).
-6. Lock group-writable in a dir the user can't write, agent mode (`.socket/` outside?).
+6. #3156 follow-ups once fixed: re-vendor to a new uuid on a v4 lock must still refuse.
 
-Mock tip: hosted URL must be `/patch/npm/<name>/<ver>/<tok>/<uuid>/<name>-<ver>.tgz` (else rollback/vex see nothing). ~50-line Python `http.server` org-API mock (batch `components[].purl`, by-package, by-cve, view with base64 `blobContent`, POST `patches/package` → granted `artifacts[{kind:tarball,url,integrity{sha512,sha1}}]`, tarball route; git-sha256 = sha256(`blob <len>\0`+bytes)). Pass `--api-url --api-token --org --patch-server-url` on EVERY command; `vex` output is `-O`. Kill shim: LD_PRELOAD `rename*`/`unlink*` wrapper, SIGKILL when the target contains `$KILL_ON` / `$KILL_UNLINK`.
+Mock tip: hosted URL `/patch/npm/<name>/<ver>/<tok>/<uuid>/<name>-<ver>.tgz`. ~60-line Python org-API mock (batch `components[].purl`, by-package/by-cve, view w/ base64 `blobContent`+`beforeBlobContent`, POST `patches/package` → granted `artifacts[{kind:tarball,url,integrity{sha512,sha1}}]`; git-sha256 of `blob <len>\0`+bytes). Pass `--api-url --api-token --org --patch-server-url` on every command. Non-root runs: `su -s /bin/sh nobody` with the binary under /srv. Kill shim: LD_PRELOAD `rename*`/`unlink*` wrapper.
 
 ## Known non-bugs
 
