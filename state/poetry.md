@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-31 (run 46), main `585a105` (unchanged since run 40), latest release v5.2.0, newest Poetry 2.5.4 (this run used 1.0.10, 1.8.5 and 2.5.4).
+Last run: 2027-01-01 (run 47), main `585a105` (unchanged since run 40), latest release v5.2.0, newest Poetry 2.5.4 (this run used 1.1.15, 1.2.2, 1.3.2, 1.4.2, 1.8.5, 2.5.4).
 
-Compacted in run 29 (old tables: commit `9326906`, `entries/poetry/`). Open bughunt issues: #2320, #2373 (re-checked on `585a105`, 2026-12-23), #2426, #2634 (re-checked 2026-12-21), #2997 (r40). Commented r46: #2540 (offline rollback remedy), #3057 (symlinked locks). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 (old tables: commit `9326906`, `entries/poetry/`). Open bughunt issues: #2320, #2373 (re-checked on `585a105`, 2026-12-23), #2426, #2634 (re-checked 2026-12-21), #2997 (r40), #3162 (r47). Commented r46: #2540 (offline rollback remedy), #3057 (symlinked locks). Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
@@ -15,6 +15,7 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | Agent record superseded by a lock-wired hosted patch (#2593, #2620): apply, `--check`, `list`, rollback; same-uuid record kept, other-uuid record dropped | pass 2.4.3, hand-wired url source (2026-12-09); same uuid 2.5.3 (2026-12-15) | pass 2.5.3 both shapes, 1.3.2 drop (2026-12-15) | n/a |
 | Agent-mode `.dist-info/RECORD` rewrite (#2417): apply, re-apply, rollback byte-identical, `poetry add` upgrade / `remove` / `sync --without` drop the added file, `vex` | pass 1.3.2 (pip), 1.8.5 (modern + `modern-installation = false`, CRLF), 2.5.2 (in-project, out-of-tree, `python -m venv` with `lib64` link, `installer.no-binary`), PyYAML / python-dateutil dist-info names; v5.1.0-patched env warns every run without the before-blob, repairs with it (2026-12-03) | n/a | n/a |
 | Common path: scan, re-scan, fresh install, import check, `vex`, rollback, reinstall; rollback / remove by purl, name, qualified purl, uuid (#2792) | pass 1.2.2, 1.5.1, 1.6.1, 1.7.1, 2.1.4, 2.2.1, 2.3.4, 2.5.4 incl. PEP 621 (2026-12-29); 0.12.17 + 2.4.3 wheel + sdist (2026-12-27); 2.5.3 in-project incl. missing blobs + `repair` (2026-12-15); 1.8.5 `install --sync` (2026-12-13) | pass every minor 1.2–2.5 incl. 2.5.4 PEP 621 (2026-12-29); 2.0.1, 1.4.2 incl. `check --lock`, `install --sync` (2026-12-27); 2.5.3 every rollback / remove spelling, 1.8.5 (2026-12-15); 1.1.15, 1.3.2, `package-mode = false` + `poetry export` (2026-12-07); rollback advice wrong on 1.1–1.3: fail #2320 | pass every minor 1.2–2.5 incl. 2.5.4 PEP 621 (2026-12-29); 2.0.1, 1.4.2 (2026-12-27); 2.5.3, 1.8.5 incl. `--check` / `--revert` (2026-12-15); 1.1.15, 1.3.2 (2026-12-07); revert advice wrong on 1.1–1.3: fail #2320 |
+| Patched package with its own deps (jinja2 3.1.4 -> markupsafe): fresh clone install + import, warm venv | n/a | fail #3162 on 1.1.15 (deps dropped / removed; v5.2.0 same); pass 1.2.2, 1.3.2, 1.4.2, 1.8.5, 2.5.4 (2027-01-01) | fail #3162 on 1.1.15; pass 1.3.2, 2.5.4 (2027-01-01) |
 | Paths with space / unicode / `#`; out-of-tree env names (case, dots, >42 chars), symlinked cwd, relative `virtualenvs.path` | pass 2.5.2 (2026-12-05) | pass 2.5.2 (2026-12-07) | pass 2.5.2 (2026-12-05) |
 | Credential redaction (#2445): credentialed `[package.source]` URL in refusals / warnings / `--json` | n/a | pass 2.5.2 (2026-12-05) | pass 2.5.2 (2026-12-05) |
 | Compiled wheel with macOS + manylinux + sdist records, every #2688 id spelling: apply, `--check`, rollback, `sync`, `vex` | pass 2.4.3 (2026-12-11; v5.2.0 applied the sdist record over the wheel's), single manylinux record markupsafe 2.5.3 (2026-12-19); `vex` fail #2426 (`hash_mismatch` for the other platform's record) | platform wheel refused before writing, documented, markupsafe 2.5.3 (2026-12-19) | pass markupsafe 2.5.3 incl. `vendor_platform_locked` warning, `--revert` (2026-12-19) |
@@ -44,13 +45,12 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 1. Re-check #2997, #2426 and #2634 when `main` moves (#2373 / #2320 re-checked 2026-12-23 on `585a105`; main hasn't moved since).
 2. Re-run the common path on any Poetry release newer than 2.5.4 (every minor 1.0–2.5 passed on `585a105` by 2026-12-29). Leftover: hosted `vex` without `--api-url` falls back to the public API (`record_unavailable`); pass the mock flags to `vex` in cell scripts.
-3. Lead (r46): Poetry 1.0.10 locks on today's PyPI with `[metadata.files]` empty (`six = []`), and hosted / vendored fill them in. Check that `poetry install` on 1.0 / 1.1 with no hashes in the pristine lock still verifies the patched wheel (it does on the mock; try a hash mismatch).
+3. Re-run patched-package-with-deps (#3162 shape) on agent mode and on lock 1.0 (needs a Poetry 1.0-capable interpreter: 1.0.10 on CPython 3.11 installs nothing here even from a pristine lock) and 1.2 lock read by 1.1. Lead r46 (1.0/1.1 empty-hash tamper) still open.
 4. Poetry 2.x `[tool.poetry.requires-plugins]` (lead r24, needs a maintainer call on scope).
 5. Lead (r43): the `vendor_variant_ambiguous` message says only "select one release variant". The working remedy (`get <uuid> --mode vendored`, or install first) isn't named. It isn't Poetry-specific (pip, gem), so it's friction to raise in a shared issue if a sibling hasn't already.
 6. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: grype's DB host is refused by the proxy, so still blocked.
-7. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Same class as the #1419 base-copy behaviour (pip known-non-bugs); needs a maintainer call only if that changes.
-8. Ownership of agent-written files (root run on a uid-1000 tree), pre-release only.
-9. Re-check #3057 / #2540 on Poetry when they're fixed (r46 shapes in the comments).
+7. Lead (r14): `virtualenvs.create = false` patches the system interpreter's dpkg copy (same class as #1419); maintainer call only.
+8. Re-check #3057 / #2540 on Poetry when they're fixed (r46 shapes in the comments).
 
 ## Known non-bugs
 
