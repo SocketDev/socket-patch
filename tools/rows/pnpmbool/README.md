@@ -39,3 +39,40 @@ with both locks (a green scan, a red frozen install, both modes),
 `sharedWorkspaceLockfile: no` (two remedies that name each other),
 `lockfile: no` (patched all the same), a quoted or null value on pnpm 10
 and 11, and `trustLockfile: True` on pnpm 11.10.0 (a wrong sentence).
+
+## The other sources: `.npmrc`, the environment, and two that disagree (entry 01-01 11Z, a comment on #3159)
+
+Ask the tool first, again with no patch, on a branch named `feature`:
+- `asknpmrc.sh <pnpm> <label> <work> <key> [npmrc|env]`: 18 spellings of
+  `git-branch-lockfile`, `shared-workspace-lockfile` or `lockfile` in
+  `.npmrc` (or in the variable, `ENVFAM=npm|pnpm`), and the locks written.
+- `askmix.sh <pnpm> <label> <work>`: 32 cases: a bare key, a comment, a
+  section, a key twice; the YAML against `.npmrc`; each variable family
+  alone and against a file.
+- `asklockmix.sh <pnpm> <label> <work>`: the same for `lockfile` (does a
+  plain install write the lock). Its YAML rows fail on pnpm 9, which wants
+  `packages:` in the file.
+
+Then the scan: `rcrows.sh` (source it after `rows.sh`) has `row`, `after`
+and `plain`. `red-sources.patch` (`git apply`, never commit) adds two core
+unit tests: `cargo test -p socket-patch-core --lib zzred_`.
+
+On 585a105, pnpm 8.15.9, 9.15.9, 10.28.0, 11.29.2, 12.31.0:
+
+| | pnpm 8, 9 | pnpm 10 | pnpm 11, 12 | socket-patch |
+|---|---|---|---|---|
+| `pnpm-workspace.yaml` | not read | read | read | read, first |
+| `.npmrc` | read | read, after the YAML | not read | read, second |
+| `npm_config_<key>` | over `.npmrc` | over `.npmrc`, under the YAML | not read | only when no file sets the key |
+| `pnpm_config_<key>` | not read | not read | over the YAML | only when no file sets the key |
+
+In `.npmrc` on 8 to 10 the branch lock is on for `true`, `"true"`, an
+empty value and a bare key, and off for every other string (`True`, `1`,
+`yes`); the other two keys go by truthiness, with an empty value `true`.
+The reader takes any string but `false`, `null`, `undefined` and the empty
+one as on. The rows that differ under a scan are in the comment on #3159:
+a green scan and a red frozen install (pnpm 11 and 12, the YAML's `false`
+under `pnpm_config_git_branch_lockfile=true`), a green scan and the
+upstream copy installed (pnpm 10 and older), and a skip or a vendored
+exit 1 for a `.npmrc` line pnpm 11 and 12 do not read.
+

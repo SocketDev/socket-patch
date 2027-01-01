@@ -1,0 +1,97 @@
+diff --git a/crates/socket-patch-core/src/utils/pnpm_workspace.rs b/crates/socket-patch-core/src/utils/pnpm_workspace.rs
+index 2091f333..a92ba160 100644
+--- a/crates/socket-patch-core/src/utils/pnpm_workspace.rs
++++ b/crates/socket-patch-core/src/utils/pnpm_workspace.rs
+@@ -2012,6 +2012,92 @@ mod tests {
+         assert_eq!(setting(Some("gitBranchLockfile: False\n"), None), None);
+     }
+ 
++    /// `pnpm install --lockfile-only` on a branch, pnpm 8.15.9, 9.15.9 and
++    /// 10.28.0: which `.npmrc` spellings write `pnpm-lock.<branch>.yaml`.
++    #[test]
++    fn zzred_npmrc_git_branch_lockfile_is_on_as_pnpm_10_reads_it() {
++        let mut wrong = Vec::new();
++        for (value, pnpm_on) in [
++            ("true", true),
++            ("\"true\"", true),
++            ("", true),
++            ("false", false),
++            ("True", false),
++            ("FALSE", false),
++            ("yes", false),
++            ("on", false),
++            ("1", false),
++            ("0", false),
++        ] {
++            let npmrc = format!("git-branch-lockfile={value}\n");
++            let on = git_branch_lockfile_setting(None, Some(&npmrc)).is_some();
++            if on != pnpm_on {
++                wrong.push(format!(
++                    "git-branch-lockfile={value:<7} pnpm 8, 9, 10: {pnpm_on:<5}  socket-patch: {on}"
++                ));
++            }
++        }
++        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
++    }
++
++    /// Which source each pnpm major reads `gitBranchLockfile` from, and in
++    /// which order, as `pnpm install --lockfile-only` shows on 9.15.9,
++    /// 10.28.0, 11.29.2 and 12.31.0; against `git_branch_locks_in`.
++    #[tokio::test]
++    #[serial_test::serial]
++    async fn zzred_git_branch_lockfile_source_follows_the_pnpm_major() {
++        const NPM: &str = "npm_config_git_branch_lockfile";
++        const PNPM: &str = "pnpm_config_git_branch_lockfile";
++        let mut wrong = Vec::new();
++        for (pm, yaml, npmrc, var, pnpm_on) in [
++            // Controls: one source, the one that major reads.
++            ("pnpm@12.31.0", "gitBranchLockfile: true\n", "", None, true),
++            ("pnpm@10.28.0", "", "git-branch-lockfile=true\n", None, true),
++            ("pnpm@12.31.0", "", "", Some((PNPM, "true")), true),
++            ("pnpm@10.28.0", "", "", Some((NPM, "true")), true),
++            // pnpm 11 and 12 read the variable ahead of the YAML file.
++            ("pnpm@12.31.0", "gitBranchLockfile: false\n", "", Some((PNPM, "true")), true),
++            ("pnpm@11.29.2", "gitBranchLockfile: false\n", "", Some((PNPM, "true")), true),
++            ("pnpm@12.31.0", "gitBranchLockfile: true\n", "", Some((PNPM, "false")), false),
++            // pnpm 10 and older read the variable ahead of .npmrc.
++            ("pnpm@10.28.0", "", "git-branch-lockfile=false\n", Some((NPM, "true")), true),
++            ("pnpm@10.28.0", "", "git-branch-lockfile=true\n", Some((NPM, "false")), false),
++            // pnpm 11 and 12 do not read the key from .npmrc.
++            ("pnpm@12.31.0", "", "git-branch-lockfile=true\n", None, false),
++            ("pnpm@11.29.2", "", "git-branch-lockfile=true\n", None, false),
++            // pnpm 9 does not read the key from the YAML file.
++            ("pnpm@9.15.9", "gitBranchLockfile: true\n", "", None, false),
++            ("pnpm@9.15.9", "gitBranchLockfile: false\n", "git-branch-lockfile=true\n", None, true),
++        ] {
++            let tmp = tempfile::tempdir().unwrap();
++            let root = tmp.path();
++            write(
++                root,
++                "package.json",
++                &format!(r#"{{"name":"app","packageManager":"{pm}"}}"#),
++            );
++            write(root, PNPM_LOCK, "lockfileVersion: '9.0'\n");
++            write(root, "pnpm-lock.feature.yaml", "lockfileVersion: '9.0'\n");
++            write(root, PNPM_WORKSPACE, &format!("packages: []\n{yaml}"));
++            if !npmrc.is_empty() {
++                write(root, ".npmrc", npmrc);
++            }
++            let _env = crate::test_env::EnvGuard::many([
++                (NPM, var.filter(|(name, _)| *name == NPM).map(|(_, value)| value)),
++                (PNPM, var.filter(|(name, _)| *name == PNPM).map(|(_, value)| value)),
++            ]);
++            let on = git_branch_locks_in(&ProjectView::Disk(root), true)
++                .await
++                .is_some();
++            if on != pnpm_on {
++                wrong.push(format!(
++                    "{pm:<13} yaml {yaml:?} .npmrc {npmrc:?} env {var:?}: pnpm {pnpm_on}, socket-patch {on}"
++                ));
++            }
++        }
++        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
++    }
++
+     #[test]
+     fn branch_lock_names_exclude_the_main_lock() {
+         for name in [
