@@ -178,3 +178,6 @@ agent row is the same line for line; the five suites pass (74 tests).
 Bundler 4.1.4 beside 4.1.3: 34 vendored pass, 58 hosted pass and the same
 five oracles fail at the same lines. Go 1.28rc1 beside 1.27.5: the five
 suites pass (79 tests each) and the global-mode row is the same.
+
+`rel.py <ISO time>` lists what npm, PyPI and RubyGems published since that
+time for the tools in its three lists (01-01 05Z: 13, 20 and 4 names).
