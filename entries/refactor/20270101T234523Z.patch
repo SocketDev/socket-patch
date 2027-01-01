@@ -1,0 +1,219 @@
+From d49e9c5c81fc03589511511f72b3dc65fc3e333b Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:30:21 +0000
+Subject: [PATCH 1/2] Test a refused pnpm pylock keeps its input
+
+pnpm 12 records a project's requirements.txt lines in its
+pylock.toml and refuses a frozen install when the two differ. A
+Pipfile beside them, with no Pipfile.lock, makes the lock one the
+hosted scan refuses as Pipenv's. The requirements pass then
+rewrites requirements.txt on its own.
+
+Two tests pin that the requirement stays as it is when its lock
+is refused: one on the rewrite, one through the disk flow and the
+in-memory engine. Both fail until the next commit.
+
+Assisted-by: Claude Code
+---
+ .../tests/hosted_memory_parity.rs             | 56 +++++++++++++++++++
+ .../src/patch/redirect/pipenv_pylock_tests.rs | 52 +++++++++++++++++
+ 2 files changed, 108 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_parity.rs b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+index 01e0c62..70178fc 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_parity.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+@@ -346,6 +346,62 @@ index = "https://pypi.org/simple/"
+     }
+ }
+ 
++/// A `Pipfile` beside pnpm's lock (and no `Pipfile.lock`) makes the lock
++/// one the scan refuses as Pipenv's. The requirement is an input of that
++/// lock, so it is left alone with it: rewritten alone it fails pnpm's
++/// frozen install, under a patch the run reports as skipped.
++#[tokio::test]
++async fn parity_pnpm_python_leaves_the_input_alone_when_the_lock_is_refused() {
++    let lock = format!(
++        r#"lock-version = "1.0"
++created-by = "pnpm"
++environments = ["python_version == '3.12'"]
++
++[[packages]]
++name = "requests"
++version = "2.28.1"
++[[packages.wheels]]
++name = "requests-2.28.1-py3-none-any.whl"
++url = "https://files.pythonhosted.org/requests-2.28.1-py3-none-any.whl"
++[packages.wheels.hashes]
++sha256 = "{}"
++
++[tool.pnpm]
++requirements = ["requests==2.28.1"]
++index = "https://pypi.org/simple/"
++"#,
++        "a".repeat(64)
++    );
++    let result = assert_parity(Case {
++        extra: vec![
++            (
++                "pnpm-workspace.yaml",
++                b"python:\n  enabled: true\n".to_vec(),
++            ),
++            ("pylock.toml", lock.into_bytes()),
++            ("requirements.txt", b"requests==2.28.1\n".to_vec()),
++            ("Pipfile", b"[packages]\nrequests = \"==2.28.1\"\n".to_vec()),
++        ],
++        expect_redirect: false,
++        ..case("pypi/requirements/basic")
++    })
++    .await;
++    assert_eq!(result["redirected"], 0, "{result}");
++    assert!(
++        result["warnings"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .any(|w| w["code"] == "redirect_pipenv_pylock_unsupported"),
++        "{result}"
++    );
++    assert_eq!(
++        result["rewrittenFiles"].as_array().map(Vec::len),
++        Some(0),
++        "{result}"
++    );
++}
++
+ #[tokio::test]
+ async fn parity_pnpm_cargo_keeps_the_registry_when_pnpm_owns_the_sources() {
+     let result = assert_parity(Case {
+diff --git a/crates/socket-patch-core/src/patch/redirect/pipenv_pylock_tests.rs b/crates/socket-patch-core/src/patch/redirect/pipenv_pylock_tests.rs
+index 18b1bc2..5af8d36 100644
+--- a/crates/socket-patch-core/src/patch/redirect/pipenv_pylock_tests.rs
++++ b/crates/socket-patch-core/src/patch/redirect/pipenv_pylock_tests.rs
+@@ -175,3 +175,55 @@ fn pylock_beside_a_governing_tool_lock_is_not_pipenvs() {
+         );
+     }
+ }
++
++/// A pylock as pnpm 12 writes it for a `requirements.txt` project: the
++/// requirement is an input of the lock (`[tool.pnpm] requirements`), and
++/// pnpm refuses a frozen install when the two differ.
++fn pnpm_pylock() -> String {
++    format!(
++        "lock-version = \"1.0\"\ncreated-by = \"pnpm\"\nenvironments = [\"python_version == '3.13'\"]\n\n[[packages]]\nname = \"six\"\nversion = \"1.16.0\"\n\n[[packages.wheels]]\nname = \"{WHEEL}\"\nurl = \"https://files.pythonhosted.org/packages/d9/5a/{WHEEL}\"\n\n[packages.wheels.hashes]\nsha256 = \"{HEX}\"\n\n[tool.pnpm]\nrequirements = [\"six==1.16.0\"]\ntags = [\"py3-none-any\"]\nindex = \"https://pypi.org/simple/\"\n"
++    )
++}
++
++/// pnpm's `requirements.txt` and `pylock.toml` are pinned together or not
++/// at all. A `Pipfile` beside them (and no `Pipfile.lock`) makes the lock
++/// one the #912 refusal covers, so the requirement stays as it is too:
++/// rewritten alone, it fails `pnpm install --frozen-lockfile` ("the
++/// project's Python requirements changed") under a patch the run reports
++/// as skipped.
++#[test]
++fn a_refused_pnpm_pylock_keeps_its_requirements_input() {
++    let project = [
++        ("pylock.toml", pnpm_pylock()),
++        ("requirements.txt", "six==1.16.0\n".to_string()),
++    ];
++    // The control: with no Pipfile the two are staged together.
++    let control = rewrite(&files(&project));
++    for file in ["pylock.toml", "requirements.txt"] {
++        assert!(
++            control.files.get(file).is_some_and(|t| t.contains(UUID)),
++            "{file}: {:?}",
++            control.warnings
++        );
++    }
++    assert!(control.confirmed_python_lock_uuids.contains(UUID));
++
++    let mut with_pipfile = project.to_vec();
++    with_pipfile.push(("Pipfile", PIPFILE.to_string()));
++    let result = rewrite(&files(&with_pipfile));
++    assert!(
++        result
++            .warnings
++            .iter()
++            .any(|w| w.code == "redirect_pipenv_pylock_unsupported"),
++        "{:?}",
++        result.warnings
++    );
++    assert!(result.refused_python_lock_uuids.contains(UUID));
++    assert!(
++        result.files.is_empty() && result.edits.is_empty(),
++        "rewrote {:?} under a refused lock",
++        result.files.keys().collect::<Vec<_>>()
++    );
++    assert!(!result.confirmed_requirements_uuids.contains(UUID));
++}
+-- 
+2.43.0
+
+
+From d57c89a73b0077f6f5105f813d4d715c3ee4ce99 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:40:05 +0000
+Subject: [PATCH 2/2] Leave pnpm's requirement alone under a refused lock
+
+A pnpm 12 Python project lists its requirements.txt lines in its
+pylock.toml, and pnpm refuses a frozen install when the two
+differ. The hosted scan pins the two together. With a Pipfile
+beside them and no Pipfile.lock, it refuses the lock as one
+Pipenv installs from, and the requirements pass then rewrote the
+requirement on its own, as it would a pip project's.
+
+The scan exited 0 with the patch reported as skipped and
+requirements.txt rewritten. `pnpm install --frozen-lockfile`
+then failed ("the project's Python requirements changed"), vex
+had nothing to attest, and rollback and remove refused the file
+as a reference they could not attribute.
+
+The requirements pass now leaves such a requirement as it is.
+The lock pass still says why the lock is refused, and the patch
+is still reported as skipped.
+
+Assisted-by: Claude Code
+---
+ .../src/patch/redirect/requirements.rs           | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/patch/redirect/requirements.rs b/crates/socket-patch-core/src/patch/redirect/requirements.rs
+index c552cc1..968e16c 100644
+--- a/crates/socket-patch-core/src/patch/redirect/requirements.rs
++++ b/crates/socket-patch-core/src/patch/redirect/requirements.rs
+@@ -220,14 +220,17 @@ pub(crate) fn rewrite(
+     // A frozen pnpm install compares the resolved inputs to requirements.txt
+     // before using the selected wheel. Stage the two together or leave the
+     // requirement alone. The regular lock pass also handles transitives.
+-    let mut paired = files
++    let pnpm_lock = files
+         .get("pylock.toml")
+-        .filter(|_| {
+-            pnpm::uses_requirements(files.get("pyproject.toml").map(String::as_str))
+-                && !pipenv_reads_pylock("pylock.toml", |rel| files.contains_key(rel))
+-        })
++        .filter(|_| pnpm::uses_requirements(files.get("pyproject.toml").map(String::as_str)))
+         .map(|text| (text.clone(), PythonLockSession::new(text)))
+         .filter(|(_, session)| session.is_pnpm());
++    // The lock pass refuses a pylock Pipenv installs from (#912) and says
++    // why. The requirements are inputs of that lock, so they stay as they
++    // are with it.
++    let lock_refused =
++        pnpm_lock.is_some() && pipenv_reads_pylock("pylock.toml", |rel| files.contains_key(rel));
++    let mut paired = pnpm_lock.filter(|_| !lock_refused);
+     let mut requirements = logical_requirements(content);
+     let settings = super::pylock_uv_settings(files);
+     let mut options =
+@@ -405,6 +408,9 @@ pub(crate) fn rewrite(
+             if blocked && parsed.direct_reference.is_none() {
+                 continue;
+             }
++            if lock_refused {
++                continue;
++            }
+             let options = requirement_tokens(specifier)
+                 .into_iter()
+                 .skip_while(|token| !token.starts_with("--"))
+-- 
+2.43.0
+
