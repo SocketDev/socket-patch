@@ -29,3 +29,13 @@ modified (`_has_new_source`: a lock entry with a `file` or `path` and no
 `index` under a Pipfile entry with neither). A pin has no `version` key,
 so both releases already call it modified. `../toolrelease/pipenv_row.sh`
 gives the same output under both releases too.
+
+01-01 01Z on 585a105, Pipenv 2027.0.1 (published 00:40Z) beside 2027.0.0,
+both modes: the same line for line. So are `../pipenvshapes/deploy.sh …
+direct` (#3152), `../pipenvaudit/green.sh` (#3154),
+`../pipenvpyproject/rows.sh … new|mig` and `migrate.sh` (#3151, #2329).
+The release's diff (856 lines outside `patched/` and `vendor/`) touches
+the import of a requirements file with constraints
+(`../pipenvimport/`), the pin check of `pipenv migrate` (a `path` is
+compared with a leading `./`; the scan writes `file`), and the resolver
+(wheels of another platform are dropped when locking).

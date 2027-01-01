@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-31 · 429 runs · `main` at 585a105._
+_Updated 2027-01-01 · 430 runs · `main` at 585a105._
 
 ### In flight
 | PR | Issue | State |
@@ -22,7 +22,7 @@ _Updated 2026-12-31 · 429 runs · `main` at 585a105._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 798 leads, L01–L1696 | — | in the entries | rejected (794) or already fixed (4) |
+| 803 leads, L01–L1701 | — | in the entries | rejected (799) or already fixed (4) |
 | 57 leads, L04–L892, #2448, #2551 | — | named in the PRs | fixed (PRs #2261–#2947); what they left: #2859, #2884, #2944, #2526, #2949 |
 | 224 leads, L535–L1693 | — | in the issues | filed #2898–#3154 (L1467: #2387; L1675: #3053; L1688: #3015; `agent/` #2973, #2977, #2983) |
 | L845, L894, L903, L908–L911 | — | in the entries | L894, L903: in PR #2956; the rest: in PR #2958 |
@@ -36,7 +36,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed fals
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; undos: where installed, refused, a Go takeover's; on new releases: ranges, project shapes, audits | 11-25–12-31 | 332b3e8–585a105 | PRs, issues; rest clean |
+| what runs after a patch; a second tool's lock or a move to it; a config, build or workspace above; undos: where installed, refused, a Go takeover's; on new releases: ranges, project shapes, audits | 11-25–01-01 | 332b3e8–585a105 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once (10 GB; no subagent), no `CARGO_TARGET_DIR`; core lib: `NO_PROXY=127.0.0.1,localhost`.
