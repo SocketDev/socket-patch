@@ -93,3 +93,5 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - 2026-12-21: Patched files in the vlt XDG cache after a hosted run are vlt's cache of the hosted patched artifact, not an agent write-through.
 - 2026-12-29: Agent-mode `vex` attesting a package whose patch-package patch was added after the agent apply is accurate (it hashes the on-disk Socket bytes); the `vex_npm_patched_dependency` withholding covers hosted / vendored pins.
 - Agent permissions-only patch (#2433) is moot on vlt: vlt installs files 0644 (2026-12-03; row dropped from state 12-31).
+- 2027-01-01: hosted `vex` attests a lock-pinned patch while nothing is installed (e.g. after a failed `vlt ci`): documented ("With nothing installed … attests from that pin", CLI_CONTRACT Manifest-less VEX table).
+- 2027-01-01: `vlt ci` keeps failing 401 against an auth-required patch mirror right after `vlt token add`: vlt re-serves its cached 401; a cold cache sends the keychain token for the mirror base (vlt behaviour, contract remedy works).
