@@ -1,0 +1,52 @@
+diff --git a/crates/socket-patch-core/src/utils/pnpm_workspace.rs b/crates/socket-patch-core/src/utils/pnpm_workspace.rs
+index 2091f333..403e419d 100644
+--- a/crates/socket-patch-core/src/utils/pnpm_workspace.rs
++++ b/crates/socket-patch-core/src/utils/pnpm_workspace.rs
+@@ -1300,6 +1300,47 @@ mod tests {
+         std::fs::write(path, text).unwrap();
+     }
+ 
++    /// pnpm 12 (12.0.0, 12.15.0, 12.31.0 measured) takes `yes` / `on` /
++    /// `no` / `off` and the quoted words for a boolean of
++    /// pnpm-workspace.yaml. The line reader behind `sharedWorkspaceLockfile`,
++    /// `gitBranchLockfile` and `lockfile`, and the parsed reader behind
++    /// `cargo.enabled`, must each read what pnpm 12 reads.
++    #[test]
++    fn zzred_workspace_boolean_readers_read_what_pnpm_12_reads() {
++        let mut wrong = Vec::new();
++        for (spelling, pnpm12) in [
++            ("true", true),
++            ("True", true),
++            ("\"true\"", true),
++            ("'true'", true),
++            ("yes", true),
++            ("on", true),
++            ("\"yes\"", true),
++            ("false", false),
++            ("FALSE", false),
++            ("\"false\"", false),
++            ("no", false),
++            ("off", false),
++            ("\"no\"", false),
++        ] {
++            let line = pnpm_setting(
++                Some(&format!("gitBranchLockfile: {spelling}\n")),
++                None,
++                "gitBranchLockfile",
++                "git-branch-lockfile",
++            )
++            .and_then(|setting| setting.as_bool());
++            let parsed =
++                crate::formats::pnpm::cargo::enabled(&format!("cargo:\n  enabled: {spelling}\n"));
++            if line != Some(pnpm12) || parsed != pnpm12 {
++                wrong.push(format!(
++                    "{spelling:<8} pnpm 12: {pnpm12:<5}  PnpmSetting::as_bool: {line:?}  cargo::enabled: {parsed}"
++                ));
++            }
++        }
++        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
++    }
++
+     #[test]
+     fn the_shared_lock_setting_prefers_the_workspace_file() {
+         assert!(shared_lockfile_disabled(
