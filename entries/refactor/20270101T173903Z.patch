@@ -1,0 +1,185 @@
+From 831b57034a0727ea519f1d42c80114632ee9c09b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:36:14 +0000
+Subject: [PATCH 1/2] Test a vendored undo over a symlinked lock
+
+A vendored npm package whose lock became a shared link since it
+was vendored: `vendor --revert`, `rollback` and `remove` each
+write the restored lock as a regular file in the link's place,
+leave the link's target naming the vendored tarball, delete that
+tarball and the ledger entry, and exit 0. Red on main (#3161).
+
+The vendoring run refuses the same file (#627), and the PyPI, gem,
+Cargo and Go undo refuse it too.
+
+Assisted-by: Claude Code
+---
+ .../tests/vendor/vendor_failure_paths.rs      | 71 +++++++++++++++++++
+ 1 file changed, 71 insertions(+)
+
+diff --git a/crates/socket-patch-cli/tests/vendor/vendor_failure_paths.rs b/crates/socket-patch-cli/tests/vendor/vendor_failure_paths.rs
+index 944c758b..25382961 100644
+--- a/crates/socket-patch-cli/tests/vendor/vendor_failure_paths.rs
++++ b/crates/socket-patch-cli/tests/vendor/vendor_failure_paths.rs
+@@ -898,6 +898,77 @@ async fn refused_commit_keeps_an_artifact_the_ledger_already_names() {
+     assert_eq!(std::fs::read(&target).unwrap(), fx.original_lock);
+ }
+ 
++/// #3161: the undo of a vendored package whose lock became a shared link
++/// since it was vendored. The undo stages the restored lock and renames it over the
++/// path, which would leave a detached regular file in the link's place and
++/// the link's target, the lock other checkouts read, still naming the
++/// tarball the undo then deletes. Every undo refuses before it writes, as
++/// the vendoring run does (#627): the link, its target, the artifact and
++/// the ledger stay as they were.
++#[cfg(unix)]
++#[tokio::test]
++async fn undo_refuses_a_symlinked_lock_instead_of_replacing_it() {
++    let undos: [&[&str]; 3] = [
++        &["vendor", "--revert", "--json"],
++        &["rollback", "--json"],
++        &["remove", PURL, "--yes", "--json"],
++    ];
++    let mut wrong = Vec::new();
++    for undo in undos {
++        let fx = npm_fixture();
++        assert_eq!(vendor_run(vendor_args(fx.root())).await, 0, "stage vendor");
++        let state_before = std::fs::read(fx.state_path()).unwrap();
++        let wired = fx.lock_bytes();
++        assert_ne!(
++            wired, fx.original_lock,
++            "the lock names the vendored tarball"
++        );
++        let shared = fx.root().join("shared");
++        std::fs::create_dir_all(&shared).unwrap();
++        let target = shared.join("package-lock.json");
++        std::fs::rename(fx.lock_path(), &target).unwrap();
++        std::os::unix::fs::symlink(&target, fx.lock_path()).unwrap();
++
++        let mut args = undo.to_vec();
++        args.extend_from_slice(&["--cwd", fx.root().to_str().unwrap()]);
++        let (code, stdout, stderr) = run_cli(fx.root(), &args, &[]);
++        let is_link = std::fs::symlink_metadata(fx.lock_path())
++            .unwrap()
++            .file_type()
++            .is_symlink();
++        let target_kept = std::fs::read(&target).unwrap() == wired;
++        let tarball_kept = fx.tgz_path().is_file();
++        let ledger_kept = std::fs::read(fx.state_path()).ok().as_ref() == Some(&state_before);
++        let names_link =
++            stdout.contains("package-lock.json") || stderr.contains("package-lock.json");
++        if !(code == 1 && is_link && target_kept && tarball_kept && ledger_kept && names_link) {
++            wrong.push(format!(
++                "{}: exit {code}; the lock is {}; its target {}; the vendored tarball is {}; \
++                 the ledger is {}; the output {} the link",
++                undo[..undo.len() - 1].join(" "),
++                if is_link {
++                    "still a link"
++                } else {
++                    "a regular file"
++                },
++                if target_kept {
++                    "still names the vendored tarball"
++                } else {
++                    "changed"
++                },
++                if tarball_kept { "kept" } else { "deleted" },
++                if ledger_kept {
++                    "as it was"
++                } else {
++                    "rewritten or gone"
++                },
++                if names_link { "names" } else { "does not name" },
++            ));
++        }
++    }
++    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
++}
++
+ /// #627 follow-up: an already-vendored package whose lock is LATER made a
+ /// symlink writes nothing on a re-run, so neither the dry run nor the wet
+ /// run may predict or raise the symlink refusal: the dry run previews it as
+-- 
+2.43.0
+
+
+From b957bfc65f9a669b664b16aa47c83321dcc1c66e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 17:36:14 +0000
+Subject: [PATCH 2/2] Refuse a vendored undo over a symlinked file
+
+Every vendored undo is dispatched in one place, which already
+refuses a linked vendor directory and a ledger record whose file
+sits below a linked directory. It now also refuses an entry one of
+whose records names a file that is itself a symbolic link, before
+the backend runs, with the sentence the vendoring run prints.
+
+`vendor --revert`, `rollback` and `remove` then exit 1 and leave
+the link, its target, the artifact and the ledger as they were,
+as the PyPI undo already does. A file that an open group commit
+holds back is left to that commit, which refuses it.
+
+The backends' own copies of the check (PyPI, gem, Cargo, Go) stay
+for now; the pull request for #3161 decides which of them the one
+at the dispatch replaces.
+
+Assisted-by: Claude Code
+---
+ .../socket-patch-cli/src/commands/vendor.rs   |  5 ++++
+ crates/socket-patch-core/src/vendor/state.rs  | 24 +++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index e5eff873..dddda5ae 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -602,6 +602,11 @@ async fn dispatch_revert(
+     if let Some(refusal) = vendor::state::wiring_refusal(entry, project_root).await {
+         return RevertOutcome::failed(refusal);
+     }
++    // Before any write: the backend would rename a restored file over a
++    // link, and then delete the artifact the link's target still names.
++    if let Some(refusal) = vendor::state::symlinked_wiring_refusal(entry, project_root).await {
++        return RevertOutcome::failed(refusal);
++    }
+     match vendor::jvm::layout::ledger_ecosystem(&entry.ecosystem) {
+         "npm" => vendor::npm_flavor::revert_npm_any_opts(entry, project_root, opts).await,
+         "pypi" => vendor::pypi::revert_pypi_opts(entry, project_root, opts).await,
+diff --git a/crates/socket-patch-core/src/vendor/state.rs b/crates/socket-patch-core/src/vendor/state.rs
+index 151ba7a7..fa085e1d 100644
+--- a/crates/socket-patch-core/src/vendor/state.rs
++++ b/crates/socket-patch-core/src/vendor/state.rs
+@@ -1424,6 +1424,30 @@ pub async fn wiring_refusal(entry: &VendorEntry, project_root: &Path) -> Option<
+     None
+ }
+ 
++/// The refusal for an entry whose wiring names a file that is itself a
++/// symbolic link, when no open group commit holds the write back. A revert
++/// stages the restored file beside the path and renames it over it, which
++/// leaves a detached regular file where the link was: the link's target,
++/// the file every other reader of the link installs from, keeps the
++/// vendored reference, and the revert then deletes the artifact that
++/// reference names. The vendoring run refuses such a file when its group
++/// commits (#627), and a revert staged inside a group is refused there.
++/// This is the same sentence for the reverts that write straight to the
++/// disk: `vendor --revert`, `rollback`, `remove` and the prune.
++pub async fn symlinked_wiring_refusal(entry: &VendorEntry, project_root: &Path) -> Option<String> {
++    for rec in &entry.wiring {
++        let rel = rec.file.replace('\\', "/");
++        let path = project_root.join(&rel);
++        if crate::utils::fs::is_symlink(&path).await
++            && !crate::utils::group_commit::is_capturing(&path)
++        {
++            let refusal = crate::hosted::engine::symlink_refusal(&rel);
++            return Some(format!("{}: {}", refusal.code, refusal.message));
++        }
++    }
++    None
++}
++
+ /// The failure of a revert that will not replay `rec` because it `why`:
+ /// one wording for the path checks here and for each backend's check of
+ /// what a record would write.
+-- 
+2.43.0
+

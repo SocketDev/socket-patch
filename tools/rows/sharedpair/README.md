@@ -63,3 +63,28 @@ before and after in both modes.
   the message, and a leftover `vendor_prebuilt_downloaded` advisory. The
   uv project run from `locks/` refuses through the backend's other path
   and carries its tag as the `errorCode`. Needs `uv`.
+
+01-01 17Z on 585a105 (the entry of that hour; #3157's "Not run" list
+and #3161):
+
+- `symcode2.sh <new work> <cli> <port> [get]`: `symcode.sh` for Poetry,
+  PDM, a PEP 751 `pylock.toml` and a PEP 723 script lock, each beside a
+  control; with `get`, `get pkg:pypi/six@1.16.0 --mode vendored`. All
+  eight linked rows: `apply_failed`, the tag in the message, the
+  advisory left.
+- `symcargo.sh <new work> <cli> <port>`: the root `Cargo.toml` a link.
+  `failed` with the tag as its `errorCode`. The control fails at the
+  download: `../cargovendor/cargoapi.py` serves no crate.
+- `symjs.sh <new work> <cli> <port>`: npm, pnpm, Yarn 1 and Bun with
+  the lock a link (`../hapi.py <port> <log> has-flag@4.0.0`). A
+  top-level error and a `failed` event with the tag, no artifact left.
+- `[TAG=<x>] [API=<flags>] symrevert.sh <scanned control dir> <cli>
+  <lock file> [undo command...]`: a copy of a vendored control of the
+  scripts above, its lock moved to `locks/` and linked, committed, then
+  the undo under `--json` (default `vendor --revert`; `rollback`;
+  `remove <purl> --yes`; `vendor --revert --dry-run`). PyPI refuses
+  (exit 1, everything kept). npm, pnpm, Yarn 1 and Bun exit 0, leave a
+  regular file in the link's place, the target still naming the
+  tarball, and delete the tarball: #3161. Capture `$?` before any
+  command substitution: the first version of this script printed
+  `exit 0` for every row.
