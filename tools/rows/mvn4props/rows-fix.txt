@@ -1,0 +1,77 @@
+# The same rows with the fix (entries/refactor/<this run>.patch on the 12-24 20Z patch)
+## fix-run1
+===== shape: maven-config-explicit (Maven 4.0.0-rc-7)
+before  genuine jar : pass
+before  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_trusted_checksums_conflict: "org.apache.commons:commons-text: .mvn/maven.config already sets -Daether.trustedChecksumsSource.summaryFile.originAware= to a different value (-Daether.trustedChecksumsSource.s
+  warning redirect_maven_repository_filter_enabled: ".mvn/maven.config now switches Maven's repository prefix filter on and names .mvn/socket-patch as its directory, so every build of this project reads prefix files from .mvn/sock
+  Trusted Checksums lines the scan added: []
+after   genuine jar : pass
+after   tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+second scan: exit Some(0), warnings []
+rollback --offline: exit Some(0), warnings ["reinstall_required", "maven_trusted_checksums_left"]
+  maven.config after the undo is the user's: true
+undone  genuine jar : pass
+undone  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+===== shape: user-properties-explicit (Maven 4.0.0-rc-7)
+before  genuine jar : pass
+before  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_trusted_checksums_conflict: "org.apache.commons:commons-text: Maven's Trusted Checksums are already configured (a setting in .mvn/maven-user.properties); leaving .mvn/maven.config as-is, so Maven does not 
+  warning redirect_maven_repository_filter_enabled: ".mvn/maven.config now switches Maven's repository prefix filter on and names .mvn/socket-patch as its directory, so every build of this project reads prefix files from .mvn/sock
+  Trusted Checksums lines the scan added: []
+after   genuine jar : pass
+after   tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+second scan: exit Some(0), warnings []
+rollback --offline: exit Some(0), warnings ["reinstall_required"]
+  maven.config after the undo is the user's: true
+undone  genuine jar : pass
+undone  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+===== shape: user-properties-default (Maven 4.0.0-rc-7)
+before  genuine jar : pass
+before  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_trusted_checksums_conflict: "org.apache.commons:commons-text: Maven's Trusted Checksums are already configured (a setting in .mvn/maven-user.properties); leaving .mvn/maven.config as-is, so Maven does not 
+  warning redirect_maven_repository_filter_enabled: ".mvn/maven.config now switches Maven's repository prefix filter on and names .mvn/socket-patch as its directory, so every build of this project reads prefix files from .mvn/sock
+  Trusted Checksums lines the scan added: []
+after   genuine jar : pass
+after   tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+second scan: exit Some(0), warnings []
+rollback --offline: exit Some(0), warnings ["reinstall_required"]
+  maven.config after the undo is the user's: true
+undone  genuine jar : pass
+undone  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+## fix-run-wrapper
+===== shape: user-properties-explicit (Maven 4.0.0-rc-7)
+before  genuine jar : pass
+before  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_trusted_checksums_conflict: "org.apache.commons:commons-text: Maven's Trusted Checksums are already configured (a setting in .mvn/maven-user.properties); leaving .mvn/maven.config as-is, so Maven does not 
+  warning redirect_maven_repository_filter_enabled: ".mvn/maven.config now switches Maven's repository prefix filter on and names .mvn/socket-patch as its directory, so every build of this project reads prefix files from .mvn/sock
+  Trusted Checksums lines the scan added: []
+after   genuine jar : pass
+after   tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+second scan: exit Some(0), warnings []
+rollback --offline: exit Some(0), warnings ["reinstall_required"]
+  maven.config after the undo is the user's: true
+undone  genuine jar : pass
+undone  tampered jar: FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	Checksum validation failed, expected 'd919d904486c037f8d193412da0c92e22a9fa
+===== shape: maven-config (Maven 4.0.0-rc-7)
+before  : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central: The followi
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_repository_filter_conflict: "org.apache.commons:commons-text: Maven's repository prefix filter is already configured (-Daether.remoteRepositoryFilter.prefixes=true); leaving it as-is, so the socket-patch-4d5e6f70-8192-4a3b-9c4d-5e6f708
+  repository filter lines the scan added: []
+after   : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central
+rollback --offline: exit Some(0), warnings ["reinstall_required", "maven_trusted_checksums_left"]
+  maven.config after the undo is the user's: false
+undone  : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central: The followi
+===== shape: user-properties (Maven 4.0.0-rc-7)
+before  : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central: The followi
+scan --mode hosted: exit Some(0), applied 1, status "success"
+  warning redirect_maven_repository_filter_conflict: "org.apache.commons:commons-text: Maven's repository prefix filter is already configured (a setting in .mvn/maven-user.properties); leaving it as-is, so the socket-patch-4d5e6f70-8192-4a3b-9c4d-5e6f708192a3 
+  repository filter lines the scan added: []
+after   : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central: The followi
+rollback --offline: exit Some(0), warnings ["reinstall_required"]
+  maven.config after the undo is the user's: true
+undone  : FAIL: [ERROR] Failed to execute goal on project app: Could not resolve dependencies for project com.example:app:jar:1.0.0 | [ERROR] 	prefixes: Path org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar NOT allowed from central: The followi

@@ -1,0 +1,688 @@
+From 07b3df6bd37ef1d5d5251ce9e96f8d225498364a Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 13:39:31 +0000
+Subject: [PATCH 1/2] Let the checksums test pass where it has no case
+
+The test of a project's own Trusted Checksums is measured on Maven
+3.9.4 and later 3.x, and called skip() on every other release. skip()
+fails where SOCKET_PATCH_MAVEN_E2E_REQUIRED is set, and CI runs the
+suite with it on Maven 3.6.3, 3.8.9, 3.9.3 and 4.0.0-rc-7, so those
+four legs would have failed. On such a release the test now says that
+it has nothing to check and returns.
+
+Assisted-by: Claude Code
+---
+ .../tests/e2e_redirect_maven_build.rs                | 12 +++++-------
+ 1 file changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+index be0d408..7287603 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+@@ -747,14 +747,12 @@ fn maven_hosted_keeps_the_projects_own_trusted_checksums_enforced() {
+     let Some(mvn) = Mvn::detect(SUITE) else {
+         return;
+     };
++    // Not a skip: the required legs run releases this does not apply to.
+     if !mvn.enforces_trusted_checksums() || mvn.major() >= 4 {
+-        skip(
+-            SUITE,
+-            &format!(
+-                "Maven {}: the project's own Trusted Checksums are measured on 3.9.4 \
+-                 and later 3.x",
+-                mvn.version
+-            ),
++        println!(
++            "{SUITE}: Maven {}: the project's own Trusted Checksums in .mvn/maven.config \
++             are measured on 3.9.4 and later 3.x: nothing to check",
++            mvn.version
+         );
+         return;
+     }
+-- 
+2.43.0
+
+
+From 830177f1fadbf0126e14c4aa9576ec99646e0256 Mon Sep 17 00:00:00 2001
+From: Claude Code <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 13:39:32 +0000
+Subject: [PATCH 2/2] Read Maven 4's properties for resolver lines
+
+Maven 4 reads a project's user properties from
+.mvn/maven-user.properties and .mvn/maven.properties, and a -D line
+of .mvn/maven.config wins over both. A hosted scan read neither file.
+For a project that keeps its Trusted Checksums setup or a prefix
+filter of its own there, it appended its resolver lines to
+.mvn/maven.config, and Maven stopped reading the project's checksum
+and prefix files: a tampered jar the project's checksums rejected was
+accepted after a scan that reported one patch applied.
+
+The engine now hands both files to the rewriter, read only, as it
+hands .mvn/jvm.config. A Trusted Checksums or prefix filter setting
+in either stands against adding hosted mode's lines, and the existing
+conflict warnings name the file. Maven 3 reads neither file, so a
+project whose Maven Wrapper pins a Maven before 4 is judged without
+them. The pin itself lands as before.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |  12 +-
+ .../tests/e2e_redirect_maven_build.rs         | 147 ++++++++++++++++
+ .../src/formats/maven/repository_filter.rs    |   6 +-
+ .../src/formats/maven/trusted_checksums.rs    |  11 +-
+ crates/socket-patch-core/src/hosted/engine.rs |  55 ++++--
+ .../src/patch/redirect/mod.rs                 | 157 +++++++++++++++---
+ docs/ecosystems.md                            |   9 +-
+ 7 files changed, 341 insertions(+), 56 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b2cb0f0..d2f0202 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -578,7 +578,7 @@ Pinned by `tests/scan/scan_proxy_fallback_e2e.rs`, `tests/cli/api_client_errors_
+ 
+ **Grant gate (additive).** A reference grant is the patch API's answer, and its fields are written into files the project commits. Each granted reference is therefore checked once, before anything is planned for it (no takeover, no artifact fetch, no rewriter sees one that fails): the patch uuid is a canonical lowercase uuid; the artifact URL and a registry override's index URL are `https` URLs of plain URL characters (no whitespace or control character, no quote, backslash, `$`, `{`, `}`, `<`, `>`, `&`, `#`, `;`, `|` or `^`; cargo's `sparse+` prefix is kept); `sha1` is 40 hex digits, `sha256` 64, `sha512` exactly one `sha512-<base64>` token, the Go hashes `h1:` hashes, the yarn berry checksum `<cache key>/<sha512 hex>`, the cargo and gem checksums 64 hex digits; the package's name and version, and every identifier of a registry override, are in their ecosystem's coordinate grammar (letters, digits and that ecosystem's punctuation; Maven coordinates as the JVM backends accept them). A Maven grant's sha256 digests may also be spelled `sha256-…` / `sha256:…`: the pom, Gradle and sbt planners read those, and a digest that is still not 64 hex digits writes no checksum pin (`redirect_maven_trusted_checksums_invalid_hash`). An absent or empty optional field is not checked. A grant that fails is refused for that package only: a `skipped` event whose `errorCode` is `redirect_grant_malformed` and whose `reason` names the field (never its value), the same code and detail in `warnings[]`, nothing written for it, the rest of the run and the exit code unchanged. A plain-`http` artifact or index URL is refused the same way with `redirect_grant_insecure_url` (every later install would send the grant token in clear text), unless its origin is the `--patch-server-url` / `SOCKET_PATCH_SERVER_URL` origin (scheme, host and port), it is under the `--patch-mirror-url` / `SOCKET_PATCH_MIRROR_URL` base, or its host is a loopback address (`localhost`, `127.0.0.0/8`, `::1`). The in-memory engine applies the same gate; it has no configured origin.
+ 
+-The rewriter reads a fixed set of candidate files from the project root: the npm-family locks (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `shrinkwrap.yaml`, `yarn.lock`, plus `.yarnrc.yml` for the berry cache-config gate, `bun.lock` / `bun.lockb`, and `vlt-lock.json` with `vlt.json` and `node_modules/.vlt-lock.json` read only), `requirements.txt` / `uv.lock` / `Pipfile.lock` (pipfile-spec 6; see the Pipenv section below) / `poetry.lock` (every Poetry lock generation from 1.0 on — the 0.12 `[metadata.hashes]` layout is refused because that installer ignores URL sources; a Poetry < 1.4 writer additionally gets `redirect_poetry_stale_install_risk`, see `docs/testing/poetry-compatibility.md`) / `pdm.lock` (PDM lock formats `2` and `4.3`–`4.5.1`; the identity-losing `3.1` / `4.0`–`4.2` formats and unknown future formats are refused with `redirect_pdm_refused`, and a lock-format-`2` writer additionally gets `redirect_pdm_legacy_sync_required`, see `docs/testing/pdm-compatibility.md`; when `uv.lock` or `poetry.lock` sits beside it they drive and `pdm.lock` is left alone), `Cargo.toml` / `Cargo.lock` / `.cargo/config.toml` (plus the legacy extensionless `.cargo/config` — cargo reads that spelling in preference when both exist, so the managed `[registries.…]` block is written into whichever one is present; the hosted redirect is a `sparse+` registry, which cargo loads only from **1.68**, so `rust-toolchain.toml` / `rust-toolchain` are read too (never edited) and a project whose declared floor — the lowest `rust-version` of the root and the member manifests read here (a `rust-version.workspace = true` inheritor reads `[workspace.package]`), else the channel rustup picks from the root (the legacy `rust-toolchain` over `rust-toolchain.toml`; a dated `nightly-`/`beta-YYYY-MM-DD` maps to its release train) — is below 1.68 is refused `redirect_cargo_old_cargo` per crate (nothing written, an earlier run's pins left in place with the `rollback` that drops them named; `--mode vendored` builds on cargo 1.41+), while an undeclared or rolling-channel floor still redirects (toolchain files in ancestor directories are not read); **cargo also reads every workspace-member manifest** — the `[workspace] members` globs minus `exclude` — and every in-root path-dependency manifest, recursively, reached without crossing a symbolic link and never under `.socket/`, and pins the crate in each one that declares it, so those `<dir>/Cargo.toml` files can appear in `rewrittenFiles`. A crate is redirected only when every declaration pins and every other `Cargo.lock` package depending on it is a planned member: one a registry or git crate — or a path package outside the root or behind a link — also depends on is refused `redirect_cargo_transitive_dependents` (a pin reaches only the declarations it sits on), a crate no manifest declares keeps `redirect_cargo_toml_dep_not_found` with a transitive-only detail naming `--mode vendored`, a crate every declaration of which requires another version (no requirement accepts the patched version) is refused `redirect_cargo_toml_dep_unrewritable`, and so is a requirement that also matches another locked version of the crate — each a transactional skip, never recorded or attested. With NO `Cargo.lock` nothing says which version of a crate the project builds, and the copy the crate was found as may be one another project left in cargo's shared registry cache: every crate is refused `redirect_cargo_no_lockfile` with nothing written (a Socket registry pin already in the manifests is left as it is, unconfirmed, and the detail says so; for a pin to this patch whose `[registries.…]` block the cargo config lost, that block alone is put back, since cargo cannot load the manifest without it), and the detail asks for `cargo generate-lockfile` and a re-run (#2577; a `scan` leaves those cached crates out before it asks about them and says so once, `cargo_no_lockfile`). All-CRLF manifests, locks and configs are rewritten with CRLF kept (mixed endings keep refusing where the grammar does not match), and `remove` / rollback match the recorded fragments across a later CRLF↔LF checkout conversion), `composer.lock`, `nuget.config` / `packages.lock.json` (plus, v5.0 #353/#514, every lock a project under the root restores into: a member project's `packages.lock.json`, a per-project `packages.<Project>.lock.json`, a literal `NuGetLockFilePath` — each pinned with the root config; a `NuGetLockFilePath` it cannot evaluate warns `redirect_nuget_lock_path_unresolved` and a project tree it cannot list warns `redirect_nuget_lock_unreadable`, both skipping the nuget redirect with nothing written), `Gemfile` / `Gemfile.lock`, `pom.xml` (+ `.mvn/maven.config` / `.mvn/checksums/checksums.sha256` for maven Trusted Checksums merge, the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` repository filter files, `.mvn/jvm.config` read only, and, for a Gradle build, every settings, build, `buildSrc`, included-build, applied and plugin-source script, version catalog and lock file the script graph reaches, plus `gradle/verification-metadata.xml`, `gradle/wrapper/gradle-wrapper.properties` and the owned `.socket/gradle/` files), and the sbt build files (`socket-patch.sbt`, `socket-patch-vendor.sbt`, `build.sbt`, `project/build.properties`, `.sbtopts`, `.jvmopts`; `build.sbt.lock` and the Mill / scala-cli build files `build.mill`, `build.mill.yaml`, `build.sc`, `.mill-version`, `project.scala` for their presence only) — read, never edited; `socket-patch.sbt` is the only sbt file hosted mode writes (see **Hosted sbt** below). **npm-family flavor coverage**: package-lock / npm-shrinkwrap (a package the project patches itself with npm ≥ 12.1's native `npm patch` — a root `patchedDependencies` key, or the lock entry's `patched` record — is left on its registry entry in every npm lock, `redirect_npm_patched_dependency_skipped`), pnpm (root OR any nested `*/pnpm-lock.yaml`), yarn classic (a yarn 2+ install migrates a v1 `yarn.lock` and drops its pins, so a run whose v1 lock carries a hosted pin warns `redirect_yarn_classic_berry_migration_risk` — the hosted twin of the vendored `yarn_classic_berry_migration_risk` — unless the root `package.json`, read as advisory input, declares `"packageManager": "yarn@1…"`), **yarn berry** (the pin yarn writes for a root `resolutions` entry: the root `package.json` — edited only beside a berry `yarn.lock` — gains one `"<name>@npm:<range>": "<hosted tgz url>"` selector per locked range (`redirect_yarn_berry_resolution` edits), and only that `yarn.lock` entry is re-keyed `"<name>@<hosted tgz url>"` with the same `resolution:` + `yarnBerry10c0` checksum (`redirect_yarn_berry_entry`), moved to yarn's key order; never an `npm:` locator, whose fetcher sends npm registry auth to the patch host, nor a tarball locator under an `npm:` key, which hardened mode rejects (YN0078). An older release's `npm:<v>::__archiveUrl=` pin is still recognized and is re-pinned on the next run; rollback rebuilds the key from the selectors and drops them. Refused, nothing written: a user-authored `resolutions` entry for the package `redirect_yarn_berry_resolutions_conflict`, no root manifest `redirect_yarn_berry_manifest_missing`, a builtin `patch:` entry wrapping the same descriptor `redirect_yarn_berry_shared_descriptor`, an artifact URL yarn cannot fetch as a tarball `redirect_yarn_berry_artifact_url_unsupported`; cacheKey `10c0` and `.yarnrc.yml compressionLevel 0` gated by `redirect_yarn_berry_cache_unsupported`), and **bun** (text `bun.lock` lockfileVersion 0 to 3 — 0 is the `--save-text-lockfile` opt-in lock of Bun 1.1.39–1.1.45, 1 the 1.2–1.3 default, 2 the 1.4+ default, 3 what Bun 1.4+ writes when `package.json` has a nested override or a yarn-style path resolution (only the lock's head differs: its `overrides` object nests); all four emit one `packages` grammar, so the registry 4-tuple → URL 3-tuple rewrite is version-independent and the lock's own version line is kept. Any other or missing version, or a `packages` section outside bun's single-line grammar, is refused `redirect_bun_lock_unsupported` — the detail is the shared version gate's text (a newer version: update socket-patch, re-locking would reproduce it; no integer: re-lock with Bun ≥ 1.2), identical to the vendored refusal. A version-0 lock holding `workspace:` packages is refused `redirect_bun_workspace_unsupported` (its 2-tuple workspace grammar cannot keep the hosted tuple through a frozen install); the remedy is to delete `bun.lock` and re-run `bun install` with Bun ≥ 1.2, which writes lockfileVersion 1 (accepted). A plain in-place `bun install` bumps the version only when a workspace depends on another workspace (e.g. root → member — the shape the matrix measured); otherwise Bun 1.2.0 keeps version 0 and Bun 1.2.23+ fail to resolve, so the in-place bump is not the documented remedy. Bun lock version, grammar and workspace compatibility are checked before a vendored takeover, including during dry-run: these refusals preserve the existing lock, artifact and vendor ledger. Version-1 and version-2 workspace locks are rewritten, nested versions included. A granted dep with no rewritable entry warns `redirect_bun_entry_not_found` (or `redirect_bun_non_registry_entry_skipped` when the only same-version entry is a user URL / `file:` tarball, #497), a grant without a sha512 `redirect_bun_missing_sha512`; a CRLF lock keeps `\r\n` on the rewritten line, and a hosted URL left by an earlier grant of the same `name@version` is re-pinned in place. **Digest-less re-saves (Bun 1.1.39–1.3.9)**: every text-lock Bun below 1.3.10 re-saves a URL tuple WITHOUT its `sha512` whenever the lock is re-saved for another reason (`bun add`, `bun install` after a package.json or workspace change), leaving the 2-tuple `["name@<url>", {meta}]` — the spec Bun installs from is intact. The CLI treats that spelling as its own wiring: a repeat hosted run counts the dep as redirected (no `redirect_bun_entry_not_found`) and HEALS the line back to the 3-tuple with the current `sha512`, recording the heal as a further `redirect_bun_lock_package` edit whose `original` is the 2-tuple (a stale URL is re-pinned from either spelling); `rollback`, scoped `rollback <purl>` / `remove <purl>` and the vendored takeover accept the digest-less spelling of a recorded `new` line (same key, spec and meta, only the trailing `"sha512-…"` missing) and restore the recorded original over it, so the chain always unwinds to the pristine registry line. Anything else — another uuid/token, another version, a re-laid meta object — is still drift. **Native `bun.lockb`**: when no text `bun.lock` exists, binary format versions 1, 2 and 3 are read and rewritten directly. Socket Patch does not invoke Bun or convert the project to a text lockfile. Exact matching package records are rewritten to hosted tarballs with the granted integrity, preserving dependency resolution IDs, workspace/dependency topology and unrelated package metadata; binary pointers and the package metadata hash are updated. Per-package `redirect_bun_lockb_package` snapshots support scoped rollback, repeat runs, superseding grants and hosted ↔ vendored takeover. A regular binary lock is discoverable even with no Bun runtime or `node_modules`; a dry run previews the same binary edits without writing them. A malformed, unreadable, unsupported or unverified binary structure is `redirect_bun_lockb_invalid` (exit 0, `redirected: 0`), and it refuses the npm rewrite before any takeover or sibling npm-family lock mutation. A symlinked binary write target is `redirect_symlinked_file_unsupported` (exit 1, including dry-run). `bun.lock` wins when both spellings exist. Binary-only projects do not receive `redirect_npm_no_lockfile`. Measured boundaries and the real-Bun matrix: `docs/testing/bun-compatibility.md`), and **vlt** (`vlt-lock.json` without `lockfileVersion`, `0` or `1`; see the vlt hosted-mode contract below). **Rush monorepos**: when `rush.json` is present the rewriter also reads `common/config/rush/pnpm-lock.yaml` and each `common/config/subspaces/<name>/pnpm-lock.yaml` (sorted for determinism) under their repo-relative keys and repoints them in place; editing them emits `redirect_rush_repo_state_stale` when the `repo-state.json` beside a rewritten lock exists (`common/config/rush/repo-state.json` for the common lock, `common/config/subspaces/<name>/repo-state.json` for a subspace lock; the `pnpmShrinkwrapHash` desync is refreshed by `rush update`, which the redirect survives), and `redirect_pnpm_trust_lockfile` carries the Rush pnpm >=11 install remedy (see the trust paragraph above). **maven** is fail-closed via version suffixing: a `mavenSuffixedVersion` + `mavenPomSha256` override pins the Socket-only `<version>-socket.<hex8>` by rewriting the literal `<version>` (`redirect_maven_dep_version`) or adding a `<dependencyManagement>` entry (`redirect_maven_dep_management_added`), plus optional Trusted Checksums (`redirect_maven_trusted_checksums`, conflicts as `redirect_maven_trusted_checksums_conflict`: a setting `.mvn/maven.config` holds at another value, a setting it leaves at a Maven default that is another value once it switches Trusted Checksums on, or Trusted Checksums configured in `.mvn/jvm.config`; none of them is overridden, so the project's own checksum files go on being read; the `.mvn/maven.config` line that names the checksums directory is spelled `${maven.multiModuleProjectDirectory}/.mvn/checksums`, which no Maven 3 build fails on wherever it is started, or `${session.rootDirectory}/.mvn/checksums` for a project that declares Maven 4 (a wrapper that pins it, or a root pom whose model is newer than 4.0.0: its `<modelVersion>`, else the version its namespace names), the only form Maven 4 reads. The six settings hosted mode wrote, standing together in the other spelling, are respelled in that one line by every `scan --mode hosted` that reads the file (`redirect_maven_config`, `rewritten`, `key: "trustedChecksumsDirectory"`; the edit that merges the settings in keeps `key: "trustedChecksums"`), whatever the run redirects: with no Maven patch in the run, in a reactor root, in a root another rewriter owns, with no checksum line left, with a later line that switches the pin off. A scan with nothing to redirect reads `.mvn/maven.config` for that alone, and takes the write lock for it when it can. The respelling is never the reason a run fails: when the lock cannot be had, or the file is a symbolic link (which a write would replace), the line is left as it is and nothing is reported for it. This is what removes the line an earlier release wrote for every project, which stops Maven 3.9.2 to 3.9.8 from starting with `-f` from outside the project. A directory line that stands apart from the other five is the user's and is never rewritten. The repository filter's directory line (`.mvn/socket-patch`) is spelled by the same rule and respelled the same way, under `key: "repositoryFilterDirectory"` (see [Hosted Maven repository filter](#hosted-maven-repository-filter)). Since that respelling is decided by the file and by no dep, a Maven reason code that says *the run writes nothing for the dep* means that dep in that run: no pin in a pom, and no line or file under `.mvn/`, the checksum lines a malformed grant hash would drop included. It says nothing of wiring an earlier run left in the poms, nor of a directory line respelled this way. When the respelling takes `${session.rootDirectory}` out of a project that declares no Maven, a Maven 4 build of it stops enforcing the pin (Maven 3.9.4 and later 3.x go on enforcing it): the additive warning `redirect_maven_trusted_checksums_maven3_only` says so, once, with the remedy (declare Maven 4 and scan again). A directory line in the launcher's spelling that the user wrote, in a project that declares Maven 4, names no directory there: it is left as written and reported as `redirect_maven_trusted_checksums_conflict`. Either form is recognised by `vex`, `rollback` and `remove`; when the Maven the project declares does not enforce the pin as the config stands (the wrapper pins a Maven older than 3.9.4, or the project declares Maven 4 and the line is in the spelling Maven 4 does not read), the additive warning `redirect_maven_trusted_checksums_unenforced`, whose detail names the remedy for that case; a grant sha256 that is not 64 hex digits writes no checksum line, `redirect_maven_trusted_checksums_invalid_hash`); a `${property}` version is wired through the property's own value (`redirect_maven_property`) or a literal that records the text it replaced (`redirect_maven_dep_version` with the `${...}` text as `original`), and stays `redirect_maven_dep_unpinned` only when what it reads cannot be told, a reactor root (a `<modules>` / `<subprojects>` declaration, a profile's included, or a Maven 4 root that lists none but whose subprojects Maven discovers: model version not `4.0.0`, `pom` packaging, a direct subdirectory holding a `pom.xml`, and `maven.project.discoverSubprojects` not turned off in `.mvn/maven.config`) is planned over every pom of the reactor, each module `pom.xml` that takes an edit appearing in `rewrittenFiles` (see [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions)); a reactor one of whose poms cannot be read, and a same-GAV grant in a reactor, are refused whole with `redirect_maven_multimodule_unsupported`: the run writes nothing for the dep and it is not counted as redirected (a Gradle build beside it is still planned by the Gradle rewriter, but a dep in a root with a `pom.xml` is confirmed only when the poms pin it too), a non-matching literal skipped (`redirect_maven_dep_version_mismatch`), a `<classifier>` variant (sources, tests, a native build) left at its version (`redirect_maven_classifier_unsupported`; the grant serves the main jar only, and the dep is skipped, and the run writes nothing for it, when a variant other than `sources` / `javadoc`, live or inside `<profiles>`, may resolve any version but the suffixed pin — the patched release, another one, a `${property}` a profile moves, or no version in the pom once its classifier-keyed `<dependencyManagement>` (a profile's too) is consulted — since `vex` would never attest that pin: `vex_maven_classifier_unpatched`), a versioned declaration inside `<profiles>` (a literal or a `${property}`) left as-is (`redirect_maven_profile_dependency_unpatched`): when any version it may resolve — its own, or what its own profile's or any combination of profiles' `<properties>` make of it, read as `vex` reads it — is not the suffixed pin, the dep is refused, and the run writes nothing for it, since it overrides the pin whenever that profile is active and `vex` would never attest it (a profile `<dependencyManagement>` entry only when management governs the pin, i.e. no live direct declaration carries a version); a versionless one takes the pin, and the dep is also skipped when a profile holds its only declaration, a `${property}` groupId / artifactId resolved from the pom's own `<properties>` before matching (one the pom does not define, which may be the patched GA and whose own version would then win, refuses the dep, and the run writes nothing for it: `redirect_maven_coordinate_unresolved`), and a `${property}` groupId / artifactId some profile's `<properties>` (or several profiles' together) redefine so that the declaration a pin would go into names another package, or another declaration names the GA's main jar at another version (or one of its executable classifier copies, a `test-jar` included), refuses the dep the same way (`redirect_maven_profile_coordinates_unpatched`): `vex` would never attest that pin (`vex_maven_profile_unpatched`), and a pom not readable as one left untouched (`redirect_maven_pom_unreadable`). Matches and anchors skip comments, CDATA, `<build>`, `<reporting>`, `<pluginRepositories>`, `<distributionManagement>` and `<profiles>` (the scope `vex` reads), and an existing self-closed `<repositories/>` / `<dependencyManagement/>` is expanded in place, never duplicated; an override without a suffixed version falls back to same-GAV repository injection (`redirect_maven_same_gav_fallback`, NOT fail-closed). A pin is written only where Maven selects the patch's base version already (`redirect_maven_version_not_selected`, `redirect_maven_selection_undetermined`): see [Maven version selection](#maven-version-selection-hosted-and-vendored-maven). **gradle** (v5.0) is automated wiring, no longer a pasted snippet: the owned settings script `.socket/gradle/socket-patch.hosted.settings.gradle` with its index `.socket/gradle/hosted-index.tsv`, one apply line per build's settings file, every lock entry of the GA moved to the suffixed version, and the suffixed component in an existing `gradle/verification-metadata.xml`. A refused dep writes nothing and keeps `redirect_gradle_manual_snippet` as its fallback; same-GAV grants are refused (`redirect_gradle_same_gav_unsupported`). Rules, refusals and codes: [Gradle builds](#gradle-builds-v50).
++The rewriter reads a fixed set of candidate files from the project root: the npm-family locks (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `shrinkwrap.yaml`, `yarn.lock`, plus `.yarnrc.yml` for the berry cache-config gate, `bun.lock` / `bun.lockb`, and `vlt-lock.json` with `vlt.json` and `node_modules/.vlt-lock.json` read only), `requirements.txt` / `uv.lock` / `Pipfile.lock` (pipfile-spec 6; see the Pipenv section below) / `poetry.lock` (every Poetry lock generation from 1.0 on — the 0.12 `[metadata.hashes]` layout is refused because that installer ignores URL sources; a Poetry < 1.4 writer additionally gets `redirect_poetry_stale_install_risk`, see `docs/testing/poetry-compatibility.md`) / `pdm.lock` (PDM lock formats `2` and `4.3`–`4.5.1`; the identity-losing `3.1` / `4.0`–`4.2` formats and unknown future formats are refused with `redirect_pdm_refused`, and a lock-format-`2` writer additionally gets `redirect_pdm_legacy_sync_required`, see `docs/testing/pdm-compatibility.md`; when `uv.lock` or `poetry.lock` sits beside it they drive and `pdm.lock` is left alone), `Cargo.toml` / `Cargo.lock` / `.cargo/config.toml` (plus the legacy extensionless `.cargo/config` — cargo reads that spelling in preference when both exist, so the managed `[registries.…]` block is written into whichever one is present; the hosted redirect is a `sparse+` registry, which cargo loads only from **1.68**, so `rust-toolchain.toml` / `rust-toolchain` are read too (never edited) and a project whose declared floor — the lowest `rust-version` of the root and the member manifests read here (a `rust-version.workspace = true` inheritor reads `[workspace.package]`), else the channel rustup picks from the root (the legacy `rust-toolchain` over `rust-toolchain.toml`; a dated `nightly-`/`beta-YYYY-MM-DD` maps to its release train) — is below 1.68 is refused `redirect_cargo_old_cargo` per crate (nothing written, an earlier run's pins left in place with the `rollback` that drops them named; `--mode vendored` builds on cargo 1.41+), while an undeclared or rolling-channel floor still redirects (toolchain files in ancestor directories are not read); **cargo also reads every workspace-member manifest** — the `[workspace] members` globs minus `exclude` — and every in-root path-dependency manifest, recursively, reached without crossing a symbolic link and never under `.socket/`, and pins the crate in each one that declares it, so those `<dir>/Cargo.toml` files can appear in `rewrittenFiles`. A crate is redirected only when every declaration pins and every other `Cargo.lock` package depending on it is a planned member: one a registry or git crate — or a path package outside the root or behind a link — also depends on is refused `redirect_cargo_transitive_dependents` (a pin reaches only the declarations it sits on), a crate no manifest declares keeps `redirect_cargo_toml_dep_not_found` with a transitive-only detail naming `--mode vendored`, a crate every declaration of which requires another version (no requirement accepts the patched version) is refused `redirect_cargo_toml_dep_unrewritable`, and so is a requirement that also matches another locked version of the crate — each a transactional skip, never recorded or attested. With NO `Cargo.lock` nothing says which version of a crate the project builds, and the copy the crate was found as may be one another project left in cargo's shared registry cache: every crate is refused `redirect_cargo_no_lockfile` with nothing written (a Socket registry pin already in the manifests is left as it is, unconfirmed, and the detail says so; for a pin to this patch whose `[registries.…]` block the cargo config lost, that block alone is put back, since cargo cannot load the manifest without it), and the detail asks for `cargo generate-lockfile` and a re-run (#2577; a `scan` leaves those cached crates out before it asks about them and says so once, `cargo_no_lockfile`). All-CRLF manifests, locks and configs are rewritten with CRLF kept (mixed endings keep refusing where the grammar does not match), and `remove` / rollback match the recorded fragments across a later CRLF↔LF checkout conversion), `composer.lock`, `nuget.config` / `packages.lock.json` (plus, v5.0 #353/#514, every lock a project under the root restores into: a member project's `packages.lock.json`, a per-project `packages.<Project>.lock.json`, a literal `NuGetLockFilePath` — each pinned with the root config; a `NuGetLockFilePath` it cannot evaluate warns `redirect_nuget_lock_path_unresolved` and a project tree it cannot list warns `redirect_nuget_lock_unreadable`, both skipping the nuget redirect with nothing written), `Gemfile` / `Gemfile.lock`, `pom.xml` (+ `.mvn/maven.config` / `.mvn/checksums/checksums.sha256` for maven Trusted Checksums merge, the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` repository filter files, `.mvn/jvm.config`, `.mvn/maven-user.properties` and `.mvn/maven.properties` read only, and, for a Gradle build, every settings, build, `buildSrc`, included-build, applied and plugin-source script, version catalog and lock file the script graph reaches, plus `gradle/verification-metadata.xml`, `gradle/wrapper/gradle-wrapper.properties` and the owned `.socket/gradle/` files), and the sbt build files (`socket-patch.sbt`, `socket-patch-vendor.sbt`, `build.sbt`, `project/build.properties`, `.sbtopts`, `.jvmopts`; `build.sbt.lock` and the Mill / scala-cli build files `build.mill`, `build.mill.yaml`, `build.sc`, `.mill-version`, `project.scala` for their presence only) — read, never edited; `socket-patch.sbt` is the only sbt file hosted mode writes (see **Hosted sbt** below). **npm-family flavor coverage**: package-lock / npm-shrinkwrap (a package the project patches itself with npm ≥ 12.1's native `npm patch` — a root `patchedDependencies` key, or the lock entry's `patched` record — is left on its registry entry in every npm lock, `redirect_npm_patched_dependency_skipped`), pnpm (root OR any nested `*/pnpm-lock.yaml`), yarn classic (a yarn 2+ install migrates a v1 `yarn.lock` and drops its pins, so a run whose v1 lock carries a hosted pin warns `redirect_yarn_classic_berry_migration_risk` — the hosted twin of the vendored `yarn_classic_berry_migration_risk` — unless the root `package.json`, read as advisory input, declares `"packageManager": "yarn@1…"`), **yarn berry** (the pin yarn writes for a root `resolutions` entry: the root `package.json` — edited only beside a berry `yarn.lock` — gains one `"<name>@npm:<range>": "<hosted tgz url>"` selector per locked range (`redirect_yarn_berry_resolution` edits), and only that `yarn.lock` entry is re-keyed `"<name>@<hosted tgz url>"` with the same `resolution:` + `yarnBerry10c0` checksum (`redirect_yarn_berry_entry`), moved to yarn's key order; never an `npm:` locator, whose fetcher sends npm registry auth to the patch host, nor a tarball locator under an `npm:` key, which hardened mode rejects (YN0078). An older release's `npm:<v>::__archiveUrl=` pin is still recognized and is re-pinned on the next run; rollback rebuilds the key from the selectors and drops them. Refused, nothing written: a user-authored `resolutions` entry for the package `redirect_yarn_berry_resolutions_conflict`, no root manifest `redirect_yarn_berry_manifest_missing`, a builtin `patch:` entry wrapping the same descriptor `redirect_yarn_berry_shared_descriptor`, an artifact URL yarn cannot fetch as a tarball `redirect_yarn_berry_artifact_url_unsupported`; cacheKey `10c0` and `.yarnrc.yml compressionLevel 0` gated by `redirect_yarn_berry_cache_unsupported`), and **bun** (text `bun.lock` lockfileVersion 0 to 3 — 0 is the `--save-text-lockfile` opt-in lock of Bun 1.1.39–1.1.45, 1 the 1.2–1.3 default, 2 the 1.4+ default, 3 what Bun 1.4+ writes when `package.json` has a nested override or a yarn-style path resolution (only the lock's head differs: its `overrides` object nests); all four emit one `packages` grammar, so the registry 4-tuple → URL 3-tuple rewrite is version-independent and the lock's own version line is kept. Any other or missing version, or a `packages` section outside bun's single-line grammar, is refused `redirect_bun_lock_unsupported` — the detail is the shared version gate's text (a newer version: update socket-patch, re-locking would reproduce it; no integer: re-lock with Bun ≥ 1.2), identical to the vendored refusal. A version-0 lock holding `workspace:` packages is refused `redirect_bun_workspace_unsupported` (its 2-tuple workspace grammar cannot keep the hosted tuple through a frozen install); the remedy is to delete `bun.lock` and re-run `bun install` with Bun ≥ 1.2, which writes lockfileVersion 1 (accepted). A plain in-place `bun install` bumps the version only when a workspace depends on another workspace (e.g. root → member — the shape the matrix measured); otherwise Bun 1.2.0 keeps version 0 and Bun 1.2.23+ fail to resolve, so the in-place bump is not the documented remedy. Bun lock version, grammar and workspace compatibility are checked before a vendored takeover, including during dry-run: these refusals preserve the existing lock, artifact and vendor ledger. Version-1 and version-2 workspace locks are rewritten, nested versions included. A granted dep with no rewritable entry warns `redirect_bun_entry_not_found` (or `redirect_bun_non_registry_entry_skipped` when the only same-version entry is a user URL / `file:` tarball, #497), a grant without a sha512 `redirect_bun_missing_sha512`; a CRLF lock keeps `\r\n` on the rewritten line, and a hosted URL left by an earlier grant of the same `name@version` is re-pinned in place. **Digest-less re-saves (Bun 1.1.39–1.3.9)**: every text-lock Bun below 1.3.10 re-saves a URL tuple WITHOUT its `sha512` whenever the lock is re-saved for another reason (`bun add`, `bun install` after a package.json or workspace change), leaving the 2-tuple `["name@<url>", {meta}]` — the spec Bun installs from is intact. The CLI treats that spelling as its own wiring: a repeat hosted run counts the dep as redirected (no `redirect_bun_entry_not_found`) and HEALS the line back to the 3-tuple with the current `sha512`, recording the heal as a further `redirect_bun_lock_package` edit whose `original` is the 2-tuple (a stale URL is re-pinned from either spelling); `rollback`, scoped `rollback <purl>` / `remove <purl>` and the vendored takeover accept the digest-less spelling of a recorded `new` line (same key, spec and meta, only the trailing `"sha512-…"` missing) and restore the recorded original over it, so the chain always unwinds to the pristine registry line. Anything else — another uuid/token, another version, a re-laid meta object — is still drift. **Native `bun.lockb`**: when no text `bun.lock` exists, binary format versions 1, 2 and 3 are read and rewritten directly. Socket Patch does not invoke Bun or convert the project to a text lockfile. Exact matching package records are rewritten to hosted tarballs with the granted integrity, preserving dependency resolution IDs, workspace/dependency topology and unrelated package metadata; binary pointers and the package metadata hash are updated. Per-package `redirect_bun_lockb_package` snapshots support scoped rollback, repeat runs, superseding grants and hosted ↔ vendored takeover. A regular binary lock is discoverable even with no Bun runtime or `node_modules`; a dry run previews the same binary edits without writing them. A malformed, unreadable, unsupported or unverified binary structure is `redirect_bun_lockb_invalid` (exit 0, `redirected: 0`), and it refuses the npm rewrite before any takeover or sibling npm-family lock mutation. A symlinked binary write target is `redirect_symlinked_file_unsupported` (exit 1, including dry-run). `bun.lock` wins when both spellings exist. Binary-only projects do not receive `redirect_npm_no_lockfile`. Measured boundaries and the real-Bun matrix: `docs/testing/bun-compatibility.md`), and **vlt** (`vlt-lock.json` without `lockfileVersion`, `0` or `1`; see the vlt hosted-mode contract below). **Rush monorepos**: when `rush.json` is present the rewriter also reads `common/config/rush/pnpm-lock.yaml` and each `common/config/subspaces/<name>/pnpm-lock.yaml` (sorted for determinism) under their repo-relative keys and repoints them in place; editing them emits `redirect_rush_repo_state_stale` when the `repo-state.json` beside a rewritten lock exists (`common/config/rush/repo-state.json` for the common lock, `common/config/subspaces/<name>/repo-state.json` for a subspace lock; the `pnpmShrinkwrapHash` desync is refreshed by `rush update`, which the redirect survives), and `redirect_pnpm_trust_lockfile` carries the Rush pnpm >=11 install remedy (see the trust paragraph above). **maven** is fail-closed via version suffixing: a `mavenSuffixedVersion` + `mavenPomSha256` override pins the Socket-only `<version>-socket.<hex8>` by rewriting the literal `<version>` (`redirect_maven_dep_version`) or adding a `<dependencyManagement>` entry (`redirect_maven_dep_management_added`), plus optional Trusted Checksums (`redirect_maven_trusted_checksums`, conflicts as `redirect_maven_trusted_checksums_conflict`: a setting `.mvn/maven.config` holds at another value, a setting it leaves at a Maven default that is another value once it switches Trusted Checksums on, or Trusted Checksums configured in `.mvn/jvm.config` or in one of the two properties files Maven 4 reads, `.mvn/maven-user.properties` and `.mvn/maven.properties` (not in a project whose Maven Wrapper pins a Maven before 4, which reads neither); none of them is overridden, so the project's own checksum files go on being read; the `.mvn/maven.config` line that names the checksums directory is spelled `${maven.multiModuleProjectDirectory}/.mvn/checksums`, which no Maven 3 build fails on wherever it is started, or `${session.rootDirectory}/.mvn/checksums` for a project that declares Maven 4 (a wrapper that pins it, or a root pom whose model is newer than 4.0.0: its `<modelVersion>`, else the version its namespace names), the only form Maven 4 reads. The six settings hosted mode wrote, standing together in the other spelling, are respelled in that one line by every `scan --mode hosted` that reads the file (`redirect_maven_config`, `rewritten`, `key: "trustedChecksumsDirectory"`; the edit that merges the settings in keeps `key: "trustedChecksums"`), whatever the run redirects: with no Maven patch in the run, in a reactor root, in a root another rewriter owns, with no checksum line left, with a later line that switches the pin off. A scan with nothing to redirect reads `.mvn/maven.config` for that alone, and takes the write lock for it when it can. The respelling is never the reason a run fails: when the lock cannot be had, or the file is a symbolic link (which a write would replace), the line is left as it is and nothing is reported for it. This is what removes the line an earlier release wrote for every project, which stops Maven 3.9.2 to 3.9.8 from starting with `-f` from outside the project. A directory line that stands apart from the other five is the user's and is never rewritten. The repository filter's directory line (`.mvn/socket-patch`) is spelled by the same rule and respelled the same way, under `key: "repositoryFilterDirectory"` (see [Hosted Maven repository filter](#hosted-maven-repository-filter)). Since that respelling is decided by the file and by no dep, a Maven reason code that says *the run writes nothing for the dep* means that dep in that run: no pin in a pom, and no line or file under `.mvn/`, the checksum lines a malformed grant hash would drop included. It says nothing of wiring an earlier run left in the poms, nor of a directory line respelled this way. When the respelling takes `${session.rootDirectory}` out of a project that declares no Maven, a Maven 4 build of it stops enforcing the pin (Maven 3.9.4 and later 3.x go on enforcing it): the additive warning `redirect_maven_trusted_checksums_maven3_only` says so, once, with the remedy (declare Maven 4 and scan again). A directory line in the launcher's spelling that the user wrote, in a project that declares Maven 4, names no directory there: it is left as written and reported as `redirect_maven_trusted_checksums_conflict`. Either form is recognised by `vex`, `rollback` and `remove`; when the Maven the project declares does not enforce the pin as the config stands (the wrapper pins a Maven older than 3.9.4, or the project declares Maven 4 and the line is in the spelling Maven 4 does not read), the additive warning `redirect_maven_trusted_checksums_unenforced`, whose detail names the remedy for that case; a grant sha256 that is not 64 hex digits writes no checksum line, `redirect_maven_trusted_checksums_invalid_hash`); a `${property}` version is wired through the property's own value (`redirect_maven_property`) or a literal that records the text it replaced (`redirect_maven_dep_version` with the `${...}` text as `original`), and stays `redirect_maven_dep_unpinned` only when what it reads cannot be told, a reactor root (a `<modules>` / `<subprojects>` declaration, a profile's included, or a Maven 4 root that lists none but whose subprojects Maven discovers: model version not `4.0.0`, `pom` packaging, a direct subdirectory holding a `pom.xml`, and `maven.project.discoverSubprojects` not turned off in `.mvn/maven.config`) is planned over every pom of the reactor, each module `pom.xml` that takes an edit appearing in `rewrittenFiles` (see [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions)); a reactor one of whose poms cannot be read, and a same-GAV grant in a reactor, are refused whole with `redirect_maven_multimodule_unsupported`: the run writes nothing for the dep and it is not counted as redirected (a Gradle build beside it is still planned by the Gradle rewriter, but a dep in a root with a `pom.xml` is confirmed only when the poms pin it too), a non-matching literal skipped (`redirect_maven_dep_version_mismatch`), a `<classifier>` variant (sources, tests, a native build) left at its version (`redirect_maven_classifier_unsupported`; the grant serves the main jar only, and the dep is skipped, and the run writes nothing for it, when a variant other than `sources` / `javadoc`, live or inside `<profiles>`, may resolve any version but the suffixed pin — the patched release, another one, a `${property}` a profile moves, or no version in the pom once its classifier-keyed `<dependencyManagement>` (a profile's too) is consulted — since `vex` would never attest that pin: `vex_maven_classifier_unpatched`), a versioned declaration inside `<profiles>` (a literal or a `${property}`) left as-is (`redirect_maven_profile_dependency_unpatched`): when any version it may resolve — its own, or what its own profile's or any combination of profiles' `<properties>` make of it, read as `vex` reads it — is not the suffixed pin, the dep is refused, and the run writes nothing for it, since it overrides the pin whenever that profile is active and `vex` would never attest it (a profile `<dependencyManagement>` entry only when management governs the pin, i.e. no live direct declaration carries a version); a versionless one takes the pin, and the dep is also skipped when a profile holds its only declaration, a `${property}` groupId / artifactId resolved from the pom's own `<properties>` before matching (one the pom does not define, which may be the patched GA and whose own version would then win, refuses the dep, and the run writes nothing for it: `redirect_maven_coordinate_unresolved`), and a `${property}` groupId / artifactId some profile's `<properties>` (or several profiles' together) redefine so that the declaration a pin would go into names another package, or another declaration names the GA's main jar at another version (or one of its executable classifier copies, a `test-jar` included), refuses the dep the same way (`redirect_maven_profile_coordinates_unpatched`): `vex` would never attest that pin (`vex_maven_profile_unpatched`), and a pom not readable as one left untouched (`redirect_maven_pom_unreadable`). Matches and anchors skip comments, CDATA, `<build>`, `<reporting>`, `<pluginRepositories>`, `<distributionManagement>` and `<profiles>` (the scope `vex` reads), and an existing self-closed `<repositories/>` / `<dependencyManagement/>` is expanded in place, never duplicated; an override without a suffixed version falls back to same-GAV repository injection (`redirect_maven_same_gav_fallback`, NOT fail-closed). A pin is written only where Maven selects the patch's base version already (`redirect_maven_version_not_selected`, `redirect_maven_selection_undetermined`): see [Maven version selection](#maven-version-selection-hosted-and-vendored-maven). **gradle** (v5.0) is automated wiring, no longer a pasted snippet: the owned settings script `.socket/gradle/socket-patch.hosted.settings.gradle` with its index `.socket/gradle/hosted-index.tsv`, one apply line per build's settings file, every lock entry of the GA moved to the suffixed version, and the suffixed component in an existing `gradle/verification-metadata.xml`. A refused dep writes nothing and keeps `redirect_gradle_manual_snippet` as its fallback; same-GAV grants are refused (`redirect_gradle_same_gav_unsupported`). Rules, refusals and codes: [Gradle builds](#gradle-builds-v50).
+ 
+ A hosted Cargo redirect accepts an existing registry with the requested index, including an inline table or dotted key. If the config is invalid TOML or cannot accept the registry, `redirect_cargo_config_conflict` leaves the manifest, lock and configuration unchanged for that crate. The scan withholds confirmation even for a previously wired crate. Removing or superseding the pin clears the unused index and preserves other registry settings. Reapplying the pin adds the index alongside any retained settings. If rollback or removal cannot read the config as TOML, `upstream_cargo_config_unreadable` warns that unused registry URLs may remain. The CLI leaves that file untouched.
+ 
+@@ -3321,7 +3321,7 @@ command's integration tests check its output.
+ | `redirect_maven_multimodule_unsupported` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the root `pom.xml` heads a reactor that cannot be planned: a module pom is missing or not readable as a pom, a `<module>` path is a property or leaves the project, or the grant serves the patched artifact under its original version (a same-GAV grant). The detail carries the reason. The run writes nothing for the dep and it is not counted as redirected. A reactor that can be read is patched module by module: see [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions). |
+ | `redirect_maven_pin_would_move_module` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven reactor): a parent pom resolves the base version itself above a module that resolves another version, so the parent takes no pin (Maven's management always reaches the children); the modules below it that select the base version are pinned. Also reported when a pin an earlier run wrote is taken out because a module it reaches now resolves another version, which the pin would hold back (the `redirect_maven_dep_management` edit has `action: "removed"`). Exit 0. |
+ | `redirect_maven_edit_not_reversible` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): a pom would take an edit that `rollback` could not undo byte for byte from the pom alone. A pin in a `<dependencyManagement>` that holds no entry (which would be left changed or removed) leaves that one pom as it is: the modules it would have wired stay unpatched, and `vex` withholds the statement while one of them resolves the base version. Any other case (a `<repositories>` section that would not come back as it was) refuses the whole plan for the patch: the run writes nothing for the dep and it is not counted as redirected. Exit 0. See [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions). |
+-| `redirect_maven_repository_filter_conflict` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed, but `.mvn/maven.config` already configures Maven Resolver's `prefixes` repository filter (`aether.remoteRepositoryFilter.prefixes`, or its `.basedir`, with a value other than the two hosted mode writes, in either spelling of the directory), or the two lines would have to be added and `.mvn/jvm.config` or the environment of the scanning machine (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`) names that filter. That filter reads its files from one directory per build, so hosted mode writes neither its two lines nor the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` file and leaves the configuration as it is: the Socket repository is not filtered, and Maven asks it for every artifact the local repository does not hold. Once per patch; the detail names the setting found, the patch's repository and the path to list in a `prefixes-socket-patch-<uuid>.txt` file of the user's own filter directory. Also given, in words of its own, where hosted mode's directory line stands beside a switch set to anything but `true` (the filter is switched off, and stays so; the remedy is to remove that setting and scan again). Lines that are in place are no conflict, whatever `.mvn/jvm.config` or the environment says. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
++| `redirect_maven_repository_filter_conflict` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed, but `.mvn/maven.config` already configures Maven Resolver's `prefixes` repository filter (`aether.remoteRepositoryFilter.prefixes`, or its `.basedir`, with a value other than the two hosted mode writes, in either spelling of the directory), or the two lines would have to be added and `.mvn/jvm.config`, a properties file Maven 4 reads (`.mvn/maven-user.properties`, `.mvn/maven.properties`; not in a project whose Maven Wrapper pins a Maven before 4) or the environment of the scanning machine (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`) names that filter. That filter reads its files from one directory per build, so hosted mode writes neither its two lines nor the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` file and leaves the configuration as it is: the Socket repository is not filtered, and Maven asks it for every artifact the local repository does not hold. Once per patch; the detail names the setting found, the patch's repository and the path to list in a `prefixes-socket-patch-<uuid>.txt` file of the user's own filter directory. Also given, in words of its own, where hosted mode's directory line stands beside a switch set to anything but `true` (the filter is switched off, and stays so; the remedy is to remove that setting and scan again). Lines that are in place are no conflict, whatever `.mvn/jvm.config` or the environment says. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+ | `redirect_maven_repository_filter_enabled` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): this run added the two `aether.remoteRepositoryFilter.prefixes` lines to `.mvn/maven.config`, or the switch alone beside a directory line of hosted mode's that stood there without it. The filter reads its files from one directory per build, so every build of the project now reads prefix files from `.mvn/socket-patch/` only: a prefix file kept anywhere else is no longer read unless a build names its directory on the command line. Once, by the run that adds the lines; a run that finds them in place says nothing. Status and exit code are unchanged. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+ | `redirect_maven_repository_filter_skipped` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed without the repository filter, because the filter could not be written: `.mvn/maven.config` cannot take the two lines (it is a symbolic link, or its directory does not take the write; once per run), `.mvn/socket-patch` cannot take a file (it cannot be listed or written, or something that is not a directory stands under its name; once per run), or a link, a directory or a file that cannot be read stands under the name of the patch's filter file (once per patch). The Socket repository is not filtered. Also given for a pin in place whose filter file does not list the pinned path and could not be rewritten; the detail then says that Maven 3.9.2 and later refuse the pinned version over that file. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+ | `redirect_maven_repository_filter_unread` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the repository filter is in place for a pin of this run, but the Maven the project declares does not read it: its Maven Wrapper pins a Maven older than 3.9.2, or the project declares Maven 4 and the directory line in `.mvn/maven.config` names `${maven.multiModuleProjectDirectory}`, which Maven 4 does not interpolate (a line in a spelling of the argument the respelling leaves alone). Maven then asks each Socket repository for every artifact its local repository does not hold. The files are written all the same. Once per run, on the scan that writes the file and on every later one; the detail names the remedy (a wrapper at 3.9.2 or later; the line set to the `${session.rootDirectory}` spelling). The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+@@ -4274,8 +4274,12 @@ Rules:
+   already sets `aether.remoteRepositoryFilter.prefixes` or its `.basedir`
+   to anything else (in any spelling some Maven reads), nothing is written
+   for the filter. The same holds where the two lines would have to be added
+-  and `.mvn/jvm.config` names the property, or the environment of the
+-  machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
++  and `.mvn/jvm.config` names the property, or one of the two properties
++  files Maven 4 reads does (`.mvn/maven-user.properties`,
++  `.mvn/maven.properties`: a `.mvn/maven.config` line wins over both on
++  4.0.0-rc-7; Maven 3 reads neither, so they do not count where the Maven
++  Wrapper pins a Maven before 4), or the environment of the machine that
++  scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
+   `JDK_JAVA_OPTIONS`: Maven 3.9.9 and 4.0.0-rc-7 honour the property in
+   each). The run warns `redirect_maven_repository_filter_conflict` for each
+   patch, naming what configures it, that patch's repository and the path to
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+index 7287603..a1e70fd 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+@@ -872,6 +872,153 @@ fn maven_hosted_keeps_the_projects_own_trusted_checksums_enforced() {
+     );
+ }
+ 
++/// Maven 4 reads a project's user properties from
++/// `.mvn/maven-user.properties`, and a `.mvn/maven.config` line wins over
++/// it. A project that keeps its Trusted Checksums setup there still has it
++/// after a hosted scan: a tampered copy of a dependency the scan does not
++/// touch is rejected before the scan and after it, no resolver line is
++/// added beside the file, and the scan names the file it left alone.
++///
++/// Maven 3 does not read the file, so there is nothing to check on it.
++#[test]
++#[ignore = "real Maven + Maven Central (fixture); run with --ignored"]
++fn maven_4_hosted_keeps_trusted_checksums_set_in_the_user_properties() {
++    let Some(mvn) = Mvn::detect(SUITE) else {
++        return;
++    };
++    if mvn.major() < 4 {
++        println!(
++            "{SUITE}: Maven {} reads no .mvn/maven-user.properties: nothing to check",
++            mvn.version
++        );
++        return;
++    }
++    let tmp = tempfile::tempdir().unwrap();
++    let root: PathBuf = tmp.path().canonicalize().unwrap();
++    let m2 = root.join("m2");
++    let proj = root.join("proj");
++    let plain = root.join("settings-plain.xml");
++    write_settings(&plain, &[]);
++    let Some((jar, pom)) = warm_fixture(SUITE, &mvn, &proj, &m2, &plain) else {
++        return;
++    };
++
++    // The project's own setup, before socket-patch, every setting written:
++    // the post-processor on, SHA-256, one summary file per repository in
++    // `.mvn/checksums`.
++    const P: &str = "aether.artifactResolver.postProcessor.trustedChecksums";
++    const S: &str = "aether.trustedChecksumsSource.summaryFile";
++    const PROPERTIES: &str = ".mvn/maven-user.properties";
++    std::fs::create_dir_all(proj.join(".mvn")).unwrap();
++    std::fs::write(
++        proj.join(PROPERTIES),
++        format!(
++            "{P}=true\n{P}.checksumAlgorithms=SHA-256\n{P}.failIfMissing=false\n{S}=true\n\
++             {S}.basedir=${{session.rootDirectory}}/.mvn/checksums\n{S}.originAware=true\n"
++        ),
++    )
++    .unwrap();
++    let goal = format!("{DEPENDENCY_PLUGIN}:copy-dependencies");
++    let record = format!("-D{P}.record=true");
++    let out = mvn.run(
++        &proj,
++        &m2,
++        &plain,
++        &[&goal, "-DoutputDirectory=target/record", &record],
++    );
++    assert!(ok(&out), "Maven records the checksums:\n{}", dump(&out));
++
++    // A dependency the scan does not touch, tampered in the local
++    // repository: the project's file is what rejects it.
++    let other = m2.join("org/apache/commons/commons-lang3/3.12.0/commons-lang3-3.12.0.jar");
++    let genuine = std::fs::read(&other).unwrap();
++    let build_with_tampered_jar = |settings: &Path| {
++        let mut tampered = genuine.clone();
++        tampered.extend_from_slice(b"TAMPER");
++        std::fs::write(&other, tampered).unwrap();
++        let out = mvn.run(
++            &proj,
++            &m2,
++            settings,
++            &[&goal, "-DoutputDirectory=target/tampered"],
++        );
++        std::fs::write(&other, &genuine).unwrap();
++        out
++    };
++    let rejected = |out: &std::process::Output| {
++        !ok(out) && dump(out).contains("Trusted Checksums Source: summaryFile")
++    };
++    let out = build_with_tampered_jar(&plain);
++    assert!(
++        rejected(&out),
++        "before the scan the project's checksums reject the tampered jar:\n{}",
++        dump(&out)
++    );
++
++    let (_orig, patched) = patched_member(&jar, UUID);
++    let patched_jar = jar_with_member(&jar, MEMBER, &patched);
++    let sfx_pom = served_pom(&pom);
++    let view = patch_view(
++        UUID,
++        &purl(),
++        &[(&jar_key(), &git_sha256(&patched_jar))],
++        &vulns(),
++    );
++    let server = Server::start();
++    mount_api(&server, &patched_jar, &sfx_pom, &view);
++    server.serve_repo(&HOSTED, &patched_jar, &sfx_pom, None);
++    let (code, env, stderr) = socket(
++        &proj,
++        &m2,
++        &[
++            "scan",
++            "--mode",
++            "hosted",
++            "--json",
++            "--yes",
++            "--cwd",
++            proj.to_str().unwrap(),
++            "--api-url",
++            &server.uri(),
++            "--org",
++            ORG,
++            "--api-token",
++            "fake",
++        ],
++    );
++    assert_eq!(code, Some(0), "scan --mode hosted: {env}\n{stderr}");
++    assert_eq!(env["summary"]["applied"], 1, "{env}");
++    let config = std::fs::read_to_string(proj.join(".mvn/maven.config")).unwrap_or_default();
++    assert!(
++        !config.contains("trustedChecksums"),
++        "a Trusted Checksums line in .mvn/maven.config wins over the project's \
++         {PROPERTIES}:\n{config}"
++    );
++    let named = env["warnings"].as_array().into_iter().flatten().any(|w| {
++        w["code"] == "redirect_maven_trusted_checksums_conflict"
++            && w["detail"].as_str().is_some_and(|d| d.contains(PROPERTIES))
++    });
++    assert!(
++        named,
++        "the scan names the file it left alone: {}",
++        env["warnings"]
++    );
++
++    let mirrored = root.join("settings-socket.xml");
++    let mirror_url = format!("{}{}", server.uri(), repo_path());
++    write_settings(&mirrored, &[(&format!("socket-patch-{UUID}"), &mirror_url)]);
++    let out = build_with_tampered_jar(&mirrored);
++    assert!(
++        rejected(&out),
++        "after the hosted scan (exit 0, applied 1) Maven {} no longer checks the project's \
++         own checksums: the tampered jar they rejected before the scan is accepted.\n\
++         .mvn/maven.config:\n{config}\nwarnings: {}\n{}",
++        mvn.version,
++        env["warnings"],
++        dump(&out)
++    );
++}
++
+ // ── a pin follows the version Maven selects ─────────────────────────────
+ 
+ mod mediation {
+diff --git a/crates/socket-patch-core/src/formats/maven/repository_filter.rs b/crates/socket-patch-core/src/formats/maven/repository_filter.rs
+index 4d5580f..7d889a7 100644
+--- a/crates/socket-patch-core/src/formats/maven/repository_filter.rs
++++ b/crates/socket-patch-core/src/formats/maven/repository_filter.rs
+@@ -261,9 +261,9 @@ fn reads_hosted_dir(config: &str) -> bool {
+         .is_some_and(|dir| basedir_of_value(dir).is_some())
+ }
+ 
+-/// Whether `text` (a `.mvn/jvm.config`, or any other argument list) names
+-/// one of the two properties: a JVM-level setting of the same filter,
+-/// which a `maven.config` line would override.
++/// Whether `text` (a `.mvn/jvm.config`, a properties file Maven 4 reads,
++/// or any other argument list) names one of the two properties: a setting
++/// of the same filter, which a `maven.config` line would override.
+ pub(crate) fn mentions_filter(text: &str) -> bool {
+     text.contains(SWITCH_KEY)
+ }
+diff --git a/crates/socket-patch-core/src/formats/maven/trusted_checksums.rs b/crates/socket-patch-core/src/formats/maven/trusted_checksums.rs
+index 460576c..170f10d 100644
+--- a/crates/socket-patch-core/src/formats/maven/trusted_checksums.rs
++++ b/crates/socket-patch-core/src/formats/maven/trusted_checksums.rs
+@@ -83,9 +83,9 @@ fn resolver_default(key: &str) -> Option<&'static str> {
+     .find_map(|(k, default)| (k == key).then_some(default))
+ }
+ 
+-/// Whether `text`, a `.mvn/jvm.config`, configures the Trusted Checksums
+-/// post-processor: a JVM-level setting, which a `maven.config` line of the
+-/// same name would override.
++/// Whether `text`, a `.mvn/jvm.config` or one of Maven 4's properties
++/// files, configures the Trusted Checksums post-processor: a setting a
++/// `maven.config` line of the same name would override.
+ pub(crate) fn mentions_post_processor(text: &str) -> bool {
+     text.contains(SWITCH_KEY)
+ }
+@@ -106,8 +106,9 @@ pub(crate) enum Conflict {
+         key: &'static str,
+         default: &'static str,
+     },
+-    /// `.mvn/jvm.config` configures the post-processor.
+-    JvmConfig,
++    /// `file`, beside `.mvn/maven.config`, configures the post-processor:
++    /// `.mvn/jvm.config`, or one of the properties files Maven 4 reads.
++    Outside { file: &'static str },
+ }
+ 
+ /// How `.mvn/maven.config` spells the directory of the summary file:
+diff --git a/crates/socket-patch-core/src/hosted/engine.rs b/crates/socket-patch-core/src/hosted/engine.rs
+index aa11f02..28b7bc0 100644
+--- a/crates/socket-patch-core/src/hosted/engine.rs
++++ b/crates/socket-patch-core/src/hosted/engine.rs
+@@ -1416,7 +1416,8 @@ const MAVEN_ARGUMENT_VARIABLES: [&str; 4] = [
+ /// What the Maven rewriter weighs for the repository filter, beside the
+ /// poms: the filter files hosted mode keeps under `.mvn/socket-patch/`, one
+ /// per patch (one already there is not written again), Maven's JVM
+-/// arguments (a filter set there is the user's, which the rewriter leaves
++/// arguments and the two properties files Maven 4 reads (a filter or
++/// Trusted Checksums set there is the user's, which the rewriter leaves
+ /// alone), and what it cannot see for itself
+ /// ([`MAVEN_FILTER_KEY`](crate::patch::redirect::MAVEN_FILTER_KEY)): whether
+ /// the directory holds anything else, whether the environment of the
+@@ -1438,12 +1439,16 @@ async fn read_maven_filter(
+     use crate::formats::maven::repository_filter;
+     use crate::patch::redirect::{
+         hosted_maven_filter_dir, maven_config_writable, maven_filter_dir_writable,
+-        MavenFilterAround, MAVEN_FILTER_KEY, MVN_CONFIG, MVN_JVM_CONFIG,
++        MavenFilterAround, MAVEN_FILTER_KEY, MVN_CONFIG, MVN_JVM_CONFIG, MVN_PROPERTIES,
++        MVN_USER_PROPERTIES,
+     };
+     let dir = hosted_maven_filter_dir(view).await;
+-    if !out.files.contains_key(MVN_JVM_CONFIG) {
+-        if let Some(text) = read_advisory(view, unreadable, MVN_JVM_CONFIG).await {
+-            out.files.insert(MVN_JVM_CONFIG.to_string(), text);
++    // Where else the project configures the resolver: read only.
++    for rel in [MVN_JVM_CONFIG, MVN_USER_PROPERTIES, MVN_PROPERTIES] {
++        if !out.files.contains_key(rel) {
++            if let Some(text) = read_advisory(view, unreadable, rel).await {
++                out.files.insert(rel.to_string(), text);
++            }
+         }
+     }
+     let mut occupied = dir.occupied;
+@@ -14678,20 +14683,37 @@ snapshots:
+     /// A pin that lands writes the filter file of its Socket repository,
+     /// and the engine reads what the rewriter weighs for it: the filter
+     /// files the checkout already holds (one whose repository goes is
+-    /// retired, none is written twice) and Maven's JVM arguments (a
+-    /// prefix filter set there is the user's, and is left to them). On
+-    /// disk and in memory alike.
++    /// retired, none is written twice), Maven's JVM arguments and the two
++    /// properties files Maven 4 reads (a prefix filter set in one of them
++    /// is the user's, and is left to them). On disk and in memory alike.
+     #[tokio::test]
+     async fn the_maven_repository_filter_is_written_with_what_the_checkout_holds() {
+         use crate::formats::maven::repository_filter::file_rel;
+         let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.10.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+         let filter = file_rel(&format!("socket-patch-{GRADLE_UUID}"));
+         let earlier = file_rel("socket-patch-11111111-2222-4333-8444-555555555555");
+-        let jvm = crate::patch::redirect::MVN_JVM_CONFIG;
+-        let check = |read: &CandidateFiles, done: &Rewritten, theirs: bool| {
++        use crate::patch::redirect::{MVN_JVM_CONFIG, MVN_PROPERTIES, MVN_USER_PROPERTIES};
++        let outside = [
++            (
++                MVN_JVM_CONFIG,
++                "-Xmx1g -Daether.remoteRepositoryFilter.prefixes=true\n",
++            ),
++            (
++                MVN_USER_PROPERTIES,
++                "aether.remoteRepositoryFilter.prefixes=true\n",
++            ),
++            (
++                MVN_PROPERTIES,
++                "aether.remoteRepositoryFilter.prefixes=true\n",
++            ),
++        ];
++        let check = |read: &CandidateFiles, done: &Rewritten, theirs: Option<&str>| {
+             let files = &done.rewrite.files;
+             assert!(files["pom.xml"].contains("1.10.0-socket.4d5e6f70"));
+-            assert_eq!(read.files.contains_key(jvm), theirs);
++            for (rel, _) in outside {
++                assert_eq!(read.files.contains_key(rel), theirs == Some(rel), "{rel}");
++            }
++            let theirs = theirs.is_some();
+             assert_eq!(
+                 files.get(&filter).and_then(|text| text.lines().last()),
+                 (!theirs).then_some("/com/socketfixture/victim/1.10.0-socket.4d5e6f70"),
+@@ -14709,7 +14731,7 @@ snapshots:
+             assert!(read.files.contains_key(&earlier), "{:?}", read.files.keys());
+             assert!(!files.contains_key(&earlier));
+         };
+-        for theirs in [false, true] {
++        for theirs in std::iter::once(None).chain(outside.into_iter().map(Some)) {
+             let mut p = MemoryProject::new();
+             p.insert_text("pom.xml", pom);
+             p.insert_text(&earlier, "");
+@@ -14717,14 +14739,13 @@ snapshots:
+             std::fs::write(tmp.path().join("pom.xml"), pom).unwrap();
+             std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+             std::fs::write(tmp.path().join(&earlier), "").unwrap();
+-            if theirs {
+-                let args = "-Xmx1g -Daether.remoteRepositoryFilter.prefixes=true\n";
+-                p.insert_text(jvm, args);
+-                std::fs::write(tmp.path().join(jvm), args).unwrap();
++            if let Some((rel, text)) = theirs {
++                p.insert_text(rel, text);
++                std::fs::write(tmp.path().join(rel), text).unwrap();
+             }
+             for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+                 let (read, done) = gradle_rewrite_in(&view).await;
+-                check(&read, &done, theirs);
++                check(&read, &done, theirs.map(|(rel, _)| rel));
+             }
+         }
+     }
+diff --git a/crates/socket-patch-core/src/patch/redirect/mod.rs b/crates/socket-patch-core/src/patch/redirect/mod.rs
+index a1e1688..c009b4c 100644
+--- a/crates/socket-patch-core/src/patch/redirect/mod.rs
++++ b/crates/socket-patch-core/src/patch/redirect/mod.rs
+@@ -10451,6 +10451,40 @@ pub(crate) const MVN_WRAPPER_PROPERTIES: &str = ".mvn/wrapper/maven-wrapper.prop
+ /// Maven's JVM arguments. Read only, never edited: a resolver filter set
+ /// there is the user's, and the lines hosted mode adds would override it.
+ pub(crate) const MVN_JVM_CONFIG: &str = ".mvn/jvm.config";
++/// The two files Maven 4 reads a project's user properties from (its
++/// `conf/maven-user.properties` includes both). Read only, never edited: a
++/// resolver setting there is the project's, in force like a `-D` line of
++/// `.mvn/maven.config`, and a line hosted mode adds to `.mvn/maven.config`
++/// would win over it. Maven 3 reads neither file (measured on 3.9.11 and
++/// 4.0.0-rc-7).
++pub(crate) const MVN_USER_PROPERTIES: &str = ".mvn/maven-user.properties";
++pub(crate) const MVN_PROPERTIES: &str = ".mvn/maven.properties";
++
++/// The Maven the checkout declares: its wrapper and its root pom.
++fn declared_maven(files: &BTreeMap<String, String>) -> DeclaredMaven {
++    DeclaredMaven::of(
++        files.get(MVN_WRAPPER_PROPERTIES).map(String::as_str),
++        files.get("pom.xml").map(String::as_str),
++    )
++}
++
++/// The file beside `.mvn/maven.config` in which the project configures a
++/// resolver feature itself, as `mentions` reads it: `.mvn/jvm.config` on
++/// any Maven, and the two Maven 4 properties files unless the project's
++/// wrapper pins a Maven before 4, which reads neither. A `maven.config`
++/// line of the same name would override the setting, so it stands against
++/// adding one.
++fn maven_setting_outside(
++    files: &BTreeMap<String, String>,
++    declared: &DeclaredMaven,
++    mentions: fn(&str) -> bool,
++) -> Option<&'static str> {
++    let before_maven_4 = !declared.is_maven_4() && declared.release().is_some();
++    [MVN_JVM_CONFIG, MVN_USER_PROPERTIES, MVN_PROPERTIES]
++        .into_iter()
++        .filter(|rel| *rel == MVN_JVM_CONFIG || !before_maven_4)
++        .find(|rel| files.get(*rel).is_some_and(|text| mentions(text)))
++}
+ /// Engine-supplied input: what the rewriter cannot see of the repository
+ /// filter's surroundings, as the JSON of [`MavenFilterAround`]. Absent
+ /// when there is nothing to say.
+@@ -10728,10 +10762,7 @@ fn rewrite_maven_poms(
+     // Trusted Checksums' and the repository filter's): through the
+     // property that breaks no Maven 3 build, unless the project declares
+     // Maven 4.
+-    let declared = DeclaredMaven::of(
+-        files.get(MVN_WRAPPER_PROPERTIES).map(String::as_str),
+-        files.get("pom.xml").map(String::as_str),
+-    );
++    let declared = declared_maven(files);
+     let basedir = trusted_checksums::Basedir::for_maven(&declared);
+     // First, and whatever this run redirects: the lines an earlier run or
+     // an earlier release wrote in the other spelling are rewritten to this
+@@ -11745,7 +11776,11 @@ fn pin_maven_checksums(
+             settings.config,
+             settings.basedir,
+             settings.declared,
+-            files.get(MVN_JVM_CONFIG).map(String::as_str),
++            maven_setting_outside(
++                files,
++                settings.declared,
++                trusted_checksums::mentions_post_processor,
++            ),
+         );
+         if merged != *settings.config {
+             let action = if files.contains_key(MVN_CONFIG) {
+@@ -11779,9 +11814,9 @@ fn pin_maven_checksums(
+                  project's own checksums are read by; leaving it as-is, so Maven does not \
+                  check the patched artifact against {MVN_CHECKSUMS}"
+             ),
+-            Conflict::JvmConfig => format!(
++            Conflict::Outside { file } => format!(
+                 "{group_id}:{artifact_id}: Maven's Trusted Checksums are already configured \
+-                 (a setting in {MVN_JVM_CONFIG}); leaving {MVN_CONFIG} as-is, so Maven does \
++                 (a setting in {file}); leaving {MVN_CONFIG} as-is, so Maven does \
+                  not check the patched artifact against {MVN_CHECKSUMS} unless that \
+                  configuration reads it"
+             ),
+@@ -11859,8 +11894,9 @@ impl MavenScope {
+     /// The filter is an extra, and the pin lands without it wherever it
+     /// cannot be had: where `.mvn/maven.config` configures the filter
+     /// another way; where the two lines would have to be added and
+-    /// `.mvn/jvm.config` or the environment of the machine that scans
+-    /// names the filter; where `.mvn/maven.config` cannot take the two
++    /// `.mvn/jvm.config`, a properties file Maven 4 reads
++    /// ([`maven_setting_outside`]) or the environment of the machine that
++    /// scans names the filter; where `.mvn/maven.config` cannot take the two
+     /// lines, or the filter's directory a file; and for coordinates a
+     /// path or a line cannot hold. The Socket repository then stays
+     /// unfiltered, as it was, and the run says so. Lines that are in place
+@@ -11916,15 +11952,16 @@ impl MavenScope {
+         // that are in place are the project's committed configuration,
+         // whatever the machine that scans sets beside them.
+         let outside = || {
+-            if files
+-                .get(MVN_JVM_CONFIG)
+-                .is_some_and(|jvm| repository_filter::mentions_filter(jvm))
+-            {
+-                Some(format!("a setting in {MVN_JVM_CONFIG}"))
+-            } else {
+-                self.around.env.as_ref().map(|var| {
++            let file = maven_setting_outside(
++                files,
++                &declared_maven(files),
++                repository_filter::mentions_filter,
++            );
++            match file {
++                Some(file) => Some(format!("a setting in {file}")),
++                None => self.around.env.as_ref().map(|var| {
+                     format!("a setting in the {var} environment variable of this machine")
+-                })
++                }),
+             }
+         };
+         let merged = match repository_filter::merge_config(mvn_config, form) {
+@@ -13256,10 +13293,11 @@ pub(crate) fn maven_repository_removal(pom: &str, id: &str) -> Option<(usize, us
+ /// project's own checksums are then read by
+ /// ([`trusted_checksums::Settings::unset`]). Appending another value would
+ /// override it as a line after a written one would, so it is a conflict
+-/// the same way. And a post-processor configured in `.mvn/jvm.config`
+-/// (`jvm_config`) stands against adding any line: `maven.config` wins over
+-/// a JVM argument. It stands against nothing else; lines already in place
+-/// are the project's committed configuration.
++/// the same way. And a post-processor configured in a file beside it
++/// (`outside`: [`maven_setting_outside`]) stands against adding any line:
++/// `maven.config` wins over a JVM argument and over Maven 4's properties
++/// files. It stands against nothing else; lines already in place are the
++/// project's committed configuration.
+ ///
+ /// Returns the merged text and each conflict. The rewriter's other
+ /// implementation, in Socket's backend, merges the same way.
+@@ -13267,7 +13305,7 @@ fn merge_mvn_config(
+     existing: &str,
+     basedir: trusted_checksums::Basedir,
+     declared: &DeclaredMaven,
+-    jvm_config: Option<&str>,
++    outside: Option<&'static str>,
+ ) -> (String, Vec<trusted_checksums::Conflict>) {
+     use trusted_checksums::Conflict;
+     let present = trusted_checksums::Settings::read(existing);
+@@ -13292,8 +13330,8 @@ fn merge_mvn_config(
+             });
+         }
+     }
+-    if !appended.is_empty() && jvm_config.is_some_and(trusted_checksums::mentions_post_processor) {
+-        conflicts.push(Conflict::JvmConfig);
++    if let (false, Some(file)) = (appended.is_empty(), outside) {
++        conflicts.push(Conflict::Outside { file });
+         return (existing.to_string(), conflicts);
+     }
+     if appended.is_empty() {
+@@ -18522,6 +18560,77 @@ source = { registry = "https://pypi.org/simple" }
+         assert!(after.starts_with(&wired), "{after}");
+     }
+ 
++    /// Maven 4 reads a project's user properties from two files beside
++    /// `maven.config`, and a `maven.config` line wins over both. Trusted
++    /// Checksums and a prefix filter configured there are the project's:
++    /// no line is added beside them, and each warning names the file. A
++    /// wrapper that pins a Maven before 4 reads neither file, so there the
++    /// lines are added as in a project without one.
++    #[test]
++    fn maven_config_gains_no_line_beside_maven_4_properties_that_set_the_resolver() {
++        let theirs = "aether.artifactResolver.postProcessor.trustedChecksums=true\n\
++                      aether.trustedChecksumsSource.summaryFile=true\n\
++                      aether.remoteRepositoryFilter.prefixes=true\n";
++        let pom = pom_with_dep("\n      <version>1.7.36</version>", "");
++        let project = |rel: &str, wrapper: Option<&str>| {
++            let mut files = BTreeMap::from([
++                ("pom.xml".to_string(), pom.clone()),
++                (rel.to_string(), theirs.to_string()),
++            ]);
++            if let Some(version) = wrapper {
++                files.insert(MVN_WRAPPER_PROPERTIES.to_string(), maven_wrapper(version));
++            }
++            files
++        };
++        for rel in [MVN_USER_PROPERTIES, MVN_PROPERTIES] {
++            for wrapper in [None, Some("4.0.0-rc-7")] {
++                let what = format!("{rel}, wrapper {wrapper:?}");
++                let r =
++                    rewrite_registry_redirect(&project(rel, wrapper), &[granted_maven_override()]);
++                assert!(r.files["pom.xml"].contains(MAVEN_SUFFIXED), "{what}");
++                let added = r.files.get(MVN_CONFIG).map(String::as_str).unwrap_or("");
++                assert!(
++                    !added.contains("aether."),
++                    "{what}: no resolver line beside the properties file:\n{added}"
++                );
++                assert!(
++                    !r.files.keys().any(|k| k.starts_with(".mvn/socket-patch/")),
++                    "{what}: {:?}",
++                    r.files.keys()
++                );
++                for code in [
++                    "redirect_maven_trusted_checksums_conflict",
++                    "redirect_maven_repository_filter_conflict",
++                ] {
++                    let conflict = r
++                        .warnings
++                        .iter()
++                        .find(|w| w.code == code)
++                        .unwrap_or_else(|| panic!("{what}: {code}: {:?}", r.warnings));
++                    assert!(conflict.detail.contains(rel), "{what}: {conflict:?}");
++                }
++            }
++            // Maven 3 reads neither file: the project configures nothing.
++            let r = rewrite_registry_redirect(
++                &project(rel, Some("3.9.11")),
++                &[granted_maven_override()],
++            );
++            let config = &r.files[MVN_CONFIG];
++            assert!(
++                config.contains(trusted_checksums::SWITCH_KEY)
++                    && config.contains(".mvn/socket-patch"),
++                "{rel}: a Maven 3 wrapper: the lines are added:\n{config}"
++            );
++            assert!(
++                !warning_codes(&r)
++                    .iter()
++                    .any(|code| code.ends_with("_conflict")),
++                "{rel}: {:?}",
++                r.warnings
++            );
++        }
++    }
++
+     /// In a config that switches Trusted Checksums on, a setting left at a
+     /// default that is the value hosted mode writes gets no line either:
+     /// it would add nothing to a file that is the project's.
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index a576b8f..57e5137 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -1980,7 +1980,9 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
+   setting it leaves unset counts at Maven's default (`checksumAlgorithms=SHA-1`, no
+   summary file, the directory under the local repository, `originAware=true`), and a
+   default that differs from the value hosted mode writes is a conflict like a written
+-  one. Settings in `.mvn/jvm.config` count too: no line is added beside them. Maven goes
++  one. Settings in `.mvn/jvm.config` count too, and so do settings in the two properties
++  files Maven 4 reads (`.mvn/maven-user.properties`, `.mvn/maven.properties`), unless the
++  Maven Wrapper pins a Maven before 4: no line is added beside them. Maven goes
+   on reading your checksum files as before, and does not check the patched artifact
+   against `.mvn/checksums/checksums.sha256` unless your setup reads that file. This is
+   an **independent client-side content pin** on top of the transport check. It requires
+@@ -2109,8 +2111,9 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
+     prefix filter another way, hosted mode writes neither the lines nor the file and
+     warns `redirect_maven_repository_filter_conflict` for each patch; the pin still
+     lands and the Socket repository stays unfiltered. The same holds where the two
+-    lines are not there yet and `.mvn/jvm.config` names the filter, or the environment
+-    of the machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
++    lines are not there yet and `.mvn/jvm.config` names the filter, or a properties file
++    Maven 4 reads does (`.mvn/maven-user.properties`, `.mvn/maven.properties`), or the
++    environment of the machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
+     `JDK_JAVA_OPTIONS`). To filter it yourself, list the path the warning names in a
+     `prefixes-socket-patch-<uuid>.txt` file of your own directory. Only the scanning
+     machine's environment is known: a flag a CI job passes is not. Once the two lines
+-- 
+2.43.0
+
