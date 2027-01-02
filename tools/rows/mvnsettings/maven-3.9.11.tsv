@@ -1,0 +1,42 @@
+01-control	corp|*|default,legacy
+02-namespace	corp|*|default,legacy
+03-close-space-mirror	corp|*|default,legacy
+04-close-space-mirrorOf	corp|*|default,legacy
+05-close-space-mirrors	corp|*|default,legacy
+06-close-newline-mirror	corp|*|default,legacy
+07-cdata-value	corp|*|default,legacy
+08-charref-value	corp|*|default,legacy
+09-comment-in-value	corp|*|default,legacy
+10-comment-before-value	corp|*|default,legacy
+11-attr-on-mirror	corp|*|default,legacy
+12-attr-with-gt	corp|*|default,legacy
+13-prefixed-root	none	warn: Expected root element 'settings' but found 'm:settings' (position: START_TAG seen ...8"?>\n<m:settings xmlns:m="http://maven.apache.org/SETTINGS/1.2.0">... @2:62) 
+14-two-mirrors-blocks	FAILS	Non-parseable settings <dir>/14-two-mirrors-blocks.xml: Duplicated tag: 'mirrors' (position: START_TAG seen ...</mirror></m
+15-mirror-outside-mirrors	none	warn: Unrecognised tag: 'mirror' (position: START_TAG seen <?xml version="1.0" encoding="UTF-8"?>\n<settings><mirror>... @2:19) 
+16-commented-out-block	none
+17-commented-then-real	corp|*|default,legacy
+18-mirrors-in-server-config	none
+19-no-id	default|*|default,legacy
+20-no-mirrorOf	FAILS	'mirrors.mirror.mirrorOf' for corp is missing
+21-empty-mirrorOf	FAILS	'mirrors.mirror.mirrorOf' for corp is missing
+22-bom-crlf	corp|*|default,legacy
+23-no-decl	corp|*|default,legacy
+24-doctype	corp|*|default,legacy
+25-pi-before	corp|*|default,legacy
+26-entity-in-id	a&b|*|default,legacy
+27-uppercase-tags	none	warn: Unrecognised tag: 'Mirrors' (position: START_TAG seen <?xml version="1.0" encoding="UTF-8"?>\n<settings><Mirrors>... @2:20) 
+28-property-home	corp|/home/probe|default,legacy
+29-property-undefined	corp|${no.such}|default,legacy
+30-property-env	corp|*|default,legacy
+31-two-mirrorOf	FAILS	Non-parseable settings <dir>/31-two-mirrorOf.xml: Duplicated tag: 'mirrorOf' (position: START_TAG seen ...</mirrorOf><mirrorOf>..
+32-unknown-child-first	corp|*|default,legacy
+33-layouts	corp|*|default,legacy
+34-selfclosed-mirrors	none
+35-cdata-holding-block	FAILS	'pluginGroups.pluginGroup[0]' must denote a valid group id and match the pattern [\w.-]+
+36-unterminated-comment	FAILS	Non-parseable settings <dir>/36-unterminated-comment.xml: comment started on line 2 and column 135 was not closed (positi
+37-trailing-text	corp|*|default,legacy
+38-mirror-wrapped-tags	corp|*|default,legacy
+39-tab-in-open-tag	corp|*|default,legacy
+40-value-with-entity-gt	corp|*,!a>b|default,legacy
+41-nested-mirror-in-mirror	a|central|default,legacy ; b|*|default,legacy
+42-profile-mirrors-property	corp|*|default,legacy
