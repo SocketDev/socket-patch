@@ -1,0 +1,592 @@
+From 58fa79634197179621f989cca4aa5c4478b97902 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 05:40:37 +0000
+Subject: [PATCH] Say when a gem's fix lookup failed
+
+A gem the Bundler lock names as platform builds has one patch per
+platform gem. `get <uuid>` in hosted and vendored mode, and the
+`vendor` eject of a hosted pin, ask the patch API for the other
+patches of the fix: a search of the gem's patches, then their
+references.
+
+A request that failed was read as a fix with no other patch. `get
+<uuid>` then exited 0 and reported that a locked build has no patch
+(`redirect_gem_platform_unsupported`, "no patch is available for
+..."), and the eject refused with `vendor_prebuilt_required`, "no
+patch on offer". The patch existed; the request for it had failed.
+`scan` and `get <purl>` already said so (`gem_fix_unsettled`).
+
+The lookup now returns its failure. `get <uuid>` leaves the gem out
+of its selection and warns `gem_fix_unsettled`, naming the gem and
+the API error, as `get <purl>` does. The eject refuses through its
+`patch_fetch_failed` path, also when the record of a locked build's
+patch cannot be fetched. Exit codes and JSON shapes are unchanged.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   4 +-
+ crates/socket-patch-cli/src/commands/get.rs   |  60 ++++---
+ .../socket-patch-cli/src/commands/vendor.rs   |  39 +++--
+ .../tests/hosted_memory_common/mod.rs         |  35 +++-
+ .../tests/hosted_memory_parity.rs             | 151 ++++++++++++++++++
+ .../socket-patch-core/src/hosted/gem_fixes.rs |  66 ++++++--
+ docs/ecosystems.md                            |   3 +-
+ 7 files changed, 310 insertions(+), 48 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..8fb2e753 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -3226,7 +3226,7 @@ command's integration tests check its output.
+ | `cargo_manifest_unreadable` / `cargo_manifest_unparseable` / `cargo_manifest_not_workspace_root` / `cargo_manifest_patch_source_alias` | `failed` | vendor / scan / get `--mode vendored` (cargo, v5.0): the workspace-root `Cargo.toml` cannot carry the vendored `[patch.crates-io]` entry (or cargo would ignore it there) — see the cargo caveat under "Vendored mode". Refused before any write. |
+ | `vendor_would_revert_redirect` / `vendor_takeover_reverted_redirect` | `skipped` (advisory event) | scan / get `--mode vendored` over a hosted pin (every ecosystem, v5.0; plain `vendor` ejects hosted pins instead and reports `eject_planned` / `eject_refused`): dry run — the upstream restore was resolved (registry lookups included) and would succeed (for bun, only after the Bun vendored preflight accepted the lock; a refused lock is previewed as the wet run's `failed <code>` instead) / wet run — the pin's lock entries were restored to their upstream registry entry before vendoring (mode takeover; detail `<purl> was hosted; restored its upstream registry entry (<files>) before vendoring (mode takeover)`), so `vendor --revert` later returns to upstream. Fires on the run that takes over, not on re-runs, and not for a purl whose takeover was rolled back because the backend refused it (see "Takeover reconciliation"). |
+ | `redirect_revert_failed` | `failed` | vendor / scan / get `--mode vendored` (dry and wet): the upstream restore of a hosted pin was refused (`--offline`, a registry that does not answer, a lock shape the restore refuses — for `bun.lockb`, a record the codec cannot rebuild) — detail `cannot vendor over the live hosted pin: cannot restore <purl> to its upstream registry entry: <why>; restore it from version control instead (`git checkout -- <files>`)` (for `bun.lock` / `bun.lockb` the detail also adds `, then run \`bun install --force\` (a plain \`bun install\` keeps the patched copy)`); nothing vendored for the purl, hosted wiring left in place, exit 1 `partialFailure`. |
+-| `patch_fetch_failed` (eject) | `failed` | vendor eject (v5.0): a hosted pin's patch record could not be fetched from `…/patches/view/<uuid>`; the whole eject is refused (`eject_refused`), nothing touched, exit 1. |
++| `patch_fetch_failed` (eject) | `failed` | vendor eject (v5.0): a hosted pin's patch record could not be fetched from `…/patches/view/<uuid>`; the whole eject is refused (`eject_refused`), nothing touched, exit 1. The same for a gem the lock names as platform builds when the patches of its fix could not be read (the detail is the one of `gem_fix_unsettled`) or the record of one of its platform patches could not be fetched. |
+ | `redirect_pnpm_lockfile_elsewhere` / `redirect_workspace_lockfile_elsewhere` / `cargo_manifest_not_workspace_root` (hosted) | top-level `error.code` (`status: "error"`) | scan / get `--mode hosted` (v5.0): the project directory is a workspace member whose lock lives in another directory, so the rewriters, which read only the project directory, would pin nothing, or would pin a lock of its own that its package manager never reads (`redirect_workspace_lockfile_elsewhere`: a `pnpm-lock.yaml` in a member a `pnpm-workspace.yaml` lists, which pnpm ignores for the workspace's shared lock unless the workspace sets `sharedWorkspaceLockfile: false`, checked with pnpm 10.34 and 11.27; a yarn 1 `yarn.lock` in a `package.json` workspace member, which yarn 1.22 never reads; the message names the workspace root to run from) (pnpm: no npm-family lock here, and the nearest ancestor `pnpm-workspace.yaml` or the project's `lockfile-dir` (`.npmrc`) / `lockfileDir` (`pnpm-workspace.yaml`) puts `pnpm-lock.yaml` elsewhere; npm / yarn / Bun, `redirect_workspace_lockfile_elsewhere`: no npm-family lock here, and the nearest ancestor `package.json` whose `workspaces` (array, or the object form's `packages`) matches the directory holds `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `bun.lock` or `bun.lockb`; a matching root with none of them that is itself listed by an outer root's `workspaces` hands the check to that root; vlt, same code: the nearest ancestor `vlt.json` whose `workspaces` (a string, an array, or an object of groups) matches the directory holds `vlt-lock.json`, or, as vlt falls back to it when `vlt.json` has no `workspaces` field, the `package.json` `workspaces` root above holds `vlt-lock.json`, and the nearer of a `vlt.json` and a `package.json` root is named; `workspaces` patterns use the glob grammar the package managers share: `*`, `?`, `**`, brace sets and sequences (`{a,b}`, `{1..3}`) and character classes (`[a-c]`, `[!a]`), read the way the root's lock's package manager reads them (#1097): extglobs (`@(a|b)`, `?(…)`, `*(…)`, `+(…)`, `!(…)`) match for npm and yarn but not Bun or vlt; for Bun and vlt, `*`, `?` and `**` never match a directory whose name starts with `.` (`packages/*` does not list `packages/.tools`, #1542, #1631) unless the pattern spells the dot (`packages/.tools`, `packages/.*`), while a `!` pattern still excludes one; yarn berry (picomatch) also reads regex groups (`packages/(a|b)`; a group without `|` only in a pattern fast-glob deems dynamic, or in a `!` pattern), the regex quantifiers `?` / `+` after a group, `+` after a class and `+` inside a group, POSIX classes (`[[:alpha:]]`) and `..` segments in a static pattern or after a static prefix (`packages/a/../b` lists `packages/b`; literal in a `!` pattern); a group alternative holding `/` (`(packages/ui|apps/web)`) is matched across components, and a `?` or `+` quantifying such a group fails closed (the pattern lists every directory, and excludes none as a `!` pattern) (#1490); so does a pattern with extglob or regex groups that is past what socket-patch works out — a brace alternative longer than 4,096 characters or with more than 64 groups, or one whose matching against a directory takes more than about a million steps (an ambiguous group such as `*(a|aa)` repeated dozens of times against a name hundreds of characters long) — while a pattern without groups is read whatever its length, and a brace set is expanded to at most 4,096 alternatives and a megabyte of text; a `!` pattern excludes what earlier patterns matched for npm, Bun 1.3+ (a `bun.lock` with a top-level `configVersion`) and vlt, excludes whatever the order for yarn berry (a `yarn.lock` with `__metadata`, where a leading `!(` is an extglob), and is ignored by yarn classic and older Bun (a `bun.lock` without `configVersion`, or a `bun.lockb` alone without the trailing `cNfGvRsN` config-version extension, its binary twin, #1492); only the root's locks whose package manager lists the directory govern it (and are named), and a lockless root lists it when any of them would; when a pnpm workspace also governs the directory, the nearer root is named and a tie goes to `redirect_pnpm_lockfile_elsewhere`; uv (pypi, #1138), `redirect_workspace_lockfile_elsewhere`: the directory holds a `pyproject.toml`, and the nearest ancestor `pyproject.toml` declaring `[tool.uv.workspace]` lists it in `members` (and not in `exclude`), with no standalone project (`[project]`, no workspace) in between, so uv installs it from that root's `uv.lock` (a `uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock` or pylock left in the member is never read and does not exempt it); the message says uv workspaces are not patched from their root yet either, and vendored refuses the same layout with `pypi_uv_workspace_unsupported` instead of rewriting a member with Hatch configuration as a lockless Hatch project; a directory whose own locks are all ones its manager never reads inside a workspace member is refused the same way, naming the ignored locks: `package-lock.json` / `npm-shrinkwrap.json` when its `package.json` `workspaces` root holds `package-lock.json` or `npm-shrinkwrap.json` (npm, #1094), `bun.lock` / `bun.lockb` when that root holds `bun.lock` or `bun.lockb` (Bun, #1101), and `vlt-lock.json` in a directory with no `vlt.json` of its own when its vlt workspace root (as above) holds `vlt-lock.json` (vlt, #1134), or, listed or not, when vlt's project root for the directory is another directory holding `vlt-lock.json` (vlt, #1584: the nearest ancestor `vlt.json`, else the outermost directory holding a `package.json` or `node_modules`, the walk ending at a directory holding `.git` and below the home directory, as vlt's own `find("project")` does; the message names that root and says a `vlt.json` in the directory makes it a project of its own); vendored refuses it with `vendor_lockfile_missing`, and `vex` reads the ignored lock as absent, with one `patched_ref_unattributable` warning naming it when it holds Socket references) or rewrite the member as a lockless project (cargo: the vendored workspace-root check). Refused before any takeover or write, `--dry-run` included; the message names the directory to run from; exit 1. Disk runs only (an in-memory project has no ancestors). |
+ | `redirect_pnpm_settings_elsewhere` | top-level `error.code` (`status: "error"`) | scan / get `--mode hosted`: the project directory is a pnpm workspace member (listed by the `packages:` globs of the nearest ancestor `pnpm-workspace.yaml`) with its own v9 or v13 `pnpm-lock.yaml` (`sharedWorkspaceLockfile: false`) and no `pnpm-workspace.yaml` of its own, so its pnpm settings come from that ancestor file, which pnpm reads alone (a member's own file is ignored). A directory those globs do not list (no `packages:`, an empty list, a non-matching or `!`-excluded path) is a standalone project on pnpm 11.28+/12 that reads only its own file: it is pinned and gets its own `pnpm-workspace.yaml` like any single project. A root file that does not parse, or whose patterns use braces, classes or extglobs, counts as listing the project. When that file neither carries `trustLockfile: true` nor explicitly sets another value, the trust auto-config has nowhere to go: refused before any takeover or write, `--dry-run` included; the message names the root file to add `trustLockfile: true` to (or `--no-trust-lockfile-config` pins without it); exit 1. Once the root file trusts the lock (or opts out), the member is pinned and no nested `pnpm-workspace.yaml` is created; the `redirect_pnpm_trust_lockfile` warning names the root file. In memory, a member whose lock is demoted into its workspace root (#492) is never refused; one whose lock is not (the workspace root's files do not confirm it pins or ignores that lock, or socket.yml leaves the root out) is refused with this code as its project error, nothing written for it, whenever its lock is v9 or v13, the trust auto-config is on and that file may list it (listed, unreadable, or not readable as globs), whatever it says about `trustLockfile`. |
+ | `redirect_pnpm_bazel_workspace_hidden` | `warnings[]` (warning, one per run) | **Experimental** (Bazel workspaces). scan / get `--mode hosted`, dry and wet, and the in-memory engine: the project is in a Bazel workspace where one `npm.npm_translate_lock` call of aspect_rules_js names its `pnpm-lock.yaml` in a plain string, keeps it up to date (`update_pnpm_lock` is `True` or not written out as `True` or `False`), does not list the `pnpm-workspace.yaml` beside the lock in a `data` that is a list of strings (or lists a file that would hold only what hosted mode writes, or one hosted mode does not write `trustLockfile: true` to: a file that sets it to another value, YAML a line cannot be added to, and under `--no-trust-lockfile-config` any file that does not hold it already), and runs a pnpm that the workspace states as 11 or later or in a way that is no version, or states none under a release of aspect_rules_js whose own choice is not known (any but 1.x to 3.x, 4.0.0-alpha.0 and 4.0.0-alpha.1, by `bazel_dep`, a `single_version_override` and `MODULE.bazel.lock`) (the `pnpm_version`, or the `packageManager` of the `pnpm_version_from` file, of the `pnpm.pnpm` tag whose `name` is the repository of the call's `use_pnpm`, `pnpm` without one; a `use_pnpm` whose repository no `use_repo` takes by position under that name, or that no such tag makes unless it is `pnpm`, is no version). The pnpm that Bazel runs would not read the `trustLockfile: true` hosted mode writes, would reject the pinned lock (`ERR_PNPM_TARBALL_URL_MISMATCH`), and `bazel build` would fail. Every root pnpm lock is left untouched and no npm pin is confirmed from it; the members' own locks of a workspace with `sharedWorkspaceLockfile: false` are pinned as without Bazel (in the root lock each package is a `skipped` event: `redirect_unconfirmed`, or `redirect_unattributable` where another npm lock of the project names it, which is then not pinned either), exit 0, `status: "success"`. The detail starts with the file and the line of the call, named as the file writes it (`MODULE.bazel:7: this `npm.npm_translate_lock` …`; `MODULE.bazel:7, with paths from the root of the Bazel workspace: …` for a project below that root) and ends with what to do: `; pnpm-lock.yaml was not rewritten — list `//:pnpm-workspace.yaml` in the `data` of that call and re-run`, with the label of the file beside the lock. Before the label, or alone where the call lists the file: where the file would hold only what hosted mode writes (none, an empty file, the root-only `packages` scaffold, a file of an earlier hosted run), `put a comment line in pnpm-workspace.yaml (create the file where there is none: …)`, because `rollback` removes such a file and the call would name a missing one; where the file says `trustLockfile:` with another value than `true`, `set `trustLockfile: true` in pnpm-workspace.yaml or take the line out (it says `trustLockfile: false`, which hosted mode leaves as it is)`; where it is YAML a line cannot be added to, to write the setting there yourself; where the run is under `--no-trust-lockfile-config` (in memory: `trustLockfileConfig` off) and the file lacks the setting, `let hosted mode write to pnpm-workspace.yaml (this run was told not to, which is `--no-trust-lockfile-config` on the command line, so it writes neither the setting nor the registries that take its place) or set `trustLockfile: true` there yourself`: without this the scan would exit 0 with a pin that the pnpm of the build rejects. A scan under the option that crawls nothing adds no pin and is not held back by this case: it takes out what a route left and no lock uses, in the lock and in the file together, as without Bazel. Not where such a run ends routed: in a project an earlier run routed, whose file holds the route of every pin, it has nothing to write to the file and needs no setting, and it is the run of the same project without Bazel (the package `applied`, in a dry run `verified`). Where `data` is not written out as a list of strings, the last step is to write it out as one that holds the label. A hub without `update_pnpm_lock`, one that runs pnpm 10 or states no release under a release of the ruleset whose choice is known, one that lists a file of the user's own that takes the setting, a project whose lock no call names and a project in no Bazel workspace are not affected. See docs/ecosystems.md, "Bazel workspaces: npm". |
+@@ -3337,7 +3337,7 @@ command's integration tests check its output.
+ | `redirect_gem_dependency_not_locked` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the manifest declares the gem but the lock's `DEPENDENCIES` does not list it (an out-of-date lock, or a conditional declaration). The gem is skipped, nothing written for it; run `bundle lock` and re-run. |
+ | `redirect_gem_lock_unconvergeable` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the lock cannot be edited into the one Bundler writes for the redirected manifest (no `BUNDLED WITH` section, or a merged Bundler < 2.2 `GEM` section whose remotes the manifest's sources do not explain), and Bundler refuses a manifest whose sources its lock does not record under frozen / deployment mode. The gem is refused whole: neither file changes for it. The detail names the lock shape and the way out (`bundle lock` with the current Bundler, then re-run; or `--mode vendored` / `--mode agent`). For a manifest with more than one top-level `source` line, which Bundler 2.2 to 2.7 lock into one `GEM` section naming every source and `bundle lock` does not change, the detail names that cause instead, and the way out is to keep the source that serves the gem as the one top-level `source`, move each other one into a `source "<url>" do … end` block, run `bundle lock` (with Bundler 2.2.25 or later, which the detail says when the lock was written by an earlier 2.2 release, since those keep the one section) and re-run, or `--mode agent`; it does not print the source URLs. The gate counts block-less `source` calls outside every other construct, a computed URL included; a `source` inside a conditional is not counted and keeps the generic detail. |
+ | `redirect_gem_member_registry` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): a gem locked as platform builds was moved, with every build pinned to its own patch, through the registry of one locked build's patch, because the patch its builds were built from is not available to the run. The detail names the gem, the platform and both patches, and says the manifest's `source:` changes if that platform leaves the lock. Not given for a gem that merely stays on such a registry while the source patch is available. |
+-| `gem_fix_unsettled` | `warnings[]` (warning) | scan/get `--mode hosted` and `--mode vendored` (gem): the request that says which fix each platform patch belongs to failed, so the gems the lock names as platform builds were left out of this run's selection (a selection ranked purl by purl could take one build's patch from each fix). The detail names the gems and the failure; nothing is written for them, and a re-run settles them. |
++| `gem_fix_unsettled` | `warnings[]` (warning) | scan/get `--mode hosted` and `--mode vendored` (gem): the request that says which fix each platform patch belongs to failed, so the gems the lock names as platform builds were left out of this run's selection (a selection ranked purl by purl could take one build's patch from each fix). The detail names the gems and the failure; nothing is written for them, and a re-run settles them. `get <uuid>` of one patch of such a gem reads the other patches of its fix (a search of the gem's patches, then their references): when either request fails the gem is left out the same way, with this warning. |
+ | `redirect_gem_platform_unsupported` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the lock holds precompiled platform builds of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) and no one fix has a usable patch for every one of them (each platform gem has a patch of its own): a locked build has no patch, the builds are patched only by different fixes, or the fix's registry does not list what the lock would pin, could not be read, or was not read by the run (a gem is never pinned to a registry the run did not look at); or the lock is the merged layout of Bundler < 2.2. The detail names the locked builds and the case (the builds with no patch and the ones that have one; which fix patches which; what the registry lists), and, for a lock that already takes the gem from a patch registry, the `rollback` command that puts it back upstream. The gem is skipped and the manifest and lock stay byte-identical for it. With a patch of one fix for every locked build the gem is redirected and this warning is not given. A fix whose source patch is not available to the run is not this skip: the gem is redirected through the registry of a locked build's patch, see `redirect_gem_member_registry`. |
+ | `redirect_gem_inconsistent_plan` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the rewriter's self-check found the planned manifest and lock disagreeing about the gem, a pair Bundler refuses frozen. Nothing is written for it. Not expected; report it. |
+ | `redirect_gem_frozen_install` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): a pin socket-patch 5.0 / 5.1 wrote as a `source … do` block sits beside a lock that still records the upstream source and that this run changed but could not converge; Bundler rejects the pair under frozen / deployment mode until an unfrozen `bundle install` records the source. Never raised for the `source:` option form, whose lock always follows. |
+diff --git a/crates/socket-patch-cli/src/commands/get.rs b/crates/socket-patch-cli/src/commands/get.rs
+index ef7337d3..124d564b 100644
+--- a/crates/socket-patch-cli/src/commands/get.rs
++++ b/crates/socket-patch-cli/src/commands/get.rs
+@@ -1498,11 +1498,11 @@ pub async fn run(args: GetArgs) -> i32 {
+                 // Hosted and vendored mode change what Bundler installs: a
+                 // gem the lock names as platform builds moves on every
+                 // platform or on none.
+-                let selected = if mode == super::scan::ScanMode::Agent {
+-                    vec![search_result_from_response(&patch)]
++                let (selected, unsettled) = if mode == super::scan::ScanMode::Agent {
++                    (vec![search_result_from_response(&patch)], None)
+                 } else {
+                     status.set("Reading the project's locked gems...");
+-                    let selected = with_gem_fix_builds(
++                    let settled = with_gem_fix_builds(
+                         &args.common.cwd,
+                         &api_client,
+                         use_public_proxy,
+@@ -1510,7 +1510,7 @@ pub async fn run(args: GetArgs) -> i32 {
+                     )
+                     .await;
+                     status.finish();
+-                    selected
++                    settled
+                 };
+                 let user_patch_warnings =
+                     match super::user_patches::check(&args.common, [&patch.purl]).await {
+@@ -1535,6 +1535,18 @@ pub async fn run(args: GetArgs) -> i32 {
+                         eprintln!("Warning: {detail}");
+                     }
+                 }
++                // The fix of a gem locked as platform builds could not be
++                // read: the gem left the selection, and the run says so as
++                // a search does (`gem_fixes::settle`).
++                if let Some(detail) = unsettled {
++                    if !quiet {
++                        eprintln!("Warning: {detail}");
++                    }
++                    uuid_warnings.push((
++                        socket_patch_core::hosted::gem_fixes::GEM_FIX_UNSETTLED.to_string(),
++                        detail,
++                    ));
++                }
+                 // Already on stderr from the client: JSON only, after the
+                 // print above.
+                 uuid_warnings.extend(org_warnings.iter().cloned());
+@@ -1558,7 +1570,8 @@ pub async fn run(args: GetArgs) -> i32 {
+                             &api_client,
+                             use_public_proxy,
+                             &selected,
+-                            Some(&patch),
++                            // The view serves a patch the run selects.
++                            (!selected.is_empty()).then_some(&patch),
+                             &[],
+                             &uuid_warnings,
+                             &telemetry,
+@@ -2606,26 +2619,33 @@ fn get_download_params(args: &GetArgs, save_only: bool, persist_blobs: bool) ->
+ /// builds, the other patches of its fix that the lock has a build for
+ /// ([`socket_patch_core::hosted::gem_fixes::fix_siblings`]). Asking for one
+ /// patch of such a gem is asking for its fix: a run that changes what
+-/// Bundler installs moves every locked build or none.
++/// Bundler installs moves every locked build or none. When the other
++/// patches of the fix could not be read, the run does not know which
++/// locked builds have one: the gem leaves the selection, and the second
++/// value is what to say (`gem_fix_unsettled`).
+ async fn with_gem_fix_builds(
+     cwd: &Path,
+     api_client: &ApiClient,
+     use_public_proxy: bool,
+     patch: &PatchResponse,
+-) -> Vec<PatchSearchResult> {
+-    let mut selected = vec![search_result_from_response(patch)];
+-    selected.extend(
+-        socket_patch_core::hosted::gem_fixes::fix_siblings(
+-            &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(cwd),
+-            api_client,
+-            use_public_proxy,
+-            &patch.purl,
+-            &patch.uuid,
+-        )
+-        .await,
+-    );
+-    crate::commands::agent_download::sort_by_purl(&mut selected);
+-    selected
++) -> (Vec<PatchSearchResult>, Option<String>) {
++    let siblings = socket_patch_core::hosted::gem_fixes::fix_siblings(
++        &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(cwd),
++        api_client,
++        use_public_proxy,
++        &patch.purl,
++        &patch.uuid,
++    )
++    .await;
++    match siblings {
++        Ok(siblings) => {
++            let mut selected = vec![search_result_from_response(patch)];
++            selected.extend(siblings);
++            crate::commands::agent_download::sort_by_purl(&mut selected);
++            (selected, None)
++        }
++        Err(unsettled) => (Vec::new(), Some(unsettled)),
++    }
+ }
+ 
+ /// `get … --mode hosted`: hand the selected (purl, uuid) pairs to scan's
+diff --git a/crates/socket-patch-cli/src/commands/vendor.rs b/crates/socket-patch-cli/src/commands/vendor.rs
+index e5eff873..8a0e5752 100644
+--- a/crates/socket-patch-cli/src/commands/vendor.rs
++++ b/crates/socket-patch-cli/src/commands/vendor.rs
+@@ -2644,8 +2644,11 @@ async fn run_eject(
+     // A gem the lock names as platform gems is pinned through the registry
+     // of its fix's source patch, the one uuid the lock holds, while each
+     // platform gem has a patch of its own: the eject vendors those with it.
+-    // A platform patch that cannot be read is left out, and the plan below
+-    // then keeps the gem hosted, naming the platform.
++    // A lookup of those patches that fails, and the patch of a locked
++    // build that cannot be read, is a record the API could not serve: it
++    // refuses the eject with that reason, like a pin's own record above.
++    // A patch of the fix for a build the lock does not name (its source
++    // patch, when the pin is a platform gem's) is left out as before.
+     // The lock is read once for all of them, and the lookups run together.
+     let gem_pins: Vec<&HostedPin> = pins
+         .iter()
+@@ -2678,8 +2681,12 @@ async fn run_eject(
+                 .await
+             }
+         }));
+-        while let Some(of_pin) = found.next().await {
+-            siblings.extend(of_pin);
++        for pin in &gem_pins {
++            match found.next().await {
++                Some(Ok(of_pin)) => siblings.extend(of_pin),
++                Some(Err(unsettled)) => fetch_failures.push((pin.purl.clone(), unsettled)),
++                None => break,
++            }
+         }
+     }
+     {
+@@ -2691,11 +2698,25 @@ async fn run_eject(
+             let client = &client;
+             async move { client.fetch_patch(&sibling.uuid).await }
+         }));
+-        while let Some(view) = views.next().await {
+-            if let Ok(Some(patch)) = view {
+-                let (purl, record) =
+-                    socket_patch_core::manifest::records::record_from_patch_response(&patch);
+-                records.entry(purl).or_insert(record);
++        for sibling in &siblings {
++            let Some(view) = views.next().await else {
++                break;
++            };
++            match view {
++                Ok(Some(patch)) => {
++                    let (purl, record) =
++                        socket_patch_core::manifest::records::record_from_patch_response(&patch);
++                    records.entry(purl).or_insert(record);
++                }
++                _ if !gem_lock.names_build(&sibling.purl) => {}
++                Ok(None) => fetch_failures.push((
++                    sibling.purl.clone(),
++                    format!("patch {} was not found on the API", sibling.uuid),
++                )),
++                Err(e) => fetch_failures.push((
++                    sibling.purl.clone(),
++                    format!("could not fetch patch {}: {e}", sibling.uuid),
++                )),
+             }
+         }
+     }
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs b/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
+index ffd40ea8..f5352d6a 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
+@@ -427,6 +427,26 @@ pub fn run_disk_with(
+     run_disk_in_with(server, files, "", dry_run, extra)
+ }
+ 
++/// `socket-patch get <identifier> --mode hosted --json` over a copy of
++/// `files`, in the scrubbed environment of [`run_disk`].
++pub fn run_disk_get(
++    server: &MockServer,
++    files: &BTreeMap<String, Vec<u8>>,
++    identifier: &str,
++) -> DiskRun {
++    let command = disk_command_for(server, files, "", &["get", identifier, "--mode", "hosted"]);
++    disk_run(command, files, false, &[])
++}
++
++/// `socket-patch vendor --json` over a copy of `files` (the eject of the
++/// hosted pins a [`run_disk`] against `server` wrote), in the same
++/// environment.
++pub fn run_disk_vendor(server: &MockServer, files: &BTreeMap<String, Vec<u8>>) -> DiskRun {
++    let uri = server.uri();
++    let command = disk_command_for(server, files, "", &["vendor", "--patch-server-url", &uri]);
++    disk_run(command, files, false, &[])
++}
++
+ /// [`run_disk`] as a `--dry-run` of another `--mode` (`vendored`): what
+ /// that mode plans over the same scrubbed checkout.
+ pub fn run_disk_dry_mode(
+@@ -499,6 +519,17 @@ fn disk_command_mode(
+     files: &BTreeMap<String, Vec<u8>>,
+     cwd_rel: &str,
+     mode: &str,
++) -> (tempfile::TempDir, tempfile::TempDir, std::process::Command) {
++    disk_command_for(server, files, cwd_rel, &["scan", "--mode", mode])
++}
++
++/// [`disk_command`] for `command`: a subcommand, its positional arguments
++/// and its own flags.
++fn disk_command_for(
++    server: &MockServer,
++    files: &BTreeMap<String, Vec<u8>>,
++    cwd_rel: &str,
++    command: &[&str],
+ ) -> (tempfile::TempDir, tempfile::TempDir, std::process::Command) {
+     let checkout = tempfile::tempdir().unwrap();
+     let home = tempfile::tempdir().unwrap();
+@@ -541,10 +572,8 @@ fn disk_command_mode(
+         .env("GOMODCACHE", empty("gomodcache"))
+         .env("GEM_HOME", empty("gem"))
+         .env("XDG_CONFIG_HOME", empty("xdg"));
++    cmd.args(command);
+     cmd.args([
+-        "scan",
+-        "--mode",
+-        mode,
+         "--yes",
+         "--cwd",
+         cwd.to_str().unwrap(),
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_parity.rs b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+index 01e0c626..20c99547 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_parity.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+@@ -640,6 +640,157 @@ async fn parity_gemfile_platform_builds_that_cannot_move() {
+     }
+ }
+ 
++/// `get <uuid>` of one patch of a gem the lock names as platform builds
++/// asks the patch API for the other patches of its fix: a search of the
++/// gem's patches, then their references. When either request fails, the
++/// run has not learned which builds have a patch. It leaves the gem as it
++/// is and says which request failed (`gem_fix_unsettled`), as `scan` and
++/// `get <purl>` do. It must not report a locked build as having no patch.
++#[tokio::test]
++async fn get_uuid_says_the_fix_lookup_failed_not_that_a_build_has_no_patch() {
++    use wiremock::matchers::{method, path, path_regex};
++    use wiremock::{Mock, ResponseTemplate};
++    const SOURCE: &str = "77777777-7777-7777-7777-777777777777";
++    const DARWIN: &str = "77777777-7777-7777-7777-77777777777a";
++    let dir = fixtures_root()
++        .join("redirect")
++        .join("gem/bundler/platform-builds");
++    let files = fixture_files(&dir.join("input"));
++    let failure = ResponseTemplate::new(500).set_body_string(r#"{"error":"unavailable"}"#);
++    for uuid in [DARWIN, SOURCE] {
++        // The control: with the API healthy the gem moves on every build.
++        let server = MockServer::start().await;
++        let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
++        mount_api(&server, &patches).await;
++        let healthy = run_disk_get(&server, &files, uuid);
++        assert!(
++            healthy.envelope.get("warnings").is_none()
++                && healthy.changed.contains_key("Gemfile.lock"),
++            "{}",
++            healthy.envelope
++        );
++
++        for failing in ["the patch search", "the reference lookup"] {
++            let server = MockServer::start().await;
++            let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
++            let failed = if failing == "the patch search" {
++                Mock::given(method("GET")).and(path_regex(format!(
++                    "^/v0/orgs/{ORG}/patches/by-package/.+$"
++                )))
++            } else {
++                Mock::given(method("POST")).and(path(format!("/v0/orgs/{ORG}/patches/package")))
++            };
++            // The first such request is the lookup of the fix's patches.
++            failed
++                .respond_with(failure.clone())
++                .up_to_n_times(1)
++                .with_priority(1)
++                .mount(&server)
++                .await;
++            mount_api(&server, &patches).await;
++
++            let run = run_disk_get(&server, &files, uuid);
++            let what = format!("get {uuid}, {failing} fails: {}", run.envelope);
++            assert!(run.changed.is_empty(), "{what}");
++            let warnings: Vec<(&str, &str)> = run.envelope["warnings"]
++                .as_array()
++                .into_iter()
++                .flatten()
++                .filter_map(|w| Some((w["code"].as_str()?, w["detail"].as_str()?)))
++                .collect();
++            let [(code, detail)] = warnings.as_slice() else {
++                panic!("one warning: {what}");
++            };
++            assert_eq!(*code, "gem_fix_unsettled", "{what}");
++            assert!(
++                detail.contains("nokogiri 1.18.10") && detail.contains("500"),
++                "the warning names the gem and the failure: {what}"
++            );
++            assert!(
++                !detail.contains("no patch is available"),
++                "a failed lookup is not a missing patch: {what}"
++            );
++            assert_eq!(
++                run.envelope["events"].as_array().map(Vec::len),
++                Some(0),
++                "the gem left the selection: {what}"
++            );
++        }
++    }
++}
++
++/// The `vendor` eject of that gem's hosted pin reads the same fix, and
++/// then the record of each platform patch. A request that fails refuses
++/// the eject for that reason, like a pin's own record the API cannot
++/// serve. It must not refuse it for a locked build with no patch on offer.
++#[tokio::test]
++async fn vendor_eject_says_the_fix_lookup_failed_not_that_a_build_has_no_patch() {
++    use wiremock::matchers::{method, path, path_regex};
++    use wiremock::{Mock, ResponseTemplate};
++    const LINUX: &str = "77777777-7777-7777-7777-77777777777b";
++    let dir = fixtures_root()
++        .join("redirect")
++        .join("gem/bundler/platform-builds");
++    let failure = ResponseTemplate::new(500).set_body_string(r#"{"error":"unavailable"}"#);
++    for failing in [
++        "the patch search",
++        "the reference lookup",
++        "a platform patch's record",
++    ] {
++        // One server for the scan and the eject: the pin names its address.
++        let server = MockServer::start().await;
++        let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
++        mount_api(&server, &patches).await;
++        let mut files = fixture_files(&dir.join("input"));
++        let pinned = run_disk(&server, &files, false);
++        assert!(
++            pinned.changed.contains_key("Gemfile.lock"),
++            "{}",
++            pinned.envelope
++        );
++        files.extend(pinned.changed);
++
++        let failed = match failing {
++            "the patch search" => Mock::given(method("GET")).and(path_regex(format!(
++                "^/v0/orgs/{ORG}/patches/by-package/.+$"
++            ))),
++            "the reference lookup" => {
++                Mock::given(method("POST")).and(path(format!("/v0/orgs/{ORG}/patches/package")))
++            }
++            _ => {
++                Mock::given(method("GET")).and(path(format!("/v0/orgs/{ORG}/patches/view/{LINUX}")))
++            }
++        };
++        failed
++            .respond_with(failure.clone())
++            .up_to_n_times(1)
++            .with_priority(1)
++            .mount(&server)
++            .await;
++
++        let run = run_disk_vendor(&server, &files);
++        let what = format!("vendor, {failing} fails: {}", run.envelope);
++        assert!(run.changed.is_empty(), "{what}");
++        assert_eq!(run.envelope["status"], "error", "{what}");
++        assert_eq!(run.envelope["error"]["code"], "eject_refused", "{what}");
++        let failures: Vec<(&str, &str)> = run.envelope["events"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .filter(|e| e["action"] == "failed")
++            .filter_map(|e| Some((e["errorCode"].as_str()?, e["error"].as_str()?)))
++            .collect();
++        let [(code, detail)] = failures.as_slice() else {
++            panic!("one failure: {what}");
++        };
++        assert_eq!(*code, "patch_fetch_failed", "{what}");
++        assert!(
++            detail.contains("500") && !detail.contains("no patch on offer"),
++            "the failure names the request that failed: {what}"
++        );
++    }
++}
++
+ /// The gem fixture as the root of a Bazel workspace whose rules_ruby hub
+ /// reads the lock and names the patched gem in `gem_checksums`. With the
+ /// sha256 of the upstream archive there, the checkout and the engine write
+diff --git a/crates/socket-patch-core/src/hosted/gem_fixes.rs b/crates/socket-patch-core/src/hosted/gem_fixes.rs
+index 6d13846f..9614f44d 100644
+--- a/crates/socket-patch-core/src/hosted/gem_fixes.rs
++++ b/crates/socket-patch-core/src/hosted/gem_fixes.rs
+@@ -195,6 +195,17 @@ impl GemLock {
+         gem_of(purl).and_then(|(_, platform)| platform)
+     }
+ 
++    /// Whether the lock names the build the patch purl `purl` is a patch
++    /// of: the platform gem of its `platform` qualifier, or the
++    /// ruby-platform gem.
++    pub fn names_build(&self, purl: &str) -> bool {
++        gem_of(purl).is_some_and(|(gem, platform)| {
++            self.gems
++                .get(&gem)
++                .is_some_and(|locked| locked.names(platform.as_deref()))
++        })
++    }
++
+     /// Whether the patch purl `purl` is a patch of a platform gem the lock
+     /// does not name, of a gem version it does name another build of.
+     fn unlocked(&self, purl: &str) -> bool {
+@@ -866,15 +877,16 @@ pub async fn hosted_build_records(
+ /// package reference states (`rebuiltFromUuid`, else the patch itself):
+ /// this costs one search and one reference request, and nothing for any
+ /// other patch. `free_only`: the run can take free patches alone (it goes
+-/// through the public proxy). When either lookup fails the answer is
+-/// empty, and the run says which locked builds it has no patch for.
++/// through the public proxy). When either lookup fails the run has not
++/// learned which locked builds have a patch: `Err` is what to say
++/// ([`GEM_FIX_UNSETTLED`]), and the caller leaves the gem as it is.
+ pub async fn fix_siblings(
+     view: &ProjectView<'_>,
+     api_client: &crate::api::client::ApiClient,
+     free_only: bool,
+     purl: &str,
+     uuid: &str,
+-) -> Vec<PatchSearchResult> {
++) -> Result<Vec<PatchSearchResult>, String> {
+     let lock = GemLock::read(view, std::iter::once(purl)).await;
+     fix_siblings_in(&lock, api_client, free_only, purl, uuid).await
+ }
+@@ -887,14 +899,22 @@ pub async fn fix_siblings_in(
+     free_only: bool,
+     purl: &str,
+     uuid: &str,
+-) -> Vec<PatchSearchResult> {
++) -> Result<Vec<PatchSearchResult>, String> {
+     if lock.platforms_of(purl).is_empty() {
+-        return Vec::new();
++        return Ok(Vec::new());
+     }
+-    let package = crate::utils::purl::strip_purl_qualifiers(purl);
+-    let Ok(found) = api_client.search_patches_by_package(package).await else {
+-        return Vec::new();
++    let unsettled = |error: crate::api::client::ApiError| {
++        let gem = gem_of(purl).map_or_else(
++            || purl.to_string(),
++            |((name, version), _)| format!("{name} {version}"),
++        );
++        unsettled_detail(&[gem], &error.to_string())
+     };
++    let package = crate::utils::purl::strip_purl_qualifiers(purl);
++    let found = api_client
++        .search_patches_by_package(package)
++        .await
++        .map_err(unsettled)?;
+     // The patches of the builds the lock names (the ruby gem's included),
+     // which this run may take.
+     let mut others: Vec<PatchSearchResult> = lock
+@@ -904,14 +924,15 @@ pub async fn fix_siblings_in(
+         .filter(|other| !(other.tier == "paid" && free_only))
+         .collect();
+     if others.is_empty() {
+-        return others;
++        return Ok(others);
+     }
+     let uuids: Vec<String> = std::iter::once(uuid.to_string())
+         .chain(others.iter().map(|other| other.uuid.clone()))
+         .collect();
+-    let Ok(references) = api_client.fetch_registry_references(&uuids).await else {
+-        return Vec::new();
+-    };
++    let references = api_client
++        .fetch_registry_references(&uuids)
++        .await
++        .map_err(unsettled)?;
+     let fix = family_of(uuid, &references).to_string();
+     let asked_platform = GemLock::platform_of(purl);
+     others.retain(|other| {
+@@ -919,7 +940,7 @@ pub async fn fix_siblings_in(
+             && GemLock::platform_of(&other.purl) != asked_platform
+     });
+     sort_by_purl(&mut others);
+-    others
++    Ok(others)
+ }
+ 
+ /// `selected` (one patch per purl, among `candidates`, every one of which
+@@ -1083,6 +1104,25 @@ mod tests {
+         offers.selected.values().map(|p| p.uuid.as_str()).collect()
+     }
+ 
++    /// The lock names a build by the platform of its entry: the ruby gem
++    /// only by a plain `name (version)` entry, and no build of a gem
++    /// version it does not lock.
++    #[tokio::test]
++    async fn the_lock_names_the_builds_it_has_an_entry_for() {
++        const JRUBY: &str = "pkg:gem/nokogiri@1.19.3?platform=java";
++        let offers = offers_from_results(&fix_a(), true);
++        let lock = lock_of(&PLATFORM_ONLY, &offers).await;
++        assert!(lock.names_build(LINUX) && lock.names_build(DARWIN));
++        assert!(!lock.names_build(RUBY) && !lock.names_build(JRUBY));
++        assert!(!lock.names_build("pkg:gem/nokogiri@1.19.4?platform=arm64-darwin"));
++        assert!(!lock.names_build("pkg:npm/nokogiri@1.19.3"));
++
++        let with_ruby = ["nokogiri (1.19.3)", "nokogiri (1.19.3-arm64-darwin)"];
++        let lock = lock_of(&with_ruby, &offers).await;
++        assert!(lock.names_build(RUBY) && lock.names_build("pkg:gem/nokogiri@1.19.3"));
++        assert!(lock.names_build(DARWIN) && !lock.names_build(LINUX));
++    }
++
+     /// A policy filter holds for a fix as a whole. A fix whose patches the
+     /// filter does not admit (below the severity floor, withheld) is never
+     /// taken: a gem the filter leaves out stays out, with no reference
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b96..8d5c46ea 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -5782,7 +5782,8 @@ puts the gem on its upstream registry again.
+ 
+ `socket-patch get <patch uuid> --mode hosted` (or `--mode vendored`) for one patch of such a gem
+ takes the whole fix: the patch asked for, and the fix's patch for every other build the lock
+-names.
++names. When the patch API does not answer the request for those other patches, the run leaves
++the gem as it is and says so (`gem_fix_unsettled`): run it again.
+ 
+ **Undoing it.** `rollback` and `remove` take the option (or the added line) off again and
+ restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF line endings.
+-- 
+2.43.0
+

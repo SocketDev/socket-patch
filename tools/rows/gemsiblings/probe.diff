@@ -1,0 +1,191 @@
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs b/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
+index ffd40ea8..50111fc1 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_common/mod.rs
+@@ -409,6 +409,9 @@ pub fn run_disk_args(
+     cmd.args(args);
+     let output = cmd.output().expect("spawn socket-patch");
+     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
++    if std::env::var_os("ZZ_PROBE_SUB").is_some() {
++        println!("STDERR: {}", String::from_utf8_lossy(&output.stderr));
++    }
+     let after = read_tree(checkout.path());
+     let changed = after
+         .into_iter()
+@@ -541,12 +544,15 @@ fn disk_command_mode(
+         .env("GOMODCACHE", empty("gomodcache"))
+         .env("GEM_HOME", empty("gem"))
+         .env("XDG_CONFIG_HOME", empty("xdg"));
++    let sub = std::env::var("ZZ_PROBE_SUB").unwrap_or_else(|_| "scan".to_string());
++    let mut head: Vec<String> = sub.split(' ').map(str::to_string).collect();
++    let mode = std::env::var("ZZ_MODE").unwrap_or_else(|_| mode.to_string());
++    if std::env::var_os("ZZ_NO_MODE").is_none() {
++        head.extend(["--mode", mode.as_str()].map(str::to_string));
++    }
++    head.extend(["--yes", "--cwd"].map(str::to_string));
++    cmd.args(head);
+     cmd.args([
+-        "scan",
+-        "--mode",
+-        mode,
+-        "--yes",
+-        "--cwd",
+         cwd.to_str().unwrap(),
+         "--org",
+         ORG,
+diff --git a/crates/socket-patch-cli/tests/hosted_memory_parity.rs b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+index 01e0c626..0aff5549 100644
+--- a/crates/socket-patch-cli/tests/hosted_memory_parity.rs
++++ b/crates/socket-patch-cli/tests/hosted_memory_parity.rs
+@@ -2895,3 +2895,151 @@ async fn a_uv_settings_file_above_without_its_text_refuses_the_pin() {
+         memory.projects[0].redirect
+     );
+ }
++
++
++/// Scratch probe of the ledger's `tools/rows/gemsiblings` (never on `main`):
++/// `get <uuid>`, `get <purl>` and `scan` in hosted mode on a gem the lock
++/// names as two platform builds, with the patch API healthy and with one
++/// of its lookups failing. A fresh mock server per row.
++#[tokio::test]
++#[serial_test::serial]
++async fn zz_probe_get_uuid_sibling_lookup() {
++    use wiremock::matchers::{method, path, path_regex};
++    use wiremock::{Mock, ResponseTemplate};
++    let dir = fixtures_root()
++        .join("redirect")
++        .join("gem/bundler/platform-builds");
++    let darwin = "77777777-7777-7777-7777-77777777777a";
++    let source = "77777777-7777-7777-7777-777777777777";
++    let only = std::env::var("ZZ_ONLY").unwrap_or_default();
++    for (what, fail) in [
++        ("healthy", ""),
++        ("search 500", "by-package"),
++        ("search 429", "by-package-429"),
++        ("first reference lookup 500", "package-once"),
++    ] {
++        for (sub, extra) in [
++            (format!("get {darwin}"), vec![]),
++            (format!("get {darwin}"), vec!["--json"]),
++            (format!("get {source}"), vec![]),
++            ("get pkg:gem/nokogiri@1.18.10".to_string(), vec![]),
++            ("get pkg:gem/nokogiri@1.18.10".to_string(), vec!["--json"]),
++            ("scan".to_string(), vec![]),
++        ] {
++            if !only.is_empty() && !format!("{what} {sub}").contains(&only) {
++                continue;
++            }
++            let server = MockServer::start().await;
++            let patches =
++                patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
++            match fail {
++                "by-package" | "by-package-429" => {
++                    let status = if fail == "by-package" { 500 } else { 429 };
++                    Mock::given(method("GET"))
++                        .and(path_regex(format!(
++                            "^/v0/orgs/{ORG}/patches/by-package/.+$"
++                        )))
++                        .respond_with(
++                            ResponseTemplate::new(status).set_body_string("{\"error\":\"x\"}"),
++                        )
++                        .with_priority(1)
++                        .mount(&server)
++                        .await;
++                }
++                "package-once" => {
++                    Mock::given(method("POST"))
++                        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
++                        .respond_with(
++                            ResponseTemplate::new(500).set_body_string("{\"error\":\"x\"}"),
++                        )
++                        .up_to_n_times(1)
++                        .with_priority(1)
++                        .mount(&server)
++                        .await;
++                }
++                _ => {}
++            }
++            mount_api(&server, &patches).await;
++            let files = fixture_files(&dir.join("input"));
++            let mode = std::env::var("ZZ_MODE").unwrap_or_else(|_| "hosted".to_string());
++            std::env::set_var("ZZ_PROBE_SUB", &sub);
++            let (code, stdout, changed) = run_disk_args(&server, &files, &extra);
++            std::env::remove_var("ZZ_PROBE_SUB");
++            println!(
++                "ROW [{what}] `{sub} --mode {mode}{}` -> exit {code}; changed: {:?}",
++                if extra.is_empty() { "" } else { " --json" },
++                changed.keys().collect::<Vec<_>>()
++            );
++            println!("STDOUT: {}", stdout.replace(&server.uri(), "<api>"));
++            let requests = server.received_requests().await.unwrap_or_default();
++            let mut seen: BTreeMap<String, usize> = BTreeMap::new();
++            for r in &requests {
++                let p = r.url.path().to_string();
++                let key = p.split('/').skip(4).take(2).collect::<Vec<_>>().join("/");
++                *seen.entry(format!("{} {key}", r.method)).or_default() += 1;
++            }
++            println!("REQUESTS: {seen:?}");
++        }
++    }
++}
++
++
++/// Scratch probe (never on `main`): the `vendor` eject of a hosted pin of
++/// the same gem, with the patch search healthy and failing.
++#[tokio::test]
++#[serial_test::serial]
++async fn zz_probe_vendor_eject_sibling_lookup() {
++    use wiremock::matchers::{method, path, path_regex};
++    use wiremock::{Mock, ResponseTemplate};
++    let dir = fixtures_root()
++        .join("redirect")
++        .join("gem/bundler/platform-builds");
++    for (what, fail) in [
++        ("healthy", ""),
++        ("search 500", "by-package"),
++        ("first reference lookup 500", "package-once"),
++    ] {
++        // One server for the hosted scan and the eject: the pin names it.
++        let server = MockServer::start().await;
++        let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
++        mount_api(&server, &patches).await;
++        let mut files = fixture_files(&dir.join("input"));
++        let (code, _, changed) = run_disk_args(&server, &files, &[]);
++        assert_eq!(code, 0);
++        files.extend(changed);
++        match fail {
++            "by-package" => {
++                Mock::given(method("GET"))
++                    .and(path_regex(format!(
++                        "^/v0/orgs/{ORG}/patches/by-package/.+$"
++                    )))
++                    .respond_with(ResponseTemplate::new(500).set_body_string("{\"error\":\"x\"}"))
++                    .with_priority(1)
++                    .mount(&server)
++                    .await;
++            }
++            "package-once" => {
++                Mock::given(method("POST"))
++                    .and(path(format!("/v0/orgs/{ORG}/patches/package")))
++                    .respond_with(ResponseTemplate::new(500).set_body_string("{\"error\":\"x\"}"))
++                    .up_to_n_times(1)
++                    .with_priority(1)
++                    .mount(&server)
++                    .await;
++            }
++            _ => {}
++        }
++        std::env::set_var("ZZ_PROBE_SUB", "vendor");
++        std::env::set_var("ZZ_NO_MODE", "1");
++        let uri = server.uri();
++        let (code, stdout, changed) =
++            run_disk_args(&server, &files, &["--patch-server-url", uri.as_str()]);
++        std::env::remove_var("ZZ_PROBE_SUB");
++        std::env::remove_var("ZZ_NO_MODE");
++        println!(
++            "ROW [{what}] `vendor` over the hosted pin -> exit {code}; changed: {:?}",
++            changed.keys().collect::<Vec<_>>()
++        );
++        println!("STDOUT: {}", stdout.replace(&server.uri(), "<api>"));
++    }
++}

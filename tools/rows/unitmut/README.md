@@ -181,3 +181,67 @@ other.
 zz_probe_recover_guards`) runs the case behind 98, 100, 101, 104, 105, 106,
 111 and 115 on `main`'s code: the results are in the 01-02 03Z entry. The
 pnpm and JVM survivors were read, not probed.
+
+## The fourth set: the lock inventory and the rewriters behind the golden sweeps (`mutate4.py`)
+
+`lastseen.py` still listed `vendor/lock_inventory/tests.rs` (4,682 lines)
+and the `*_equivalence_tests.rs` sweeps of Go, Python, pnpm and Composer as
+never named (01-02 05Z).
+
+`python3 mutate4.py <repository>` puts 35 mutants (32 edits), numbered 160
+to 188 and 200 to 207, behind the same helper (do not run it on a tree
+another `mutate*.py` changed). One build (4 min), then `run.sh` as above,
+or `groups4.sh <repository> <binary> <out>` for each mutant over its area.
+
+01-02 05Z, 585a105. The clean run: 9,698 passed, 1 ignored (9,700 with the
+two probes of `../pnpmgates/` in the tree).
+
+| n | Mutant | Fails |
+|---|---|---|
+| 160 | npm inventory: Rush's locks are not value-guarded | **nothing in core** |
+| 161 | the same: the live sibling of a refused pnpm lock is not guarded | **nothing in core** |
+| 162 | the same: a refused pnpm lock read alone is not guarded | **nothing in core** |
+| 163 | the same: `shrinkwrap.yaml` is not guarded | **nothing in core** |
+| 164 | the same: member locks without a root lock are not guarded | **nothing in core** |
+| 165 | the same: the routed lock is not guarded | `package_lock_inventories_registry_entries` |
+| 166 | a hosted pin keeps its integrity in a lock pnpm does not read | `pnpm_lockfile_off_withholds_hosted_pins` |
+| 167 | the same rule also under Rush | **nothing in core** |
+| 168, 169 | the collapse ignores the verifier, the env document | one each |
+| 170, 171 | `go.sum`: `/go.mod` lines are listed, a hash that is not `h1:` is taken | **nothing in core** (the collapse keeps the first line of a pair) |
+| 172 | `go.sum`: an unsafe module path is listed | `go_sum_skips_short_and_unsafe_lines` |
+| 173 | `http_url` takes any URL | three |
+| 174, 175 | the `shrinkwrap.yaml` and the refused-version fallbacks run on any refusal | **nothing in core** |
+| 176 | a Plug'n'Play refusal is not passed on | four |
+| 177 | `package-lock.json`: our vendored spec is listed | `package_lock_inventories_registry_entries` |
+| 178 | Yarn classic: our vendored block is listed | `vendor::yarn_layering_tests::classic_vendor_rewrites_only_target_block_and_stays_parseable` (the one failure of the whole suite with all 15 survivors on; not run alone) |
+| 181 | member locks are not read beside a root lock | **nothing in core** |
+| 182, 183 | an unparseable `package-lock.json`, an unsupported `bun.lock` gives no diagnosis | two, one |
+| 184, 185 | the npm, the gem diagnosis is dropped from the union | five, one |
+| 186 | the selected-ecosystems filter is ignored | `selected_inventory_uses_the_same_locks_as_the_full_inventory` |
+| 187 | the every-lock view collapses npm | `env_document_instances_never_displace_project_instances` |
+| 188 | `lookup` compares purls as text | two |
+| 200 | Go rewrite: a malformed `h1:` hash is pinned | the golden sweep and two more |
+| 201 | npm rewrite: a linked copy is pinned | the golden sweep and three more |
+| 202 | Yarn classic rewrite: an aliased block is pinned | the golden sweep and two more |
+| 203 | Yarn classic rewrite: an empty sha1 is taken | `issue_558_yarn_classic_refuses_a_dep_without_sha1` (not the sweep: its generator writes no empty sha1) |
+| 204 | Composer rewrite: our vendored entry is repointed | nothing in core; the CLI's `mode_migration_composer` (`scan_hosted_leaves_a_vendored_entry_without_a_ledger_alone`) |
+| 205 | pnpm hosted plan: a package with a local dependency is pinned | nothing in the core library; core's `tests/pnpm_hosted.rs` (`a_package_with_a_local_dependency_is_not_taken_off_the_registry`) |
+| 206 | POM parser: a line that closes a skipped section is read | the project-shaped sweep and two more |
+| 207 | POM parser: a `${…}` groupId of the parent is taken | **nothing in core** |
+
+The 15 that fail nothing in their own area pass the whole core suite with
+all of them on but for the one test of 178. The other CLI suites were not
+run with the mutants.
+
+`zz_route_probe.rs` (into `vendor/lock_inventory/`, with `#[cfg(test)] mod
+zz_route_probe;` in its `mod.rs`) lists what each of eight npm inventory
+routes names for a lock with unsafe coordinates (`../evil@1.0.0`,
+`a/b@1.0.0`, `escape@../../up`, `@scope/../x@1.0.0`, a `package-lock.json`
+version `../../escape`). On `main`'s code every route lists the safe
+package alone. With `SPMUT=16<n>` the route of that mutant, and only that
+route, lists the unsafe ones: each guard is the only thing that drops them
+there, and only the routed lock's has a test.
+
+The golden comparer (`golden.rs`) was read: it compares every line and the
+line count, each of the eight `Sweep::start` calls has its `finish()`, and
+every golden file holds cases.
