@@ -1,0 +1,291 @@
+From 980aeb930523adae13cee0a9713178b2912f37bf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 07:48:35 +0000
+Subject: [PATCH] Read the sbt build when its walk is over a cap
+
+`vex` decides what a hosted sbt pin attests from sbt's resolution
+records and from the build sources: a `dependencyOverrides` or
+`onLoad` reassignment drops the pin, and the copy under
+`.socket/sbt-hosted` then proves nothing (`vex_sbt_pin_bypassed`).
+
+One walk collects both, and over a cap (512 records, 512 build
+sources, 8 MiB a file, 200,000 directory entries) it returns an
+error and neither. `vex` read that error as a build with no
+evidence and no edit. A pin the build drops was attested
+`not_affected` from the installed copy, and the warning said "no
+sbt resolution evidence under target/ ...; run `sbt update`",
+which cannot clear it. Under Ivy resolution a build reaches the
+record cap at 74 projects.
+
+A failed walk now keeps its reason. The build sources are read
+again the way the vendored planner already reads them for the same
+failure (the root build files, the conventional `project/`
+sources, each declared subproject's `build.sbt`), so a reassignment
+still withdraws the pin. `sbt_resolution_unverified` names what
+stopped the walk and says that `sbt update` does not change it,
+for a hosted and for a vendored pin. The walk runs through
+`run_blocking` like the other blocking reads, so a panic in it is
+raised instead of becoming an empty build.
+
+No flag, exit code, warning code or JSON shape changes.
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   6 +-
+ .../socket-patch-cli/tests/e2e_sbt_hosted.rs  |  65 +++++++++++
+ .../socket-patch-core/src/vex/discover/sbt.rs | 102 ++++++++++++++++--
+ 3 files changed, 161 insertions(+), 12 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f5897..149d0be3 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -958,7 +958,7 @@ A reverted lockfile plus a leftover ledger or artifact therefore stops attesting
+ | `patched_ref_invalid` | A Socket-shaped reference failed validation or is not live wiring: unsafe coordinates, a non-canonical uuid, a leaf naming another package, a path escaping the root, an inert or orphaned entry. |
+ | `patched_ref_unattributable` | A Socket patch uuid cannot be tied to exactly one artifact / version. Examples: a maven repository no pin names, a nuget source without a mapping, a lock contested by another lock. |
+ | `sbt_owned_file_modified` | `socket-patch.sbt` / `socket-patch-vendor.sbt` is not byte-for-byte what socket-patch generates; none of its pins is discovered. |
+-| `sbt_resolution_unverified` | An sbt pin the build's local resolution evidence (`target/`, after `sbt update`) does not verify, or a build-wide blocker applies (stale or partial evidence, project definitions that cannot be read statically, a `dependencyOverrides` / `onLoad` / `resolvers` reassignment, a `build.sbt.lock`); the detail names the cause and its remedy, or that it has none. A hosted reference stays, without the lockfile basis (a hosted pin the build provably bypasses is also omitted, `vex_sbt_pin_bypassed`); a vendored pin is not attested (`vex_sbt_resolution_unverified`). |
++| `sbt_resolution_unverified` | An sbt pin the build's local resolution evidence (`target/`, after `sbt update`) does not verify, or a build-wide blocker applies (stale or partial evidence, project definitions that cannot be read statically, a `dependencyOverrides` / `onLoad` / `resolvers` reassignment, a `build.sbt.lock`, a build the evidence walk could not read in full: over one of its caps, or a file it cannot read); the detail names the cause and its remedy, or that it has none (for an unread build, that `sbt update` does not change it). A hosted reference stays, without the lockfile basis (a hosted pin the build provably bypasses is also omitted, `vex_sbt_pin_bypassed`); a vendored pin is not attested (`vex_sbt_resolution_unverified`). |
+ | `vendored_tree_missing` | A `socket-patch-vendor.sbt` pin whose `.socket/vendor/maven2/` file is missing or modified; it is not attested (`vex_sbt_vendored_tree_missing`). |
+ 
+ Human mode also prints `Note:` lines: superseded records, fetch failures, `--offline` withholding fetches, conflict details, and why a claim is dead. While it works, a terminal shows a transient status line on stderr (never under `--json` / `--silent`): `Reading lockfiles`, `Reading patch records [####----] n/N` (one request per lockfile-wired patch with no local record; the authenticated API is asked for the view without its file contents, which the record does not use), `Finding installed packages`, `Verifying installed patches`. Nothing else prints while that line is up: the run's advisories are held and printed once it is down.
+@@ -5109,10 +5109,10 @@ match it, withholds the statement:
+ | `vex_pnpm_git_branch_lockfile` | run warning and `failed[].reason` | An npm pin is wired in a pnpm lock, but a `pnpm-lock.<branch>.yaml` exists, which pnpm installs the branch from instead when `gitBranchLockfile` is on (#556); the branch lock's presence withholds the statement whatever the setting says, until the branch locks are folded in and deleted. `list`, `rollback` and `remove` still find the pin, and `vendor --check` and `scan` still treat the wiring as live. |
+ | `vex_lock_not_read` | run warning and `failed[].reason` | A vendored npm-family pin is wired in a lock the project's own configuration tells the package manager not to read: npm `package-lock=false` (or `shrinkwrap=false`) in `.npmrc`, yarn 1 `--install.no-lockfile` in `.yarnrc`, a yarn berry `lockfileFilename` naming another file in `.yarnrc.yml`, or pnpm's `lockfile` setting off with no override routing the package to the artifact; no statement while the setting stands. `list`, `rollback` and `remove` still find the pin, and `vendor --check` and `scan` still treat the wiring as live. |
+ | `vex_npm_patched_dependency` | run warning and `failed[].reason` | An npm-family pin is wired, but the project patches that package itself: npm's or Bun's `patchedDependencies` or npm's lock-entry `patched` record (#711, #367), which hosted and vendored mode never wire, or pnpm's `patchedDependencies`, a Yarn `patch:` descriptor or a patch-package file, which they wire only with `--allow-patch-conflicts`, under the user's patch; no statement while the patch is declared. `list`, `rollback` and `remove` still find the pin. |
+-| `vex_sbt_resolution_unverified` | run warning and `failed[].reason` | A vendored sbt pin (`socket-patch-vendor.sbt`) whose resolution the build's local evidence does not verify, by the same check and build-wide blockers as a hosted sbt pin (no evidence or evidence older than a build source, a declared project with none, a `dependencyOverrides` / `resolvers` reassignment, a `build.sbt.lock`, project definitions that cannot be read statically, another version or other bytes resolved); no statement while it holds. The note names the cause and its remedy: `sbt update` clears stale or missing evidence, keeping the setting's existing entries (appending with `+=` / `++=` in place of a `:=`, `~=` or `--=`) clears a reassignment, removing what forces another version clears a version conflict, and a build whose projects cannot be read statically (a computed `Project(...)`, `projectMatrix`, `crossProject`) is never attested. `vendor --check` and `scan` still treat the wiring as live. |
++| `vex_sbt_resolution_unverified` | run warning and `failed[].reason` | A vendored sbt pin (`socket-patch-vendor.sbt`) whose resolution the build's local evidence does not verify, by the same check and build-wide blockers as a hosted sbt pin (no evidence or evidence older than a build source, a declared project with none, a `dependencyOverrides` / `resolvers` reassignment, a `build.sbt.lock`, project definitions that cannot be read statically, a build the evidence walk could not read in full, another version or other bytes resolved); no statement while it holds. The note names the cause and its remedy: `sbt update` clears stale or missing evidence, keeping the setting's existing entries (appending with `+=` / `++=` in place of a `:=`, `~=` or `--=`) clears a reassignment, removing what forces another version clears a version conflict, and a build whose projects cannot be read statically (a computed `Project(...)`, `projectMatrix`, `crossProject`) is never attested. `vendor --check` and `scan` still treat the wiring as live. |
+ | `vex_sbt_vendored_tree_missing` | run warning and `failed[].reason` | A vendored sbt pin whose committed `.socket/vendor/maven2/` file is missing or does not hash to the pinned sha256 (sbt's load-time check fails the build); no statement until the tree is restored. |
+ | `vex_nuget_lock_other_version` | run warning and `failed[].reason` | A NuGet Socket source maps an id that a governed `packages.lock.json` also locks at a version other than the patched one; the mapping routes every version to a source that serves only the patched one, so that target framework cannot restore, and both writers refuse such a lock. No statement until every target framework locks only the patched version. `list`, `rollback` and `remove` still find the wiring. |
+-| `vex_sbt_pin_bypassed` | run warning and `failed[].reason` | A hosted sbt pin (`socket-patch.sbt`) whose bytes the build provably does not use, and that no current evidence verifies: a build source reassigns `dependencyOverrides` (replacing the generated override) or reassigns `onLoad` without keeping its previous value (dropping the load-time verifier and resolver order), or a resolution record newer than the generated files and every build source shows the GA's base version, or other bytes at the pinned version from outside the pin repository. The copy downloaded into `.socket/sbt-hosted` then proves nothing, so no statement. `list`, `rollback` and `remove` still find the pin. |
++| `vex_sbt_pin_bypassed` | run warning and `failed[].reason` | A hosted sbt pin (`socket-patch.sbt`) whose bytes the build provably does not use, and that no current evidence verifies: a build source reassigns `dependencyOverrides` (replacing the generated override) or reassigns `onLoad` without keeping its previous value (dropping the load-time verifier and resolver order), also in a build the evidence walk could not read in full (the root build files, the conventional `project/` sources and each declared subproject's `build.sbt` are read for it then), or a resolution record newer than the generated files and every build source shows the GA's base version, or other bytes at the pinned version from outside the pin repository. The copy downloaded into `.socket/sbt-hosted` then proves nothing, so no statement. `list`, `rollback` and `remove` still find the pin. |
+ | `vex_gradle_derived_cache_unchecked` | run warning | The derived-cache walk was cut short (a very large transforms cache); the statement is still emitted, the copies the walk did reach were checked. |
+ 
+ A vendored Gradle entry attests only while its wiring is live (apply line, index rows,
+diff --git a/crates/socket-patch-cli/tests/e2e_sbt_hosted.rs b/crates/socket-patch-cli/tests/e2e_sbt_hosted.rs
+index 0951295c..48f75eaf 100644
+--- a/crates/socket-patch-cli/tests/e2e_sbt_hosted.rs
++++ b/crates/socket-patch-cli/tests/e2e_sbt_hosted.rs
+@@ -500,6 +500,71 @@ fn hosted_vex_installed_copy_is_withdrawn_by_an_overrides_reassignment() {
+     }
+ }
+ 
++/// The evidence walk stops at a cap and then hands back nothing, neither
++/// records nor build sources. `vex` must not read that as a build with no
++/// evidence and no edit: a pin the build's sources drop is not attested
++/// from the copy under `.socket/sbt-hosted`, and the warning names what
++/// stopped the walk, since `sbt update` cannot clear it.
++#[test]
++fn hosted_vex_over_a_walk_cap_does_not_attest_a_pin_the_build_drops() {
++    use socket_patch_core::crawlers::sbt_evidence::MAX_FILES;
++    for cap in ["evidence records", "build sources"] {
++        for edit in [
++            "dependencyOverrides := Seq()\n",
++            "Global / onLoad := identity\n",
++        ] {
++            let tmp = tempfile::tempdir().unwrap();
++            let home = SbtHome::new(tmp.path());
++            let project = committed_project(tmp.path());
++            let mut build = std::fs::read_to_string(project.join("build.sbt")).unwrap();
++            build.push_str(edit);
++            std::fs::write(project.join("build.sbt"), build).unwrap();
++            write_installed_copy(&project);
++            // One file more than the walk reads of either kind: a record
++            // per subproject, or a `build.sbt` per subproject.
++            for i in 0..=MAX_FILES {
++                let member = project.join(format!("m{i:03}"));
++                let (dir, file, text) = match cap {
++                    "evidence records" => (
++                        member.join("target/scala-2.12/update/update_cache_2.12"),
++                        "output",
++                        "{}",
++                    ),
++                    _ => (member, "build.sbt", "name := \"m\"\n"),
++                };
++                std::fs::create_dir_all(&dir).unwrap();
++                std::fs::write(dir.join(file), text).unwrap();
++            }
++            let stopped = socket_patch_core::crawlers::sbt_evidence::scan(&project).unwrap_err();
++            assert!(stopped.contains("cap"), "{cap}: {stopped}");
++
++            let (attested, _, json) = vex_verdict(&home, &project);
++            assert!(
++                !attested,
++                "{cap}, `{}`: the build drops the pin, so the copy under .socket/sbt-hosted \
++                 proves nothing: {json}",
++                edit.trim_end()
++            );
++            let details: Vec<&str> = json["warnings"]
++                .as_array()
++                .into_iter()
++                .flatten()
++                .filter_map(|w| w["detail"].as_str())
++                .collect();
++            assert!(
++                details.iter().any(|d| d.contains("cap")),
++                "{cap}: a warning names the cap that stopped the walk: {details:?}"
++            );
++            assert!(
++                !details
++                    .iter()
++                    .any(|d| d.contains("no sbt resolution evidence")),
++                "{cap}: the walk failed; that is not a build without evidence: {details:?}"
++            );
++        }
++    }
++}
++
+ /// Post-wiring evidence that verifies the pin is never overruled by a
+ /// static reading of the build: `sbt.override.build.repos=true` (no
+ /// evidence blocker, so the lockfile basis stands) or a self-referencing
+diff --git a/crates/socket-patch-core/src/vex/discover/sbt.rs b/crates/socket-patch-core/src/vex/discover/sbt.rs
+index 34a87d8f..3637ab34 100644
+--- a/crates/socket-patch-core/src/vex/discover/sbt.rs
++++ b/crates/socket-patch-core/src/vex/discover/sbt.rs
+@@ -100,11 +100,13 @@ struct BuildState {
+     /// The build's resolution evidence (`None` when there is none).
+     res: Option<JvmResolution>,
+     /// Why the evidence cannot vouch for any pin even where it shows one
+-    /// ([`evidence_blocker`]).
++    /// ([`evidence_blocker`]), or why the walk read none ([`unread`]: a
++    /// cap, a file it could not read).
+     blocker: Option<String>,
+     /// A build edit dropping the generated override or installer
+     /// ([`pin_dropped`]), read off the build sources whether or not any
+-    /// evidence exists.
++    /// evidence exists, and whether or not the walk that collects both
++    /// got through ([`unread`]).
+     dropped: Option<String>,
+     /// The hosted pin repository as sbt's evidence spells it (canonical,
+     /// `<root>/.socket/sbt-hosted/maven2`).
+@@ -120,13 +122,42 @@ struct BuildState {
+     whole: bool,
+ }
+ 
++/// The state of a build whose walk failed with `why` (over a cap, a file
++/// it could not read): the walk hands back neither records nor build
++/// sources then. That is not a build without evidence, which `sbt update`
++/// would settle, and not a build without an edit either. The sources are
++/// read again the way the vendored planner reads them for the same
++/// failure (`vendor::jvm::sbt::build_sources`: the root build files, the
++/// conventional `project/` sources, each declared subproject's
++/// `build.sbt`), so an edit dropping the pin is still seen.
++fn unread(root: &Path, why: &str) -> BuildState {
++    use crate::crawlers::sbt_evidence::MAX_FILE_BYTES;
++    let read = |rel: &str| {
++        let path = root.join(rel);
++        std::fs::symlink_metadata(&path)
++            .is_ok_and(|meta| meta.len() <= MAX_FILE_BYTES)
++            .then(|| crate::utils::fs::read_regular_to_bytes_sync(&path).ok())
++            .flatten()
++    };
++    let sources = crate::vendor::jvm::sbt::build_sources(&read);
++    BuildState {
++        blocker: Some(format!(
++            "the sbt build could not be read in full ({why}), so its resolution evidence \
++             verifies nothing; running `sbt update` again does not change that"
++        )),
++        dropped: pin_dropped(&crate::formats::sbt::build::scan_build_sources(&sources)),
++        ..BuildState::default()
++    }
++}
++
+ /// The build's state under `root`: its sources scanned once, its evidence
+ /// read (`sbt_evidence::discover`'s rule: no evidence file, no evidence).
+ async fn build_state(root: &Path) -> BuildState {
+     let root = root.to_path_buf();
+-    tokio::task::spawn_blocking(move || {
+-        let Ok(e) = crate::crawlers::sbt_evidence::scan(&root) else {
+-            return BuildState::default();
++    crate::utils::fs::run_blocking(move || {
++        let e = match crate::crawlers::sbt_evidence::scan(&root) {
++            Ok(e) => e,
++            Err(why) => return unread(&root, &why),
+         };
+         let findings = crate::formats::sbt::build::scan_build_sources(&e.build_sources);
+         let dropped = pin_dropped(&findings);
+@@ -167,7 +198,6 @@ async fn build_state(root: &Path) -> BuildState {
+         }
+     })
+     .await
+-    .unwrap_or_default()
+ }
+ 
+ /// A build edit that drops what makes the pin hold (both a blocker of the
+@@ -379,9 +409,9 @@ async fn verify_with(
+     blocker: Option<&str>,
+     hashes: &mut Hashes,
+ ) -> Result<(), String> {
+-    match (res, blocker) {
+-        (Some(_), Some(why)) => Err(why.to_string()),
+-        _ => verify(pin, res, hashes).await,
++    match blocker {
++        Some(why) => Err(why.to_string()),
++        None => verify(pin, res, hashes).await,
+     }
+ }
+ 
+@@ -1240,6 +1270,60 @@ mod tests {
+         Some(u)
+     }
+ 
++    /// A walk over a cap hands back neither records nor build sources.
++    /// That is not a build with no evidence and no edit: the sources are
++    /// read again, so a reassignment still withdraws the installed-copy
++    /// basis, and the diagnostic names what stopped the walk instead of
++    /// asking for an `sbt update` that cannot clear it.
++    #[tokio::test]
++    async fn a_walk_over_a_cap_still_sees_the_edit_and_names_the_cap() {
++        use crate::crawlers::sbt_evidence::{scan, MAX_FILES};
++        for (edit, withdrawn) in [
++            ("", false),
++            ("dependencyOverrides := Seq()\n", true),
++            ("Global / onLoad := identity\n", true),
++        ] {
++            for records in [true, false] {
++                let build = hosted_build(&format!("{LANG3}{edit}"));
++                let root = build.path();
++                // One file more than the walk reads of either kind.
++                for i in 0..=MAX_FILES {
++                    let member = root.join(format!("m{i:03}"));
++                    let (dir, file, text) = if records {
++                        let cache = "target/scala-2.12/update/update_cache_2.12";
++                        (member.join(cache), "output", "{}")
++                    } else {
++                        (member, "build.sbt", "name := \"m\"\n")
++                    };
++                    std::fs::create_dir_all(&dir).unwrap();
++                    std::fs::write(dir.join(file), text).unwrap();
++                }
++                let stopped = scan(root).unwrap_err();
++                assert!(stopped.contains("cap"), "{stopped}");
++
++                assert_eq!(
++                    mark(root).await.is_some(),
++                    withdrawn,
++                    "{edit:?}, records: {records}"
++                );
++                let out = super::super::discover_patched_refs(root).await;
++                let [diag] = out
++                    .diagnostics
++                    .iter()
++                    .filter(|d| d.code == DIAG_SBT_RESOLUTION_UNVERIFIED)
++                    .collect::<Vec<_>>()[..]
++                else {
++                    panic!("{:?}", out.diagnostics);
++                };
++                assert!(
++                    diag.detail.contains(&stopped) && !diag.detail.contains("no sbt resolution"),
++                    "{}",
++                    diag.detail
++                );
++            }
++        }
++    }
++
+     /// With no evidence, only a `dependencyOverrides` reassignment withdraws
+     /// the installed-copy basis: it replaces the generated override. A
+     /// `resolvers` reassignment or `sbt.override.build.repos` leaves the
+-- 
+2.43.0
+
