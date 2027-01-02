@@ -1,0 +1,29 @@
+== s: maven.config: -s ci/settings.xml 
+  Maven 4 reads:  user=ci/settings.xml 
+  Maven 3 reads:  user=ci/settings.xml 
+  build before:   BUILD SUCCESS
+  scan:           exit 0  events {'skipped/redirect_unconfirmed': 1} | warnings: redirect_maven_mirror_captures_repository
+                  says: com.maasas5.celotaas8:elso5-common: on this machine Maven's settings send the socket-patch-5919d066-f2ac-4dc4-8db9-7769546149f8 repository to the mirror `corp` (<mirrorOf>*</mirrorOf> in <scratch>/…
+  pom.xml:        unchanged; other files: 
+  build after:    BUILD SUCCESS
+== is: maven.config: -is ci/settings.xml 
+  Maven 4 reads:  installation=ci/settings.xml 
+  Maven 3 reads:  does not start: Unable to parse maven.config file options: Unrecognized option: -is
+  build before:   BUILD SUCCESS
+  scan:           exit 0  events {'applied': 1} | warnings: redirect_maven_repository_filter_enabled
+  pom.xml:        changed (14/1 lines +/-), 1 socket-patch repositories; other files: .mvn/maven.config .mvn/checksums/ .mvn/socket-patch/ 
+  build after:    BUILD FAILURE; com.maasas5.celotaas8:elso5-common:jar:1.21.11-socket.5919d066 in corp (http://127.0.0.1:19473)
+== ps: maven.config: -ps ci/settings.xml 
+  Maven 4 reads:  project=ci/settings.xml 
+  Maven 3 reads:  does not start: Unable to parse maven.config file options: Unrecognized option: -ps
+  build before:   BUILD SUCCESS
+  scan:           exit 0  events {'applied': 1} | warnings: redirect_maven_repository_filter_enabled
+  pom.xml:        changed (14/1 lines +/-), 1 socket-patch repositories; other files: .mvn/maven.config .mvn/checksums/ .mvn/socket-patch/ 
+  build after:    BUILD FAILURE; com.maasas5.celotaas8:elso5-common:jar:1.21.11-socket.5919d066 in corp (http://127.0.0.1:19473)
+== long-is: maven.config: --install-settings=ci/settings.xml 
+  Maven 4 reads:  installation=ci/settings.xml 
+  Maven 3 reads:  does not start: Unable to parse maven.config file options: Unrecognized option: --install-settings=ci/settings.xml
+  build before:   BUILD SUCCESS
+  scan:           exit 0  events {'applied': 1} | warnings: redirect_maven_repository_filter_enabled
+  pom.xml:        changed (14/1 lines +/-), 1 socket-patch repositories; other files: .mvn/maven.config .mvn/checksums/ .mvn/socket-patch/ 
+  build after:    BUILD FAILURE; com.maasas5.celotaas8:elso5-common:jar:1.21.11-socket.5919d066 in corp (http://127.0.0.1:19473)

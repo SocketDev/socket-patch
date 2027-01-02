@@ -1,0 +1,249 @@
+From 59556feac91d562e116f30a736470d015e3a085c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 11:40:52 +0000
+Subject: [PATCH] Read the settings files Maven 4 names
+
+The hosted mirror gate found Maven's settings files by -s and -gs.
+Maven 4 names the installation settings -is / --install-settings
+(and calls -gs deprecated) and the project settings -ps /
+--project-settings. A catch-all mirror in a file named that way was
+not seen: the scan pinned the dependency, reported it applied, and
+the Maven 4 build then asked the mirror for the patched version and
+failed.
+
+The gate now reads both. As measured on Maven 4.0.0-rc-7, -is wins
+over -gs in either order, -ps takes the place of .mvn/settings.xml,
+and a value joined to either short option names no settings file.
+
+Fixes #3172
+
+Assisted-by: Claude Code
+---
+ crates/socket-patch-cli/CLI_CONTRACT.md       |   6 +-
+ .../tests/e2e_redirect_maven_build.rs         |  15 +++
+ .../maven_crawler/settings_mirrors.rs         | 110 ++++++++++++++++--
+ docs/ecosystems.md                            |   8 +-
+ 4 files changed, 122 insertions(+), 17 deletions(-)
+
+diff --git a/crates/socket-patch-cli/CLI_CONTRACT.md b/crates/socket-patch-cli/CLI_CONTRACT.md
+index b48f589..b0e8bc7 100644
+--- a/crates/socket-patch-cli/CLI_CONTRACT.md
++++ b/crates/socket-patch-cli/CLI_CONTRACT.md
+@@ -4381,7 +4381,8 @@ Maven's own rule against the repository the pin would add (its id
+   settings path may hold spaces, split on whitespace under one that pins
+   an older Maven, and both ways, each as a way the build may be started,
+   when no wrapper says which) merged
+-  over the global settings (`-gs` / `--global-settings` likewise, else
++  over the global settings (`-gs` / `--global-settings` likewise, or
++  Maven 4's name for them, `-is` / `--install-settings`, which wins; else
+   `conf/settings.xml` of the Maven Wrapper's unpacked distribution, in
+   either layout the wrapper unpacks to, else of the `mvn` on `PATH`, else,
+   with none there, of `$MAVEN_HOME` / `$M2_HOME`; the launcher itself has
+@@ -4389,7 +4390,8 @@ Maven's own rule against the repository the pin would add (its id
+   then the global ones whose id the user does not declare. A mirror with no
+   `<id>` has Maven's default id, `default`. A `.mvn/settings.xml` in the
+   project is evaluated the same way as a second set (Maven 4 loads it; a
+-  Maven 3 build is often given it with `-s`);
++  Maven 3 build is often given it with `-s`), or the file Maven 4's `-ps` /
++  `--project-settings` names in its place;
+ * a mirror whose whole `<mirrorOf>` is the repository's id wins over every
+   pattern, and is not a capture: it was written for that repository. Nor is
+   a mirror that lists the id among others (`central,socket-patch-<uuid>`):
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+index 00724b7..ca10cdf 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+@@ -2135,6 +2135,21 @@ mod mediation {
+             "and builds behind the mirror as it did"
+         );
+ 
++        // Maven 4 names the installation and the project settings with
++        // options of its own, and the scan reads the file through those
++        // too.
++        for option in ["-is", "--install-settings", "-ps", "--project-settings"] {
++            let args = format!("{option} {}", corp.display());
++            let (code, env, stderr) = b.scan_with(&proj, &[("MAVEN_ARGS", &args)]);
++            assert_eq!(code, Some(0), "{option}: {env}\n{stderr}");
++            assert_eq!(env["summary"]["applied"], 0, "{option}: {env}");
++            assert!(
++                warning(&env, "redirect_maven_mirror_captures_repository").is_some(),
++                "{option}: {env}"
++            );
++            assert_eq!(fixture::snapshot(&proj), pristine, "{option}: {env}");
++        }
++
+         // The first way forward: the mirror leaves the repository out.
+         // (The Socket repository is itself mirrored onto the test's
+         // server, under its own id, which is what a mirror written for
+diff --git a/crates/socket-patch-core/src/crawlers/maven_crawler/settings_mirrors.rs b/crates/socket-patch-core/src/crawlers/maven_crawler/settings_mirrors.rs
+index e13c1eb..375168a 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_crawler/settings_mirrors.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_crawler/settings_mirrors.rs
+@@ -7,8 +7,9 @@
+ //! * the user settings: `-s` / `--settings` on the command line, which
+ //!   here is `MAVEN_ARGS` (Maven 3.9+) and then the project's
+ //!   `.mvn/maven.config`; else `<user.home>/.m2/settings.xml`;
+-//! * the global settings: `-gs` / `--global-settings` likewise; else
+-//!   `conf/settings.xml` of the Maven that would run: the Maven Wrapper's
++//! * the global settings: `-gs` / `--global-settings` likewise, or the
++//!   name Maven 4 gives them, `-is` / `--install-settings`, which wins;
++//!   else `conf/settings.xml` of the Maven that would run: the Maven Wrapper's
+ //!   distribution when the project has a wrapper and that distribution is
+ //!   unpacked, else the `mvn` on `PATH` (since Maven 3.5 the launcher
+ //!   takes its home from where it stands and ignores `$MAVEN_HOME` /
+@@ -18,7 +19,8 @@
+ //! A `.mvn/settings.xml` in the project is read as well, as a second way
+ //! the build may be started: Maven 4 loads it as the project settings, and
+ //! a Maven 3 build is commonly given it with `-s` on a command line this
+-//! scan cannot see.
++//! scan cannot see. Maven 4's `-ps` / `--project-settings` names another
++//! file in its place.
+ //!
+ //! What a build machine is configured with is not known here; only what
+ //! this one is.
+@@ -230,25 +232,38 @@ pub(crate) fn settings_mirror_sets(
+         let named = |short: &str, long: &str| {
+             option_value(&args, short, long, &is_file).map(|p| rooted(&p))
+         };
++        // The options Maven 4 adds (measured on 4.0.0-rc-7) take their
++        // value as the next argument or after `=`: with one joined to the
++        // short option Maven does not start.
++        let named_maven4 = |short: &str, long: &str| {
++            option_value(&args, short, long, &|_| false).map(|p| rooted(&p))
++        };
+         let user = named("-s", "--settings").or_else(|| {
+             user_home
+                 .as_ref()
+                 .map(|h| h.join(".m2").join("settings.xml"))
+         });
+-        let global = named("-gs", "--global-settings").or_else(|| {
+-            wrapper_settings(root, set("MAVEN_USER_HOME"), user_home.as_deref())
+-                .or_else(|| path_settings(set("PATH"), os))
+-                .or_else(|| {
+-                    set("MAVEN_HOME")
+-                        .or_else(|| set("M2_HOME"))
+-                        .map(|home| PathBuf::from(home).join("conf").join("settings.xml"))
+-                })
+-        });
++        // Maven 4 names the installation settings `-is`, and takes that
++        // over the `-gs` it deprecates, whatever their order.
++        let global = named_maven4("-is", "--install-settings")
++            .or_else(|| named("-gs", "--global-settings"))
++            .or_else(|| {
++                wrapper_settings(root, set("MAVEN_USER_HOME"), user_home.as_deref())
++                    .or_else(|| path_settings(set("PATH"), os))
++                    .or_else(|| {
++                        set("MAVEN_HOME")
++                            .or_else(|| set("M2_HOME"))
++                            .map(|home| PathBuf::from(home).join("conf").join("settings.xml"))
++                    })
++            });
+         let global = global.as_deref().map(&read).unwrap_or_default();
+         sets.push(merge(
+             user.as_deref().map(&read).unwrap_or_default(),
+             global.clone(),
+         ));
++        // Maven 4's `-ps` names the project settings in place of
++        // `.mvn/settings.xml`.
++        let project = named_maven4("-ps", "--project-settings").unwrap_or_else(|| project.clone());
+         if project.is_file() && user.as_deref() != Some(project.as_path()) {
+             sets.push(merge(read(&project), global));
+         }
+@@ -667,4 +682,75 @@ mod tests {
+         );
+         assert_eq!(captured(&sets(&quiet, None)), Some("project"));
+     }
++
++    /// Maven 4 names the installation settings `-is` /
++    /// `--install-settings` (its `--help` calls `-gs` deprecated) and the
++    /// project settings `-ps` / `--project-settings`. Measured on
++    /// 4.0.0-rc-7: `-is` wins over `-gs` in either order, `-ps` takes the
++    /// place of `.mvn/settings.xml`, and Maven does not start with a value
++    /// joined to either short option.
++    #[test]
++    fn the_settings_maven_4_names_are_read() {
++        let tmp = tempfile::tempdir().unwrap();
++        let home = tmp.path().join("home");
++        let root = tmp.path().join("proj");
++        std::fs::create_dir_all(&home).unwrap();
++        write(&root.join("ci/settings.xml"), &settings(&[("corp", "*")]));
++        write(
++            &root.join("ci/quiet.xml"),
++            &settings(&[("quiet", "central")]),
++        );
++        write(
++            &root.join(".mvn/wrapper/maven-wrapper.properties"),
++            "distributionUrl=https\\://repo.example/apache-maven-4.0.0-rc-7-bin.zip\n",
++        );
++        let base = env(&[("HOME", &home)]);
++        let sets = |env: &BTreeMap<String, String>, config: Option<&str>| {
++            settings_mirror_sets(env, Os::current(), None, &root, config)
++        };
++        for config in [
++            "-is\nci/settings.xml\n",
++            "--install-settings\nci/settings.xml\n",
++            "--install-settings=ci/settings.xml\n",
++            "-ps\nci/settings.xml\n",
++            "--project-settings\nci/settings.xml\n",
++            "--project-settings=ci/settings.xml\n",
++            // `-is` wins over `-gs`, in either order.
++            "-is\nci/settings.xml\n-gs\nci/quiet.xml\n",
++            "-gs\nci/quiet.xml\n-is\nci/settings.xml\n",
++        ] {
++            assert_eq!(
++                captured(&sets(&base, Some(config))),
++                Some("corp"),
++                "{config:?}"
++            );
++        }
++        assert_eq!(
++            captured(&sets(
++                &base,
++                Some("-gs\nci/settings.xml\n-is\nci/quiet.xml\n")
++            )),
++            None
++        );
++        // `MAVEN_ARGS` names them too.
++        let mut args = base.clone();
++        args.insert(
++            "MAVEN_ARGS".into(),
++            format!("-is {}", root.join("ci/settings.xml").display()),
++        );
++        assert_eq!(captured(&sets(&args, None)), Some("corp"));
++        // `-ps` takes the place of `.mvn/settings.xml`.
++        write(
++            &root.join(".mvn/settings.xml"),
++            &settings(&[("project", "*")]),
++        );
++        assert_eq!(captured(&sets(&base, None)), Some("project"));
++        assert_eq!(captured(&sets(&base, Some("-ps\nci/quiet.xml\n"))), None);
++        // A value joined to the short option is no settings file: Maven 4
++        // does not start with one.
++        std::fs::remove_file(root.join(".mvn/settings.xml")).unwrap();
++        for config in ["-isci/settings.xml\n", "-psci/settings.xml\n"] {
++            assert_eq!(captured(&sets(&base, Some(config))), None, "{config:?}");
++        }
++    }
+ }
+diff --git a/docs/ecosystems.md b/docs/ecosystems.md
+index 302d9b9..e65d6f4 100644
+--- a/docs/ecosystems.md
++++ b/docs/ecosystems.md
+@@ -2216,9 +2216,11 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
+ 
+   What is read: the user settings (`-s` / `--settings` in `MAVEN_ARGS`, then in
+   `.mvn/maven.config`, else `~/.m2/settings.xml`) merged over the global settings (`-gs`
+-  / `--global-settings` likewise, else `conf/settings.xml` of the Maven Wrapper's
+-  unpacked distribution, of the `mvn` on `PATH`, or, with none there, of `$MAVEN_HOME`
+-  / `$M2_HOME`), and a `.mvn/settings.xml` the project keeps. `.mvn/maven.config` is
++  / `--global-settings` likewise, or Maven 4's `-is` / `--install-settings`, which wins;
++  else `conf/settings.xml` of the Maven Wrapper's unpacked distribution, of the `mvn` on
++  `PATH`, or, with none there, of `$MAVEN_HOME` / `$M2_HOME`), and a `.mvn/settings.xml`
++  the project keeps, or the file Maven 4's `-ps` / `--project-settings` names in its
++  place. `.mvn/maven.config` is
+   read as the project's Maven reads it: one argument per line from Maven 3.9 on (so a
+   settings path may hold spaces), split on whitespace before; the Maven Wrapper's
+   release decides, and without a wrapper both readings are weighed. The matching is
+-- 
+2.43.0
+
