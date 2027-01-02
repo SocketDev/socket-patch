@@ -1,0 +1,150 @@
+From 508956066e6d259921389fcd06310b7c9e7c4b6d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 2 Jan 2027 01:48:12 +0000
+Subject: [PATCH] Read a Maven 4 pom by its model in selection
+
+The selection model gives no answer for a Maven 4 build, whose
+dependency management it does not follow. It told a Maven 4 pom by
+the text "maven.apache.org/POM/4.1.0" anywhere in the root pom, not
+by the model the shared reader gives every other Maven reader.
+
+A root pom with <modelVersion>4.1.0</modelVersion> under the 4.0.0
+namespace, which only Maven 4 builds, was modelled as Maven 3: a
+hosted scan added a <dependencyManagement> pin where Maven 4 resolved
+another version, and the build moved to the pinned one. A Maven 3 pom
+that names the 4.1.0 namespace in a comment, in xsi:schemaLocation or
+over a 4.0.0 model was refused as a Maven 4 build, and its patch was
+skipped.
+
+The selection now asks the shared reader for the root pom's model.
+The wrapper check is unchanged.
+
+Assisted-by: Claude Code
+---
+ .../src/crawlers/maven_selection.rs           |  8 +-
+ .../src/crawlers/maven_selection/tests.rs     | 83 +++++++++++++++++++
+ 2 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/crates/socket-patch-core/src/crawlers/maven_selection.rs b/crates/socket-patch-core/src/crawlers/maven_selection.rs
+index b6ed0660..d7a759f4 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_selection.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_selection.rs
+@@ -52,6 +52,7 @@ use std::rc::Rc;
+ use std::sync::Arc;
+ 
+ use super::maven_scope::{is_import, Chain, Node, Reads, Walk};
++use crate::formats::maven::declared_maven::DeclaredMaven;
+ use crate::formats::maven::version::{MavenVersion, VersionRange};
+ use crate::formats::maven::{
+     interpolate_strict, lookup_property, maven_config_properties, split_socket_version, PomLayer,
+@@ -637,9 +638,10 @@ fn select(cwd: &Path, repo: &Path, reads: &Reads) -> MavenSelection {
+     let wrapper = read(WRAPPER_PROPERTIES).and_then(|props| {
+         super::gradle_cache::wrapper_distribution_version(props.as_bytes(), "maven")
+     });
+-    if wrapper.is_some_and(|(major, _, _)| major >= 4)
+-        || read("pom.xml").is_some_and(|pom| pom.contains("maven.apache.org/POM/4.1.0"))
+-    {
++    // Whether the root pom is one only Maven 4 reads is the answer every
++    // Maven reader shares: its model, not a mention of the 4.1.0 namespace.
++    let maven_4_model = DeclaredMaven::of(None, read("pom.xml").as_deref()).maven_4_model();
++    if wrapper.is_some_and(|(major, _, _)| major >= 4) || maven_4_model {
+         return MavenSelection::unavailable(
+             "the project builds with Maven 4, whose dependency management is not modelled",
+         );
+diff --git a/crates/socket-patch-core/src/crawlers/maven_selection/tests.rs b/crates/socket-patch-core/src/crawlers/maven_selection/tests.rs
+index d0c233e2..6bf54ff0 100644
+--- a/crates/socket-patch-core/src/crawlers/maven_selection/tests.rs
++++ b/crates/socket-patch-core/src/crawlers/maven_selection/tests.rs
+@@ -1130,6 +1130,89 @@ fn a_project_that_cannot_be_modelled_is_undetermined_everywhere() {
+     ));
+ }
+ 
++/// Whether a project builds with Maven 4 is one question, and
++/// [`DeclaredMaven`] is its one reader: the selection gives no answer
++/// exactly where that reader says Maven 4. Real Maven agrees with each row
++/// (3.9.11 builds the first four and refuses the last three, which
++/// 4.0.0-rc-7 builds).
++#[test]
++fn a_maven_4_project_is_the_one_the_shared_reader_calls_maven_4() {
++    use crate::formats::maven::declared_maven::DeclaredMaven;
++    const NS40: &str = "http://maven.apache.org/POM/4.0.0";
++    const NS41: &str = "http://maven.apache.org/POM/4.1.0";
++    let root = |open: &str, model: &str| {
++        format!(
++            "<project{open}>{model}<groupId>com.example</groupId>\
++             <artifactId>app</artifactId><version>1</version>{}</project>",
++            deps(&[x(A, "2.7.9.2")])
++        )
++    };
++    let model = |version: &str| format!("<modelVersion>{version}</modelVersion>");
++    let schema = format!(
++        " xmlns=\"{NS40}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
++         xsi:schemaLocation=\"{NS41} https://maven.apache.org/xsd/maven-4.1.0.xsd\""
++    );
++    let rows = [
++        // Poms Maven 3 builds.
++        (
++            "a 4.0.0 pom",
++            root(&format!(" xmlns=\"{NS40}\""), &model("4.0.0")),
++            false,
++        ),
++        (
++            "the 4.1.0 namespace over a 4.0.0 model",
++            root(&format!(" xmlns=\"{NS41}\""), &model("4.0.0")),
++            false,
++        ),
++        (
++            "a schema location that names 4.1.0",
++            root(&schema, &model("4.0.0")),
++            false,
++        ),
++        (
++            "a comment that names the 4.1.0 namespace",
++            root(
++                &format!(" xmlns=\"{NS40}\""),
++                &format!("<!-- move to {NS41} later -->{}", model("4.0.0")),
++            ),
++            false,
++        ),
++        // Poms only Maven 4 reads.
++        (
++            "a 4.1.0 pom",
++            root(&format!(" xmlns=\"{NS41}\""), &model("4.1.0")),
++            true,
++        ),
++        (
++            "the 4.1.0 namespace and no model",
++            root(&format!(" xmlns=\"{NS41}\""), ""),
++            true,
++        ),
++        (
++            "a 4.1.0 model under the 4.0.0 namespace",
++            root(&format!(" xmlns=\"{NS40}\""), &model("4.1.0")),
++            true,
++        ),
++    ];
++    let mut wrong = Vec::new();
++    for (row, pom, maven_4) in rows {
++        assert_eq!(
++            DeclaredMaven::of(None, Some(&pom)).is_maven_4(),
++            maven_4,
++            "{row}: the shared reader"
++        );
++        let f = Fixture::new();
++        write(&f.cwd, "pom.xml", &pom);
++        f.cache(A, "2.7.9.2", &[]);
++        let verdict = f.verdict("2.7.9.2");
++        let refused = matches!(&verdict, Verdict::Undetermined(why) if why.contains("Maven 4"));
++        if refused != maven_4 || (!maven_4 && verdict != Verdict::Selected) {
++            wrong.push(format!("{row}: {verdict:?}"));
++        }
++    }
++    assert!(wrong.is_empty(), "{wrong:#?}");
++}
++
+ #[test]
+ fn the_lines_name_what_maven_selects() {
+     assert_eq!(
+-- 
+2.43.0
+
