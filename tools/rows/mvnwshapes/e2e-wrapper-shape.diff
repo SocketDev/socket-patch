@@ -1,0 +1,70 @@
+diff --git a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+index 00724b7a..08e149e1 100644
+--- a/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
++++ b/crates/socket-patch-cli/tests/e2e_redirect_maven_build.rs
+@@ -233,11 +233,29 @@ fn maven_scan_hosted_fresh_checkout_install_and_manifestless_vex() {
+     std::fs::create_dir_all(proj.join(".mvn/wrapper")).unwrap();
+     std::fs::write(
+         proj.join(".mvn/wrapper/maven-wrapper.properties"),
+-        format!(
+-            "distributionUrl=https\\://repo.maven.apache.org/maven2/org/apache/maven/\
+-             apache-maven/{v}/apache-maven-{v}-bin.zip\n",
+-            v = mvn.version
+-        ),
++        // SCRATCH (never committed): the wrapper file's shape, by SP_WRAPPER_SHAPE.
++        match std::env::var("SP_WRAPPER_SHAPE").as_deref() {
++            Ok("no-bin") => format!(
++                "distributionUrl=https://mirror.example/tools/apache-maven-{v}.zip\n",
++                v = mvn.version
++            ),
++            Ok("mirror-name") => format!(
++                "distributionUrl=https://mirror.example/tools/maven-{v}.zip\n",
++                v = mvn.version
++            ),
++            Ok("twice") => format!(
++                "distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/\
++                 apache-maven/3.9.11/apache-maven-3.9.11-bin.zip\n\
++                 distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/\
++                 apache-maven/{v}/apache-maven-{v}-bin.zip\n",
++                v = mvn.version
++            ),
++            _ => format!(
++                "distributionUrl=https\\://repo.maven.apache.org/maven2/org/apache/maven/\
++                 apache-maven/{v}/apache-maven-{v}-bin.zip\n",
++                v = mvn.version
++            ),
++        },
+     )
+     .unwrap();
+ 
+@@ -283,6 +301,30 @@ fn maven_scan_hosted_fresh_checkout_install_and_manifestless_vex() {
+     assert_eq!(env["redirect"]["mode"], "hosted", "{env}");
+     assert_eq!(env["summary"]["applied"], 1, "{env}");
+     assert_eq!(env["vex"]["statements"], 1, "{env}");
++    // SCRATCH (never committed): what the scan read and wrote.
++    eprintln!(
++        "SCRATCH wrapper: {}",
++        std::fs::read_to_string(proj.join(".mvn/wrapper/maven-wrapper.properties"))
++            .unwrap()
++            .trim()
++            .replace('\n', " | ")
++    );
++    eprintln!(
++        "SCRATCH warnings: {:?}",
++        env["warnings"]
++            .as_array()
++            .into_iter()
++            .flatten()
++            .map(|w| w["code"].as_str().unwrap_or("?").to_string())
++            .collect::<Vec<_>>()
++    );
++    eprintln!(
++        "SCRATCH maven.config: {}",
++        std::fs::read_to_string(proj.join(".mvn/maven.config"))
++            .unwrap_or_default()
++            .trim()
++            .replace('\n', " | ")
++    );
+     let unenforced = env["warnings"]
+         .as_array()
+         .into_iter()

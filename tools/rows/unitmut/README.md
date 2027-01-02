@@ -131,3 +131,53 @@ The survivors, run:
 - The one CLI suite that runs this code with real pnpm
   (`e2e_redirect_pnpm_build`, `multiecosystem.rs`) asserts the reuse of an
   identical copy and nothing about an edited one.
+
+## The third set: four more rule areas (`mutate3.py`)
+
+`lastseen.py` still listed `sbt_evidence/tests.rs`, `recover_tests.rs`,
+`pnpm_lock/tests/v13_tests.rs` and `tar_tests.rs`, `formats/pnpm/v13/tests.rs`
+and `scala_cache_tests.rs` as never named (01-02 03Z).
+
+`python3 mutate3.py <repository>` puts 78 mutants (74 edits), numbered 80 to
+157, behind the same helper (do not run it on a tree another `mutate*.py`
+changed). One build (4 min 30 s), then:
+
+    ./groups3.sh <repository> <test binary> <out dir>     each mutant over its own area (4 minutes)
+    ./run.sh <repository> <test binary> <out dir> 93,96   survivors, a comma list at once, the whole suite (90 s)
+    cargo test -p socket-patch-cli --no-run 2>&1 | tee build.log      223 binaries with the mutants in
+    SPMUT=<survivors> ../svcmut/runall.sh <repository> build.log <out dir> ""     every CLI suite (11 minutes)
+
+01-02 03Z, 585a105. The clean run: 9,698 passed and one timing test
+(`utils::process::…kills_the_process_group_at_the_deadline`) failed under
+load; alone it passes.
+
+| n | Mutant | Fails |
+|---|---|---|
+| 80–86, 88–92, 95, 97 | sbt evidence walk (`crawlers/sbt_evidence.rs`): a symlink followed, Mill's `out/` walked, no depth bound, the newest project dates the build, a meta-build record dates it, `wiring_newer` never set, no total caps, `inputs` not dated, every artifact hashed, a foreign file under a generated name, a cache root under `.socket/`, cache roots without an sbt marker, a malformed record not reported, `build.properties` not a dated source | one or two tests each of `sbt_evidence::tests` (and `hosted::sbt_reads`) |
+| 87, 94 | the per-file cap on the reported size; on the bytes read | **nothing alone**: each catches what the other lets through; both off fails `caps_drop_all_evidence` |
+| 93 | no 200,000-entry walk cap | **nothing** |
+| 96 | `cache_root_of` takes a Maven2-shaped path under a root of any layout | **nothing** |
+| 99, 102, 103, 107, 108, 110, 112, 114, 117–119 | ledger recovery (`vendor/lock_inventory/recover.rs`): a Bun tuple's token, a lone non-http gem remote, several gem sources, an npm lock integrity, a binary Bun record's coordinates, Yarn 1's SRI first, Pipenv digests, the purl's encoding, a gem checksum's shape, a document's version, Pipenv's own fragment first | one or two tests each of `recover_tests` |
+| 109 | a tar pin read as a resource pin | nothing in `lock_inventory`; `pnpm_lock::tests::tar_tests::v9_tar_integrity_covers_the_uncompressed_file_and_survives_recovery` |
+| 98, 100, 101, 106, 111, 115 | a vlt integrity that is no SRI, a Cargo checksum that is not hex, a Composer dist that is not http(s), a document entry without a hash, a berry checksum with an empty half, the refusal for a document with no pure wheel | **nothing** |
+| 104 | a platform-locked wheel is not refused | **nothing**: the one assertion that names it (`composer_gem_uv_fragments_recover`, "platform-locked wheels are explicitly unrepairable") builds an entry with no wiring at all, which is refused with or without the check |
+| 105 | a lock document's package name is not compared | **nothing**: `python_document_recovery_selects_the_requested_package` gives the other package another version |
+| 113, 116 | a gem platform token from any line; Composer's "no dist" | **nothing**: equivalent (the recorded lines are the gem's own; the url check after it refuses the same entry) |
+| 123, 125, 128, 137, 138, 140–142 | a v13 project lock (`vendor/pnpm_lock/v13.rs`): integrity drift, a changed integrity target, a new member's range, our own override as the original, the importer record, the tar target, obsolete keys, a catalog's consumer | one to four tests each of `v13_tests` and `tar_tests` |
+| 120–122, 124, 126, 127, 129 | two possible targets, a hosted parent that depends on the target, a live version that drifted, a recorded original without an integrity, a restored lock that still names the artifact, a catalog range `catalog` and `catalogs.default` give differently, recorded catalog ranges that differ | **nothing** |
+| 130, 131, 133, 135, 139 | parent selectors (`vendor/pnpm_lock/tar_overrides.rs`): a release with build metadata, a live parent's key retired, a selector that reaches another release, a v9 inline map, a directory parent without a version | one to three tests each |
+| 132, 134, 136, 143 | a selector whose value is not our file is retired, a user's local parent counts, a quoted or commented v9 reference, a selector for another child is retired | **nothing** |
+| 145, 147, 149 | the v13 graph (`formats/pnpm/v13/graph.rs`): a deduped optional peer, a revision pin, a resolution that is no simple tarball | one or two tests each |
+| 144, 146, 148 | the new key already taken, a release resolved through a catalog, an entry with no registry integrity | **nothing** |
+| 150–153, 155 | JVM cache roots (`crawlers/jvm_cache.rs`, `maven_crawler.rs`): any `cache` directory is Ivy, `https/<host>` is a repository root, a root's layout unchecked, a symlinked spelling listed twice, Scala caches for any project | one to three tests each of `jvm_cache::tests` and `scala_cache_tests` |
+| 154, 156, 157 | a Gradle build lists `~/.m2` first, unsafe coordinates are located, any directory is a Gradle hash directory | **nothing** |
+
+47 of the 78 fail a test. 29 survive core's 9,699 tests and all 223 CLI
+binaries (6,478 passed, the five failures a clean run has as root, 570
+ignored; the ignored real-tool suites were not run), and 87 and 94 cover each
+other.
+
+`zz_recover_probe.rs` (for the end of `recover_tests.rs`, `--nocapture
+zz_probe_recover_guards`) runs the case behind 98, 100, 101, 104, 105, 106,
+111 and 115 on `main`'s code: the results are in the 01-02 03Z entry. The
+pnpm and JVM survivors were read, not probed.
